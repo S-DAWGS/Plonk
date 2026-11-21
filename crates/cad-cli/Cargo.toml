@@ -1,0 +1,9 @@
+[package]
+name = "cad-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-model = { path = "../cad-model" }
+cad-io = { path = "../cad-io" }
+cad-occt = { path = "../cad-occt" }

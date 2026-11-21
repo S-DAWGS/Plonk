@@ -1,0 +1,6 @@
+[package]
+name = "cad-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

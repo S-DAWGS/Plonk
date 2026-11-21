@@ -1,0 +1,4 @@
+cadscene 1 mm
+# Two independent bodies in a bracket layout
+box 0 0 0 60 32 5
+box 0 0 5 6 32 28

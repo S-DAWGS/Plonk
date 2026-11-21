@@ -1,0 +1,4 @@
+[env]
+# OCCT 7.8.1 declares cmake_minimum_required(VERSION 3.1). CMake 4 refuses anything
+# below 3.5 unless this is set. Harmless on CMake 3.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

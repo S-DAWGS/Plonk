@@ -1,0 +1,17 @@
+[package]
+name = "cad-view"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-model = { path = "../cad-model" }
+cad-io = { path = "../cad-io" }
+cad-occt = { path = "../cad-occt" }
+winit = "0.29.15"
+wgpu = "0.19.4"
+pollster = "0.3.0"
+bytemuck = "1.25.0"
+glam = "0.25.0"
+egui = "0.27.2"
+egui-wgpu = "0.27.2"
+egui-winit = { version = "0.27.2", default-features = false }

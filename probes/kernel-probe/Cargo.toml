@@ -1,0 +1,36 @@
+[workspace]
+# occt-prebuild only builds OCCT, so it finishes before the probe's build script needs it.
+members = ["occt-prebuild"]
+
+[package]
+name = "kernel-probe"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+truck-probe = ["dep:truck-modeling", "dep:truck-shapeops", "dep:truck-meshalgo"]
+occt-probe = ["dep:opencascade", "dep:opencascade-sys", "dep:cxx", "dep:cxx-build", "dep:occt-sys", "dep:glam", "dep:tempfile"]
+
+[build-dependencies]
+cxx-build = { version = "1", optional = true }
+occt-sys = { version = "7.8.1", optional = true }
+
+[dependencies]
+cxx = { version = "1", optional = true }
+glam = { version = "0.24", optional = true }
+tempfile = { version = "3", optional = true }
+truck-modeling = { version = "0.6", optional = true }
+truck-shapeops = { version = "0.4", optional = true }
+truck-meshalgo = { version = "0.4", optional = true }
+opencascade = { version = "0.3", features = ["builtin"], optional = true }
+opencascade-sys = { version = "0.3", features = ["builtin"], optional = true }
+
+[[bin]]
+name = "truck-probe"
+path = "src/bin/truck.rs"
+required-features = ["truck-probe"]
+
+[[bin]]
+name = "occt-probe"
+path = "src/bin/occt.rs"
+required-features = ["occt-probe"]

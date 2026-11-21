@@ -1,0 +1,13 @@
+[package]
+name = "cad-occt"
+version.workspace = true
+edition.workspace = true
+description = "Open CASCADE adapter: exact solids, topology queries and tessellation"
+
+[dependencies]
+cad-model = { path = "../cad-model" }
+cxx = "=1.0.205"
+
+[build-dependencies]
+cxx-build = "=1.0.205"
+occt-sys = "=7.8.1"

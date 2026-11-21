@@ -1,0 +1,7 @@
+[package]
+name = "cad-io"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-model = { path = "../cad-model" }

@@ -1,0 +1,4 @@
+cadscene 5 mm
+extrude-rect 0 0 0 20 10 8
+hole 10 5 8 0 0 -1 4
+fillet 20 0 0 20 0 8 1

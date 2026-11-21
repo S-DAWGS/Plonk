@@ -1,0 +1,315 @@
+use cad_model::{Body, BodyId, Document, FaceId, Surface};
+use cad_occt::OcctKernel;
+
+#[derive(Default)]
+pub struct Inspector {
+    selected: Option<BodyId>,
+    face: Option<(FaceId, Surface)>,
+    fields: [String; 3],
+}
+
+impl Inspector {
+    pub fn index(&self, doc: &Document) -> Option<usize> {
+        doc.index_of(self.selected?)
+    }
+
+    pub fn select(&mut self, doc: &Document, hit: Option<((BodyId, FaceId), Surface)>) {
+        self.selected = hit
+            .map(|((id, _), _)| id)
+            .filter(|&id| doc.index_of(id).is_some());
+        self.reset(doc);
+        self.face = hit.map(|((_, face), surface)| (face, surface));
+    }
+
+    pub fn select_body(&mut self, doc: &Document, id: BodyId) {
+        self.selected = Some(id);
+        self.reset(doc);
+    }
+
+    pub fn selected(&self) -> Option<BodyId> {
+        self.selected
+    }
+
+    pub fn delete(&mut self, doc: &mut Document) {
+        if let Some(id) = self.selected {
+            doc.delete(id);
+        }
+        self.select(doc, None);
+    }
+
+    pub fn face_label(&self) -> Option<String> {
+        let (id, surface) = self.face?;
+        let description = match surface {
+            Surface::Plane => "plane".to_string(),
+            Surface::Cylinder { radius } => format!("cylinder, radius {radius} mm"),
+            Surface::Other => "other surface".to_string(),
+        };
+        Some(format!("Face {} · {description}", id.0 + 1))
+    }
+
+    pub fn reset(&mut self, doc: &Document) {
+        self.face = None;
+        if let Some(index) = self.index(doc) {
+            self.fields = doc.bodies()[index].size().map(|value| value.to_string());
+        }
+    }
+
+    fn candidate(&self, body: &Body) -> Result<Body, &'static str> {
+        let mut size = body.size();
+        for (index, text) in self.fields.iter().enumerate() {
+            size[index] = text
+                .trim()
+                .parse()
+                .map_err(|_| "Enter a number in millimetres")?;
+            if !size[index].is_finite() || size[index] <= 0.0 {
+                return Err("Dimensions must be finite and greater than zero");
+            }
+        }
+        body.resized(size)
+    }
+
+    pub fn preview(&self, doc: &Document) -> Vec<Body> {
+        let mut bodies = doc.bodies().to_vec();
+        if let Some(index) = self.index(doc) {
+            if let Ok(candidate) = self.candidate(&bodies[index]) {
+                bodies[index] = candidate;
+            }
+        }
+        bodies
+    }
+
+    fn commit(&mut self, doc: &mut Document) {
+        if let Some(index) = self.index(doc) {
+            if let Ok(candidate) = self.candidate(&doc.bodies()[index]) {
+                doc.resize(self.selected.unwrap(), candidate.size())
+                    .expect("validated resize");
+                self.reset(doc);
+            }
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+        let ctx = ui.ctx().clone();
+        let (enter, escape) = ctx.input(|input| {
+            (
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        let Some(index) = self.index(doc) else {
+            ui.weak("Select a body to inspect it.");
+            return;
+        };
+        ui.strong("Size (mm)");
+        egui::Grid::new("dimensions").show(ui, |ui| {
+            for (name, value) in ["Width", "Depth", "Height"]
+                .into_iter()
+                .zip(&mut self.fields)
+            {
+                ui.label(name);
+                ui.add(egui::TextEdit::singleline(value).desired_width(66.0));
+                ui.end_row();
+            }
+        });
+        let candidate = self.candidate(&doc.bodies()[index]);
+        if let Err(error) = candidate.as_ref() {
+            ui.colored_label(egui::Color32::LIGHT_RED, *error);
+        }
+        let changed = candidate.as_ref() != Ok(&doc.bodies()[index]);
+        ui.horizontal(|ui| {
+            let apply = ui.add_enabled(changed && candidate.is_ok(), egui::Button::new("Apply"));
+            let cancel = ui.add_enabled(changed, egui::Button::new("Cancel"));
+            if escape || cancel.clicked() {
+                self.reset(doc);
+                ctx.memory_mut(|mem| {
+                    if let Some(id) = mem.focused() {
+                        mem.surrender_focus(id);
+                    }
+                });
+            } else if candidate.is_ok() && (enter || apply.clicked()) {
+                self.commit(doc);
+                ctx.memory_mut(|mem| {
+                    if let Some(id) = mem.focused() {
+                        mem.surrender_focus(id);
+                    }
+                });
+            }
+        });
+        // Re-read the index: Apply may have replaced the body.
+        if let Some(index) = self.index(doc) {
+            ui.separator();
+            let shape = kernel.evaluate(&doc.bodies()[index]);
+            match shape.as_ref() {
+                Ok(solid) => {
+                    ui.strong("Volume");
+                    ui.label(format!("{:.3} mm³", solid.facts.volume));
+                    ui.separator();
+                    ui.strong("Faces");
+                    ui.label(format!(
+                        "{} planar · {} curved",
+                        solid.facts.planar_faces,
+                        solid.facts.faces - solid.facts.planar_faces
+                    ));
+                    if let Some(label) = self.face_label() {
+                        ui.label(label);
+                    }
+                }
+                Err(e) => {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+            }
+        }
+    }
+}
+
+/// Inspector measurements come from the committed body's cached Open CASCADE solid.
+pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
+    let yes_no = |flag: bool| if flag { "yes" } else { "no" };
+    match kernel.evaluate(body).as_ref() {
+        Err(error) => vec![format!("Open CASCADE error: {error}")],
+        Ok(evaluated) => {
+            let f = &evaluated.facts;
+            let mesh = &evaluated.mesh;
+            let mut faces = format!(
+                "Faces {}: {} planar, {} cylindrical",
+                f.faces, f.planar_faces, f.cylindrical_faces
+            );
+            if f.other_faces > 0 {
+                faces += &format!(", {} other", f.other_faces);
+            }
+            vec![
+                format!("Open CASCADE {} solid", f.version),
+                format!("Volume {:.6} mm³", f.volume),
+                faces,
+                format!("Edges: {} line, {} circle", f.line_edges, f.circle_edges),
+                format!("Valid solid: {}", yes_no(f.valid && f.solids == 1)),
+                format!(
+                    "Mesh manifold: {} ({} triangles)",
+                    yes_no(mesh.manifold),
+                    mesh.mesh.triangles.len()
+                ),
+            ]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bracket_preview_commit_cancel_and_export() {
+        let mut doc = cad_io::decode(cad_io::DEMO).unwrap();
+        let mut editor = Inspector::default();
+        editor.select(
+            &doc,
+            Some(((doc.id_at(1).unwrap(), FaceId(0)), Surface::Plane)),
+        );
+        assert_eq!(editor.fields, ["6", "32", "28"]);
+        let original_id = editor.selected;
+        editor.fields[2] = "40".into();
+        assert_eq!(editor.preview(&doc)[1].size()[2], 40.0);
+        assert_eq!(doc.bodies()[1].size()[2], 28.0);
+        editor.commit(&mut doc);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[1].size()[2] + 5.0, 33.0);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies()[1].size()[2] + 5.0, 45.0);
+        assert_eq!(doc.id_at(1), original_id);
+        editor.fields[2] = "50".into();
+        assert_eq!(editor.preview(&doc)[1].size()[2], 50.0);
+        editor.reset(&doc);
+        for bad in ["0", "-1", "abc", "NaN", "inf", "1e-300"] {
+            editor.fields[2] = bad.into();
+            assert!(editor.candidate(&doc.bodies()[1]).is_err());
+            editor.commit(&mut doc);
+            assert_eq!(doc.bodies()[1].size()[2], 40.0);
+        }
+        let mut scene = Vec::new();
+        cad_io::encode(&doc, &mut scene).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&scene).unwrap()).unwrap();
+        assert_eq!(reopened.bodies()[0].size(), [60., 32., 5.]);
+        let mut obj = Vec::new();
+        // Export both boxes through the same kernel as the viewport.
+        cad_io::write_obj(&reopened, &OcctKernel::default(), &mut obj).unwrap();
+        let obj = std::str::from_utf8(&obj).unwrap();
+        assert_eq!(
+            obj.lines().filter(|line| line.starts_with("v ")).count(),
+            16
+        );
+        assert_eq!(
+            obj.lines().filter(|line| line.starts_with("f ")).count(),
+            24
+        );
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for line in obj
+            .split_once("o Body_2\n")
+            .unwrap()
+            .1
+            .lines()
+            .filter_map(|line| line.strip_prefix("v "))
+        {
+            for (axis, number) in line.split_whitespace().enumerate() {
+                let v: f64 = number.parse().unwrap();
+                min[axis] = min[axis].min(v);
+                max[axis] = max[axis].max(v);
+            }
+        }
+        assert_eq!(min, [0., 0., 5.]);
+        assert_eq!(max, [6., 32., 45.]);
+        assert!(doc.undo());
+        assert!(!doc.undo());
+        doc.resize(original_id.unwrap(), [6., 32., 35.]).unwrap();
+        assert!(!doc.redo());
+    }
+
+    #[test]
+    fn drilled_block_inspector_reports_the_occt_solid() {
+        let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
+        let kernel = OcctKernel::default();
+        let mut editor = Inspector::default();
+        editor.select(
+            &doc,
+            Some(((doc.id_at(0).unwrap(), FaceId(0)), Surface::Plane)),
+        );
+        assert_eq!(editor.fields, ["20", "10", "8"]);
+        let lines = solid_summary(&doc.bodies()[editor.index(&doc).unwrap()], &kernel);
+        println!("{lines:#?}");
+        assert_eq!(lines[0], "Open CASCADE 7.8.1 solid");
+        assert_eq!(lines[1], "Volume 1499.469035 mm³");
+        assert_eq!(lines[2], "Faces 7: 6 planar, 1 cylindrical");
+        assert_eq!(lines[3], "Edges: 12 line, 2 circle");
+        assert_eq!(lines[4], "Valid solid: yes");
+        assert!(lines[5].starts_with("Mesh manifold: yes"), "{}", lines[5]);
+        // Redrawing the inspector reads the cache.
+        solid_summary(&doc.bodies()[0], &kernel);
+        // OBJ export uses the same cached OCCT mesh, not the analytic one.
+        let mut obj = Vec::new();
+        cad_io::write_obj(&doc, &kernel, &mut obj).unwrap();
+        let obj = std::str::from_utf8(&obj).unwrap();
+        let cached = kernel.evaluate(&doc.bodies()[0]);
+        let mesh = &cached.as_ref().as_ref().unwrap().mesh.mesh;
+        assert_eq!(
+            obj.lines().filter(|l| l.starts_with("v ")).count(),
+            mesh.vertices.len()
+        );
+        assert_eq!(
+            obj.lines().filter(|l| l.starts_with("f ")).count(),
+            mesh.triangles.len()
+        );
+        assert_ne!(
+            mesh.vertices.len(),
+            768,
+            "analytic bore mesh has 768 vertices"
+        );
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &mesh.vertices {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(p[axis]);
+                high[axis] = high[axis].max(p[axis]);
+            }
+        }
+        assert_eq!((low, high), ([0., 0., 0.], [20., 10., 8.]));
+        assert_eq!(kernel.booleans(), 1);
+    }
+}

@@ -1,0 +1,57 @@
+//! Builds the bundled Open CASCADE once and compiles the C++ side of the adapter.
+//!
+//! This crate is the only package in the workspace that calls `occt_sys::build_occt()`.
+//! The kernel probe found that two build scripts building OCCT into the same
+//! `target/OCCT` directory at the same time corrupt each other, and Cargo gives no
+//! ordering between unrelated build scripts. Keeping one caller avoids that race.
+
+/// Toolkits used by native/occt.cpp: primitives, Boolean cut, topology, mass
+/// properties and meshing.
+const OCCT_LIBS: &[&str] = &[
+    "TKFillet",
+    "TKBool",
+    "TKBO",
+    "TKMesh",
+    "TKPrim",
+    "TKShHealing",
+    "TKTopAlgo",
+    "TKGeomAlgo",
+    "TKBRep",
+    "TKGeomBase",
+    "TKG3d",
+    "TKG2d",
+    "TKMath",
+    "TKernel",
+];
+
+fn main() {
+    occt_sys::build_occt();
+    let root = occt_sys::occt_path();
+    // occt-sys installs headers straight into include/. Other OCCT installs use
+    // include/opencascade or inc/. Same search as probes/kernel-probe/build.rs.
+    let include = ["include/opencascade", "include", "inc"]
+        .iter()
+        .map(|path| root.join(path))
+        .find(|path| path.join("TopoDS_Shape.hxx").is_file())
+        .unwrap_or_else(|| panic!("OCCT headers not found under {}", root.display()));
+
+    cxx_build::bridge("src/ffi.rs")
+        .file("native/occt.cpp")
+        .include("native")
+        .include(&include)
+        .std("c++17")
+        // OCCT's own NCollection_UBTreeFiller.hxx calls sprintf.
+        .flag_if_supported("-Wno-deprecated-declarations")
+        .compile("cad-occt-native");
+
+    println!(
+        "cargo:rustc-link-search=native={}",
+        root.join("lib").display()
+    );
+    for lib in OCCT_LIBS {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    for file in ["src/ffi.rs", "native/occt.hpp", "native/occt.cpp"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "occt-prebuild"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Builds the bundled OCCT once, before the probe's build script compiles native/query.cpp.
+[dependencies]
+opencascade-sys = { version = "0.3", features = ["builtin"] }
