@@ -1,4 +1,5 @@
 use cad_model::{Body, BodyId, FaceId, Surface, Tessellator};
+use cad_model::{PlaneAxis, Workplane};
 use glam::{DVec3, Quat, Vec3};
 use std::collections::HashMap;
 
@@ -17,15 +18,45 @@ impl Default for Camera {
     }
 }
 
+/// A depth-tested line drawn as a ribbon `width` logical pixels wide. `bias` pulls it
+/// slightly towards the viewer so edges win over the faces they bound.
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: [f32; 3],
+    pub width: f32,
+    pub bias: f32,
+}
+
+/// Viewport background, also used to fade grid lines out towards the horizon.
+pub const BACKGROUND: [f32; 3] = [0.055, 0.066, 0.082];
+
 #[derive(Default)]
 pub struct Projection {
     pub vertices: Vec<[f32; 6]>,
     pub outline: Vec<[[f32; 3]; 2]>,
+    /// B-rep edges and grid lines.
+    pub lines: Vec<Line>,
+    /// Bodies on locked layers: drawn, but picks that land on them return nothing.
+    pub locked: std::collections::HashSet<BodyId>,
     owners: Vec<(BodyId, FaceId)>,
     faces: HashMap<BodyId, Vec<Surface>>,
 }
 
 impl Projection {
+    pub fn highlight_face(&mut self, selection: (BodyId, FaceId)) {
+        for (&owner, triangle) in self.owners.iter().zip(self.vertices.chunks_exact_mut(3)) {
+            if owner == selection {
+                for vertex in triangle {
+                    vertex[3] = 0.65 * vertex[3] + 0.35;
+                    vertex[4] = 0.65 * vertex[4] + 0.25;
+                    vertex[5] = 0.65 * vertex[5] + 0.07;
+                }
+            }
+        }
+    }
+
     pub fn surface(&self, (body, face): (BodyId, FaceId)) -> Surface {
         self.faces[&body][face.0]
     }
@@ -45,9 +76,9 @@ impl View {
     pub fn new(bodies: &[Body], camera: &Camera, aspect: f32) -> Self {
         let (mut low, mut high) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
         for body in bodies {
-            let origin = DVec3::from_array(body.origin());
-            low = low.min(origin);
-            high = high.max(origin + DVec3::from_array(body.size()));
+            let (l, h) = body.bounds();
+            low = low.min(DVec3::from_array(l));
+            high = high.max(DVec3::from_array(h));
         }
         let (centre, radius) = if bodies.is_empty() {
             (DVec3::ZERO, 16.)
@@ -66,6 +97,19 @@ impl View {
         }
     }
 
+    pub fn including_workplane(mut self, plane: Option<&Workplane>) -> Self {
+        if let Some(plane) = plane {
+            let axis = plane.axis().perpendicular_axis();
+            let distance = plane.offset() - self.centre[axis];
+            if distance.abs() > 0.75 * self.radius {
+                let shift = 0.5 * distance;
+                self.centre[axis] += shift;
+                self.radius += shift.abs();
+            }
+        }
+        self
+    }
+
     pub fn project(self, point: [f64; 3]) -> [f32; 3] {
         let q = self.rotation * ((DVec3::from_array(point) - self.centre) / self.radius).as_vec3();
         [q.x * self.horizontal, q.y * self.vertical, 0.5 - q.z * 0.25]
@@ -82,7 +126,8 @@ impl View {
                 .as_dvec3()
                 * self.radius;
         let point = start - ray * (start.z / ray.z);
-        Some([point.x.round(), point.y.round()])
+        // Unsnapped: the modelling tools apply the snap setting.
+        Some([point.x, point.y])
     }
 
     /// Where the view ray through `clip` meets the plane through `origin` with `normal`.
@@ -104,8 +149,128 @@ impl View {
 
     pub fn pull_distance(self, delta_y: f32) -> f64 {
         let up = (self.rotation * Vec3::Z).y.abs().max(0.15);
-        (f64::from(delta_y / (self.vertical * up)) * self.radius).round()
+        f64::from(delta_y / (self.vertical * up)) * self.radius
     }
+
+    /// Screen direction (x right, y up) and depth of a unit world axis, for the gizmo.
+    pub fn axis(self, axis: usize) -> [f32; 3] {
+        let mut unit = Vec3::ZERO;
+        unit[axis] = 1.;
+        let q = self.rotation * unit;
+        [q.x, q.y, q.z]
+    }
+
+    /// Ground grid on Z = 0 around the view centre: fine lines every `minor`, heavier
+    /// ones every `major`, tinted X and Y axes, fading towards the edge.
+    pub fn grid(self, zoom: f32) -> Vec<Line> {
+        self.grid_on(zoom, PlaneAxis::XY, 0.)
+    }
+
+    pub fn grid_on(self, zoom: f32, orientation: PlaneAxis, offset: f64) -> Vec<Line> {
+        let [u, v] = orientation.planar_axes();
+        let normal = orientation.perpendicular_axis();
+        // Visible world width is about 2 * radius / (0.53 * zoom); aim for ~30 cells.
+        let visible = 2. * self.radius / (0.53 * f64::from(zoom.max(0.1)));
+        let minor = nice_step(visible / 30.);
+        let major = if nice_mantissa(minor) == 5. {
+            minor * 2.
+        } else {
+            minor * 5.
+        };
+        // Stay inside the depth range: |q| < 1.9 in normalised view units.
+        let reach = 1.9 * self.radius;
+        let height = (self.centre[normal] - offset).abs();
+        if height >= reach {
+            return Vec::new();
+        }
+        let half = (reach * reach - height * height).sqrt();
+        let (cx, cy) = (self.centre[u], self.centre[v]);
+        let mut lines = Vec::new();
+        let count = (half / minor).ceil() as i64;
+        for axis in 0..2 {
+            let base = if axis == 0 { cx } else { cy };
+            let first = ((base - half) / minor).ceil() as i64;
+            for k in first..=first + 2 * count {
+                let at = k as f64 * minor;
+                if (at - base).abs() > half {
+                    continue;
+                }
+                let on_axis = k == 0;
+                let heavy = (at / major - (at / major).round()).abs() < 1e-6;
+                let (color, width) = if on_axis {
+                    // The line X = 0 runs along Y and vice versa.
+                    (
+                        [[0.62, 0.26, 0.26], [0.26, 0.52, 0.32], [0.28, 0.47, 0.7]]
+                            [if axis == 0 { v } else { u }],
+                        1.8,
+                    )
+                } else if heavy {
+                    ([0.20, 0.23, 0.27], 1.3)
+                } else {
+                    ([0.13, 0.15, 0.18], 1.0)
+                };
+                // Split into short pieces so each fades by its own distance.
+                let span = (half * half - (at - base).powi(2)).max(0.).sqrt();
+                let other = if axis == 0 { cy } else { cx };
+                let pieces = 24;
+                for j in 0..pieces {
+                    let t0 = other - span + 2. * span * f64::from(j) / f64::from(pieces);
+                    let t1 = other - span + 2. * span * f64::from(j + 1) / f64::from(pieces);
+                    let point = |t: f64| {
+                        let mut p = [0.; 3];
+                        p[normal] = offset;
+                        (p[u], p[v]) = if axis == 0 { (at, t) } else { (t, at) };
+                        p
+                    };
+                    let mid = point(0.5 * (t0 + t1));
+                    let d = ((mid[u] - cx).powi(2) + (mid[v] - cy).powi(2)).sqrt() / half;
+                    let fade = (1. - d * d).clamp(0., 1.) as f32;
+                    let color =
+                        [0, 1, 2].map(|i| BACKGROUND[i] + (color[i] - BACKGROUND[i]) * fade);
+                    lines.push(Line {
+                        a: self.project(point(t0)),
+                        b: self.project(point(t1)),
+                        color,
+                        width,
+                        bias: 0.,
+                    });
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// Sketch curves as bright lines, pulled slightly forward so they show on the face
+/// they were drawn on.
+pub fn curve_lines(curves: &[cad_model::Curve], view: View) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for curve in curves {
+        for pair in curve.samples().windows(2) {
+            lines.push(Line {
+                a: view.project(pair[0]),
+                b: view.project(pair[1]),
+                color: [0.47, 0.86, 0.96],
+                width: 1.8,
+                bias: 0.0015,
+            });
+        }
+    }
+    lines
+}
+
+/// Smallest of 1, 2 or 5 times a power of ten that is at least `raw`.
+fn nice_step(raw: f64) -> f64 {
+    let power = 10f64.powf(raw.max(1e-6).log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|m| m * power)
+        .find(|&step| step >= raw)
+        .unwrap()
+}
+
+fn nice_mantissa(step: f64) -> f64 {
+    (step / 10f64.powf(step.log10().floor())).round()
 }
 
 #[cfg(test)]
@@ -121,25 +286,71 @@ pub fn vertices<'a>(
     project_bodies(items, kernel, View::new(&shapes, camera, aspect), selected)
 }
 
+#[cfg(test)]
 pub fn project_bodies<'a>(
     bodies: impl IntoIterator<Item = (BodyId, &'a Body)>,
     kernel: &impl Tessellator,
     view: View,
     selected: Option<BodyId>,
 ) -> Projection {
-    let light = Vec3::new(-0.4, -0.5, 0.8).normalize();
+    project_scene(bodies, kernel, view, selected, None)
+}
+
+/// Shaded triangles, B-rep edge lines and the selection silhouette for every body.
+/// `hovered` brightens one face.
+pub fn project_scene<'a>(
+    bodies: impl IntoIterator<Item = (BodyId, &'a Body)>,
+    kernel: &impl Tessellator,
+    view: View,
+    selected: Option<BodyId>,
+    hovered: Option<(BodyId, FaceId)>,
+) -> Projection {
     let mut projection = Projection::default();
     for (id, body) in bodies {
         let mesh = kernel.tessellate(body);
-        // Across a silhouette the two incident triangles have opposite projected winding.
-        let mut edges = HashMap::new();
-        for (tri, &face) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
-            if selected == Some(id) {
-                let [a, b, c] = tri.map(|i| view.project(mesh.vertices[i]));
-                let facing = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.;
-                for (x, y) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                    let edge = (x.min(y), x.max(y));
-                    if let Some(other) = edges.insert(edge, facing) {
+        let normals: Vec<DVec3> = mesh
+            .triangles
+            .iter()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|i| DVec3::from_array(mesh.vertices[i]));
+                (b - a).cross(c - a).normalize_or_zero()
+            })
+            .collect();
+        // Curved faces shade smoothly: average the triangle normals at each vertex.
+        let mut smooth: HashMap<(usize, usize), DVec3> = HashMap::new();
+        for ((tri, &face), n) in mesh
+            .triangles
+            .iter()
+            .zip(&mesh.triangle_faces)
+            .zip(&normals)
+        {
+            if mesh.faces[face.0] != Surface::Plane {
+                for &v in tri {
+                    *smooth.entry((v, face.0)).or_default() += *n;
+                }
+            }
+        }
+        // Mesh edges between triangles of different B-rep faces are the model's edges.
+        let mut owners: HashMap<(usize, usize), (usize, bool)> = HashMap::new();
+        let mut silhouette = HashMap::new();
+        for (index, (tri, &face)) in mesh.triangles.iter().zip(&mesh.triangle_faces).enumerate() {
+            let projected = tri.map(|i| view.project(mesh.vertices[i]));
+            let [a, b, c] = projected;
+            let facing = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.;
+            for (x, y) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let edge = (x.min(y), x.max(y));
+                match owners.insert(edge, (face.0, facing)) {
+                    Some((other, _)) if other != face.0 => projection.lines.push(Line {
+                        a: view.project(mesh.vertices[x]),
+                        b: view.project(mesh.vertices[y]),
+                        color: [0.03, 0.035, 0.045],
+                        width: 1.2,
+                        bias: 0.0004,
+                    }),
+                    _ => {}
+                }
+                if selected == Some(id) {
+                    if let Some(other) = silhouette.insert(edge, facing) {
                         if other != facing {
                             projection.outline.push([
                                 view.project(mesh.vertices[x]),
@@ -150,11 +361,16 @@ pub fn project_bodies<'a>(
                 }
             }
             projection.owners.push((id, face));
-            let [a, b, c] = tri.map(|i| DVec3::from_array(mesh.vertices[i]));
-            let normal = (b - a).cross(c - a).normalize_or_zero();
-            let color = face_colour(mesh.faces[face.0], normal.as_vec3(), light);
-            for p in [a, b, c] {
-                let [x, y, z] = view.project(p.to_array());
+            let lit = hovered == Some((id, face));
+            for (k, &v) in tri.iter().enumerate() {
+                let normal = smooth
+                    .get(&(v, face.0))
+                    .map_or(normals[index], |n| n.normalize_or_zero());
+                let mut color = face_colour(mesh.faces[face.0], normal.as_vec3(), view.rotation);
+                if lit {
+                    color = color * 1.12 + Vec3::splat(0.035);
+                }
+                let [x, y, z] = projected[k];
                 projection
                     .vertices
                     .push([x, y, z, color.x, color.y, color.z]);
@@ -165,7 +381,9 @@ pub fn project_bodies<'a>(
     projection
 }
 
-fn face_colour(surface: Surface, normal: Vec3, light: Vec3) -> Vec3 {
+/// Direction palette (Z blue, Y teal, X sand, curved terracotta) under a key light and
+/// a fill light fixed to the camera, so every visible face stays readable.
+fn face_colour(surface: Surface, normal: Vec3, rotation: Quat) -> Vec3 {
     let n = normal.abs();
     let (base, sign) = match surface {
         Surface::Plane if n.z >= n.x && n.z >= n.y => (Vec3::new(0.27, 0.46, 0.68), normal.z),
@@ -173,7 +391,11 @@ fn face_colour(surface: Surface, normal: Vec3, light: Vec3) -> Vec3 {
         Surface::Plane => (Vec3::new(0.64, 0.49, 0.32), normal.x),
         _ => (Vec3::new(0.72, 0.34, 0.22), 0.),
     };
-    base * (0.70 + 0.24 * normal.dot(light).max(0.) + 0.10 * sign.max(0.))
+    let seen = rotation * normal;
+    let key = Vec3::new(-0.35, 0.55, 0.76).normalize();
+    let fill = Vec3::new(0.6, -0.25, 0.5).normalize();
+    let light = 0.50 + 0.42 * seen.dot(key).max(0.) + 0.14 * seen.dot(fill).max(0.);
+    base * (light + 0.06 * sign.max(0.))
 }
 
 pub fn pick(projected: &Projection, position: [f32; 2]) -> Option<(BodyId, FaceId)> {
@@ -182,6 +404,14 @@ pub fn pick(projected: &Projection, position: [f32; 2]) -> Option<(BodyId, FaceI
 
 /// The nearest visible face under `position`, with its depth (smaller is nearer).
 pub fn pick_with_depth(
+    projected: &Projection,
+    position: [f32; 2],
+) -> Option<((BodyId, FaceId), f32)> {
+    // A locked body still hides what is behind it.
+    frontmost_face(projected, position).filter(|((body, _), _)| !projected.locked.contains(body))
+}
+
+pub fn frontmost_face(
     projected: &Projection,
     position: [f32; 2],
 ) -> Option<((BodyId, FaceId), f32)> {
@@ -220,6 +450,47 @@ pub fn pick_with_depth(
 mod tests {
     use super::*;
     use cad_model::{BoxKernel, Document};
+    #[test]
+    fn edges_are_face_boundaries_not_diagonals() {
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [2., 3., 4.]).unwrap()]);
+        let projection = vertices(
+            doc.ids().zip(doc.bodies()),
+            &BoxKernel,
+            &Camera::default(),
+            1.,
+            None,
+        );
+        // A box has 12 edges; its 6 face diagonals are not edges.
+        assert_eq!(projection.lines.len(), 12);
+    }
+
+    #[test]
+    fn grid_stays_in_depth_range_and_fades_out() {
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [20., 10., 8.]).unwrap()]);
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let lines = view.grid(1.);
+        assert!(lines.len() > 100);
+        assert!(lines
+            .iter()
+            .all(|l| [l.a[2], l.b[2]].iter().all(|z| (0.0..1.0).contains(z))));
+        // Lines near the rim are close to the background colour.
+        let dim = lines
+            .iter()
+            .filter(|l| {
+                l.color
+                    .iter()
+                    .zip(BACKGROUND)
+                    .all(|(c, b)| (c - b).abs() < 0.01)
+            })
+            .count();
+        assert!(dim > 0);
+        // Tinted axis lines exist: red X axis and green Y axis.
+        assert!(lines.iter().any(|l| l.color[0] > l.color[1] + 0.1));
+        assert!(lines.iter().any(|l| l.color[1] > l.color[0] + 0.1));
+        // Zooming in picks a finer grid.
+        assert!(view.grid(4.).len() >= lines.len());
+    }
+
     #[test]
     fn selection_adds_only_the_silhouette() {
         let doc = Document::from_bodies(vec![Body::new([0.; 3], [1.; 3]).unwrap()]);

@@ -1,3 +1,5 @@
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 // C++ side of the Open CASCADE adapter. Every entry point converts OCCT exceptions to
 // std::runtime_error so cxx can return them to Rust as Err values.
 #include "cad-occt/src/ffi.rs.h"
@@ -5,6 +7,29 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <BRepFilletAPI_MakeChamfer.hxx>
+#include <BRepOffsetAPI_MakeThickSolid.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRep_Builder.hxx>
+#include <TopoDS_Compound.hxx>
+#include <TopTools_ListOfShape.hxx>
+#include <STEPControl_Writer.hxx>
+#include <STEPControl_Reader.hxx>
+#include <STEPControl_Controller.hxx>
+#include <Interface_Static.hxx>
+#include <IFSelect_ReturnStatus.hxx>
+#include <TopExp_Explorer.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <gp_Trsf.hxx>
+#include <sstream>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <Geom_TrimmedCurve.hxx>
+#include <gp_Circ.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <TopoDS_Vertex.hxx>
@@ -13,6 +38,10 @@
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <BRepOffsetAPI_ThruSections.hxx>
+#include <BRepOffsetAPI_MakePipe.hxx>
+#include <TopoDS_Wire.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -105,6 +134,13 @@ ShapeFacts inspect(const TopoDS_Shape& shape) {
         for (int i = 1; i <= shells.Extent(); ++i)
             if (BRep_Tool::IsClosed(shells(i))) ++out.closed_shells;
         out.valid = BRepCheck_Analyzer(shape).IsValid();
+        Bnd_Box bounds;
+        // Measure the B-rep directly, with neither tessellation nor tolerance padding.
+        BRepBndLib::AddOptimal(shape, bounds, Standard_False, Standard_False);
+        if (!bounds.IsVoid() && !bounds.IsOpen()) {
+            bounds.Get(out.lower[0], out.lower[1], out.lower[2],
+                       out.upper[0], out.upper[1], out.upper[2]);
+        }
         out.faces = faces.Extent();
 
         for (int i = 1; i <= faces.Extent(); ++i) {
@@ -265,7 +301,212 @@ bool near(const gp_Pnt& a, double x, double y, double z) {
     return a.Distance(gp_Pnt(x, y, z)) <= 1e-6;
 }
 
+// The straight edge with these end points, in either direction.
+TopoDS_Edge line_edge(const TopoDS_Shape& shape, double x1, double y1, double z1, double x2,
+                      double y2, double z2) {
+    for (const TopoDS_Edge& edge : physical_edges(shape)) {
+        if (BRepAdaptor_Curve(edge).GetType() != GeomAbs_Line) continue;
+        TopoDS_Vertex v1, v2;
+        TopExp::Vertices(edge, v1, v2);
+        const gp_Pnt a = BRep_Tool::Pnt(v1), b = BRep_Tool::Pnt(v2);
+        if ((near(a, x1, y1, z1) && near(b, x2, y2, z2)) ||
+            (near(a, x2, y2, z2) && near(b, x1, y1, z1)))
+            return edge;
+    }
+    throw std::runtime_error("the selected edge no longer exists on this body");
+}
+
+// The flat face containing (px, py, pz) whose outward normal is (nx, ny, nz).
+TopoDS_Face flat_face(const TopoDS_Shape& shape, double px, double py, double pz, double nx,
+                      double ny, double nz) {
+    const gp_Pnt point(px, py, pz);
+    const gp_Dir wanted(nx, ny, nz);
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+        const TopoDS_Face face = TopoDS::Face(it.Current());
+        BRepAdaptor_Surface surface(face);
+        if (surface.GetType() != GeomAbs_Plane) continue;
+        const gp_Pln plane = surface.Plane();
+        gp_Dir normal = plane.Axis().Direction();
+        if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+        if (plane.Distance(point) > 1e-6 || normal.Dot(wanted) < 1. - 1e-9) continue;
+        BRepClass_FaceClassifier inside(face, point, 1e-6);
+        if (inside.State() == TopAbs_IN || inside.State() == TopAbs_ON) return face;
+    }
+    throw std::runtime_error("the chosen face no longer exists on this body");
+}
+
 }  // namespace
+
+// Sweep one flat face straight out (distance > 0, adding material) or in (cutting).
+std::unique_ptr<TopoDS_Shape> push_face(const TopoDS_Shape& shape, double px, double py, double pz,
+                                        double nx, double ny, double nz, double distance) {
+    return guarded("push face", [&] {
+        const TopoDS_Face face = flat_face(shape, px, py, pz, nx, ny, nz);
+        BRepPrimAPI_MakePrism prism(face, gp_Vec(nx, ny, nz) * distance);
+        if (!prism.IsDone()) throw std::runtime_error("could not sweep the face");
+        TopoDS_Shape result;
+        if (distance > 0) {
+            BRepAlgoAPI_Fuse operation(shape, prism.Shape());
+            if (!operation.IsDone() || operation.HasErrors())
+                throw std::runtime_error("could not add the swept face");
+            result = operation.Shape();
+        } else {
+            BRepAlgoAPI_Cut operation(shape, prism.Shape());
+            if (!operation.IsDone() || operation.HasErrors())
+                throw std::runtime_error("could not cut the swept face");
+            result = operation.Shape();
+        }
+        ShapeUpgrade_UnifySameDomain unifier(result, Standard_True, Standard_True, Standard_True);
+        unifier.Build();
+        return std::make_unique<TopoDS_Shape>(unifier.Shape());
+    });
+}
+
+// Fillet or chamfer several straight edges at once (6 numbers per edge).
+std::unique_ptr<TopoDS_Shape> round_edges(const TopoDS_Shape& shape, rust::Slice<const double> ends,
+                                          double size, bool bevel) {
+    return guarded(bevel ? "chamfer" : "fillet", [&] {
+        if (ends.size() == 0 || ends.size() % 6 != 0)
+            throw std::runtime_error("edges need 6 numbers each");
+        if (bevel) {
+            BRepFilletAPI_MakeChamfer maker(shape);
+            for (size_t i = 0; i < ends.size(); i += 6)
+                maker.Add(size, line_edge(shape, ends[i], ends[i + 1], ends[i + 2], ends[i + 3],
+                                          ends[i + 4], ends[i + 5]));
+            maker.Build();
+            if (!maker.IsDone()) throw std::runtime_error("Open CASCADE could not build these chamfers");
+            return std::make_unique<TopoDS_Shape>(maker.Shape());
+        }
+        BRepFilletAPI_MakeFillet maker(shape);
+        for (size_t i = 0; i < ends.size(); i += 6)
+            maker.Add(size, line_edge(shape, ends[i], ends[i + 1], ends[i + 2], ends[i + 3],
+                                      ends[i + 4], ends[i + 5]));
+        maker.Build();
+        if (!maker.IsDone()) throw std::runtime_error("Open CASCADE could not build these fillets");
+        return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+// Place a copy of the shape: rows of a 3x3 matrix, then the shift (12 numbers).
+std::unique_ptr<TopoDS_Shape> transform(const TopoDS_Shape& shape, rust::Slice<const double> m) {
+    return guarded("transform", [&] {
+        if (m.size() != 12) throw std::runtime_error("a placement has 12 numbers");
+        gp_Trsf trsf;
+        trsf.SetValues(m[0], m[1], m[2], m[9], m[3], m[4], m[5], m[10], m[6], m[7], m[8], m[11]);
+        BRepBuilderAPI_Transform maker(shape, trsf, Standard_True);
+        return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+// Each solid in a STEP file, written back out as its own STEP text (millimetres).
+rust::Vec<rust::String> step_solids(rust::Str path) {
+    return guarded("import STEP", [&] {
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("xstep.cascade.unit", "MM");
+        STEPControl_Reader reader;
+        if (reader.ReadFile(std::string(path).c_str()) != IFSelect_RetDone)
+            throw std::runtime_error("could not read the STEP file");
+        if (reader.TransferRoots() == 0) throw std::runtime_error("the STEP file holds no shapes");
+        const TopoDS_Shape all = reader.OneShape();
+        rust::Vec<rust::String> out;
+        Interface_Static::SetCVal("write.step.unit", "MM");
+        for (TopExp_Explorer it(all, TopAbs_SOLID); it.More(); it.Next()) {
+            STEPControl_Writer writer;
+            if (writer.Transfer(it.Current(), STEPControl_AsIs) != IFSelect_RetDone)
+                throw std::runtime_error("could not convert a solid back to STEP");
+            std::ostringstream text;
+            if (writer.WriteStream(text) != IFSelect_RetDone)
+                throw std::runtime_error("could not write a solid as STEP text");
+            out.push_back(rust::String(text.str()));
+        }
+        if (out.empty()) throw std::runtime_error("the STEP file holds no solids");
+        return out;
+    });
+}
+
+// The shape held in STEP text.
+std::unique_ptr<TopoDS_Shape> step_text_shape(rust::Str text) {
+    return guarded("read STEP text", [&] {
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("xstep.cascade.unit", "MM");
+        STEPControl_Reader reader;
+        std::istringstream stream{std::string(text)};
+        if (reader.ReadStream("imported.step", stream) != IFSelect_RetDone)
+            throw std::runtime_error("could not read the stored STEP solid");
+        if (reader.TransferRoots() == 0) throw std::runtime_error("the stored STEP holds no shapes");
+        return std::make_unique<TopoDS_Shape>(reader.OneShape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> chamfer_edge(const TopoDS_Shape& shape, double x1, double y1,
+                                           double z1, double x2, double y2, double z2,
+                                           double distance) {
+    return guarded("chamfer", [&] {
+        const TopoDS_Edge edge = line_edge(shape, x1, y1, z1, x2, y2, z2);
+        BRepFilletAPI_MakeChamfer maker(shape);
+        maker.Add(distance, edge);
+        maker.Build();
+        if (!maker.IsDone())
+            throw std::runtime_error("Open CASCADE could not build this chamfer");
+        return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+// Hollow the solid inward to `thickness`, leaving open the flat face that contains
+// (px, py, pz) and faces along (nx, ny, nz).
+std::unique_ptr<TopoDS_Shape> shell_solid(const TopoDS_Shape& shape, double px, double py,
+                                          double pz, double nx, double ny, double nz,
+                                          double thickness) {
+    return guarded("shell", [&] {
+        const TopoDS_Face found = flat_face(shape, px, py, pz, nx, ny, nz);
+        TopTools_ListOfShape open;
+        open.Append(found);
+        BRepOffsetAPI_MakeThickSolid maker;
+        maker.MakeThickSolidByJoin(shape, open, -thickness, 1e-3);
+        maker.Build();
+        if (!maker.IsDone())
+            throw std::runtime_error("Open CASCADE could not hollow this body");
+        return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> new_compound() {
+    auto compound = std::make_unique<TopoDS_Compound>();
+    BRep_Builder().MakeCompound(*compound);
+    return std::make_unique<TopoDS_Shape>(*compound);
+}
+
+void compound_add(TopoDS_Shape& compound, const TopoDS_Shape& shape) {
+    guarded("compound", [&] { BRep_Builder().Add(compound, shape); });
+}
+
+// Write the shape to a STEP file (AP214) in millimetres.
+void write_step(const TopoDS_Shape& shape, rust::Str path) {
+    guarded("write STEP", [&] {
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("write.step.unit", "MM");
+        Interface_Static::SetCVal("write.step.schema", "AP214IS");
+        STEPControl_Writer writer;
+        if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone)
+            throw std::runtime_error("could not convert the bodies to STEP");
+        if (writer.Write(std::string(path).c_str()) != IFSelect_RetDone)
+            throw std::runtime_error("could not write the STEP file");
+    });
+}
+
+// Read every shape in a STEP file as one shape, in millimetres.
+std::unique_ptr<TopoDS_Shape> read_step(rust::Str path) {
+    return guarded("read STEP", [&] {
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("xstep.cascade.unit", "MM");
+        STEPControl_Reader reader;
+        if (reader.ReadFile(std::string(path).c_str()) != IFSelect_RetDone)
+            throw std::runtime_error("could not read the STEP file");
+        if (reader.TransferRoots() == 0)
+            throw std::runtime_error("the STEP file holds no shapes");
+        return std::make_unique<TopoDS_Shape>(reader.OneShape());
+    });
+}
 
 rust::Vec<EdgeData> list_edges(const TopoDS_Shape& shape) {
     return guarded("list_edges", [&] {
@@ -314,5 +555,120 @@ std::unique_ptr<TopoDS_Shape> fillet_edge(const TopoDS_Shape& shape, double x1, 
         if (!maker.IsDone())
             throw std::runtime_error("Open CASCADE could not build this fillet");
         return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> fuse(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    return guarded("fuse", [&] {
+        BRepAlgoAPI_Fuse operation(a, b);
+        if (!operation.IsDone() || operation.HasErrors())
+            throw std::runtime_error("fuse: Boolean operation reported an error");
+        return std::make_unique<TopoDS_Shape>(operation.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> common(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    return guarded("common", [&] {
+        BRepAlgoAPI_Common operation(a, b);
+        if (!operation.IsDone() || operation.HasErrors())
+            throw std::runtime_error("common: Boolean operation reported an error");
+        return std::make_unique<TopoDS_Shape>(operation.Shape());
+    });
+}
+
+// Merge neighbouring faces that lie on the same surface (and edges on the same
+// curve), removing the seams a Boolean leaves where two flat faces met.
+std::unique_ptr<TopoDS_Shape> unify(const TopoDS_Shape& shape) {
+    return guarded("unify", [&] {
+        ShapeUpgrade_UnifySameDomain unifier(shape, Standard_True, Standard_True, Standard_True);
+        unifier.Build();
+        return std::make_unique<TopoDS_Shape>(unifier.Shape());
+    });
+}
+
+// Each segment is 10 numbers: a kind (0 line, 1 arc, 2 circle) and 9 values.
+// Line: a, b. Arc: start, a point on the arc, end. Circle: centre, normal, radius.
+static TopoDS_Wire curve_wire(rust::Slice<const double> segments, bool closed) {
+    if (segments.size() == 0 || segments.size() % 10 != 0)
+        throw std::runtime_error("malformed segment list");
+    BRepBuilderAPI_MakeWire wire;
+    for (size_t i = 0; i < segments.size(); i += 10) {
+        const double* v = segments.data() + i;
+        const gp_Pnt p(v[1], v[2], v[3]), q(v[4], v[5], v[6]), r(v[7], v[8], v[9]);
+        TopoDS_Edge edge;
+        switch (static_cast<int>(v[0])) {
+        case 0:
+            edge = BRepBuilderAPI_MakeEdge(p, q).Edge();
+            break;
+        case 1: {
+            GC_MakeArcOfCircle arc(p, q, r);
+            if (!arc.IsDone()) throw std::runtime_error("invalid arc");
+            edge = BRepBuilderAPI_MakeEdge(arc.Value()).Edge();
+            break;
+        }
+        default:
+            edge = BRepBuilderAPI_MakeEdge(gp_Circ(gp_Ax2(p, gp_Dir(q.X(), q.Y(), q.Z())), v[7])).Edge();
+        }
+        wire.Add(edge);
+        if (!wire.IsDone()) throw std::runtime_error("the curves do not join end to end");
+    }
+    if (wire.Wire().Closed() != closed)
+        throw std::runtime_error(closed ? "the outline is not closed" : "the path is not open");
+    return wire.Wire();
+}
+
+static TopoDS_Face profile_face(rust::Slice<const double> segments) {
+    BRepBuilderAPI_MakeFace face(curve_wire(segments, true), Standard_True);
+    if (!face.IsDone()) throw std::runtime_error("the outline is not flat");
+    return face.Face();
+}
+
+std::unique_ptr<TopoDS_Shape> make_profile_prism(rust::Slice<const double> segments, double dx,
+                                                 double dy, double dz) {
+    return guarded("extrude profile", [&] {
+        BRepPrimAPI_MakePrism prism(profile_face(segments), gp_Vec(dx, dy, dz));
+        if (!prism.IsDone()) throw std::runtime_error("extrude profile: extrusion failed");
+        return std::make_unique<TopoDS_Shape>(prism.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> make_profile_revolve(rust::Slice<const double> segments,
+                                                  rust::Slice<const double> axis, double degrees) {
+    return guarded("revolve", [&] {
+        if (axis.size() != 6) throw std::runtime_error("missing axis");
+        const gp_Pnt start(axis[0], axis[1], axis[2]);
+        const gp_Pnt end(axis[3], axis[4], axis[5]);
+        const gp_Ax1 around(start, gp_Dir(gp_Vec(start, end)));
+        BRepPrimAPI_MakeRevol revol(profile_face(segments), around, degrees * std::acos(-1.) / 180.);
+        if (!revol.IsDone()) throw std::runtime_error("rotation did not produce a solid");
+        return std::make_unique<TopoDS_Shape>(revol.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> make_profile_loft(rust::Slice<const double> segments,
+                                               rust::Slice<const size_t> lengths) {
+    return guarded("loft", [&] {
+        if (lengths.size() < 2) throw std::runtime_error("need at least two sections");
+        // Ruled faces interpolate linearly between consecutive sections.
+        BRepOffsetAPI_ThruSections loft(Standard_True, Standard_True);
+        size_t offset = 0;
+        for (const size_t length : lengths) {
+            if (length > segments.size() - offset)
+                throw std::runtime_error("malformed section list");
+            loft.AddWire(curve_wire({segments.data() + offset, length}, true));
+            offset += length;
+        }
+        loft.Build();
+        if (!loft.IsDone()) throw std::runtime_error("the sections do not produce a solid");
+        return std::make_unique<TopoDS_Shape>(loft.Shape());
+    });
+}
+
+std::unique_ptr<TopoDS_Shape> make_profile_sweep(rust::Slice<const double> profile,
+                                                rust::Slice<const double> path) {
+    return guarded("sweep", [&] {
+        BRepOffsetAPI_MakePipe pipe(curve_wire(path, false), profile_face(profile));
+        if (!pipe.IsDone()) throw std::runtime_error("the path and profile did not produce a solid");
+        return std::make_unique<TopoDS_Shape>(pipe.Shape());
     });
 }

@@ -1,8 +1,20 @@
 //! Geometry is stored in millimetres, with a right-handed, Z-up coordinate system.
 mod bore;
+mod motion;
+mod profile_solid;
+mod sketch;
+mod workplane;
 pub use bore::{Cylinder, ThroughHole};
+pub use motion::Motion;
+pub use profile_solid::{sweep_start, ProfileSolid};
+pub use sketch::{closed_loops, perpendicular, Curve, Profile};
+pub use workplane::{PlaneAxis, Workplane};
 
 pub type Point = [f64; 3];
+
+/// A rigid placement as a 3x3 matrix (rows) and a shift: p' = R p + t.
+pub type Placement = [f64; 12];
+pub const IDENTITY_PLACEMENT: Placement = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -17,10 +29,31 @@ pub enum Body {
         block: Block,
         hole: ThroughHole,
     },
+    /// A closed sketch profile swept `distance` along its normal (negative: the other
+    /// way), plus features. `block` is its bounding box.
+    Extruded {
+        block: Block,
+        profile: Profile,
+        distance: f64,
+        features: Vec<Feature>,
+    },
+    ProfileSolid {
+        block: Block,
+        recipe: ProfileSolid,
+        features: Vec<Feature>,
+    },
+    /// A solid read from a STEP file, kept as STEP text so the scene file holds it,
+    /// placed by `placement`, plus features. `block` is its bounding box.
+    Imported {
+        block: Block,
+        step: std::sync::Arc<String>,
+        placement: Placement,
+        features: Vec<Feature>,
+    },
 }
 
 /// A modelling step applied to an extruded body. Positions are absolute, in mm.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Feature {
     /// Through-all cylindrical cut. `centre` lies on the picked face and `direction`
     /// is a unit vector into the material (the picked face's inward normal).
@@ -35,6 +68,76 @@ pub enum Feature {
         end: Point,
         radius: f64,
     },
+    /// A closed profile drawn on one of the body's faces, swept `distance` along the
+    /// face's outward normal (`profile.normal`): positive adds material (a boss),
+    /// negative cuts into the body (a pocket).
+    Extrude { profile: Profile, distance: f64 },
+    /// Flat bevel of the straight edge from `start` to `end`, cutting `distance` back
+    /// along both faces.
+    Chamfer {
+        start: Point,
+        end: Point,
+        distance: f64,
+    },
+    /// Hollow the body inward, leaving walls `thickness` thick and the flat face
+    /// through `point` facing along `normal` open.
+    Shell {
+        point: Point,
+        normal: Point,
+        thickness: f64,
+    },
+    /// Push (positive) or pull (negative) the flat face through `point` facing
+    /// along `normal` by `distance`, sweeping it straight out or in.
+    Push {
+        point: Point,
+        normal: Point,
+        distance: f64,
+    },
+    /// Fillet (or, with `bevel`, chamfer) several straight edges together.
+    Round {
+        edges: Vec<[Point; 2]>,
+        size: f64,
+        bevel: bool,
+    },
+    /// Combine with another whole body, kept here as its own recipe so the result
+    /// rebuilds exactly and later steps (holes, fillets) can follow.
+    Boolean { op: BooleanOp, body: Box<Body> },
+}
+
+/// How two bodies combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooleanOp {
+    /// Keep everything in either body.
+    Union,
+    /// Cut the second body away from the first.
+    Subtract,
+    /// Keep only what lies in both.
+    Intersect,
+}
+
+impl BooleanOp {
+    pub const ALL: [Self; 3] = [Self::Union, Self::Subtract, Self::Intersect];
+
+    /// The word used in scene files.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Subtract => "subtract",
+            Self::Intersect => "intersect",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|op| op.keyword() == word)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Union => "Union",
+            Self::Subtract => "Subtract",
+            Self::Intersect => "Intersect",
+        }
+    }
 }
 
 impl Feature {
@@ -54,21 +157,62 @@ impl Feature {
             }
             q
         };
-        match *self {
+        match self {
             Self::Hole {
                 centre,
                 direction,
                 diameter,
             } => Self::Hole {
-                centre: follow(centre),
-                direction,
-                diameter,
+                centre: follow(*centre),
+                direction: *direction,
+                diameter: *diameter,
             },
             Self::Fillet { start, end, radius } => Self::Fillet {
-                start: follow(start),
-                end: follow(end),
-                radius,
+                start: follow(*start),
+                end: follow(*end),
+                radius: *radius,
             },
+            Self::Extrude { profile, distance } => Self::Extrude {
+                profile: profile.map_points(follow),
+                distance: *distance,
+            },
+            Self::Chamfer {
+                start,
+                end,
+                distance,
+            } => Self::Chamfer {
+                start: follow(*start),
+                end: follow(*end),
+                distance: *distance,
+            },
+            Self::Shell {
+                point,
+                normal,
+                thickness,
+            } => Self::Shell {
+                point: follow(*point),
+                normal: *normal,
+                thickness: *thickness,
+            },
+            Self::Push {
+                point,
+                normal,
+                distance,
+            } => Self::Push {
+                point: follow(*point),
+                normal: *normal,
+                distance: *distance,
+            },
+            Self::Round { edges, size, bevel } => Self::Round {
+                edges: edges
+                    .iter()
+                    .map(|[a, b]| [follow(*a), follow(*b)])
+                    .collect(),
+                size: *size,
+                bevel: *bevel,
+            },
+            // The other body keeps its place when this one is resized.
+            Self::Boolean { .. } => self.clone(),
         }
     }
 
@@ -96,6 +240,63 @@ impl Feature {
                     return Err("Fillet radius must be a positive number of millimetres");
                 }
             }
+            Self::Extrude { profile, distance } => {
+                profile.validate()?;
+                if !distance.is_finite() || *distance == 0. {
+                    return Err("Extrude needs a finite, nonzero distance");
+                }
+            }
+            Self::Chamfer {
+                start,
+                end,
+                distance,
+            } => {
+                if !finite(start) || !finite(end) || start == end {
+                    return Err("Chamfer needs a straight edge with two distinct end points");
+                }
+                if !distance.is_finite() || *distance <= 0. {
+                    return Err("Chamfer distance must be a positive number of millimetres");
+                }
+            }
+            Self::Shell {
+                point,
+                normal,
+                thickness,
+            } => {
+                let length = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if !finite(point) || !finite(normal) || (length - 1.).abs() > 1e-9 {
+                    return Err("Shell needs a point on a face and its unit normal");
+                }
+                if !thickness.is_finite() || *thickness <= 0. {
+                    return Err("Wall thickness must be a positive number of millimetres");
+                }
+            }
+            Self::Push {
+                point,
+                normal,
+                distance,
+            } => {
+                let length = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if !finite(point) || !finite(normal) || (length - 1.).abs() > 1e-9 {
+                    return Err("Push needs a point on a face and its unit normal");
+                }
+                if !distance.is_finite() || *distance == 0. {
+                    return Err("Push needs a finite, nonzero distance");
+                }
+            }
+            Self::Round { edges, size, .. } => {
+                if edges.is_empty()
+                    || edges
+                        .iter()
+                        .any(|[a, b]| !finite(a) || !finite(b) || a == b)
+                {
+                    return Err("Pick straight edges with two distinct end points");
+                }
+                if !size.is_finite() || *size <= 0. {
+                    return Err("The size must be a positive number of millimetres");
+                }
+            }
+            Self::Boolean { .. } => {}
         }
         Ok(())
     }
@@ -146,50 +347,121 @@ impl Body {
         })
     }
 
+    /// Sweep a closed profile `distance` along its normal into a new body.
+    pub fn extrude_profile(profile: Profile, distance: f64) -> Result<Self, &'static str> {
+        profile.validate()?;
+        if !distance.is_finite() || distance == 0. {
+            return Err("Extrusion needs a finite, nonzero distance");
+        }
+        let outline = profile.outline();
+        let shift = profile.normal.map(|v| v * distance);
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in outline
+            .iter()
+            .flat_map(|p| [*p, [0, 1, 2].map(|i| p[i] + shift[i])])
+        {
+            for i in 0..3 {
+                low[i] = low[i].min(p[i]);
+                high[i] = high[i].max(p[i]);
+            }
+        }
+        Ok(Self::Extruded {
+            block: Block {
+                origin: low,
+                size: [0, 1, 2].map(|i| high[i] - low[i]),
+            },
+            profile,
+            distance,
+            features: Vec::new(),
+        })
+    }
+
+    /// A solid from STEP text, with its bounding box (measured by the kernel).
+    pub fn imported(step: String, origin: Point, size: Point) -> Self {
+        Self::Imported {
+            block: Block { origin, size },
+            step: std::sync::Arc::new(step),
+            placement: IDENTITY_PLACEMENT,
+            features: Vec::new(),
+        }
+    }
+
     /// Features applied after the base shape (only extruded bodies carry them).
     pub fn features(&self) -> &[Feature] {
         match self {
-            Self::RectPrism { features, .. } => features,
+            Self::RectPrism { features, .. }
+            | Self::Extruded { features, .. }
+            | Self::ProfileSolid { features, .. }
+            | Self::Imported { features, .. } => features,
             _ => &[],
+        }
+    }
+
+    /// The same body with its feature list replaced.
+    fn with_features(&self, features: Vec<Feature>) -> Option<Self> {
+        match self {
+            Self::RectPrism {
+                block, reversed, ..
+            } => Some(Self::RectPrism {
+                block: block.clone(),
+                reversed: *reversed,
+                features,
+            }),
+            Self::Extruded {
+                block,
+                profile,
+                distance,
+                ..
+            } => Some(Self::Extruded {
+                block: block.clone(),
+                profile: profile.clone(),
+                distance: *distance,
+                features,
+            }),
+            Self::ProfileSolid { block, recipe, .. } => Some(Self::ProfileSolid {
+                block: block.clone(),
+                recipe: recipe.clone(),
+                features,
+            }),
+            Self::Imported {
+                block,
+                step,
+                placement,
+                ..
+            } => Some(Self::Imported {
+                block: block.clone(),
+                step: step.clone(),
+                placement: *placement,
+                features,
+            }),
+            _ => None,
         }
     }
 
     /// This body without its last feature, or `None` if it has none.
     pub fn without_last_feature(&self) -> Option<Self> {
-        let Self::RectPrism {
-            block,
-            reversed,
-            features,
-        } = self
-        else {
-            return None;
-        };
-        let (_, rest) = features.split_last()?;
-        Some(Self::RectPrism {
-            block: block.clone(),
-            reversed: *reversed,
-            features: rest.to_vec(),
-        })
+        let (_, rest) = self.features().split_last()?;
+        self.with_features(rest.to_vec())
     }
 
     /// This body with one more feature appended. The input is unchanged.
     pub fn with_feature(&self, feature: Feature) -> Result<Self, &'static str> {
         feature.validate()?;
-        let Self::RectPrism {
-            block,
-            reversed,
-            features,
-        } = self
-        else {
-            return Err("Holes and fillets apply to extruded bodies; draw one with Rectangle");
-        };
-        let mut features = features.clone();
+        let mut features = self.features().to_vec();
         features.push(feature);
-        Ok(Self::RectPrism {
-            block: block.clone(),
-            reversed: *reversed,
-            features,
-        })
+        self.with_features(features).ok_or(
+            "Holes, fillets and extrusions apply to drawn bodies; draw one with Rectangle or a sketch",
+        )
+    }
+
+    /// The sketch profile and signed distance of a body extruded from a sketch.
+    pub fn profile(&self) -> Option<(&Profile, f64)> {
+        match self {
+            Self::Extruded {
+                profile, distance, ..
+            } => Some((profile, *distance)),
+            _ => None,
+        }
     }
 
     /// Sketch plane origin and signed extrusion distance.
@@ -208,11 +480,57 @@ impl Body {
         Some((base, if *reversed { -h } else { h }))
     }
 
+    /// The same shape as a drawn body, which can carry features: a box becomes an
+    /// extruded rectangle and a drilled box gains its hole as a feature.
+    pub fn drawn(&self) -> Self {
+        match self {
+            Self::Box(Block { origin, size }) => {
+                Self::extrude_rectangle(*origin, size[0], size[1], size[2])
+                    .expect("a valid box is a valid rectangle")
+            }
+            Self::DrilledBox { block, .. } => {
+                let (base, radius, _) = self.cutter().expect("drilled box").parameters();
+                let top = block.origin[2] + block.size[2];
+                Self::extrude_rectangle(block.origin, block.size[0], block.size[1], block.size[2])
+                    .and_then(|b| {
+                        b.with_feature(Feature::Hole {
+                            centre: [base[0], base[1], top],
+                            direction: [0., 0., -1.],
+                            diameter: 2. * radius,
+                        })
+                    })
+                    .expect("a valid drilled box is a valid drawn body")
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// Lowest and highest corners of a box holding the body and every body combined
+    /// into it (generous for cuts).
+    pub fn bounds(&self) -> (Point, Point) {
+        let (o, s) = (self.origin(), self.size());
+        let mut low = o;
+        let mut high = [0, 1, 2].map(|i| o[i] + s[i]);
+        for feature in self.features() {
+            if let Feature::Boolean { body, .. } = feature {
+                let (l, h) = body.bounds();
+                for i in 0..3 {
+                    low[i] = low[i].min(l[i]);
+                    high[i] = high[i].max(h[i]);
+                }
+            }
+        }
+        (low, high)
+    }
+
     fn block(&self) -> &Block {
         match self {
-            Self::Box(block) | Self::RectPrism { block, .. } | Self::DrilledBox { block, .. } => {
-                block
-            }
+            Self::Box(block)
+            | Self::RectPrism { block, .. }
+            | Self::DrilledBox { block, .. }
+            | Self::Extruded { block, .. }
+            | Self::ProfileSolid { block, .. }
+            | Self::Imported { block, .. } => block,
         }
     }
     pub fn origin(&self) -> Point {
@@ -235,15 +553,88 @@ enum Edit {
         body: Body,
         next: Option<BodyId>,
     },
+    /// Sketch curves appended together, e.g. one polyline, forming one sketch.
+    Sketch(SketchId, Vec<Curve>),
+    /// Several edits undone and redone as one step.
+    Group(Vec<Edit>),
+    /// Sketch curves deleted: index (ascending), curve and its sketch.
+    RemoveCurves(Vec<(usize, Curve, SketchId)>),
 }
 
-#[derive(Default, Debug)]
+/// A named group of bodies and sketches that can be hidden or locked together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl Layer {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            locked: false,
+        }
+    }
+}
+
+/// Outliner details of one body or sketch: its name, whether it is shown, and the
+/// index of its layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemInfo {
+    pub name: String,
+    pub visible: bool,
+    pub layer: usize,
+}
+
+/// One sketch: the curves added in one step (a polyline, a circle or an arc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SketchId(usize);
+
+/// Layer every new body goes on.
+pub const PARTS_LAYER: usize = 0;
+/// Layer every new sketch goes on.
+pub const SKETCH_LAYER: usize = 1;
+
+#[derive(Debug)]
 pub struct Document {
+    workplanes: Vec<Workplane>,
+    active_workplane: Option<usize>,
     bodies: Vec<Body>,
     ids: Vec<BodyId>,
     next_id: usize,
+    /// Sketch curves, in drawing order, and the sketch each belongs to.
+    curves: Vec<Curve>,
+    curve_sketch: Vec<SketchId>,
+    next_sketch: usize,
+    /// Layers and per-item outliner details. These are view state: changing them
+    /// is not an undo step, but they are saved with the scene.
+    layers: Vec<Layer>,
+    body_info: std::collections::HashMap<BodyId, ItemInfo>,
+    sketch_info: std::collections::HashMap<SketchId, ItemInfo>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            workplanes: Vec::new(),
+            active_workplane: None,
+            bodies: Vec::new(),
+            ids: Vec::new(),
+            next_id: 0,
+            curves: Vec::new(),
+            curve_sketch: Vec::new(),
+            next_sketch: 0,
+            layers: vec![Layer::new("Parts"), Layer::new("Sketches")],
+            body_info: Default::default(),
+            sketch_info: Default::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
 }
 
 impl Document {
@@ -256,6 +647,149 @@ impl Document {
         }
     }
 
+    /// A document with bodies and sketch curves and an empty history. All the curves
+    /// form one sketch.
+    pub fn from_parts(bodies: Vec<Body>, curves: Vec<Curve>) -> Self {
+        let mut doc = Self::from_bodies(bodies);
+        if !curves.is_empty() {
+            doc.load_sketch(curves, None);
+        }
+        doc
+    }
+
+    /// Add a sketch without an undo step (for loading a scene).
+    pub fn load_sketch(&mut self, curves: Vec<Curve>, info: Option<ItemInfo>) -> SketchId {
+        let id = SketchId(self.next_sketch);
+        self.next_sketch += 1;
+        self.curve_sketch.extend(curves.iter().map(|_| id));
+        self.curves.extend(curves);
+        if let Some(info) = info {
+            self.sketch_info.insert(id, info);
+        }
+        id
+    }
+
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+    /// Replace the layer list (for loading). At least one layer remains.
+    pub fn set_layers(&mut self, layers: Vec<Layer>) {
+        if !layers.is_empty() {
+            self.layers = layers;
+        }
+    }
+    pub fn add_layer(&mut self, name: &str) -> usize {
+        self.layers.push(Layer::new(name));
+        self.layers.len() - 1
+    }
+    pub fn layer_mut(&mut self, index: usize) -> Option<&mut Layer> {
+        self.layers.get_mut(index)
+    }
+
+    fn layer_of(&self, layer: usize) -> &Layer {
+        // Items pointing past the list fall back to the first layer.
+        self.layers.get(layer).unwrap_or(&self.layers[0])
+    }
+
+    pub fn body_info(&self, id: BodyId) -> ItemInfo {
+        self.body_info
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| ItemInfo {
+                name: format!("Body {}", id.0 + 1),
+                visible: true,
+                layer: PARTS_LAYER,
+            })
+    }
+    pub fn set_body_info(&mut self, id: BodyId, info: ItemInfo) {
+        self.body_info.insert(id, info);
+    }
+
+    pub fn sketch_info(&self, id: SketchId) -> ItemInfo {
+        self.sketch_info
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| ItemInfo {
+                name: format!("Sketch {}", id.0 + 1),
+                visible: true,
+                layer: SKETCH_LAYER.min(self.layers.len() - 1),
+            })
+    }
+    pub fn set_sketch_info(&mut self, id: SketchId, info: ItemInfo) {
+        self.sketch_info.insert(id, info);
+    }
+
+    /// Sketches in drawing order, each with the indices of its curves.
+    pub fn sketches(&self) -> Vec<(SketchId, Vec<usize>)> {
+        let mut out: Vec<(SketchId, Vec<usize>)> = Vec::new();
+        for (index, &id) in self.curve_sketch.iter().enumerate() {
+            match out.last_mut() {
+                Some((last, members)) if *last == id => members.push(index),
+                _ => out.push((id, vec![index])),
+            }
+        }
+        out
+    }
+
+    /// Drawn: the body itself and its layer are both visible.
+    pub fn is_body_shown(&self, id: BodyId) -> bool {
+        let info = self.body_info(id);
+        info.visible && self.layer_of(info.layer).visible
+    }
+    /// On a locked layer: drawn, but not selectable or editable.
+    pub fn is_body_locked(&self, id: BodyId) -> bool {
+        self.layer_of(self.body_info(id).layer).locked
+    }
+    pub fn is_sketch_shown(&self, id: SketchId) -> bool {
+        let info = self.sketch_info(id);
+        info.visible && self.layer_of(info.layer).visible
+    }
+
+    /// True when layers, names and visibility are all as a new document has them.
+    pub fn outline_is_default(&self) -> bool {
+        self.layers == Document::default().layers
+            && self.ids.iter().all(|&id| {
+                let info = self.body_info(id);
+                info.visible
+                    && info.layer == PARTS_LAYER
+                    && info.name == format!("Body {}", id.0 + 1)
+            })
+            && self.sketches().iter().all(|(id, _)| {
+                let info = self.sketch_info(*id);
+                info.visible
+                    && info.layer == SKETCH_LAYER
+                    && info.name == format!("Sketch {}", id.0 + 1)
+            })
+    }
+
+    /// Curves of the sketches that are shown.
+    pub fn visible_curves(&self) -> Vec<Curve> {
+        self.curves
+            .iter()
+            .zip(&self.curve_sketch)
+            .filter(|(_, &id)| self.is_sketch_shown(id))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    pub fn curves(&self) -> &[Curve] {
+        &self.curves
+    }
+
+    /// Append sketch curves as one undoable step.
+    pub fn sketch(&mut self, curves: Vec<Curve>) -> Result<(), &'static str> {
+        if curves.is_empty() {
+            return Err("Nothing to add");
+        }
+        for curve in &curves {
+            curve.validate()?;
+        }
+        let id = SketchId(self.next_sketch);
+        self.next_sketch += 1;
+        self.commit(Edit::Sketch(id, curves));
+        Ok(())
+    }
+
     pub fn bodies(&self) -> &[Body] {
         &self.bodies
     }
@@ -264,6 +798,21 @@ impl Document {
     }
     pub fn index_of(&self, id: BodyId) -> Option<usize> {
         self.ids.iter().position(|&item| item == id)
+    }
+
+    /// The id the next added body will get, for previews of new bodies.
+    pub fn next_body_id(&self) -> BodyId {
+        BodyId(self.next_id)
+    }
+
+    /// The id `k` places after the next one, for previews of several new bodies.
+    pub fn later_body_id(&self, k: usize) -> BodyId {
+        BodyId(self.next_id + k)
+    }
+
+    /// Sketches on a locked layer can't be selected or edited.
+    pub fn is_sketch_locked(&self, id: SketchId) -> bool {
+        self.layer_of(self.sketch_info(id).layer).locked
     }
 
     pub fn add(&mut self, body: Body) {
@@ -293,6 +842,68 @@ impl Document {
     }
 
     /// Number of edits that `undo` can revert.
+    /// Replace `target` with `after` and remove `tool`, as one undoable step: the
+    /// result of combining two bodies.
+    pub fn combine(
+        &mut self,
+        target: BodyId,
+        tool: BodyId,
+        after: Body,
+    ) -> Result<(), &'static str> {
+        if target == tool {
+            return Err("Pick two different bodies");
+        }
+        let index = self.index_of(target).ok_or("body no longer exists")?;
+        let tool_index = self.index_of(tool).ok_or("body no longer exists")?;
+        let edits = vec![
+            Edit::Resize(target, self.bodies[index].clone(), after),
+            Edit::Delete {
+                id: tool,
+                body: self.bodies[tool_index].clone(),
+                next: self.id_at(tool_index + 1),
+            },
+        ];
+        self.commit(Edit::Group(edits));
+        Ok(())
+    }
+
+    /// Add several bodies as one undoable step (copies from a pattern).
+    pub fn add_all(&mut self, bodies: Vec<Body>) -> Vec<BodyId> {
+        let mut ids = Vec::new();
+        let edits = bodies
+            .into_iter()
+            .map(|body| {
+                let id = BodyId(self.next_id);
+                self.next_id += 1;
+                ids.push(id);
+                Edit::Add(id, body)
+            })
+            .collect();
+        self.commit(Edit::Group(edits));
+        ids
+    }
+
+    /// Delete sketch curves by index as one undoable step.
+    pub fn remove_curves(&mut self, indices: &[usize]) -> Result<(), &'static str> {
+        let mut indices = indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() || indices.iter().any(|&i| i >= self.curves.len()) {
+            return Err("No such sketch curve");
+        }
+        let removed = indices
+            .into_iter()
+            .map(|i| (i, self.curves[i], self.curve_sketch[i]))
+            .collect();
+        self.commit(Edit::RemoveCurves(removed));
+        Ok(())
+    }
+
+    /// The sketch a curve belongs to.
+    pub fn curve_sketch(&self, index: usize) -> Option<SketchId> {
+        self.curve_sketch.get(index).copied()
+    }
+
     pub fn history_depth(&self) -> usize {
         self.undo.len()
     }
@@ -338,6 +949,21 @@ impl Document {
             }
             Edit::Resize(id, _, after) => self.replace(*id, after),
             Edit::Delete { id, .. } => self.remove(*id),
+            Edit::Sketch(id, curves) => {
+                self.curve_sketch.extend(curves.iter().map(|_| *id));
+                self.curves.extend_from_slice(curves);
+            }
+            Edit::Group(edits) => {
+                for edit in edits {
+                    self.apply(edit);
+                }
+            }
+            Edit::RemoveCurves(removed) => {
+                for &(index, ..) in removed.iter().rev() {
+                    self.curves.remove(index);
+                    self.curve_sketch.remove(index);
+                }
+            }
         }
     }
 
@@ -345,7 +971,13 @@ impl Document {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
-        match &edit {
+        self.revert(&edit);
+        self.redo.push(edit);
+        true
+    }
+
+    fn revert(&mut self, edit: &Edit) {
+        match edit {
             Edit::Add(id, _) => self.remove(*id),
             Edit::Delete { id, body, next } => {
                 let index = next.map_or(self.ids.len(), |next| {
@@ -355,9 +987,24 @@ impl Document {
                 self.bodies.insert(index, body.clone());
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
+            // Curves are only ever appended, so the last ones are this edit's.
+            Edit::Sketch(_, curves) => {
+                let keep = self.curves.len() - curves.len();
+                self.curves.truncate(keep);
+                self.curve_sketch.truncate(keep);
+            }
+            Edit::Group(edits) => {
+                for edit in edits.iter().rev() {
+                    self.revert(edit);
+                }
+            }
+            Edit::RemoveCurves(removed) => {
+                for &(index, curve, sketch) in removed {
+                    self.curves.insert(index, curve);
+                    self.curve_sketch.insert(index, sketch);
+                }
+            }
         }
-        self.redo.push(edit);
-        true
     }
 
     pub fn redo(&mut self) -> bool {
@@ -437,6 +1084,32 @@ impl Tessellator for BoxKernel {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn combining_two_bodies_is_one_undo_step() {
+        let a = Body::new([0.; 3], [10.; 3]).unwrap();
+        let b = Body::new([5., 0., 0.], [10.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![a.clone(), b.clone()]);
+        let ids: Vec<BodyId> = doc.ids().collect();
+        let joined = a
+            .drawn()
+            .with_feature(Feature::Boolean {
+                op: BooleanOp::Union,
+                body: Box::new(b.clone()),
+            })
+            .unwrap();
+        assert!(doc.combine(ids[0], ids[0], joined.clone()).is_err());
+        doc.combine(ids[0], ids[1], joined.clone()).unwrap();
+        assert_eq!(doc.bodies(), std::slice::from_ref(&joined));
+        let (low, high) = joined.bounds();
+        assert_eq!((low, high), ([0.; 3], [15., 10., 10.]));
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), &[a, b]);
+        assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies(), &[joined]);
+    }
+
     use super::*;
     #[test]
     fn invalid_extents_are_rejected() {
@@ -444,6 +1117,59 @@ mod tests {
             assert!(Body::new([0.; 3], [v; 3]).is_err());
         }
         assert!(Body::new([1e300; 3], [1.; 3]).is_err());
+    }
+
+    #[test]
+    fn layers_hide_and_lock_bodies_and_sketches() {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        doc.add(Body::new([3.; 3], [1.; 3]).unwrap());
+        doc.sketch(vec![
+            Curve::Line {
+                a: [0.; 3],
+                b: [1., 0., 0.],
+            },
+            Curve::Line {
+                a: [1., 0., 0.],
+                b: [1., 1., 0.],
+            },
+        ])
+        .unwrap();
+        doc.sketch(vec![Curve::Circle {
+            centre: [5.; 3],
+            normal: [0., 0., 1.],
+            radius: 1.,
+        }])
+        .unwrap();
+        let (a, b) = (doc.id_at(0).unwrap(), doc.id_at(1).unwrap());
+        assert_eq!(doc.layers().len(), 2);
+        assert_eq!(doc.body_info(b).name, "Body 2");
+        let sketches = doc.sketches();
+        assert_eq!(sketches.len(), 2);
+        assert_eq!(sketches[0].1, vec![0, 1]);
+        assert_eq!(doc.sketch_info(sketches[1].0).layer, SKETCH_LAYER);
+        // Hide one body directly, then the whole sketch layer.
+        let mut info = doc.body_info(a);
+        info.visible = false;
+        doc.set_body_info(a, info);
+        assert!(!doc.is_body_shown(a) && doc.is_body_shown(b));
+        doc.layer_mut(SKETCH_LAYER).unwrap().visible = false;
+        assert!(doc.visible_curves().is_empty());
+        doc.layer_mut(SKETCH_LAYER).unwrap().visible = true;
+        assert_eq!(doc.visible_curves().len(), 3);
+        // A new layer, locked, holding body B.
+        let brackets = doc.add_layer("Brackets");
+        let mut info = doc.body_info(b);
+        info.layer = brackets;
+        doc.set_body_info(b, info);
+        doc.layer_mut(brackets).unwrap().locked = true;
+        assert!(doc.is_body_shown(b) && doc.is_body_locked(b) && !doc.is_body_locked(a));
+        // Visibility is not history; undoing the circle keeps the polyline's sketch.
+        assert!(doc.undo());
+        assert_eq!(doc.sketches().len(), 1);
+        assert_eq!(doc.curves().len(), 2);
+        assert!(doc.redo());
+        assert_eq!(doc.sketches().len(), 2);
     }
 
     #[test]

@@ -8,6 +8,10 @@
 /// Toolkits used by native/occt.cpp: primitives, Boolean cut, topology, mass
 /// properties and meshing.
 const OCCT_LIBS: &[&str] = &[
+    "TKDESTEP",
+    "TKXSBase",
+    "TKDE",
+    "TKOffset",
     "TKFillet",
     "TKBool",
     "TKBO",
@@ -48,7 +52,10 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         root.join("lib").display()
     );
-    for lib in OCCT_LIBS {
+    // Core toolkits first: static objects are built in link order and destroyed in
+    // reverse, so OCCT's type registry must exist before the STEP tables that
+    // release types into it at exit.
+    for lib in OCCT_LIBS.iter().rev() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
     for file in ["src/ffi.rs", "native/occt.hpp", "native/occt.cpp"] {

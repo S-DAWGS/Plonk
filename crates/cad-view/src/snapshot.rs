@@ -23,19 +23,6 @@ pub fn save(
     write_fresh(dir, ext, &bytes)
 }
 
-/// Write a binary STL of every body, then read the file back and measure it.
-pub fn export_stl(
-    doc: &Document,
-    kernel: &impl Tessellator,
-    dir: &Path,
-) -> io::Result<(PathBuf, cad_io::StlCheck)> {
-    let mut bytes = Vec::new();
-    cad_io::write_stl(doc, kernel, &mut bytes)?;
-    let path = write_fresh(dir, "stl", &bytes)?;
-    let triangles = cad_io::read_stl(&fs::read(&path)?).map_err(io::Error::other)?;
-    Ok((path, cad_io::check_stl(&triangles)))
-}
-
 fn write_fresh(dir: &Path, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     for number in 1..=u32::MAX {
         let path = dir.join(format!("workbench-{number}.{ext}"));

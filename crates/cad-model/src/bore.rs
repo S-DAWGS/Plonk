@@ -82,6 +82,9 @@ impl Body {
                 })
             }
             Self::DrilledBox { hole, .. } => stock.drill_through(hole.centre, hole.radius),
+            Self::Extruded { .. } | Self::ProfileSolid { .. } | Self::Imported { .. } => {
+                Err("Use Pull to change a flat face on this body")
+            }
         }
     }
 

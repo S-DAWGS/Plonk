@@ -1,0 +1,368 @@
+//! Three-dimensional, small-strain finite elements on an axis-aligned cuboid.
+//! Inputs use mm, N and MPa. Each hexahedral cell is split into six P1 tetrahedra.
+
+use std::collections::BTreeMap;
+
+type Vec3 = [f64; 3];
+type Strain = [f64; 6];
+type Stiffness = [[f64; 12]; 12];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    /// Normal displacement restrained on each of the three minimum-coordinate faces.
+    Symmetry,
+    /// All three displacement components restrained on the minimum-X face.
+    Clamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tension {
+    pub size_mm: Vec3,
+    pub force_n: f64,
+    pub young_mpa: f64,
+    pub poisson: f64,
+    pub support: Support,
+    pub subdivisions: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Band {
+    pub peak_von_mises_mpa: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TensionResult {
+    pub end_mean_mm: f64,
+    pub nominal_mpa: f64,
+    pub reaction_n: f64,
+    pub relative_residual: f64,
+    pub iterations: usize,
+    pub tetrahedra: usize,
+    pub bands: Vec<Band>,
+}
+
+struct TetRule {
+    corners: [[usize; 3]; 4],
+    strains: [Strain; 12],
+    stiffness: Stiffness,
+}
+
+const PERMUTATIONS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+fn dot<const N: usize>(a: [f64; N], b: [f64; N]) -> f64 {
+    a.into_iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn stress(strain: Strain, lambda: f64, mu: f64) -> Strain {
+    let hydrostatic = lambda * (strain[0] + strain[1] + strain[2]);
+    [
+        hydrostatic + 2. * mu * strain[0],
+        hydrostatic + 2. * mu * strain[1],
+        hydrostatic + 2. * mu * strain[2],
+        mu * strain[3],
+        mu * strain[4],
+        mu * strain[5],
+    ]
+}
+
+fn mises([xx, yy, zz, xy, yz, zx]: Strain) -> f64 {
+    (0.5 * ((xx - yy).powi(2) + (yy - zz).powi(2) + (zz - xx).powi(2))
+        + 3. * (xy.powi(2) + yz.powi(2) + zx.powi(2)))
+    .sqrt()
+}
+
+fn rule(permutation: [usize; 3], step: Vec3, lambda: f64, mu: f64) -> TetRule {
+    let mut corners = [[0; 3]; 4];
+    for (i, axis) in permutation.into_iter().enumerate() {
+        corners[i + 1] = corners[i];
+        corners[i + 1][axis] = 1;
+    }
+    let [_, a, b, c] = corners.map(|p| std::array::from_fn(|i| p[i] as f64 * step[i]));
+    let determinant = dot(a, cross(b, c));
+    let [g1, g2, g3] = [cross(b, c), cross(c, a), cross(a, b)].map(|g| g.map(|x| x / determinant));
+    let g0 = std::array::from_fn(|i| -g1[i] - g2[i] - g3[i]);
+    let gradients = [g0, g1, g2, g3];
+    // Voigt ordering xx, yy, zz, xy, yz, zx, with engineering shear strains.
+    let strains = std::array::from_fn(|i| {
+        let [x, y, z] = gradients[i / 3];
+        match i % 3 {
+            0 => [x, 0., 0., y, 0., z],
+            1 => [0., y, 0., x, z, 0.],
+            _ => [0., 0., z, 0., y, x],
+        }
+    });
+    let stresses = strains.map(|strain| stress(strain, lambda, mu));
+    let volume = determinant.abs() / 6.;
+    let stiffness =
+        std::array::from_fn(|i| std::array::from_fn(|j| volume * dot(strains[i], stresses[j])));
+    TetRule {
+        corners,
+        strains,
+        stiffness,
+    }
+}
+
+type Row = Vec<(usize, f64)>;
+
+fn multiply(matrix: &[Row], x: &[f64], out: &mut [f64]) {
+    for (output, row) in out.iter_mut().zip(matrix) {
+        *output = row.iter().map(|&(column, value)| value * x[column]).sum();
+    }
+}
+
+fn inner(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn solve(
+    matrix: &[Row],
+    load: &[f64],
+    fixed: &[bool],
+) -> Result<(Vec<f64>, usize, f64), &'static str> {
+    // Jacobi-preconditioned conjugate gradients on the free displacement components.
+    let diagonal: Vec<_> = matrix
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row.iter().find(|&&(j, _)| i == j).map_or(0., |&(_, v)| v))
+        .collect();
+    if diagonal.iter().any(|x| !x.is_finite() || *x <= 0.) {
+        return Err("The stiffness matrix has an invalid diagonal.");
+    }
+    let mut displacement = vec![0.; load.len()];
+    let mut residual = load.to_vec();
+    let precondition = |r: &[f64]| -> Vec<f64> {
+        r.iter()
+            .zip(&diagonal)
+            .zip(fixed)
+            .map(|((&r, &d), &fixed)| if fixed { 0. } else { r / d })
+            .collect()
+    };
+    let mut direction = precondition(&residual);
+    let mut product = vec![0.; load.len()];
+    let load_norm = inner(load, load).sqrt();
+    let mut rr = inner(&residual, &direction);
+    for iteration in 1..=6000 {
+        multiply(matrix, &direction, &mut product);
+        for (entry, &fixed) in product.iter_mut().zip(fixed) {
+            if fixed {
+                *entry = 0.;
+            }
+        }
+        let denominator = inner(&direction, &product);
+        if denominator <= 0. || !denominator.is_finite() {
+            return Err("The displacement solve lost positive definiteness.");
+        }
+        let step = rr / denominator;
+        for i in 0..load.len() {
+            displacement[i] += step * direction[i];
+            residual[i] -= step * product[i];
+        }
+        if inner(&residual, &residual).sqrt() <= load_norm * 1e-10 {
+            // Recompute the residual from K u to catch drift in the iteration.
+            multiply(matrix, &displacement, &mut product);
+            let relative = product
+                .iter()
+                .zip(load)
+                .zip(fixed)
+                .filter(|(_, fixed)| !**fixed)
+                .map(|((ku, f), _)| (ku - f).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                / load_norm;
+            if !relative.is_finite() || relative > 1e-8 {
+                return Err("The recomputed force residual is too large.");
+            }
+            return Ok((displacement, iteration, relative));
+        }
+        let z = precondition(&residual);
+        let next = inner(&residual, &z);
+        for (d, z) in direction.iter_mut().zip(z) {
+            *d = z + (next / rr) * *d;
+        }
+        rr = next;
+    }
+    Err("The displacement solve did not converge. Try a less slender block.")
+}
+
+impl Tension {
+    pub fn run(self) -> Result<TensionResult, &'static str> {
+        if !self.size_mm.into_iter().all(|x| x.is_finite() && x > 0.)
+            || !self.force_n.is_finite()
+            || self.force_n <= 0.
+            || !self.young_mpa.is_finite()
+            || self.young_mpa <= 0.
+            || self.poisson <= -1.
+            || self.poisson >= 0.49
+            || !self.poisson.is_finite()
+            || !(1..=8).contains(&self.subdivisions)
+        {
+            return Err("Use positive dimensions, force and modulus, Poisson ratio between −1 and 0.49, and 1–8 subdivisions.");
+        }
+        let n = self.subdivisions;
+        let width = n + 1;
+        let node = |[i, j, k]: [usize; 3]| (i * width + j) * width + k;
+        let dof_count = 3 * width.pow(3);
+        let h = self.size_mm.map(|x| x / n as f64);
+        let mu = self.young_mpa / (2. * (1. + self.poisson));
+        let lambda =
+            self.poisson * self.young_mpa / ((1. + self.poisson) * (1. - 2. * self.poisson));
+        let rules = PERMUTATIONS.map(|p| rule(p, h, lambda, mu));
+        let cells =
+            || (0..n).flat_map(|i| (0..n).flat_map(move |j| (0..n).map(move |k| [i, j, k])));
+        let dofs = |base: [usize; 3], rule: &TetRule| -> [usize; 12] {
+            let nodes = rule
+                .corners
+                .map(|corner| node(std::array::from_fn(|i| base[i] + corner[i])));
+            std::array::from_fn(|i| 3 * nodes[i / 3] + i % 3)
+        };
+        let mut matrix = vec![BTreeMap::new(); dof_count];
+        for cell in cells() {
+            for rule in &rules {
+                let dofs = dofs(cell, rule);
+                for (i, &row) in dofs.iter().enumerate() {
+                    for (j, &column) in dofs.iter().enumerate() {
+                        *matrix[row].entry(column).or_insert(0.) += rule.stiffness[i][j];
+                    }
+                }
+            }
+        }
+        let matrix: Vec<Row> = matrix
+            .into_iter()
+            .map(|row| row.into_iter().collect())
+            .collect();
+        let mut fixed = vec![false; dof_count];
+        let mut load = vec![0.; dof_count];
+        for i in 0..=n {
+            for j in 0..=n {
+                for k in 0..=n {
+                    let first = 3 * node([i, j, k]);
+                    let restrained = match self.support {
+                        Support::Symmetry => [i == 0, j == 0, k == 0],
+                        Support::Clamp => [i == 0; 3],
+                    };
+                    fixed[first..first + 3].copy_from_slice(&restrained);
+                }
+            }
+        }
+        // Consistent traction loads: each triangle of the maximum-X face
+        // contributes one sixth of the square's force to each of its vertices.
+        for j in 0..n {
+            for k in 0..n {
+                let vertices = [[n, j, k], [n, j + 1, k], [n, j + 1, k + 1], [n, j, k + 1]];
+                let share = self.force_n / (6. * (n * n) as f64);
+                for (index, weight) in [2., 1., 2., 1.].into_iter().enumerate() {
+                    load[3 * node(vertices[index])] += share * weight;
+                }
+            }
+        }
+        let (u, iterations, relative_residual) = solve(&matrix, &load, &fixed)?;
+        // Force-weighted mean on the loaded face equals the area-mean displacement.
+        let end_mean_mm = inner(&u, &load) / self.force_n;
+        let mut ku = vec![0.; dof_count];
+        multiply(&matrix, &u, &mut ku);
+        let reaction_n: f64 = ku.iter().take(3 * width * width).step_by(3).sum();
+        if (reaction_n + self.force_n).abs() > self.force_n * 1e-7 {
+            return Err("The support reaction does not balance the applied force.");
+        }
+        let mut bands = vec![
+            Band {
+                peak_von_mises_mpa: 0.
+            };
+            n
+        ];
+        for cell in cells() {
+            for rule in &rules {
+                let dofs = dofs(cell, rule);
+                let strain = std::array::from_fn(|i| {
+                    dofs.iter()
+                        .zip(&rule.strains)
+                        .map(|(&dof, column)| u[dof] * column[i])
+                        .sum()
+                });
+                let value = mises(stress(strain, lambda, mu));
+                let band = &mut bands[cell[0]];
+                band.peak_von_mises_mpa = band.peak_von_mises_mpa.max(value);
+            }
+        }
+        Ok(TensionResult {
+            end_mean_mm,
+            nominal_mpa: self.force_n / (self.size_mm[1] * self.size_mm[2]),
+            reaction_n,
+            relative_residual,
+            iterations,
+            tetrahedra: 6 * n.pow(3),
+            bands,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traction_patch_test_recovers_uniform_tension_on_three_meshes() {
+        for subdivisions in [1, 2, 4] {
+            let solution = Tension {
+                size_mm: [100., 10., 2.],
+                force_n: 1000.,
+                young_mpa: 200_000.,
+                poisson: 0.3,
+                support: Support::Symmetry,
+                subdivisions,
+            }
+            .run()
+            .unwrap();
+            assert!((solution.end_mean_mm - 0.025).abs() < 1e-9);
+            assert!((solution.reaction_n + 1000.).abs() < 1e-5);
+            for band in &solution.bands {
+                assert!((band.peak_von_mises_mpa - 50.).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_restrains_poisson_contraction_and_creates_a_local_stress_gradient() {
+        let tension = Tension {
+            size_mm: [20., 20., 20.],
+            force_n: 200.,
+            young_mpa: 3000.,
+            poisson: 0.35,
+            support: Support::Symmetry,
+            subdivisions: 4,
+        };
+        let baseline = tension.run().unwrap();
+        let solution = Tension {
+            support: Support::Clamp,
+            ..tension
+        }
+        .run()
+        .unwrap();
+        assert!(solution.end_mean_mm < baseline.end_mean_mm);
+        assert!((solution.reaction_n + 200.).abs() < 1e-5);
+        let first = solution.bands.first().unwrap().peak_von_mises_mpa;
+        let last = solution.bands.last().unwrap().peak_von_mises_mpa;
+        assert!(first > last);
+        assert!(Tension {
+            poisson: 0.5,
+            ..tension
+        }
+        .run()
+        .is_err());
+    }
+}

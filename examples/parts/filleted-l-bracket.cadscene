@@ -1,0 +1,10 @@
+cadscene 7 mm
+# L-bracket with 5 mm legs, 24 mm wide and a 1.2 mm outer fillet. Expected volume: 6472.583360527 mm³ ((36 × 5 + 5 × 18) × 24 − 24 × 1.2² × (1 − π/4)).
+prism 0 1 0 24
+seg line 0 0 0 36 0 0
+seg line 36 0 0 36 0 5
+seg line 36 0 5 5 0 5
+seg line 5 0 5 5 0 23
+seg line 5 0 23 0 0 23
+seg line 0 0 23 0 0 0
+fillet 5 0 23 5 24 23 1.2

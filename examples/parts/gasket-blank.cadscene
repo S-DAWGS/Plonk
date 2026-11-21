@@ -1,0 +1,6 @@
+cadscene 6 mm
+# Gasket blank with a pilot circle, alignment line and quarter-arc trim guide. Expected volume: 1728.000000000 mm³ (36 × 24 × 2; guides remove no material).
+extrude-rect 0 0 0 36 24 2
+line 4 12 2 32 12 2
+circle 18 12 2 0 0 1 5
+arc 8 8 2 0 0 1 4 8 2 8 4 2

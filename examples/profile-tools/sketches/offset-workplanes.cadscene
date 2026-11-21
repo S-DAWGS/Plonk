@@ -1,0 +1,5 @@
+cadscene 11 mm
+# Draw a circle on each workplane, then choose Loft.
+workplane XY 0 Base
+workplane XY 12 Cap
+active-workplane 1

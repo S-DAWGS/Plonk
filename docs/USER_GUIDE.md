@@ -1,0 +1,120 @@
+# Getting started with CasCADe
+
+CasCADe models in millimetres. Start with a block, sketch on a flat face, and build up the details with cuts, bosses and fillets. The bottom bar tells you what to click next and reports save paths or modeling errors.
+
+## Open a part on your Mac
+
+If you have **CasCADe.app**, open it and press **⌘O** to pick a `.cadscene` file from the included `examples` folder.
+
+If you are running from source, open Terminal at the checkout root, the folder with `Cargo.toml`, and paste:
+
+```sh
+~/.cargo/bin/cargo run --locked -p cad-view -- examples/parts/four-hole-mounting-plate.cadscene
+```
+
+For a blank scene, omit the path after `--`. The first build compiles Open CASCADE and needs CMake. The viewer needs a graphical macOS session with Metal.
+
+Use **4** to select a whole body, **3** for a face or **2** for an edge. The inspector shows the body dimensions and volume. Face and Edge modes also describe the selected surface or edge. Drag empty space to orbit and scroll to zoom. Press **F** to reset the camera. The arrows in the corner identify X, Y and Z. Blue, teal and sand faces help you read a part's orientation. Curved faces use terracotta.
+
+## Tools and shortcuts
+
+Click a toolbar button or press the shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
+
+| Tool | Key | How to use it |
+|---|---|---|
+| Select | Esc | Click a face to select its body. Click empty space to clear the selection. |
+| Line | I | Click to place points on a flat face or the XY plane. Click the first point again to close the outline, or press Enter to finish an open line. |
+| Circle | C | Click the centre and a point on the circle. For an exact circle, type its radius in the tool panel. |
+| Arc | A | Click the centre, start point and end point. The arc goes counter-clockwise from start to end. |
+| Extrude | X | Click inside a closed sketch profile. Move along the arrow or type a signed distance. A freestanding sketch makes a solid. On a body, a positive distance adds material and a negative distance cuts a pocket. |
+| Revolve | V | Pick a closed sketch and two points on its axis. Set the angle and apply. |
+| Loft | J | Pick closed sketches in order and apply. The sections are joined with straight transitions. |
+| Sweep | Toolbar or ⌘K | Choose a closed profile on a plane perpendicular to the path’s start. Choose a named open sketch path and apply. |
+| Pipe | Toolbar or ⌘K | Choose a named open sketch path and enter outside diameter and wall thickness. A wall of zero creates a solid rod. |
+| Sketch rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
+| Polygon | ⇧P | Set the number of sides, centre and outer radius of a closed sketch. |
+| Pattern | N | Mirror, repeat in a row, or distribute copies around an axis. |
+| Simulation | Toolbar or ⌘K | Run the tension or straight-pipe flow preview. |
+| Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
+| Pull | P | Press a flat outer face of an axis-aligned block, drag and release to resize along the face normal. |
+| Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. For a blind pocket, use Circle and Extrude. |
+| Fillet | L | Point to a straight edge until it highlights, click it, then set the radius. If the radius fails, try the smaller value shown by the tool. |
+| Chamfer | K | Pick a straight edge and set the bevel distance. |
+| Shell | W | Pick a flat face to leave open and set the wall thickness. |
+| Move | M | Select a body and drag an axis arrow, or type X, Y and Z offsets and press Enter. |
+| Rotate | T | Select a body, pick its axis and turn it with the ±90° buttons or a typed angle. The turn pivots about the body's centre. To change its overall size with Pull, do that before turning it. |
+| Combine | U | Pick the body to keep and then the other body. Choose Union, Subtract or Intersect and apply. Use Swap to change which body is the starting solid. |
+| Measure | D | Pick two points. Read the total distance and its X, Y and Z components. Start another measurement with the next click. |
+| Grid | G | Show or hide the ground grid. |
+| Snap | Toolbar, Shift | Set the step in millimetres. Nearby corners, midpoints and centres can provide precise placement. Hold Shift to temporarily flip the Snap setting. |
+| Export STL | E | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
+| Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
+| Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
+| Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
+| Test block | B | Add a 12 mm test cube. |
+| Reset view | F | Restore the default camera. |
+| Delete | Backspace | Delete a selected whole body. Use Z to bring it back. |
+| Selection mode | 1 / 2 / 3 / 4 | Switch between Sketch, Edge, Face and Body. Select a straight edge before starting Fillet or Chamfer to use it directly. |
+| Commands | ⌘K | Search by name or keyword. Use ↑ / ↓ and Enter to run a result, or Esc to close. |
+| Open / Save / Save As | ⌘O / ⌘S / ⇧⌘S | Use the macOS file dialogs. |
+| Import / Export STEP | ⇧I / ⇧E | Exchange exact solids with other CAD apps. |
+
+Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
+
+## Organize bodies and sketches
+
+The outliner on the left starts with **Parts** and **Sketches**. Use **+ Layer** for more groups. Click a body name to select it and use the layer dropdown on a row to move the item.
+
+- Click an **eye** to toggle an item or a whole layer. Hidden geometry is also excluded from viewport picking and snapping.
+- Click a layer's **lock** to protect its items from selection while keeping visible items available for snapping.
+- Double-click a name to rename the layer, body or sketch. Outliner changes are saved in the scene independently of the Z/Y model history.
+
+Open `layered-spacers.cadscene` to try unlocking **Reference spacer** and showing **Sketches**.
+
+## Make your first part
+
+Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-plate.cadscene` as a reference for the finished plate's size and bolt pattern.
+
+1. Open the gallery plate using the Terminal command above. Click the top face and note the **48 × 32 × 5 mm** size and four Ø4 mm holes. Open a second viewer from the same checkout without a scene path to start your own plate.
+2. Press **R** and click two opposite corners on the XY grid. The corners can be approximate because you will enter the exact size next.
+3. Set **Width** to **48**, **Depth** to **32** and **Height** to **5** in the tool panel. Click **Extrude**. Select the top and check the starting volume is **7,680 mm³**.
+4. Press **H** and click the top face. Set **Diameter** to **4** and place the centre **6 mm** from the low X and low Y edges with the **X− edge** and **Y− edge** fields. Apply the cut.
+5. Repeat **H** three times. Use **6 mm** from the high X and low Y edges for the second hole, high X and high Y for the third, and low X and high Y for the fourth. Select the plate and check the volume is about **7,428.673 mm³**.
+6. Press **P**, drag the top face upwards and release. Check that the new height and volume appear in the inspector. Press **Z** to restore the plate to **5 mm** thick.
+7. Press **L**, hover over a vertical outside edge and click when it highlights. Set **Radius** to **1 mm** and apply. Press **Z** and **Y** once each to see the sharp and rounded versions.
+8. Press **D** and click two hole centres using the centre markers. For two holes in the same row, the distance should be **36 mm** along X. Press **Esc** to return to Select.
+9. In the outliner, double-click the body's name and call it **Mounting plate**. Press **S** with the viewport focused and note the scene path in the status bar.
+10. Press **E**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
+
+## Browse the gallery
+
+All files below are in `examples/parts/`. Each one has a volume calculation directly below the scene header.
+
+| File | What to look for |
+|---|---|
+| `four-hole-mounting-plate.cadscene` | A rectangular plate with four through-holes |
+| `filleted-l-bracket.cadscene` | An L-shaped profile swept into a single solid and rounded along an outer edge |
+| `bearing-boss.cadscene` | A circular boss extruded onto a plate with a bore through both |
+| `stepped-shaft.cadscene` | Two coaxial circular profiles extruded along X |
+| `keyed-vise-jaw.cadscene` | A Boolean union for a raised lip and a subtraction for a keyway |
+| `sideways-pivot-block.cadscene` | A 90°-turned part with a bore along X |
+| `sensor-cap-pocket.cadscene` | A blind pocket cut from a circle sketch |
+| `layered-spacers.cadscene` | Named bodies, a locked reference and a hidden sketch |
+| `sensor-riser.cadscene` | A rectangle extruded below its starting plane |
+| `gasket-blank.cadscene` | A blank with editable circle, line and arc guides |
+
+## Revolve and Loft from sketches
+
+Open `examples/profile-tools/sketches/bushing-section.cadscene`. Press **V**, choose **Use profile** or click inside the outline, then set the axis points to **(0, 0, 0)** and **(20, 0, 0)**. You can click the points on the sketch plane or use **Enter exact axis points**. With **360°**, the preview should read **1,413.717 mm³**. Apply to make a flanged bushing with a Ø6 mm bore.
+
+Open `examples/profile-tools/sketches/adapter-sections.cadscene`. Press **J** and use **Add section** for each of the two profiles, starting with the base at **Z = 0 mm** and ending at **Z = 12 mm**. The preview should read **1,960.354 mm³**. Apply to make a tapered adapter. To sketch your own sections at different elevations, use **Workplane → +** in the Outliner. Create named XY planes at offsets **0 mm** and **12 mm**. Switch between them and draw a circle on each with **C**, then Loft the two profiles. **Auto** returns to picking the sketch plane from the face or ground under the first click. The saved scene keeps both workplanes and the active selection.
+
+Both tools add one body and keep the source sketches. Undo removes the solid in one step. The finished examples sit one folder above the practice sketches.
+
+## Sweep a pipe elbow
+
+Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
+
+## Preview stress or flow
+
+Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.

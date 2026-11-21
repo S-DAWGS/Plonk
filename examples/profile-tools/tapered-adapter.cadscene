@@ -1,0 +1,8 @@
+cadscene 10 mm
+# Ø20 mm to Ø8 mm tapered adapter, 12 mm tall. Expected volume: 1960.353815840 mm³ (π × 12/3 × (100 + 40 + 16)).
+loft
+section 0 0 1
+seg circle 0 0 0 0 0 1 10
+section 0 0 1
+seg circle 0 0 12 0 0 1 4
+end-profile-solid

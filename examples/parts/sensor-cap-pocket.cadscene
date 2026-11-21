@@ -1,0 +1,5 @@
+cadscene 7 mm
+# Sensor cap with a Ø12 mm blind seat cut 3 mm deep from a circle sketch. Expected volume: 3620.707993412 mm³ (30 × 22 × 6 − π × 6² × 3).
+extrude-rect 0 0 0 30 22 6
+extrude 0 0 1 -3
+seg circle 15 11 6 0 0 1 6

@@ -1,0 +1,6 @@
+cadscene 7 mm
+# Two-diameter locating shaft, Ø12 × 8 mm shoulder and Ø8 × 14 mm stem. Expected volume: 1608.495438638 mm³ (π × (6² × 8 + 4² × 14)).
+prism 1 0 0 8
+seg circle 0 8 8 1 0 0 6
+extrude 1 0 0 14
+seg circle 8 8 8 1 0 0 4

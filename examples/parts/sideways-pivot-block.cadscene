@@ -1,0 +1,8 @@
+cadscene 7 mm
+# Pivot block turned 90° about Y, with a Ø6 mm bore along X. Expected volume: 2845.805328942 mm³ (24 × 16 × 8 − π × 3² × 8).
+prism 1 0 0 8
+seg line 0 0 0 0 24 0
+seg line 0 24 0 0 24 16
+seg line 0 24 16 0 0 16
+seg line 0 0 16 0 0 0
+hole 8 12 8 -1 0 0 6

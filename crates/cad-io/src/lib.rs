@@ -1,10 +1,22 @@
-use cad_model::{Body, Cylinder, Document, Feature, Tessellator};
+use cad_model::{
+    Body, BooleanOp, Curve, Cylinder, Document, Feature, ItemInfo, Layer, Profile, ProfileSolid,
+    Tessellator,
+};
 use std::io::{self, Write};
 
+mod profile_solid;
 mod stl;
+mod workplane;
 pub use stl::{check_stl, read_stl, write_stl, StlCheck};
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
+const SWEEP: &str = "cadscene 12 mm";
+const WORKPLANES: &str = "cadscene 11 mm";
+const PROFILE_SOLIDS: &str = "cadscene 10 mm";
+const COMBINED: &str = "cadscene 9 mm";
+const OUTLINE: &str = "cadscene 8 mm";
+const SOLIDS: &str = "cadscene 7 mm";
+const CURVES: &str = "cadscene 6 mm";
 const FEATURES: &str = "cadscene 5 mm";
 const SKETCH: &str = "cadscene 4 mm";
 const RELATIVE: &str = "cadscene 3 mm";
@@ -19,14 +31,33 @@ pub fn decode(text: &str) -> Result<Document, String> {
         Some(RELATIVE) => 3,
         Some(SKETCH) => 4,
         Some(FEATURES) => 5,
+        Some(CURVES) => 6,
+        Some(SOLIDS) => 7,
+        Some(OUTLINE) => 8,
+        Some(COMBINED) => 9,
+        Some(PROFILE_SOLIDS) => 10,
+        Some(WORKPLANES) => 11,
+        Some(SWEEP) => 12,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH} or {FEATURES}"
-            ))
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES} or {SWEEP}"
+            ));
         }
     };
+    let mut workplanes = workplane::Workplanes::default();
     let mut bodies: Vec<Body> = Vec::new();
-    for (index, line) in lines.enumerate() {
+    // Sketches: optional outliner details and their curves.
+    let mut sketches: Vec<(Option<ItemInfo>, Vec<Curve>)> = Vec::new();
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut metas: Vec<(usize, ItemInfo)> = Vec::new();
+    // A prism body or extrude feature collecting its `seg` lines.
+    let mut pending: Option<Pending> = None;
+    // Open `begin` blocks: the operation, its line, and the bodies read before it.
+    let mut nested: Vec<(BooleanOp, usize, Vec<Body>)> = Vec::new();
+    // An `import` line: its box, placement and line number, and STEP text so far.
+    let mut importing: Option<([f64; 18], usize, String)> = None;
+    let mut lines = lines.enumerate();
+    while let Some((index, line)) = lines.next() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -34,7 +65,224 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let mut fields = line.split_whitespace();
         let at = || format!("line {}: expected box x y z width depth height", index + 2);
         let kind = fields.next();
-        if version >= 5 && matches!(kind, Some("hole" | "fillet")) {
+        let lineno = index + 2;
+        if let Some((_, _, text)) = importing.as_mut() {
+            if let Some(rest) = line.strip_prefix('|') {
+                text.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                text.push('\n');
+                continue;
+            }
+        }
+        if let Some((v, start, text)) = importing.take() {
+            bodies.push(imported_body(v, start, text)?);
+        }
+        if version >= 9 && kind == Some("import") {
+            finish(&mut pending, &mut bodies)?;
+            let bad = || format!("line {lineno}: expected import and 18 numbers");
+            let mut v = [0f64; 18];
+            for value in &mut v {
+                *value = fields
+                    .next()
+                    .ok_or_else(bad)?
+                    .parse::<f64>()
+                    .map_err(|_| bad())?;
+            }
+            if fields.next().is_some() {
+                return Err(bad());
+            }
+            importing = Some((v, lineno, String::new()));
+            continue;
+        }
+        if version >= 9 && kind == Some("round") {
+            finish(&mut pending, &mut bodies)?;
+            let bad = || {
+                format!(
+                    "line {lineno}: expected round fillet|chamfer size, then 6 numbers per edge"
+                )
+            };
+            let bevel = match fields.next() {
+                Some("fillet") => false,
+                Some("chamfer") => true,
+                _ => return Err(bad()),
+            };
+            let numbers = fields
+                .map(|f| f.parse::<f64>().map_err(|_| bad()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if numbers.len() < 7 || (numbers.len() - 1) % 6 != 0 {
+                return Err(bad());
+            }
+            let edges = numbers[1..]
+                .chunks_exact(6)
+                .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]]])
+                .collect();
+            let body = bodies
+                .last_mut()
+                .ok_or_else(|| format!("line {lineno}: feature before any body"))?;
+            *body = body
+                .drawn()
+                .with_feature(Feature::Round {
+                    edges,
+                    size: numbers[0],
+                    bevel,
+                })
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            continue;
+        }
+        if version >= 7 && kind == Some("seg") {
+            let name = fields.next().unwrap_or("");
+            let curve = parse_curve(name, &mut fields, lineno)?;
+            pending
+                .as_mut()
+                .ok_or_else(|| {
+                    format!("line {lineno}: seg needs a prism or extrude line before it")
+                })?
+                .curves
+                .push(curve);
+            continue;
+        }
+        finish(&mut pending, &mut bodies)?;
+        if (version >= 10 && matches!(kind, Some("revolve" | "loft")))
+            || (version >= 12 && kind == Some("sweep"))
+        {
+            bodies.push(profile_solid::decode(
+                kind.unwrap(),
+                fields,
+                lineno,
+                &mut lines,
+            )?);
+            continue;
+        }
+        if version >= 9 && kind == Some("begin") {
+            // The body inside `begin op` ... `end` combines into the body before it.
+            let op = fields
+                .next()
+                .and_then(BooleanOp::parse)
+                .filter(|_| fields.next().is_none())
+                .ok_or_else(|| format!("line {lineno}: expected begin union|subtract|intersect"))?;
+            if bodies.is_empty() {
+                return Err(format!("line {lineno}: begin before any body"));
+            }
+            nested.push((op, lineno, std::mem::take(&mut bodies)));
+            continue;
+        }
+        if version >= 9 && kind == Some("end") {
+            let (op, start, outer) = nested
+                .pop()
+                .ok_or_else(|| format!("line {lineno}: end without begin"))?;
+            let inner = std::mem::replace(&mut bodies, outer);
+            let [other] = <[Body; 1]>::try_from(inner)
+                .map_err(|_| format!("line {start}: a begin block holds exactly one body"))?;
+            let body = bodies.last_mut().expect("begin checked for a body");
+            *body = body
+                .drawn()
+                .with_feature(Feature::Boolean {
+                    op,
+                    body: Box::new(other),
+                })
+                .map_err(|e| format!("line {start}: {e}"))?;
+            continue;
+        }
+        if !nested.is_empty()
+            && matches!(
+                kind,
+                Some(
+                    "layer"
+                        | "meta"
+                        | "sketch"
+                        | "line"
+                        | "circle"
+                        | "arc"
+                        | "workplane"
+                        | "active-workplane"
+                )
+            )
+        {
+            return Err(format!(
+                "line {lineno}: only bodies and their features go inside begin ... end"
+            ));
+        }
+        if version >= 11 && matches!(kind, Some("workplane" | "active-workplane")) {
+            workplanes.line(kind.unwrap(), fields, lineno)?;
+            continue;
+        }
+        if version >= 8 && kind == Some("layer") {
+            let bad = || format!("line {lineno}: expected layer visible locked name");
+            let flag = |v: Option<&str>| match v {
+                Some("1") => Ok(true),
+                Some("0") => Ok(false),
+                _ => Err(bad()),
+            };
+            let (visible, locked) = (flag(fields.next())?, flag(fields.next())?);
+            let name = fields.collect::<Vec<_>>().join(" ");
+            layers.push(Layer {
+                name,
+                visible,
+                locked,
+            });
+            continue;
+        }
+        if version >= 8 && matches!(kind, Some("meta" | "sketch")) {
+            let name = kind.unwrap();
+            let bad = || format!("line {lineno}: expected {name} layer visible name");
+            let layer = fields
+                .next()
+                .ok_or_else(bad)?
+                .parse::<usize>()
+                .map_err(|_| bad())?;
+            let visible = match fields.next() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return Err(bad()),
+            };
+            let info = ItemInfo {
+                name: fields.collect::<Vec<_>>().join(" "),
+                visible,
+                layer,
+            };
+            if name == "sketch" {
+                sketches.push((Some(info), Vec::new()));
+            } else {
+                if bodies.is_empty() {
+                    return Err(format!("line {lineno}: meta before any body"));
+                }
+                metas.push((bodies.len() - 1, info));
+            }
+            continue;
+        }
+        if version >= 7 && matches!(kind, Some("prism" | "extrude")) {
+            let name = kind.unwrap();
+            let bad = || format!("line {lineno}: expected {name} nx ny nz distance");
+            let mut v = [0f64; 4];
+            for value in &mut v {
+                *value = fields
+                    .next()
+                    .ok_or_else(bad)?
+                    .parse::<f64>()
+                    .map_err(|_| bad())?;
+            }
+            if fields.next().is_some() {
+                return Err(bad());
+            }
+            pending = Some(Pending {
+                feature: name == "extrude",
+                normal: [v[0], v[1], v[2]],
+                distance: v[3],
+                curves: Vec::new(),
+                line: lineno,
+            });
+            continue;
+        }
+        if version >= 6 && matches!(kind, Some("line" | "circle" | "arc")) {
+            let curve = parse_curve(kind.unwrap(), &mut fields, lineno)?;
+            if sketches.is_empty() {
+                sketches.push((None, Vec::new()));
+            }
+            sketches.last_mut().unwrap().1.push(curve);
+            continue;
+        }
+        if (version >= 5 && matches!(kind, Some("hole" | "fillet")))
+            || (version >= 9 && matches!(kind, Some("chamfer" | "shell" | "push")))
+        {
             // A feature line applies to the body on the line before it.
             let bad = || {
                 format!(
@@ -54,18 +302,33 @@ pub fn decode(text: &str) -> Result<Document, String> {
             if fields.next().is_some() {
                 return Err(bad());
             }
-            let feature = if kind == Some("hole") {
-                Feature::Hole {
-                    centre: [v[0], v[1], v[2]],
-                    direction: [v[3], v[4], v[5]],
+            let (a, b) = ([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+            let feature = match kind {
+                Some("hole") => Feature::Hole {
+                    centre: a,
+                    direction: b,
                     diameter: v[6],
-                }
-            } else {
-                Feature::Fillet {
-                    start: [v[0], v[1], v[2]],
-                    end: [v[3], v[4], v[5]],
+                },
+                Some("fillet") => Feature::Fillet {
+                    start: a,
+                    end: b,
                     radius: v[6],
-                }
+                },
+                Some("chamfer") => Feature::Chamfer {
+                    start: a,
+                    end: b,
+                    distance: v[6],
+                },
+                Some("push") => Feature::Push {
+                    point: a,
+                    normal: b,
+                    distance: v[6],
+                },
+                _ => Feature::Shell {
+                    point: a,
+                    normal: b,
+                    thickness: v[6],
+                },
             };
             let body = bodies
                 .last_mut()
@@ -84,7 +347,7 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let mut values = [0.; 11];
         let count = match (drilled, version) {
             (false, _) => 6,
-            (true, 3..=4) => 9,
+            (true, 3..=4 | 10..) => 9,
             _ => 11,
         };
         for value in &mut values[..count] {
@@ -111,11 +374,298 @@ pub fn decode(text: &str) -> Result<Document, String> {
         });
         bodies.push(body.map_err(|e| format!("line {}: {e}", index + 2))?);
     }
-    Ok(Document::from_bodies(bodies))
+    if let Some((v, start, text)) = importing.take() {
+        bodies.push(imported_body(v, start, text)?);
+    }
+    finish(&mut pending, &mut bodies)?;
+    if let Some((_, line, _)) = nested.last() {
+        return Err(format!("line {line}: begin without end"));
+    }
+    let mut doc = Document::from_bodies(bodies);
+    for (info, curves) in sketches {
+        if !curves.is_empty() {
+            doc.load_sketch(curves, info);
+        }
+    }
+    doc.set_layers(layers);
+    workplanes.apply(&mut doc)?;
+    for (index, info) in metas {
+        let id = doc.id_at(index).expect("meta follows a body");
+        doc.set_body_info(id, info);
+    }
+    Ok(doc)
+}
+
+/// An imported body from its `import` numbers (box, then placement) and STEP text.
+fn imported_body(v: [f64; 18], line: usize, text: String) -> Result<Body, String> {
+    if text.trim().is_empty() {
+        return Err(format!("line {line}: import needs | STEP lines after it"));
+    }
+    let Body::Imported { block, step, .. } =
+        Body::imported(text, [v[0], v[1], v[2]], [v[3], v[4], v[5]])
+    else {
+        unreachable!()
+    };
+    let mut placement = [0.; 12];
+    placement.copy_from_slice(&v[6..]);
+    Ok(Body::Imported {
+        block,
+        step,
+        placement,
+        features: Vec::new(),
+    })
+}
+
+/// A `prism` or `extrude` line whose profile `seg` lines are still being read.
+struct Pending {
+    feature: bool,
+    normal: [f64; 3],
+    distance: f64,
+    curves: Vec<Curve>,
+    line: usize,
+}
+
+/// Turn a finished `prism` into a body, or an `extrude` into a feature of the body
+/// before it.
+fn finish(pending: &mut Option<Pending>, bodies: &mut Vec<Body>) -> Result<(), String> {
+    let Some(p) = pending.take() else {
+        return Ok(());
+    };
+    let line = p.line;
+    let profile = Profile {
+        curves: p.curves,
+        normal: p.normal,
+    };
+    if p.feature {
+        let body = bodies
+            .last_mut()
+            .ok_or_else(|| format!("line {line}: extrude before any body"))?;
+        *body = body
+            .with_feature(Feature::Extrude {
+                profile,
+                distance: p.distance,
+            })
+            .map_err(|e| format!("line {line}: {e}"))?;
+    } else {
+        bodies.push(
+            Body::extrude_profile(profile, p.distance).map_err(|e| format!("line {line}: {e}"))?,
+        );
+    }
+    Ok(())
+}
+
+/// Read one `line`, `circle` or `arc` curve's numbers.
+fn parse_curve<'a>(
+    name: &str,
+    fields: &mut impl Iterator<Item = &'a str>,
+    lineno: usize,
+) -> Result<Curve, String> {
+    let count = match name {
+        "line" => 6,
+        "circle" => 7,
+        "arc" => 12,
+        _ => return Err(format!("line {lineno}: expected line, circle or arc")),
+    };
+    let bad = || format!("line {lineno}: expected {name} and {count} numbers");
+    let mut v = Vec::with_capacity(count);
+    for _ in 0..count {
+        v.push(
+            fields
+                .next()
+                .ok_or_else(bad)?
+                .parse::<f64>()
+                .map_err(|_| bad())?,
+        );
+    }
+    if fields.next().is_some() {
+        return Err(bad());
+    }
+    let p = |i: usize| [v[i], v[i + 1], v[i + 2]];
+    let curve = match name {
+        "line" => Curve::Line { a: p(0), b: p(3) },
+        "circle" => Curve::Circle {
+            centre: p(0),
+            normal: p(3),
+            radius: v[6],
+        },
+        _ => Curve::Arc {
+            centre: p(0),
+            normal: p(3),
+            start: p(6),
+            end: p(9),
+        },
+    };
+    curve
+        .validate()
+        .map_err(|e| format!("line {lineno}: {e}"))?;
+    Ok(curve)
+}
+
+/// One curve as text: `line ...`, `circle ...` or `arc ...`.
+fn curve_text(curve: &Curve) -> String {
+    let join = |ps: &[[f64; 3]]| {
+        ps.iter()
+            .flat_map(|p| p.iter())
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match *curve {
+        Curve::Line { a, b } => format!("line {}", join(&[a, b])),
+        Curve::Circle {
+            centre,
+            normal,
+            radius,
+        } => format!("circle {} {radius}", join(&[centre, normal])),
+        Curve::Arc {
+            centre,
+            normal,
+            start,
+            end,
+        } => format!("arc {}", join(&[centre, normal, start, end])),
+    }
+}
+
+fn write_profile(
+    out: &mut impl Write,
+    head: &str,
+    profile: &Profile,
+    distance: f64,
+) -> io::Result<()> {
+    let [nx, ny, nz] = profile.normal;
+    writeln!(out, "{head} {nx} {ny} {nz} {distance}")?;
+    for curve in &profile.curves {
+        writeln!(out, "seg {}", curve_text(curve))?;
+    }
+    Ok(())
+}
+
+fn write_features(out: &mut impl Write, features: &[Feature]) -> io::Result<()> {
+    for feature in features {
+        match feature {
+            Feature::Hole {
+                centre: [x, y, z],
+                direction: [dx, dy, dz],
+                diameter,
+            } => writeln!(out, "hole {x} {y} {z} {dx} {dy} {dz} {diameter}")?,
+            Feature::Fillet {
+                start: [x1, y1, z1],
+                end: [x2, y2, z2],
+                radius,
+            } => writeln!(out, "fillet {x1} {y1} {z1} {x2} {y2} {z2} {radius}")?,
+            Feature::Extrude { profile, distance } => {
+                write_profile(out, "extrude", profile, *distance)?
+            }
+            Feature::Chamfer {
+                start: [x1, y1, z1],
+                end: [x2, y2, z2],
+                distance,
+            } => writeln!(out, "chamfer {x1} {y1} {z1} {x2} {y2} {z2} {distance}")?,
+            Feature::Shell {
+                point: [x, y, z],
+                normal: [nx, ny, nz],
+                thickness,
+            } => writeln!(out, "shell {x} {y} {z} {nx} {ny} {nz} {thickness}")?,
+            Feature::Push {
+                point: [x, y, z],
+                normal: [nx, ny, nz],
+                distance,
+            } => writeln!(out, "push {x} {y} {z} {nx} {ny} {nz} {distance}")?,
+            Feature::Round { edges, size, bevel } => {
+                let kind = if *bevel { "chamfer" } else { "fillet" };
+                write!(out, "round {kind} {size}")?;
+                for [[x1, y1, z1], [x2, y2, z2]] in edges {
+                    write!(out, " {x1} {y1} {z1} {x2} {y2} {z2}")?;
+                }
+                writeln!(out)?;
+            }
+            Feature::Boolean { op, body } => {
+                writeln!(out, "begin {}", op.keyword())?;
+                write_body(out, body)?;
+                writeln!(out, "end")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One body and its features; bodies combined into it are written inside.
+fn write_body(out: &mut impl Write, body: &Body) -> io::Result<()> {
+    let [x, y, z] = body.origin();
+    let [w, d, h] = body.size();
+    if let Some(recipe) = body.profile_solid() {
+        profile_solid::write(out, recipe)?;
+        write_features(out, body.features())?;
+    } else if let Some((profile, distance)) = body.profile() {
+        write_profile(out, "prism", profile, distance)?;
+        write_features(out, body.features())?;
+    } else if let Some(([sx, sy, sz], height)) = body.extrusion() {
+        writeln!(out, "extrude-rect {sx} {sy} {sz} {w} {d} {height}")?;
+        write_features(out, body.features())?;
+    } else if let Body::DrilledBox { hole, .. } = body {
+        let [u, v] = hole.centre();
+        let radius = hole.radius();
+        writeln!(out, "drilled-box {x} {y} {z} {w} {d} {h} {u} {v} {radius}")?;
+    } else if let Body::Imported {
+        step, placement, ..
+    } = body
+    {
+        write!(out, "import {x} {y} {z} {w} {d} {h}")?;
+        for value in placement {
+            write!(out, " {value}")?;
+        }
+        writeln!(out)?;
+        for line in step.lines() {
+            writeln!(out, "| {line}")?;
+        }
+        write_features(out, body.features())?;
+    } else {
+        writeln!(out, "box {x} {y} {z} {w} {d} {h}")?;
+    }
+    Ok(())
 }
 
 pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
-    let header = if doc.bodies().iter().any(|b| !b.features().is_empty()) {
+    let solids = doc.bodies().iter().any(|b| {
+        b.profile().is_some()
+            || b.features()
+                .iter()
+                .any(|f| matches!(f, Feature::Extrude { .. }))
+    });
+    // Version 8 keeps layers, names, visibility and how curves group into sketches.
+    let outline = !doc.curves().is_empty() || !doc.outline_is_default();
+    let combined = doc.bodies().iter().any(|b| {
+        matches!(b, Body::Imported { .. })
+            || b.features().iter().any(|f| {
+                matches!(
+                    f,
+                    Feature::Boolean { .. }
+                        | Feature::Chamfer { .. }
+                        | Feature::Shell { .. }
+                        | Feature::Push { .. }
+                        | Feature::Round { .. }
+                )
+            })
+    });
+    let header = if doc
+        .bodies()
+        .iter()
+        .any(profile_solid::requires_sweep_version)
+    {
+        SWEEP
+    } else if !doc.workplanes().is_empty() {
+        WORKPLANES
+    } else if doc.bodies().iter().any(profile_solid::requires_version) {
+        PROFILE_SOLIDS
+    } else if combined {
+        COMBINED
+    } else if outline {
+        OUTLINE
+    } else if solids {
+        SOLIDS
+    } else if !doc.curves().is_empty() {
+        CURVES
+    } else if doc.bodies().iter().any(|b| !b.features().is_empty()) {
         FEATURES
     } else if doc.bodies().iter().any(|b| b.extrusion().is_some()) {
         SKETCH
@@ -129,31 +679,45 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
         HEADER
     };
     writeln!(out, "{header}")?;
-    for body in doc.bodies() {
-        let [x, y, z] = body.origin();
-        let [w, d, h] = body.size();
-        if let Some(([sx, sy, sz], height)) = body.extrusion() {
-            writeln!(out, "extrude-rect {sx} {sy} {sz} {w} {d} {height}")?;
-            for feature in body.features() {
-                match *feature {
-                    Feature::Hole {
-                        centre: [x, y, z],
-                        direction: [dx, dy, dz],
-                        diameter,
-                    } => writeln!(out, "hole {x} {y} {z} {dx} {dy} {dz} {diameter}")?,
-                    Feature::Fillet {
-                        start: [x1, y1, z1],
-                        end: [x2, y2, z2],
-                        radius,
-                    } => writeln!(out, "fillet {x1} {y1} {z1} {x2} {y2} {z2} {radius}")?,
-                }
+    workplane::write(doc, &mut out)?;
+    let flag = |b: bool| if b { 1 } else { 0 };
+    if outline {
+        for layer in doc.layers() {
+            writeln!(
+                out,
+                "layer {} {} {}",
+                flag(layer.visible),
+                flag(layer.locked),
+                layer.name
+            )?;
+        }
+    }
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        write_body(&mut out, body)?;
+        if outline {
+            let info = doc.body_info(id);
+            writeln!(
+                out,
+                "meta {} {} {}",
+                info.layer,
+                flag(info.visible),
+                info.name
+            )?;
+        }
+    }
+    if outline {
+        for (id, members) in doc.sketches() {
+            let info = doc.sketch_info(id);
+            writeln!(
+                out,
+                "sketch {} {} {}",
+                info.layer,
+                flag(info.visible),
+                info.name
+            )?;
+            for index in members {
+                writeln!(out, "{}", curve_text(&doc.curves()[index]))?;
             }
-        } else if let Body::DrilledBox { hole, .. } = body {
-            let [u, v] = hole.centre();
-            let radius = hole.radius();
-            writeln!(out, "drilled-box {x} {y} {z} {w} {d} {h} {u} {v} {radius}")?;
-        } else {
-            writeln!(out, "box {x} {y} {z} {w} {d} {h}")?;
         }
     }
     Ok(())
@@ -226,10 +790,176 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 6 mm").is_err());
+        assert!(decode("cadscene 13 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
-        assert!(decode(&features).unwrap_err().contains("extruded bodies"));
+        assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
+    }
+
+    #[test]
+    fn prisms_and_extrude_features_round_trip_in_version_7() {
+        let text = "cadscene 7 mm\nprism 0 0 1 8\nseg line 0 0 0 20 0 0\nseg line 20 0 0 20 10 0\nseg line 20 10 0 0 10 0\nseg line 0 10 0 0 0 0\nextrude 0 0 1 -3\nseg circle 10 5 8 0 0 1 2\nhole 4 5 8 0 0 -1 2\ncircle 30 0 0 0 0 1 1\n";
+        let doc = decode(text).unwrap();
+        let body = &doc.bodies()[0];
+        let (profile, distance) = body.profile().unwrap();
+        assert_eq!((profile.curves.len(), distance), (4, 8.));
+        assert_eq!((body.origin(), body.size()), ([0.; 3], [20., 10., 8.]));
+        assert_eq!(body.features().len(), 2);
+        assert_eq!(doc.curves().len(), 1);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        assert_reopens(&doc, &bytes);
+        assert!(decode("cadscene 7 mm\nseg line 0 0 0 1 0 0").is_err());
+        assert!(decode("cadscene 7 mm\nprism 0 0 1 8").is_err());
+    }
+
+    #[test]
+    fn combined_bodies_round_trip_in_version_9() {
+        let text = "cadscene 9 mm\nextrude-rect 0 0 0 20 10 8\nchamfer 20 0 0 20 0 8 1\nshell 10 5 8 0 0 1 1\nbegin subtract\nbox 15 2 0 10 6 4\nend\nhole 5 5 8 0 0 -1 2\nbox 40 0 0 5 5 5\nbegin union\nbox 42 0 0 5 5 5\nend\n";
+        let doc = decode(text).unwrap();
+        assert_eq!(doc.bodies().len(), 2);
+        let features = doc.bodies()[0].features();
+        assert!(matches!(features[0], Feature::Chamfer { .. }));
+        assert!(matches!(features[1], Feature::Shell { .. }));
+        assert!(matches!(
+            features[2],
+            Feature::Boolean {
+                op: BooleanOp::Subtract,
+                ..
+            }
+        ));
+        assert!(matches!(features[3], Feature::Hole { .. }));
+        assert!(decode("cadscene 8 mm\nextrude-rect 0 0 0 1 1 1\nshell 0 0 1 0 0 1 1").is_err());
+        // A plain box takes a combined body by becoming a drawn one.
+        assert!(doc.bodies()[1].extrusion().is_some());
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let written = String::from_utf8(bytes).unwrap();
+        assert!(written.starts_with("cadscene 9 mm\n"), "{written}");
+        assert_eq!(decode(&written).unwrap().bodies(), doc.bodies());
+        for bad in [
+            "cadscene 9 mm\nbegin union\nbox 0 0 0 1 1 1\nend",
+            "cadscene 9 mm\nbox 0 0 0 1 1 1\nbegin union\nbox 0 0 0 1 1 1",
+            "cadscene 9 mm\nbox 0 0 0 1 1 1\nend",
+            "cadscene 9 mm\nbox 0 0 0 1 1 1\nbegin union\nend",
+            "cadscene 9 mm\nbox 0 0 0 1 1 1\nbegin melt\nbox 0 0 0 1 1 1\nend",
+        ] {
+            assert!(decode(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn push_round_and_imported_bodies_round_trip() {
+        let text = "cadscene 9 mm\nextrude-rect 0 0 0 30 20 12\npush 15 10 12 0 0 1 5\nround fillet 2 0 0 0 0 0 12 30 0 0 30 0 12\nimport 0 0 0 1 1 1 1 0 0 0 1 0 0 0 1 5 0 0\n| ISO-10303-21;\n| DATA;\n| END-ISO-10303-21;\nhole 0.5 0.5 1 0 0 -1 0.2\n";
+        let doc = decode(text).unwrap();
+        assert_eq!(doc.bodies().len(), 2);
+        assert!(
+            matches!(doc.bodies()[0].features()[1], Feature::Round { ref edges, .. } if edges.len() == 2)
+        );
+        let Body::Imported {
+            step,
+            placement,
+            features,
+            ..
+        } = &doc.bodies()[1]
+        else {
+            panic!("{:?}", doc.bodies()[1]);
+        };
+        assert_eq!(step.as_str(), "ISO-10303-21;\nDATA;\nEND-ISO-10303-21;\n");
+        assert_eq!(placement[9], 5.);
+        assert_eq!(features.len(), 1);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let written = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            decode(&written).unwrap().bodies(),
+            doc.bodies(),
+            "{written}"
+        );
+        assert!(decode("cadscene 9 mm\nimport 0 0 0 1 1 1 1 0 0 0 1 0 0 0 1 0 0 0\n").is_err());
+        assert!(
+            decode("cadscene 9 mm\nextrude-rect 0 0 0 1 1 1\nround melt 1 0 0 0 0 0 1").is_err()
+        );
+    }
+
+    /// Files with sketches are written as version 8; reading one back gives the same
+    /// bodies and curves.
+    fn assert_reopens(doc: &Document, bytes: &[u8]) {
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("cadscene 8 mm\n"), "{text}");
+        let again = decode(text).unwrap();
+        assert_eq!(again.bodies(), doc.bodies());
+        assert_eq!(again.curves(), doc.curves());
+    }
+
+    #[test]
+    fn layers_names_and_visibility_round_trip_in_version_8() {
+        let mut doc =
+            decode("cadscene 6 mm\nbox 0 0 0 1 1 1\nbox 2 0 0 1 1 1\nline 0 0 0 1 0 0\n").unwrap();
+        doc.sketch(vec![Curve::Circle {
+            centre: [5.; 3],
+            normal: [0., 0., 1.],
+            radius: 1.,
+        }])
+        .unwrap();
+        let layer = doc.add_layer("Mounting brackets");
+        let b = doc.id_at(1).unwrap();
+        doc.set_body_info(
+            b,
+            ItemInfo {
+                name: "Left bracket".into(),
+                visible: false,
+                layer,
+            },
+        );
+        doc.layer_mut(layer).unwrap().locked = true;
+        let (circle, _) = doc.sketches()[1].clone();
+        let mut info = doc.sketch_info(circle);
+        info.name = "Bolt circle".into();
+        doc.set_sketch_info(circle, info);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        println!("{text}");
+        let again = decode(&text).unwrap();
+        assert_eq!(again.layers(), doc.layers());
+        assert_eq!(again.body_info(again.id_at(1).unwrap()), doc.body_info(b));
+        assert!(!again.is_body_shown(again.id_at(1).unwrap()));
+        assert!(again.is_body_locked(again.id_at(1).unwrap()));
+        let names: Vec<String> = again
+            .sketches()
+            .iter()
+            .map(|(id, _)| again.sketch_info(*id).name)
+            .collect();
+        assert_eq!(names, ["Sketch 1", "Bolt circle"]);
+        assert_eq!(again.curves(), doc.curves());
+        // A plain bracket still saves in the original version 1 format.
+        let mut bytes = Vec::new();
+        encode(&decode(DEMO).unwrap(), &mut bytes).unwrap();
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .starts_with("cadscene 1 mm\n"));
+    }
+
+    #[test]
+    fn sketch_curves_round_trip_in_version_6() {
+        let text = "cadscene 6 mm\nextrude-rect 0 0 0 20 10 8\nline 0 0 0 20 0 0\ncircle 10 5 8 0 0 1 2.5\narc 0 0 0 0 0 1 3 0 0 0 3 0\n";
+        let mut doc = decode(text).unwrap();
+        assert_eq!(doc.curves().len(), 3);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        assert_reopens(&doc, &bytes);
+        // Undo history starts empty after a load; sketches undo as one step.
+        assert!(!doc.undo());
+        doc.sketch(vec![cad_model::Curve::Line {
+            a: [0.; 3],
+            b: [1., 0., 0.],
+        }])
+        .unwrap();
+        assert_eq!(doc.curves().len(), 4);
+        assert!(doc.undo());
+        assert_eq!(doc.curves().len(), 3);
+        assert!(decode("cadscene 6 mm\narc 0 0 0 0 0 1 3 0 0 0 4 0").is_err());
     }
 
     #[test]

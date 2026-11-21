@@ -32,6 +32,8 @@ pub(crate) mod bridge {
         other_edges: u32,
         seam_edges: u32,
         volume: f64,
+        lower: [f64; 3],
+        upper: [f64; 3],
         cylinders: Vec<CylinderFace>,
     }
 
@@ -105,6 +107,80 @@ pub(crate) mod bridge {
             length: f64,
         ) -> Result<UniquePtr<TopoDS_Shape>>;
         fn cut(stock: &TopoDS_Shape, tool: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn fuse(a: &TopoDS_Shape, b: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Boolean intersection: what lies in both shapes.
+        fn common(a: &TopoDS_Shape, b: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Merges faces on the same surface and edges on the same curve.
+        fn unify(shape: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Bevel the straight edge running between the two points.
+        #[allow(clippy::too_many_arguments)]
+        fn chamfer_edge(
+            shape: &TopoDS_Shape,
+            x1: f64,
+            y1: f64,
+            z1: f64,
+            x2: f64,
+            y2: f64,
+            z2: f64,
+            distance: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Hollow inward to `thickness`, opening the flat face through p facing n.
+        #[allow(clippy::too_many_arguments)]
+        fn shell_solid(
+            shape: &TopoDS_Shape,
+            px: f64,
+            py: f64,
+            pz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            thickness: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn new_compound() -> UniquePtr<TopoDS_Shape>;
+        fn compound_add(compound: Pin<&mut TopoDS_Shape>, shape: &TopoDS_Shape) -> Result<()>;
+        fn write_step(shape: &TopoDS_Shape, path: &str) -> Result<()>;
+        fn read_step(path: &str) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Sweep the flat face through p facing n by `distance` (out if positive).
+        #[allow(clippy::too_many_arguments)]
+        fn push_face(
+            shape: &TopoDS_Shape,
+            px: f64,
+            py: f64,
+            pz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            distance: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Fillet (or chamfer, with `bevel`) straight edges given as 6 numbers each.
+        fn round_edges(
+            shape: &TopoDS_Shape,
+            ends: &[f64],
+            size: f64,
+            bevel: bool,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// A copy placed by a 3x3 matrix (rows) and a shift.
+        fn transform(shape: &TopoDS_Shape, m: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Each solid of a STEP file as its own STEP text.
+        fn step_solids(path: &str) -> Result<Vec<String>>;
+        fn step_text_shape(text: &str) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// A closed outline (10 numbers per segment, see occt.cpp) swept by (dx, dy, dz).
+        fn make_profile_prism(
+            segments: &[f64],
+            dx: f64,
+            dy: f64,
+            dz: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn make_profile_revolve(
+            segments: &[f64],
+            axis: &[f64],
+            degrees: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn make_profile_sweep(profile: &[f64], path: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn make_profile_loft(
+            segments: &[f64],
+            lengths: &[usize],
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
         fn inspect(shape: &TopoDS_Shape) -> Result<ShapeFacts>;
         /// Cylinder whose base centre is (x, y, z) and axis is (dx, dy, dz).
         #[allow(clippy::too_many_arguments)]

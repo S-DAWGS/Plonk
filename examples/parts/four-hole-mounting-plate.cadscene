@@ -1,0 +1,7 @@
+cadscene 5 mm
+# Mounting plate, 48 × 32 × 5 mm with four Ø4 mm through-holes. Expected volume: 7428.672587713 mm³ (48 × 32 × 5 − 4 × π × 2² × 5).
+extrude-rect 0 0 0 48 32 5
+hole 6 6 5 0 0 -1 4
+hole 42 6 5 0 0 -1 4
+hole 42 26 5 0 0 -1 4
+hole 6 26 5 0 0 -1 4

@@ -1,0 +1,8 @@
+cadscene 8 mm
+# Sketches for a round tapered adapter. Loft from the larger base to the smaller top.
+layer 1 0 Parts
+layer 1 0 Sketches
+sketch 1 1 Base
+circle 0 0 0 0 0 1 10
+sketch 1 1 Top
+circle 0 0 12 0 0 1 4

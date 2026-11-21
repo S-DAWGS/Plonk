@@ -1,0 +1,516 @@
+//! Sketch curves: straight lines, full circles and circular arcs, stored in absolute
+//! millimetre coordinates. Circles and arcs carry the unit normal of their plane;
+//! arcs run counter-clockwise about that normal from `start` to `end`.
+use super::Point;
+use std::f64::consts::TAU;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Curve {
+    Line {
+        a: Point,
+        b: Point,
+    },
+    Circle {
+        centre: Point,
+        normal: Point,
+        radius: f64,
+    },
+    Arc {
+        centre: Point,
+        normal: Point,
+        start: Point,
+        end: Point,
+    },
+}
+
+fn sub(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn length(a: Point) -> f64 {
+    dot(a, a).sqrt()
+}
+
+impl Curve {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let finite = |p: &Point| p.iter().all(|v| v.is_finite());
+        let unit = |n: &Point| finite(n) && (length(*n) - 1.).abs() < 1e-9;
+        match self {
+            Self::Line { a, b } => {
+                if !finite(a) || !finite(b) || length(sub(*b, *a)) < 1e-9 {
+                    return Err("A line needs two distinct points");
+                }
+            }
+            Self::Circle {
+                centre,
+                normal,
+                radius,
+            } => {
+                if !finite(centre) || !unit(normal) || !radius.is_finite() || *radius <= 1e-9 {
+                    return Err("A circle needs a centre, a plane and a positive radius");
+                }
+            }
+            Self::Arc {
+                centre,
+                normal,
+                start,
+                end,
+            } => {
+                let r = length(sub(*start, *centre));
+                let on_circle = (length(sub(*end, *centre)) - r).abs() < 1e-6 * r.max(1.);
+                let in_plane = dot(sub(*start, *centre), *normal).abs() < 1e-6
+                    && dot(sub(*end, *centre), *normal).abs() < 1e-6;
+                if !finite(centre) || !finite(start) || !finite(end) || !unit(normal) || r <= 1e-9 {
+                    return Err("An arc needs a centre, a plane and a positive radius");
+                }
+                if !on_circle || !in_plane || length(sub(*start, *end)) < 1e-9 {
+                    return Err("An arc's ends must be distinct points on its circle");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn radius(&self) -> Option<f64> {
+        match self {
+            Self::Line { .. } => None,
+            Self::Circle { radius, .. } => Some(*radius),
+            Self::Arc { centre, start, .. } => Some(length(sub(*start, *centre))),
+        }
+    }
+
+    /// Counter-clockwise sweep of an arc in radians, in (0, 2π).
+    pub fn sweep(&self) -> Option<f64> {
+        let Self::Arc {
+            centre,
+            normal,
+            start,
+            end,
+        } = self
+        else {
+            return None;
+        };
+        let (u, w) = (sub(*start, *centre), sub(*end, *centre));
+        let angle = dot(cross(u, w), *normal).atan2(dot(u, w));
+        Some(if angle <= 0. { angle + TAU } else { angle })
+    }
+
+    /// Points along the curve for drawing: two for a line, about every 6 degrees
+    /// for circles and arcs. A circle's first point is repeated at the end.
+    pub fn samples(&self) -> Vec<Point> {
+        match *self {
+            Self::Line { a, b } => vec![a, b],
+            Self::Circle {
+                centre,
+                normal,
+                radius,
+            } => {
+                let u = perpendicular(normal);
+                let v = cross(normal, u);
+                (0..=60)
+                    .map(|k| {
+                        let t = TAU * f64::from(k) / 60.;
+                        [0, 1, 2].map(|i| centre[i] + radius * (t.cos() * u[i] + t.sin() * v[i]))
+                    })
+                    .collect()
+            }
+            Self::Arc {
+                centre,
+                normal,
+                start,
+                ..
+            } => {
+                let sweep = self.sweep().unwrap();
+                let u = sub(start, centre);
+                let v = cross(normal, u);
+                let steps = ((sweep / TAU * 60.).ceil() as u32).max(2);
+                (0..=steps)
+                    .map(|k| {
+                        let t = sweep * f64::from(k) / f64::from(steps);
+                        [0, 1, 2].map(|i| centre[i] + t.cos() * u[i] + t.sin() * v[i])
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+impl Curve {
+    /// The same curve with every point passed through `f` (normals unchanged).
+    pub fn map_points(&self, f: impl Fn(Point) -> Point) -> Self {
+        match *self {
+            Self::Line { a, b } => Self::Line { a: f(a), b: f(b) },
+            Self::Circle {
+                centre,
+                normal,
+                radius,
+            } => Self::Circle {
+                centre: f(centre),
+                normal,
+                radius,
+            },
+            Self::Arc {
+                centre,
+                normal,
+                start,
+                end,
+            } => Self::Arc {
+                centre: f(centre),
+                normal,
+                start: f(start),
+                end: f(end),
+            },
+        }
+    }
+
+    /// End points of a line or arc, in drawing order.
+    pub fn ends(&self) -> Option<(Point, Point)> {
+        match *self {
+            Self::Line { a, b } => Some((a, b)),
+            Self::Arc { start, end, .. } => Some((start, end)),
+            Self::Circle { .. } => None,
+        }
+    }
+
+    /// The same geometry traversed the other way. A reversed arc flips its normal so
+    /// it still covers the same part of its circle.
+    pub fn reversed(&self) -> Self {
+        match *self {
+            Self::Line { a, b } => Self::Line { a: b, b: a },
+            Self::Arc {
+                centre,
+                normal,
+                start,
+                end,
+            } => Self::Arc {
+                centre,
+                normal: normal.map(|v| 0. - v),
+                start: end,
+                end: start,
+            },
+            circle => circle,
+        }
+    }
+}
+
+/// A closed planar outline: lines and arcs joined end to end, or one circle.
+/// `normal` is a unit normal of its plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub curves: Vec<Curve>,
+    pub normal: Point,
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.curves.is_empty() {
+            return Err("A profile needs at least one curve");
+        }
+        for curve in &self.curves {
+            curve.validate()?;
+        }
+        if (length(self.normal) - 1.).abs() > 1e-9 {
+            return Err("A profile needs a unit normal");
+        }
+        Ok(())
+    }
+
+    /// Outline points in order; the first point is not repeated at the end.
+    pub fn outline(&self) -> Vec<Point> {
+        let mut points: Vec<Point> = Vec::new();
+        for curve in &self.curves {
+            for p in curve.samples() {
+                if points.last().is_none_or(|q| length(sub(*q, p)) > 1e-9) {
+                    points.push(p);
+                }
+            }
+        }
+        if points.len() > 1 && length(sub(points[0], *points.last().unwrap())) < 1e-9 {
+            points.pop();
+        }
+        points
+    }
+
+    /// In-plane axes of the profile (the two world axes least aligned with its normal).
+    fn axes(&self) -> [usize; 2] {
+        let n = self.normal;
+        let along = (0..3)
+            .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+            .unwrap();
+        match along {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        }
+    }
+
+    /// Enclosed area of the outline, projected onto its in-plane axes.
+    pub fn area(&self) -> f64 {
+        let [a, b] = self.axes();
+        let pts = self.outline();
+        let mut twice = 0.;
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            twice += p[a] * q[b] - q[a] * p[b];
+        }
+        (0.5 * twice).abs()
+    }
+
+    /// Whether `point` (on the profile's plane) lies inside the outline.
+    pub fn contains(&self, point: Point) -> bool {
+        let [a, b] = self.axes();
+        let pts = self.outline();
+        let mut inside = false;
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            if (p[b] > point[b]) != (q[b] > point[b]) {
+                let x = p[a] + (point[b] - p[b]) * (q[a] - p[a]) / (q[b] - p[b]);
+                if point[a] < x {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    /// Distance of `point` from the profile's plane.
+    pub fn plane_distance(&self, point: Point) -> f64 {
+        dot(sub(point, self.outline()[0]), self.normal)
+    }
+
+    /// The profile with every point passed through `f`.
+    pub fn map_points(&self, f: impl Fn(Point) -> Point) -> Self {
+        Self {
+            curves: self.curves.iter().map(|c| c.map_points(&f)).collect(),
+            normal: self.normal,
+        }
+    }
+}
+
+/// Every closed outline in a set of sketch curves: each circle, and each chain of
+/// lines and arcs whose ends meet back at its start. Open chains are skipped. The
+/// normal points along the plane's dominant positive axis.
+pub fn closed_loops(curves: &[Curve]) -> Vec<Profile> {
+    let close = |p: Point, q: Point| length(sub(p, q)) < 1e-6;
+    let mut loops = Vec::new();
+    let mut used = vec![false; curves.len()];
+    for (i, curve) in curves.iter().enumerate() {
+        if let Curve::Circle { normal, .. } = *curve {
+            used[i] = true;
+            loops.push(Profile {
+                curves: vec![*curve],
+                normal: canonical(normal),
+            });
+        }
+    }
+    for i in 0..curves.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (start, mut end) = curves[i].ends().unwrap();
+        let mut chain = vec![curves[i]];
+        let mut closed = false;
+        loop {
+            if chain.len() >= 2 && close(start, end) {
+                closed = true;
+                break;
+            }
+            let next = (0..curves.len()).find_map(|j| {
+                let (a, b) = curves[j].ends()?;
+                if used[j] {
+                    None
+                } else if close(a, end) {
+                    Some((j, curves[j]))
+                } else if close(b, end) {
+                    Some((j, curves[j].reversed()))
+                } else {
+                    None
+                }
+            });
+            let Some((j, curve)) = next else { break };
+            used[j] = true;
+            end = curve.ends().unwrap().1;
+            chain.push(curve);
+        }
+        if !closed {
+            continue;
+        }
+        let profile = Profile {
+            curves: chain,
+            normal: [0., 0., 1.],
+        };
+        if let Some(normal) = plane_normal(&profile.outline()) {
+            let profile = Profile {
+                normal: canonical(normal),
+                ..profile
+            };
+            if profile
+                .outline()
+                .iter()
+                .all(|p| profile.plane_distance(*p).abs() < 1e-6)
+            {
+                loops.push(profile);
+            }
+        }
+    }
+    loops
+}
+
+/// Newell's normal of a closed polygon, if it has any area.
+fn plane_normal(points: &[Point]) -> Option<Point> {
+    let mut n = [0.; 3];
+    for (i, p) in points.iter().enumerate() {
+        let q = points[(i + 1) % points.len()];
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    let l = length(n);
+    (l > 1e-12).then(|| n.map(|v| v / l))
+}
+
+/// Flip a normal so its largest component is positive.
+fn canonical(n: Point) -> Point {
+    let along = (0..3)
+        .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+        .unwrap();
+    if n[along] < 0. {
+        n.map(|v| 0. - v)
+    } else {
+        n
+    }
+}
+
+/// Any unit vector perpendicular to the unit vector `n`.
+pub fn perpendicular(n: Point) -> Point {
+    let helper = if n[0].abs() < 0.9 {
+        [1., 0., 0.]
+    } else {
+        [0., 1., 0.]
+    };
+    let p = cross(n, helper);
+    let l = length(p);
+    p.map(|x| x / l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn closed_loops_from_lines_arcs_and_circles() {
+        let z = [0., 0., 1.];
+        let line = |a: Point, b: Point| Curve::Line { a, b };
+        let curves = vec![
+            // A square drawn with one side reversed.
+            line([0., 0., 0.], [10., 0., 0.]),
+            line([10., 0., 0.], [10., 10., 0.]),
+            line([0., 10., 0.], [10., 10., 0.]),
+            line([0., 10., 0.], [0., 0., 0.]),
+            // An open polyline.
+            line([20., 0., 0.], [25., 0., 0.]),
+            line([25., 0., 0.], [25., 5., 0.]),
+            // A circle on a face.
+            Curve::Circle {
+                centre: [5., 5., 8.],
+                normal: z,
+                radius: 2.,
+            },
+            // A slot: two lines and two half circles.
+            line([30., 0., 0.], [40., 0., 0.]),
+            Curve::Arc {
+                centre: [40., 2., 0.],
+                normal: z,
+                start: [40., 0., 0.],
+                end: [40., 4., 0.],
+            },
+            line([40., 4., 0.], [30., 4., 0.]),
+            Curve::Arc {
+                centre: [30., 2., 0.],
+                normal: z,
+                start: [30., 4., 0.],
+                end: [30., 0., 0.],
+            },
+        ];
+        let loops = closed_loops(&curves);
+        assert_eq!(loops.len(), 3);
+        let areas: Vec<f64> = loops.iter().map(Profile::area).collect();
+        assert!((areas[0] - PI * 4.).abs() < 0.05, "{areas:?}");
+        assert!((areas[1] - 100.).abs() < 1e-9);
+        assert!((areas[2] - (40. + PI * 4.)).abs() < 0.05);
+        assert!(loops.iter().all(|l| l.normal == z));
+        assert!(loops[1].contains([5., 5., 0.]) && !loops[1].contains([15., 5., 0.]));
+        assert!(loops[2].contains([30.5, 2., 0.]) && !loops[2].contains([28.5, 0.5, 0.]));
+    }
+
+    #[test]
+    fn a_reversed_arc_keeps_its_shape() {
+        let arc = Curve::Arc {
+            centre: [0.; 3],
+            normal: [0., 0., 1.],
+            start: [2., 0., 0.],
+            end: [0., 2., 0.],
+        };
+        let back = arc.reversed();
+        assert!((back.sweep().unwrap() - arc.sweep().unwrap()).abs() < 1e-12);
+        assert_eq!(back.ends(), Some(([0., 2., 0.], [2., 0., 0.])));
+    }
+
+    #[test]
+    fn validation_and_measurements() {
+        let z = [0., 0., 1.];
+        assert!(Curve::Line {
+            a: [0.; 3],
+            b: [0.; 3]
+        }
+        .validate()
+        .is_err());
+        assert!(Curve::Circle {
+            centre: [0.; 3],
+            normal: z,
+            radius: 0.
+        }
+        .validate()
+        .is_err());
+        let quarter = Curve::Arc {
+            centre: [0.; 3],
+            normal: z,
+            start: [2., 0., 0.],
+            end: [0., 2., 0.],
+        };
+        assert!(quarter.validate().is_ok());
+        assert!((quarter.sweep().unwrap() - PI / 2.).abs() < 1e-12);
+        assert_eq!(quarter.radius(), Some(2.));
+        // Clockwise order gives the long way round.
+        let long = Curve::Arc {
+            centre: [0.; 3],
+            normal: z,
+            start: [0., 2., 0.],
+            end: [2., 0., 0.],
+        };
+        assert!((long.sweep().unwrap() - 1.5 * PI).abs() < 1e-12);
+        let samples = quarter.samples();
+        assert_eq!(samples.first(), Some(&[2., 0., 0.]));
+        let last = samples.last().unwrap();
+        assert!(length(sub(*last, [0., 2., 0.])) < 1e-12);
+        assert!(samples.iter().all(|p| (length(*p) - 2.).abs() < 1e-12));
+        let off = Curve::Arc {
+            centre: [0.; 3],
+            normal: z,
+            start: [2., 0., 0.],
+            end: [0., 3., 0.],
+        };
+        assert!(off.validate().is_err());
+    }
+}

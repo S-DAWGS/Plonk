@@ -1,0 +1,14 @@
+cadscene 12 mm
+# A hollow 90° swept elbow. Expected volume: 518.154231057 mm³ (π × (4² − 3²) × 15π/2).
+sweep
+section 0 1 0
+seg circle 15 0 0 0 1 0 4
+path arc 0 0 0 0 0 1 15 0 0 0 15 0
+end-profile-solid
+begin subtract
+sweep
+section 0 1 0
+seg circle 15 0 0 0 1 0 3
+path arc 0 0 0 0 0 1 15 0 0 0 15 0
+end-profile-solid
+end

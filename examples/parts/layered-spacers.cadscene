@@ -1,0 +1,11 @@
+cadscene 8 mm
+# Two independent spacers and a hidden layout sketch. Expected volume: 2160.000000000 mm³ (18 × 12 × (4 + 6), both spacers combined).
+layer 1 0 Parts
+layer 0 1 Sketches
+layer 1 1 Reference spacer
+box 0 0 0 18 12 4
+meta 0 1 Working spacer
+box 26 0 0 18 12 6
+meta 2 1 Reference spacer
+sketch 1 1 Alignment line
+line 9 6 0 35 6 0

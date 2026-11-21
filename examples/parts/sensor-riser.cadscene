@@ -1,0 +1,3 @@
+cadscene 4 mm
+# Plain rectangular sensor riser swept down 12 mm from its mounting plane. Expected volume: 4224.000000000 mm³ (22 × 16 × 12).
+extrude-rect 0 0 15 22 16 -12

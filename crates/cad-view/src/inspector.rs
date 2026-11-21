@@ -1,10 +1,12 @@
-use cad_model::{Body, BodyId, Document, FaceId, Surface};
+use crate::selection::EdgeHit;
+use cad_model::{Body, BodyId, Document, FaceId, Feature, Surface};
 use cad_occt::OcctKernel;
 
 #[derive(Default)]
 pub struct Inspector {
     selected: Option<BodyId>,
     face: Option<(FaceId, Surface)>,
+    edge: Option<EdgeHit>,
     fields: [String; 3],
 }
 
@@ -24,6 +26,20 @@ impl Inspector {
     pub fn select_body(&mut self, doc: &Document, id: BodyId) {
         self.selected = Some(id);
         self.reset(doc);
+    }
+
+    pub fn select_edge(&mut self, doc: &Document, hit: Option<EdgeHit>) {
+        self.selected = hit.map(|edge| edge.body);
+        self.reset(doc);
+        self.edge = hit;
+    }
+
+    pub fn selected_face(&self) -> Option<(BodyId, FaceId)> {
+        Some((self.selected?, self.face?.0))
+    }
+
+    pub fn selected_edge(&self) -> Option<EdgeHit> {
+        self.edge
     }
 
     pub fn selected(&self) -> Option<BodyId> {
@@ -49,6 +65,7 @@ impl Inspector {
 
     pub fn reset(&mut self, doc: &Document) {
         self.face = None;
+        self.edge = None;
         if let Some(index) = self.index(doc) {
             self.fields = doc.bodies()[index].size().map(|value| value.to_string());
         }
@@ -100,6 +117,40 @@ impl Inspector {
             ui.weak("Select a body to inspect it.");
             return;
         };
+        let body = &doc.bodies()[index];
+        // Only a block (with its holes and fillets) is set by its size. Bodies made
+        // from an outline, turned, combined or hollowed show their overall size.
+        let sized = body.profile().is_none()
+            && body.profile_solid().is_none()
+            && !matches!(body, Body::Imported { .. })
+            && !body.features().iter().any(|f| {
+                matches!(
+                    f,
+                    Feature::Boolean { .. } | Feature::Shell { .. } | Feature::Push { .. }
+                )
+            });
+        if !sized {
+            ui.strong("Overall size (mm)");
+            match kernel.evaluate(body).as_ref() {
+                Ok(solid) => {
+                    let low = solid.facts.lower;
+                    let high = solid.facts.upper;
+                    egui::Grid::new("overall").show(ui, |ui| {
+                        for (i, name) in ["Width", "Depth", "Height"].into_iter().enumerate() {
+                            ui.label(name);
+                            ui.label(format!("{:.3}", (high[i] - low[i]).max(0.)));
+                            ui.end_row();
+                        }
+                    });
+                    ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
+                    self.metrics(ui, &solid.facts, doc, kernel);
+                }
+                Err(e) => {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+            }
+            return;
+        }
         ui.strong("Size (mm)");
         egui::Grid::new("dimensions").show(ui, |ui| {
             for (name, value) in ["Width", "Depth", "Height"]
@@ -137,27 +188,38 @@ impl Inspector {
         });
         // Re-read the index: Apply may have replaced the body.
         if let Some(index) = self.index(doc) {
-            ui.separator();
             let shape = kernel.evaluate(&doc.bodies()[index]);
             match shape.as_ref() {
-                Ok(solid) => {
-                    ui.strong("Volume");
-                    ui.label(format!("{:.3} mm³", solid.facts.volume));
-                    ui.separator();
-                    ui.strong("Faces");
-                    ui.label(format!(
-                        "{} planar · {} curved",
-                        solid.facts.planar_faces,
-                        solid.facts.faces - solid.facts.planar_faces
-                    ));
-                    if let Some(label) = self.face_label() {
-                        ui.label(label);
-                    }
-                }
+                Ok(solid) => self.metrics(ui, &solid.facts, doc, kernel),
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
                 }
             }
+        }
+    }
+
+    fn metrics(
+        &self,
+        ui: &mut egui::Ui,
+        facts: &cad_occt::ShapeFacts,
+        doc: &Document,
+        kernel: &OcctKernel,
+    ) {
+        ui.separator();
+        ui.strong("Volume");
+        ui.label(format!("{:.3} mm³", facts.volume));
+        ui.separator();
+        ui.strong("Faces");
+        ui.label(format!(
+            "{} planar · {} curved",
+            facts.planar_faces,
+            facts.faces - facts.planar_faces
+        ));
+        if let Some(label) = self.face_label() {
+            ui.label(label);
+        }
+        if let Some(label) = self.edge.and_then(|edge| edge.label(doc, kernel)) {
+            ui.label(label);
         }
     }
 }

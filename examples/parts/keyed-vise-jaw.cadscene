@@ -1,0 +1,9 @@
+cadscene 9 mm
+# Vise jaw with a raised lip and an open-ended milled keyway. Expected volume: 7000.000000000 mm³ (40 × 20 × 8 + 40 × 5 × 6 − 12 × (15 × 3 + 1 × 5)).
+extrude-rect 0 0 0 40 20 8
+begin union
+box 0 15 6 40 5 8
+end
+begin subtract
+box 14 -1 5 12 17 5
+end
