@@ -1,39 +1,23 @@
-use crate::camera::{Line, View};
-use cad_model::{Body, BodyId, Document};
-use cad_sim::{
-    elasticity::{Support, Tension, TensionResult},
-    pipe::{Drive, Fluid, Pipe, PipeResult},
+use crate::{
+    camera::{Line, View},
+    flow, stress, wind,
 };
+use cad_model::{BodyId, Document};
+use cad_occt::OcctKernel;
+use cad_sim::pipe::{Drive, Fluid, Pipe, PipeResult};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Analysis {
+    Wind,
+    Inlet,
     Tension,
     Pipe,
 }
 
-const REFERENCE_SIZE_MM: [f64; 3] = [100., 10., 2.];
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Block {
-    id: BodyId,
-    origin: [f64; 3],
-    size: [f64; 3],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LoadCase {
-    block: Option<Block>,
-    settings: Tension,
-}
-
-struct StressPreview {
-    coarse: TensionResult,
-    fine: TensionResult,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DriveMode {
+    Speed,
     Flow,
     Pressure,
 }
@@ -68,18 +52,18 @@ impl FluidChoice {
 }
 
 pub struct Panel {
-    open: bool,
+    pub open: bool,
+    pub inlet: flow::Preview,
+    pub wind: wind::Panel,
     analysis: Analysis,
-    selection: bool,
-    overlay: bool,
-    tension: Tension,
-    stress_preview: Option<(LoadCase, Result<StressPreview, &'static str>)>,
+    pub stress: stress::Panel,
     fluid_choice: FluidChoice,
     fluid: Fluid,
     diameter_mm: f64,
     length_mm: f64,
     drive: DriveMode,
     flow_l_min: f64,
+    speed_m_s: f64,
     pressure_pa: f64,
     rings: usize,
     flow_preview: Option<(Pipe, Result<PipeResult, &'static str>)>,
@@ -89,24 +73,17 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             open: false,
-            analysis: Analysis::Tension,
-            selection: false,
-            overlay: false,
-            tension: Tension {
-                size_mm: REFERENCE_SIZE_MM,
-                force_n: 1000.,
-                young_mpa: 200_000.,
-                poisson: 0.3,
-                support: Support::Symmetry,
-                subdivisions: 2,
-            },
-            stress_preview: None,
+            analysis: Analysis::Wind,
+            wind: wind::Panel::default(),
+            inlet: flow::Preview::default(),
+            stress: stress::Panel::default(),
             fluid_choice: FluidChoice::Water,
             fluid: FluidChoice::Water.preset().unwrap(),
             diameter_mm: 10.,
             length_mm: 1000.,
             drive: DriveMode::Flow,
             flow_l_min: 0.25,
+            speed_m_s: 0.053,
             pressure_pa: 17.,
             rings: 32,
             flow_preview: None,
@@ -117,139 +94,98 @@ impl Default for Panel {
 impl Panel {
     pub fn toggle(&mut self) {
         self.open = !self.open;
-    }
-
-    pub fn show(&mut self, ctx: &egui::Context, doc: &Document, selected: Option<BodyId>) {
         if !self.open {
-            return;
+            self.wind.close_release();
         }
-        let mut open = self.open;
-        egui::Window::new("Simulation preview")
-            .open(&mut open)
-            .default_pos([215., 120.])
-            .default_width(365.)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.analysis, Analysis::Tension, "Tension · FEA");
-                    ui.selectable_value(&mut self.analysis, Analysis::Pipe, "Pipe flow · CFD");
-                });
-                ui.separator();
-                match self.analysis {
-                    Analysis::Tension => self.stress_controls(ui, doc, selected),
-                    Analysis::Pipe => self.flow_controls(ui),
-                }
-            });
-        self.open = open;
     }
 
-    fn load_case(&self, doc: &Document, selected: Option<BodyId>) -> Option<LoadCase> {
-        let block = if self.selection {
-            let id = selected?;
-            let body = &doc.bodies()[doc.index_of(id)?];
-            if !doc.is_body_shown(id)
-                || !(matches!(body, Body::Box(_))
-                    || (body.extrusion().is_some() && body.features().is_empty()))
-            {
-                return None;
-            }
-            Some(Block {
-                id,
-                origin: body.origin(),
-                size: body.size(),
-            })
-        } else {
-            None
-        };
-        Some(LoadCase {
-            block,
-            settings: Tension {
-                size_mm: block.map_or(REFERENCE_SIZE_MM, |b| b.size),
-                ..self.tension
-            },
-        })
-    }
-
-    fn stress_controls(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) {
-        ui.label("Small-strain, isotropic elastic tension along +X.");
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        selected: Option<BodyId>,
+        kernel: &OcctKernel,
+    ) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.selection, false, "Reference bar");
-            ui.selectable_value(&mut self.selection, true, "Selected block");
-        });
-        let size = self
-            .load_case(doc, selected)
-            .map(|case| case.settings.size_mm);
-        if let Some([x, y, z]) = size {
-            ui.label(format!("Size  {x} × {y} × {z} mm"));
-        } else {
-            ui.colored_label(
-                Color32::LIGHT_RED,
-                "Select a plain, axis-aligned block for this preview.",
-            );
-        }
-        egui::Grid::new("simulation-tension-settings")
-            .num_columns(2)
-            .show(ui, |ui| {
-                input(ui, "Tensile force", &mut self.tension.force_n, " N", 5.);
-                input(
-                    ui,
-                    "Young’s modulus",
-                    &mut self.tension.young_mpa,
-                    " MPa",
-                    100.,
-                );
-                input(ui, "Poisson ratio", &mut self.tension.poisson, "", 0.005);
-                ui.label("Support at X−");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.tension.support,
-                        Support::Symmetry,
-                        "Roller planes",
-                    );
-                    ui.selectable_value(&mut self.tension.support, Support::Clamp, "Clamp");
-                });
-                ui.end_row();
-                ui.label("Coarse subdivisions");
-                ui.add(egui::DragValue::new(&mut self.tension.subdivisions).clamp_range(1..=4));
-                ui.end_row();
-            });
-        ui.weak(match self.tension.support {
-            Support::Symmetry => "Roller planes restrain normal movement at X−, Y− and Z−.",
-            Support::Clamp => {
-                "Clamp fixes all movement at X−. Local peak stress can vary with mesh size."
-            }
-        });
-        let case = self.load_case(doc, selected);
-        if ui
-            .add_enabled(case.is_some(), egui::Button::new("Run tension preview"))
-            .clicked()
-        {
-            let case = case.unwrap();
-            let value = case.settings.run().and_then(|coarse| {
-                Tension {
-                    subdivisions: 2 * case.settings.subdivisions,
-                    ..case.settings
+            ui.heading("Simulation");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.);
+                if ui.small_button("Close").clicked() {
+                    self.open = false;
+                    self.inlet.cancel_pick();
+                    self.wind.close_release();
                 }
-                .run()
-                .map(|fine| StressPreview { coarse, fine })
             });
-            self.stress_preview = Some((case, value));
-        }
-        ui.add_enabled_ui(self.selection, |ui| {
-            ui.checkbox(&mut self.overlay, "Show stress bands on selected block");
         });
-        if let Some((computed, result)) = &self.stress_preview {
-            if Some(*computed) != case {
-                ui.weak("Inputs changed. Run the preview to update the results.");
-                return;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.analysis, Analysis::Wind, "Airflow");
+            ui.selectable_value(&mut self.analysis, Analysis::Inlet, "Inlet");
+            ui.selectable_value(&mut self.analysis, Analysis::Pipe, "Pipe");
+            ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
+        });
+        ui.separator();
+        ui.add_space(4.);
+        if self.analysis != Analysis::Wind {
+            self.wind.close_release();
+        }
+        match self.analysis {
+            Analysis::Wind => self
+                .wind
+                .show(ui, doc, kernel, self.inlet.angles(), selected),
+            Analysis::Inlet => self.inlet.show(ui, doc, selected),
+            Analysis::Pipe => self.flow_controls(ui),
+            Analysis::Tension => self.stress.show(ui, doc, kernel),
+        }
+    }
+
+    pub fn timeline(&mut self, ctx: &egui::Context, viewport: egui::Rect) -> bool {
+        self.open && self.analysis == Analysis::Wind && self.wind.timeline(ctx, viewport)
+    }
+
+    pub fn showing_inlet(&self) -> bool {
+        self.open && self.analysis == Analysis::Inlet
+    }
+
+    pub fn moving_preview(&self) -> bool {
+        self.open
+            && self.analysis == Analysis::Wind
+            && (self.wind.moving() || self.wind.rolling().is_some())
+    }
+
+    pub fn model_view(&self, view: View, id: BodyId) -> View {
+        if self.open && self.analysis == Analysis::Wind {
+            if self.wind.moving() {
+                return view.following(-self.wind.offset());
             }
-            match result {
-                Ok(preview) => stress_results(ui, preview),
-                Err(error) => {
-                    ui.colored_label(Color32::LIGHT_RED, *error);
+            if let Some((body, offset)) = self.wind.rolling() {
+                if id == body {
+                    return view.following(-offset);
                 }
             }
         }
+        view
+    }
+
+    pub fn wants_redraw(&self) -> bool {
+        self.open
+            && match self.analysis {
+                Analysis::Wind => self.wind.redraw(),
+                Analysis::Inlet => self.inlet.animated(),
+                Analysis::Tension => self.stress.pending(),
+                _ => false,
+            }
+    }
+
+    pub fn fit(&self, view: View) -> View {
+        match (self.open, self.analysis) {
+            (true, Analysis::Wind) => self.wind.fit(view),
+            (true, Analysis::Inlet) => self.inlet.fit(view),
+            _ => view,
+        }
+    }
+
+    pub fn showing_stress(&self) -> bool {
+        self.open && self.analysis == Analysis::Tension
     }
 
     fn flow_controls(&mut self, ui: &mut egui::Ui) {
@@ -267,8 +203,14 @@ impl Panel {
                 self.fluid = preset;
             }
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.drive, DriveMode::Flow, "Flow rate");
+            ui.selectable_value(&mut self.drive, DriveMode::Speed, "Mean speed");
+            ui.selectable_value(&mut self.drive, DriveMode::Pressure, "Pressure drop");
+        });
         egui::Grid::new("simulation-pipe-settings")
             .num_columns(2)
+            .min_col_width(98.)
             .show(ui, |ui| {
                 input(ui, "Inside diameter", &mut self.diameter_mm, " mm", 0.1);
                 input(ui, "Length", &mut self.length_mm, " mm", 5.);
@@ -282,21 +224,16 @@ impl Panel {
                         0.000001,
                     );
                 } else {
-                    ui.label("Density / viscosity");
-                    ui.label(format!(
-                        "{:.3} kg/m³ / {:.7} Pa·s",
-                        self.fluid.density_kg_m3, self.fluid.viscosity_pa_s
-                    ));
+                    ui.add(egui::Label::new("Density").wrap(false));
+                    ui.label(format!("{:.3} kg/m³", self.fluid.density_kg_m3));
+                    ui.end_row();
+                    ui.add(egui::Label::new("Viscosity").wrap(false));
+                    ui.label(format!("{:.7} Pa·s", self.fluid.viscosity_pa_s));
                     ui.end_row();
                 }
-                ui.label("Drive with");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.drive, DriveMode::Flow, "Flow rate");
-                    ui.selectable_value(&mut self.drive, DriveMode::Pressure, "Pressure drop");
-                });
-                ui.end_row();
                 match self.drive {
                     DriveMode::Flow => input(ui, "Flow rate", &mut self.flow_l_min, " L/min", 0.01),
+                    DriveMode::Speed => input(ui, "Mean speed", &mut self.speed_m_s, " m/s", 0.001),
                     DriveMode::Pressure => {
                         input(ui, "Pressure drop", &mut self.pressure_pa, " Pa", 0.1)
                     }
@@ -312,6 +249,9 @@ impl Panel {
             fluid: self.fluid,
             drive: match self.drive {
                 DriveMode::Flow => Drive::FlowRate(self.flow_l_min / 60_000.),
+                DriveMode::Speed => Drive::FlowRate(
+                    self.speed_m_s * std::f64::consts::PI * (self.diameter_mm * 0.0005).powi(2),
+                ),
                 DriveMode::Pressure => Drive::PressureDrop(self.pressure_pa),
             },
             rings: self.rings,
@@ -333,107 +273,33 @@ impl Panel {
         }
     }
 
-    pub fn overlay_lines(&self, doc: &Document, selected: Option<BodyId>, view: View) -> Vec<Line> {
-        if !self.open || !self.overlay || self.analysis != Analysis::Tension {
-            return Vec::new();
+    pub fn overlay_lines(
+        &mut self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        view: View,
+        time: f64,
+    ) -> Vec<Line> {
+        if self.open && self.analysis == Analysis::Wind {
+            return self.wind.lines(view);
         }
-        let Some((case, Ok(result))) = &self.stress_preview else {
-            return Vec::new();
-        };
-        if Some(*case) != self.load_case(doc, selected) {
-            return Vec::new();
+        if self.showing_inlet() {
+            return self.inlet.lines(doc, kernel, view, time);
         }
-        let Some(block) = case.block else {
-            return Vec::new();
-        };
-        let [x, y, z] = block.origin;
-        let [w, d, h] = block.size;
-        let peak = peak(&result.fine);
-        result
-            .fine
-            .bands
-            .iter()
-            .enumerate()
-            .map(|(i, band)| {
-                let at = x + (i as f64 + 0.5) * w / result.fine.bands.len() as f64;
-                Line {
-                    a: view.project([at, y, z + h]),
-                    b: view.project([at, y + d, z + h]),
-                    color: stress_colour(band.peak_von_mises_mpa / peak),
-                    width: 4.,
-                    bias: 0.001,
-                }
-            })
-            .collect()
+        Vec::new()
     }
 }
 
-fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str, speed: f64) {
-    ui.label(label);
+pub(crate) fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str, speed: f64) {
+    ui.add(egui::Label::new(label).wrap(false));
     ui.add(
         egui::DragValue::new(value)
             .suffix(unit)
+            .max_decimals(if unit == " Pa·s" { 9 } else { 4 })
             .speed(speed)
             .max_decimals(10),
     );
     ui.end_row();
-}
-
-fn peak(result: &TensionResult) -> f64 {
-    result
-        .bands
-        .iter()
-        .map(|band| band.peak_von_mises_mpa)
-        .fold(0., f64::max)
-}
-
-fn stress_colour(value: f64) -> [f32; 3] {
-    let value = value.clamp(0., 1.) as f32;
-    [0.2 + 0.8 * value, 0.56 - 0.26 * value, 0.85 - 0.66 * value]
-}
-
-fn stress_results(ui: &mut egui::Ui, result: &StressPreview) {
-    ui.separator();
-    ui.strong(format!(
-        "Loaded face stretch  {:.6} mm",
-        result.fine.end_mean_mm
-    ));
-    ui.label(format!(
-        "Nominal stress {:.3} MPa  ·  support reaction {:.3} N",
-        result.fine.nominal_mpa, result.fine.reaction_n
-    ));
-    let change = (result.fine.end_mean_mm / result.coarse.end_mean_mm - 1.).abs();
-    ui.label(format!(
-        "{} and {} tetrahedra  ·  stretch change {:.3}%",
-        result.coarse.tetrahedra,
-        result.fine.tetrahedra,
-        change * 100.
-    ));
-    ui.weak(format!(
-        "Relative force residual {:.1e} after {} iterations",
-        result.fine.relative_residual, result.fine.iterations
-    ));
-    let max = peak(&result.fine);
-    ui.label(format!(
-        "Peak element von Mises by axial band · 0–{max:.3} MPa"
-    ));
-    let (response, painter) =
-        ui.allocate_painter(Vec2::new(ui.available_width(), 24.), Sense::hover());
-    let n = result.fine.bands.len() as f32;
-    let step = response.rect.width() / n;
-    for (i, band) in result.fine.bands.iter().enumerate() {
-        let start = response.rect.left() + i as f32 * step;
-        let [r, g, b] = stress_colour(band.peak_von_mises_mpa / max).map(|v| (255. * v) as u8);
-        painter.rect_filled(
-            egui::Rect::from_min_size(
-                Pos2::new(start, response.rect.top()),
-                Vec2::new(step, response.rect.height()),
-            ),
-            0.,
-            Color32::from_rgb(r, g, b),
-        );
-    }
-    ui.weak("X− support                                 X+ load");
 }
 
 fn flow_results(ui: &mut egui::Ui, result: &PipeResult) {
@@ -476,37 +342,4 @@ fn flow_results(ui: &mut egui::Ui, result: &PipeResult) {
         Stroke::new(2., Color32::LIGHT_BLUE),
     ));
     ui.weak("r = 0 centre                                      r = R wall");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cad_model::Feature;
-
-    #[test]
-    fn preview_requires_a_plain_block_when_selection_mode_is_on() {
-        let plain = Body::extrude_rectangle([3., 0., 0.], 20., 15., 8.).unwrap();
-        let drilled = plain
-            .with_feature(Feature::Hole {
-                centre: [10., 7., 8.],
-                direction: [0., 0., -1.],
-                diameter: 4.,
-            })
-            .unwrap();
-        let doc = Document::from_bodies(vec![plain, drilled]);
-        let panel = Panel {
-            selection: true,
-            ..Panel::default()
-        };
-        assert_eq!(
-            panel
-                .load_case(&doc, doc.id_at(0))
-                .unwrap()
-                .settings
-                .size_mm,
-            [20., 15., 8.]
-        );
-        assert!(panel.load_case(&doc, doc.id_at(1)).is_none());
-        assert!(panel.load_case(&doc, None).is_none());
-    }
 }

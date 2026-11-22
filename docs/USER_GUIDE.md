@@ -18,7 +18,7 @@ Use **4** to select a whole body, **3** for a face or **2** for an edge. The ins
 
 ## Tools and shortcuts
 
-Click a toolbar button or press the shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
+Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
 
 | Tool | Key | How to use it |
 |---|---|---|
@@ -34,7 +34,7 @@ Click a toolbar button or press the shortcut with the viewport focused. Use **Ap
 | Sketch rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
 | Polygon | ⇧P | Set the number of sides, centre and outer radius of a closed sketch. |
 | Pattern | N | Mirror, repeat in a row, or distribute copies around an axis. |
-| Simulation | Toolbar or ⌘K | Run the tension or straight-pipe flow preview. |
+| Simulation | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow or run a tension case. |
 | Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
 | Pull | P | Press a flat outer face of an axis-aligned block, drag and release to resize along the face normal. |
 | Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. For a blind pocket, use Circle and Extrude. |
@@ -42,10 +42,11 @@ Click a toolbar button or press the shortcut with the viewport focused. Use **Ap
 | Chamfer | K | Pick a straight edge and set the bevel distance. |
 | Shell | W | Pick a flat face to leave open and set the wall thickness. |
 | Move | M | Select a body and drag an axis arrow, or type X, Y and Z offsets and press Enter. |
+| Center on XY origin | Shift+C | Select an unlocked body, then move its bounding-box centre to X = 0 and Y = 0 at its current height. Undo with Z. |
 | Rotate | T | Select a body, pick its axis and turn it with the ±90° buttons or a typed angle. The turn pivots about the body's centre. To change its overall size with Pull, do that before turning it. |
 | Combine | U | Pick the body to keep and then the other body. Choose Union, Subtract or Intersect and apply. Use Swap to change which body is the starting solid. |
 | Measure | D | Pick two points. Read the total distance and its X, Y and Z components. Start another measurement with the next click. |
-| Grid | G | Show or hide the ground grid. |
+| Grid | G | Show or hide the workplane and planar face grids. In Face mode (3), hover or select a flat face. The grid follows the face up to its edges and holes. |
 | Snap | Toolbar, Shift | Set the step in millimetres. Nearby corners, midpoints and centres can provide precise placement. Hold Shift to temporarily flip the Snap setting. |
 | Export STL | E | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
@@ -116,5 +117,16 @@ Both tools add one body and keep the source sketches. Undo removes the solid in 
 Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
 
 ## Preview stress or flow
+
+Open `examples/drilled-block.cadscene` and choose **Simulation → Airflow → Run airflow**. The default case shows one second of airflow at 0.08 m/s. Press **Pause** and drag the timeline to compare how the air moves at different times. Turn off **Streamlines** to watch only the moving air tracers.
+
+Choose **Moving part** to translate the model through still air. Set its speed and heading, then run again. Use the default fixed camera to see how far it goes or turn on **Follow part** to examine the flow close to the model. At 0.08 m/s the part travels 80 mm in one second.
+
+If the solver stops, read the measured reason in the side panel. A red marker identifies the cell when a running calculation fails. The suggested speed button applies a new input for you to run.
+
+1. Choose **Inlet** and select **Air** or **Water** to visualize a circular inlet.
+2. Click **Show preview** to see the default inlet. Use **Pick inlet** to place it and **Pick target** to aim at a surface or the active grid plane. The target sets travel distance as well as direction. Press **Esc** if you want to cancel a pick.
+3. Type exact inlet XYZ coordinates, yaw from +X, pitch from the XY plane, and speed in m/s. Set the inlet diameter and travel distance in millimetres. The animation shows straight incident paths through open space up to their first contact with visible solids. Playback is slowed for readability.
+4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.

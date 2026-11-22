@@ -76,6 +76,7 @@ struct HolePlacement {
 /// A flat face's extent along its two in-plane world axes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceArea {
+    owner: (BodyId, FaceId),
     plane: Plane,
     axes: [usize; 2],
     low: [f64; 2],
@@ -105,11 +106,49 @@ fn face_area(doc: &Document, kernel: &OcctKernel, id: BodyId, face: FaceId) -> O
     let (low, high) = snapping::face_bounds(&solid.mesh.mesh, face)?;
     let axes = snapping::plane_axes(plane.normal);
     Some(FaceArea {
+        owner: (id, face),
         plane,
         axes,
         low: axes.map(|a| low[a]),
         high: axes.map(|a| high[a]),
     })
+}
+
+/// Merge the pieces of one grid line inside the face triangles. Gaps remain
+/// across holes or concave boundaries, and internal triangle seams disappear.
+fn face_grid_intervals(triangles: &[[[f64; 2]; 3]], axis: usize, at: f64) -> Vec<(f64, f64)> {
+    let other = 1 - axis;
+    let mut spans = Vec::new();
+    for triangle in triangles {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for (a, b) in triangle.iter().zip(triangle.iter().cycle().skip(1)) {
+            let da = a[axis] - at;
+            let db = b[axis] - at;
+            if da == 0. {
+                low = low.min(a[other]);
+                high = high.max(a[other]);
+            }
+            if da * db < 0. {
+                let crossing = a[other] + (b[other] - a[other]) * (da / (da - db));
+                low = low.min(crossing);
+                high = high.max(crossing);
+            }
+        }
+        if high > low {
+            spans.push((low, high));
+        }
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (low, high) in spans {
+        if let Some(last) = merged.last_mut().filter(|last| low <= last.1 + 1e-8) {
+            last.1 = last.1.max(high);
+        } else {
+            merged.push((low, high));
+        }
+    }
+    merged
 }
 
 impl HolePlacement {
@@ -258,6 +297,11 @@ enum Tool {
         offset: Point,
         drag: Option<AxisDrag>,
     },
+    /// Translating a body until its support point reaches a picked plane.
+    PlaceOnFace {
+        id: BodyId,
+        offset: Option<Point>,
+    },
     /// Turning a body `angle` degrees about a world axis through its centre.
     Rotate {
         id: BodyId,
@@ -347,6 +391,7 @@ pub enum Request {
     ExportStep,
     CommandPalette,
     Simulation,
+    Center,
     Fillet,
     Chamfer,
     ImportStep,
@@ -354,6 +399,12 @@ pub enum Request {
     Pattern(Option<BodyId>),
     Undo,
     Redo,
+}
+
+#[derive(Default)]
+pub struct ToolbarControls {
+    pub layers: bool,
+    pub inspector: bool,
 }
 
 pub struct Modeling {
@@ -722,7 +773,7 @@ impl Modeling {
                 let body = &doc.bodies()[doc.index_of(id)?];
                 Some((id, Motion::rotation(axis, angle, body.centre())))
             }
-            Tool::Move { .. } | Tool::Rotate { .. } => return None,
+            Tool::Move { .. } | Tool::PlaceOnFace { .. } | Tool::Rotate { .. } => return None,
             _ => None,
         };
         if let Some((id, motion)) = motion {
@@ -888,6 +939,20 @@ impl Modeling {
         self.axis_hover = None;
         self.measure_hover = None;
         self.reach = (viewport, threshold_px);
+        if let Tool::PlaceOnFace { id, .. } = self.tool {
+            let target = self.placement_target(id, pos, view, display, doc, kernel);
+            if let Some((area, point, offset)) = target {
+                self.face = Some(area);
+                self.snapped = Some((pos, point));
+                self.tool = Tool::PlaceOnFace {
+                    id,
+                    offset: Some(offset),
+                };
+            } else {
+                self.tool = Tool::PlaceOnFace { id, offset: None };
+            }
+            return;
+        }
         if let Tool::Measure { .. } = self.tool {
             self.measure_hover =
                 measure_point(pos, view, display, doc, kernel, viewport, threshold_px);
@@ -1096,6 +1161,93 @@ impl Modeling {
             None => Tool::TransformPick { rotate: false },
         };
     }
+    fn place_on_face(&mut self, id: BodyId) {
+        self.cancel();
+        self.status = None;
+        self.tool = Tool::PlaceOnFace { id, offset: None };
+    }
+
+    pub fn placing_body(&self) -> bool {
+        matches!(self.tool, Tool::PlaceOnFace { .. })
+    }
+
+    pub fn clear_placement_hover(&mut self) -> bool {
+        let Tool::PlaceOnFace { offset, .. } = &mut self.tool else {
+            return false;
+        };
+        if offset.take().is_none() {
+            return false;
+        }
+        self.face = None;
+        self.snapped = None;
+        true
+    }
+
+    /// Shift the rendered mesh during hover, without evaluating a new solid.
+    pub fn placement_view(&self, body: BodyId, view: View) -> View {
+        match self.tool {
+            Tool::PlaceOnFace {
+                id,
+                offset: Some(offset),
+            } if id == body => view.following(-glam::DVec3::from_array(offset)),
+            _ => view,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn placement_target(
+        &self,
+        moving: BodyId,
+        pos: [f32; 2],
+        view: View,
+        display: &Projection,
+        doc: &Document,
+        kernel: &OcctKernel,
+    ) -> Option<(FaceArea, Snapped, Point)> {
+        let ((id, face), _) = camera::nearest_face(display, pos, |(id, _)| id != moving)?;
+        if display.locked.contains(&id) || doc.is_body_locked(moving) {
+            return None;
+        }
+        let area = face_area(doc, kernel, id, face)?;
+        let normal = glam::DVec3::from_array(area.plane.normal);
+        let raw = view.on_plane(pos, area.plane.origin, area.plane.normal)?;
+        // Use precisely the coordinates the face grid uses. At the edge or a hole,
+        // keep the point under the cursor if rounding would leave this face.
+        let snapped = area.point(area.axes.map(|axis| self.snap.apply(raw[axis])));
+        let projected = view.project(snapped);
+        let on_face = camera::nearest_face(display, [projected[0], projected[1]], |owner| {
+            owner == area.owner
+        })
+        .is_some();
+        let point = if self.snap.active() && on_face {
+            snapped
+        } else {
+            raw
+        };
+        let body = &doc.bodies()[doc.index_of(moving)?];
+        let evaluated = kernel.evaluate(body);
+        let solid = evaluated.as_ref().as_ref().ok()?;
+        let centre = glam::DVec3::from_array(body.centre());
+        let low = solid
+            .mesh
+            .mesh
+            .vertices
+            .iter()
+            .map(|&p| (glam::DVec3::from_array(p) - centre).dot(normal))
+            .reduce(f64::min)?;
+        let anchor = centre + low * normal;
+        let offset = (glam::DVec3::from_array(point) - anchor).to_array();
+        Some((
+            area,
+            Snapped {
+                point,
+                kind: None,
+                guides: Vec::new(),
+            },
+            offset,
+        ))
+    }
+
     /// Rotate tool. Starts on `selected` when given, otherwise asks for a body.
     pub fn rotate_body(&mut self, selected: Option<BodyId>) {
         self.cancel();
@@ -1199,52 +1351,98 @@ impl Modeling {
 
     /// Grid on the face being worked on: lines at multiples of the snap step (the
     /// same positions snapping uses), heavier every fifth, and amber centre lines.
-    pub fn face_lines(&self, view: View) -> Vec<camera::Line> {
-        let Some(area) = self.face.filter(|_| self.placing()) else {
+    pub fn face_lines(
+        &self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        selection: Option<(BodyId, FaceId)>,
+        view: View,
+    ) -> Vec<camera::Line> {
+        if !self.grid {
+            return Vec::new();
+        }
+        let tool_face = match self.tool {
+            Tool::Hole(place) => place.area,
+            _ if self.placing() || self.placing_body() => self.face,
+            _ => None,
+        };
+        let area = tool_face.or_else(|| {
+            let (id, face) = selection?;
+            face_area(doc, kernel, id, face)
+        });
+        let Some(area) = area else {
             return Vec::new();
         };
+        let (id, face) = area.owner;
+        let Some(body) = doc
+            .index_of(id)
+            .filter(|_| doc.is_body_shown(id))
+            .map(|i| &doc.bodies()[i])
+        else {
+            return Vec::new();
+        };
+        let evaluated = kernel.evaluate(body);
+        let Ok(solid) = evaluated.as_ref() else {
+            return Vec::new();
+        };
+        let mesh = &solid.mesh.mesh;
+        let triangles: Vec<_> = mesh
+            .triangles
+            .iter()
+            .zip(&mesh.triangle_faces)
+            .filter(|&(_, &owner)| owner == face)
+            .map(|(indices, _)| indices.map(|i| area.axes.map(|a| mesh.vertices[i][a])))
+            .collect();
         let (lo, hi) = (area.low, area.high);
         let mut lines = Vec::new();
-        let mut push = |a: [f64; 2], b: [f64; 2], color: [f32; 3], width: f32, bias: f32| {
-            lines.push(camera::Line {
-                a: view.project(area.point(a)),
-                b: view.project(area.point(b)),
-                color,
-                width,
-                bias,
-            });
-        };
-        if self.snap.active() {
-            let mut step = self.snap.step;
-            // Keep the face readable: at most about 60 cells across.
-            while (hi[0] - lo[0]).max(hi[1] - lo[1]) / step > 60. {
-                step *= 5.;
+        let mut push = |axis: usize, at, color, width, bias| {
+            for (start, end) in face_grid_intervals(&triangles, axis, at) {
+                let (mut a, mut b) = ([at; 2], [at; 2]);
+                a[1 - axis] = start;
+                b[1 - axis] = end;
+                lines.push(camera::Line {
+                    a: view.project(area.point(a)),
+                    b: view.project(area.point(b)),
+                    color,
+                    width,
+                    bias,
+                });
             }
-            for k in 0..2 {
-                let first = (lo[k] / step).ceil() as i64;
-                let last = (hi[k] / step).floor() as i64;
+        };
+        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let mut step = self.snap.step;
+        while extent / step > 60. {
+            step *= 5.;
+        }
+        // A small face should still show several divisions at large snap settings.
+        if !self.placing_body() {
+            step = step.min(extent / 4.);
+        }
+        if step > 0. {
+            for axis in 0..2 {
+                let first = (lo[axis] / step).ceil() as i64;
+                let last = (hi[axis] / step).floor() as i64;
                 for n in first..=last {
                     let at = n as f64 * step;
-                    if at <= lo[k] + 1e-9 || at >= hi[k] - 1e-9 {
+                    if at <= lo[axis] + 1e-9 || at >= hi[axis] - 1e-9 {
                         continue;
                     }
-                    let (mut a, mut b) = ([0.; 2], [0.; 2]);
-                    a[k] = at;
-                    b[k] = at;
-                    a[1 - k] = lo[1 - k];
-                    b[1 - k] = hi[1 - k];
                     if n % 5 == 0 {
-                        push(a, b, [0.10, 0.14, 0.19], 1.3, 0.0008);
+                        push(axis, at, [0.10, 0.16, 0.23], 1.3, 0.0008);
                     } else {
-                        push(a, b, [0.17, 0.23, 0.30], 0.9, 0.0008);
+                        push(axis, at, [0.17, 0.23, 0.30], 0.9, 0.0008);
                     }
                 }
             }
         }
-        let mid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
-        let amber = [0.98, 0.74, 0.30];
-        push([mid[0], lo[1]], [mid[0], hi[1]], amber, 1.1, 0.0009);
-        push([lo[0], mid[1]], [hi[0], mid[1]], amber, 1.1, 0.0009);
+        let centre = if tool_face.is_some() {
+            [0.98, 0.74, 0.30]
+        } else {
+            [0.55, 0.76, 0.99]
+        };
+        for axis in 0..2 {
+            push(axis, 0.5 * (lo[axis] + hi[axis]), centre, 1.1, 0.0009);
+        }
         lines
     }
 
@@ -1392,6 +1590,34 @@ impl Modeling {
         kernel: &OcctKernel,
     ) {
         self.error = None;
+        if let Tool::PlaceOnFace { id, .. } = self.tool {
+            let Some((_, _, offset)) = self.placement_target(id, pos, view, display, doc, kernel)
+            else {
+                self.error = Some("Point at a flat face on another body".into());
+                return;
+            };
+            if offset.iter().all(|value| value.abs() < 1e-9) {
+                self.cancel();
+                self.status = Some("Already on face".into());
+                return;
+            }
+            self.tool = Tool::Move {
+                id,
+                offset,
+                drag: None,
+            };
+            self.commit_motion(doc, kernel);
+            if self.error.is_some() {
+                self.tool = Tool::PlaceOnFace {
+                    id,
+                    offset: Some(offset),
+                };
+            } else {
+                self.cancel();
+                self.status = Some("Placed on face".into());
+            }
+            return;
+        }
         if let Some(tool) = &mut self.shape_tool {
             tool.press(pos, view, doc, self.snap);
             return;
@@ -2241,7 +2467,14 @@ impl Modeling {
         }
     }
 
-    pub fn overlay(&mut self, ctx: &egui::Context, doc: &Document, bounds: egui::Rect, view: View) {
+    pub fn overlay(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Document,
+        bounds: egui::Rect,
+        view: View,
+        timeline_visible: bool,
+    ) {
         let screen = |p| {
             let [x, y, _] = view.project(p);
             Pos2::new(
@@ -2253,7 +2486,11 @@ impl Modeling {
             .layer_painter(egui::LayerId::background())
             .with_clip_rect(bounds);
         // The ground grid is drawn in 3D by the renderer, behind the solids.
-        self.gizmo(&painter, bounds, view);
+        let mut gizmo_bounds = bounds;
+        if timeline_visible {
+            gizmo_bounds.max.y -= 49.;
+        }
+        self.gizmo(&painter, gizmo_bounds, view);
         if let Some(tool) = &self.shape_tool {
             tool.overlay(doc, &painter, &screen);
         }
@@ -2349,6 +2586,12 @@ impl Modeling {
                     marker,
                 );
             }
+        }
+        if let (true, Some((_, snapped))) = (self.placing_body(), &self.snapped) {
+            let at = screen(snapped.point);
+            let gold = Color32::from_rgb(255, 214, 92);
+            painter.circle_filled(at, 2.5, gold);
+            painter.circle_stroke(at, 6., Stroke::new(1.5, gold));
         }
         let preview = match self.tool {
             Tool::Corner { start, end } => Some((Rectangle::between(start, end), 0.)),
@@ -2584,6 +2827,9 @@ impl Modeling {
                 ["Width", "Depth", "Height"][axis],
                 round(doc.bodies()[doc.index_of(id)?].size()[axis] + offset)
             )),
+            Tool::PlaceOnFace { .. } => {
+                cursor.map(|point| format!("Place at {} mm", format_point(point)))
+            }
             Tool::Move {
                 offset,
                 drag: Some(_),
@@ -2661,6 +2907,7 @@ impl Modeling {
             Tool::SketchArc { .. } => "Click where the arc ends (counter-clockwise)",
             Tool::TransformPick { rotate: false } => "Click the body to move",
             Tool::TransformPick { rotate: true } => "Click the body to turn",
+            Tool::PlaceOnFace { .. } => "Point at a flat face on another body  ·  Click to place  ·  Shift toggles snap",
             Tool::Move { drag: None, .. } => "Drag an arrow, or type offsets and press Enter  ·  Click another body to switch",
             Tool::Move { .. } => "Release to apply  ·  Hold Shift to move freely",
             Tool::Rotate { .. } => "Pick an axis, then ±90° or type an angle and press Enter",
@@ -2673,78 +2920,173 @@ impl Modeling {
         }
     }
 
-    /// `selected` is the body the move and rotate buttons start on, if any.
-    pub fn toolbar(&mut self, ctx: &egui::Context, selected: Option<BodyId>) {
+    pub fn toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        simulation: bool,
+        sidebars: [bool; 2],
+        history: [bool; 2],
+    ) -> ToolbarControls {
+        use crate::theme::Icon;
+        let [layers, inspector] = sidebars;
+        let [can_undo, can_redo] = history;
+        let mut controls = ToolbarControls::default();
         egui::TopBottomPanel::top("tools")
-            .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(10., 6.)),
-            )
+            .show_separator_line(false)
+            .frame(crate::theme::toolbar_frame(ctx))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("CasCADe").strong().size(15.));
-                    ui.menu_button("File", |ui| {
-                        let items = [
-                            ("Open…", "⌘O", Request::Open),
-                            ("Save", "⌘S", Request::Save),
-                            ("Save As…", "⇧⌘S", Request::SaveAs),
-                            ("Export STL…", "E", Request::ExportStl),
-                            ("Export STEP…", "⇧E", Request::ExportStep),
-                            ("Import STEP…", "⇧I", Request::ImportStep),
-                        ];
-                        for (index, (name, key, request)) in items.into_iter().enumerate() {
-                            if index == 3 {
-                                ui.separator();
-                            }
-                            if ui.add(egui::Button::new(name).shortcut_text(key)).clicked() {
-                                self.request = Some(request);
-                                ui.close_menu();
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 34.),
+                    egui::Sense::hover(),
+                );
+                let layout = |direction| {
+                    egui::Layout::from_main_dir_and_cross_align(direction, egui::Align::Center)
+                };
+                ui.allocate_ui_at_rect(bar, |ui| {
+                    ui.with_layout(layout(egui::Direction::LeftToRight), |ui| {
+                        controls.layers = Icon::Sidebar
+                            .button(ui, "Layers", layers, false)
+                            .on_hover_text(if layers { "Hide layers" } else { "Show layers" })
+                            .clicked();
+                        ui.add_space(8.);
+                        for (icon, title, key, enabled, action) in [
+                            (Icon::Undo, "Undo", "⌘Z", can_undo, Request::Undo),
+                            (Icon::Redo, "Redo", "⇧⌘Z", can_redo, Request::Redo),
+                        ] {
+                            let clicked = ui
+                                .add_enabled_ui(enabled, |ui| {
+                                    icon.button(ui, title, false, false)
+                                        .on_hover_text(format!("{title} · {key}"))
+                                        .clicked()
+                                })
+                                .inner;
+                            if clicked {
+                                self.ask(action);
                             }
                         }
-                    });
-                    ui.separator();
-                    if ui.button("Commands  ⌘K").clicked() {
-                        self.request = Some(Request::CommandPalette);
-                    }
-                    if ui.button("Simulation").clicked() {
-                        self.request = Some(Request::Simulation);
-                    }
-                    ui.toggle_value(&mut self.grid, "Grid  G")
-                        .on_hover_text("Show or hide the ground grid");
-                    ui.toggle_value(&mut self.snap.on, "Snap")
-                        .on_hover_text("Snap mouse input to the step. Hold Shift to flip it.");
-                    egui::ComboBox::from_id_source("snap step")
-                        .width(70.)
-                        .selected_text(format!("{} mm", self.snap.step))
-                        .show_ui(ui, |ui| {
-                            for step in SNAP_STEPS {
-                                ui.selectable_value(
-                                    &mut self.snap.step,
-                                    step,
-                                    format!("{step} mm"),
-                                );
+                        #[cfg(not(target_os = "macos"))]
+                        ui.menu_button("File", |ui| {
+                            for (label, action) in [
+                                ("Open…", Request::Open),
+                                ("Save", Request::Save),
+                                ("Save As…", Request::SaveAs),
+                                ("Import STEP…", Request::ImportStep),
+                                ("Export STL…", Request::ExportStl),
+                                ("Export STEP…", Request::ExportStep),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    self.ask(action);
+                                    ui.close_menu();
+                                }
                             }
-                        })
-                        .response
-                        .on_hover_text("Snap step");
-                    ui.separator();
-                    if ui
-                        .button("Undo  Z")
-                        .on_hover_text("Undo the last change")
-                        .clicked()
-                    {
-                        self.request = Some(Request::Undo);
-                    }
-                    if ui
-                        .button("Redo  Y")
-                        .on_hover_text("Redo what was undone")
-                        .clicked()
-                    {
-                        self.request = Some(Request::Redo);
-                    }
+                        });
+                    });
                 });
-                ui.separator();
+                let center = egui::Rect::from_center_size(bar.center(), egui::vec2(176., 34.));
+                ui.allocate_ui_at_rect(center, |ui| {
+                    ui.with_layout(layout(egui::Direction::LeftToRight), |ui| {
+                        egui::Frame::none()
+                            .fill(ui.visuals().faint_bg_color)
+                            .rounding(9.)
+                            .inner_margin(3.)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.;
+                                for (label, active) in
+                                    [("Model", !simulation), ("Simulate", simulation)]
+                                {
+                                    let text = egui::RichText::new(label).color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    });
+                                    let fill = if active {
+                                        Color32::from_rgb(83, 85, 93)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let button = egui::Button::new(text)
+                                        .fill(fill)
+                                        .min_size(egui::vec2(82., 24.));
+                                    if ui.add(button).clicked() && !active {
+                                        self.ask(Request::Simulation);
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.allocate_ui_at_rect(bar, |ui| {
+                    ui.with_layout(layout(egui::Direction::RightToLeft), |ui| {
+                        controls.inspector = ui
+                            .add_enabled_ui(!simulation && !self.active(), |ui| {
+                                Icon::Inspector
+                                    .button(ui, "Inspector", inspector, false)
+                                    .on_hover_text(if inspector {
+                                        "Hide inspector"
+                                    } else {
+                                        "Show inspector"
+                                    })
+                                    .clicked()
+                            })
+                            .inner;
+                        if Icon::Search
+                            .button(ui, "Commands", false, false)
+                            .on_hover_text("Search commands · ⌘K")
+                            .clicked()
+                        {
+                            self.ask(Request::CommandPalette);
+                        }
+                        ui.add_space(8.);
+                        ui.menu_button("Canvas", |ui| {
+                            ui.set_min_width(170.);
+                            ui.toggle_value(&mut self.grid, "Show grid");
+                            ui.toggle_value(&mut self.snap.on, "Snap to grid");
+                            ui.separator();
+                            egui::ComboBox::from_id_source("snap step")
+                                .selected_text(format!("{} mm", self.snap.step))
+                                .show_ui(ui, |ui| {
+                                    for step in SNAP_STEPS {
+                                        ui.selectable_value(
+                                            &mut self.snap.step,
+                                            step,
+                                            format!("{step} mm"),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Snap step");
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    crate::theme::opaque_controls(ctx),
+                                    "Reduce transparency",
+                                )
+                                .clicked()
+                            {
+                                crate::theme::toggle_transparency(ctx);
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                });
+            });
+        controls
+    }
+
+    pub fn tool_shelf(
+        &mut self,
+        ctx: &egui::Context,
+        viewport: egui::Rect,
+        selected: Option<BodyId>,
+    ) {
+        use crate::theme::{glass, Icon};
+        let width = (viewport.width() - 28.).clamp(140., 489.);
+        glass(
+            ctx,
+            "model-shelf",
+            egui::Align2::CENTER_TOP,
+            egui::pos2(viewport.center().x, viewport.top() + 12.),
+            width,
+            |ui| {
                 let active = match self.tool {
                     Tool::Select => 0,
                     Tool::SketchLine { .. } => 1,
@@ -2760,7 +3102,9 @@ impl Modeling {
                     Tool::SketchRect { .. } => 17,
                     Tool::SketchPolygon { .. } => 18,
                     Tool::PatternPick | Tool::Pattern { .. } => 19,
-                    Tool::TransformPick { rotate: false } | Tool::Move { .. } => 9,
+                    Tool::TransformPick { rotate: false }
+                    | Tool::Move { .. }
+                    | Tool::PlaceOnFace { .. } => 9,
                     Tool::TransformPick { rotate: true } | Tool::Rotate { .. } => 10,
                     Tool::CombinePick { .. } | Tool::Combine { .. } => 11,
                     Tool::Measure { .. } => 12,
@@ -2847,50 +3191,138 @@ impl Modeling {
                     ),
                     ("Pipe", "", "Sweep a circular section with an optional wall"),
                 ];
-                let rows: [&[usize]; 2] = [
-                    &[0, 1, 17, 18, 2, 3, 4, 13, 14, 20, 21, 5],
-                    &[6, 7, 8, 15, 16, 9, 10, 11, 19, 12],
+                let mut chosen = None;
+                let core = [
+                    (0, Icon::Select),
+                    (4, Icon::Extrude),
+                    (6, Icon::Pull),
+                    (8, Icon::Fillet),
+                    (15, Icon::Chamfer),
+                    (7, Icon::Hole),
+                    (12, Icon::Measure),
                 ];
-                for row in rows {
-                    ui.horizontal_wrapped(|ui| {
-                        for &index in row {
-                            let (name, key, tip) = tools[index];
-                            let label = if key.is_empty() {
-                                name.to_owned()
-                            } else {
-                                format!("{name}  {key}")
-                            };
-                            let button = egui::SelectableLabel::new(active == index, label);
-                            if ui.add(button).on_hover_text(tip).clicked() {
-                                match index {
-                                    20 => self.profile_solid(ShapeKind::Sweep),
-                                    21 => self.profile_solid(ShapeKind::Pipe),
-                                    0 => self.cancel(),
-                                    1 => self.line(),
-                                    2 => self.circle(),
-                                    3 => self.arc(),
-                                    4 => self.extrude_sketch(),
-                                    5 => self.rectangle(),
-                                    6 => self.pull(),
-                                    7 => self.hole(),
-                                    8 => self.ask(Request::Fillet),
-                                    9 => self.move_body(selected),
-                                    10 => self.rotate_body(selected),
-                                    11 => self.combine(selected),
-                                    12 => self.measure_tool(),
-                                    13 => self.profile_solid(ShapeKind::Revolve),
-                                    14 => self.profile_solid(ShapeKind::Loft),
-                                    15 => self.ask(Request::Chamfer),
-                                    16 => self.shell(),
-                                    17 => self.rect_sketch(),
-                                    18 => self.polygon(),
-                                    _ => self.ask(Request::Pattern(selected)),
+                let count = if width < 280. { 5 } else { core.len() };
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.horizontal_wrapped(|ui| {
+                    let labels = width >= 470.;
+                    for &(index, icon) in core.iter().take(1) {
+                        let (name, key, tip) = tools[index];
+                        if icon
+                            .button(ui, name, active == index, labels)
+                            .on_hover_text(format!("{name} · {key}\n{tip}"))
+                            .clicked()
+                        {
+                            chosen = Some(index);
+                        }
+                    }
+                    let sketch =
+                        ui.menu_button(if labels { "     Sketch" } else { "      " }, |ui| {
+                            for index in [1, 17, 18, 2, 3] {
+                                let (name, key, tip) = tools[index];
+                                if ui
+                                    .add(
+                                        egui::Button::new(name)
+                                            .selected(active == index)
+                                            .shortcut_text(crate::commands::shortcut_label(key)),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    chosen = Some(index);
+                                    ui.close_menu();
                                 }
                             }
+                        });
+                    crate::theme::sketch_icon(ui, sketch.response.rect);
+                    sketch
+                        .response
+                        .on_hover_text("Sketch · Line, rectangle, polygon, circle and arc");
+                    for &(index, icon) in core.iter().take(count).skip(1) {
+                        let (name, key, tip) = tools[index];
+                        if icon
+                            .button(ui, name, active == index, labels)
+                            .on_hover_text(format!("{name} · {key}\n{tip}"))
+                            .clicked()
+                        {
+                            chosen = Some(index);
+                        }
+                    }
+                    ui.menu_button("More", |ui| {
+                        ui.set_min_width(177.);
+                        for (label, indices) in [
+                            ("Create", &[5, 13, 14, 20, 21][..]),
+                            ("Modify", &[16, 11][..]),
+                            ("Transform", &[9, 10, 19][..]),
+                            ("Tools", &[7, 12][..]),
+                        ] {
+                            let mut indices = indices
+                                .iter()
+                                .copied()
+                                .filter(|index| {
+                                    !core.iter().take(count).any(|&(shown, _)| shown == *index)
+                                })
+                                .peekable();
+                            if indices.peek().is_none() {
+                                continue;
+                            }
+                            ui.label(egui::RichText::new(label).small().weak());
+                            for index in indices {
+                                let (name, key, tip) = tools[index];
+                                if ui
+                                    .add(
+                                        egui::Button::new(name)
+                                            .selected(active == index)
+                                            .shortcut_text(crate::commands::shortcut_label(key)),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    chosen = Some(index);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                        }
+                        if ui
+                            .add_enabled(
+                                selected.is_some(),
+                                egui::Button::new("Center on XY origin").shortcut_text("Shift+C"),
+                            )
+                            .clicked()
+                        {
+                            self.ask(Request::Center);
+                            ui.close_menu();
                         }
                     });
+                });
+
+                match chosen {
+                    Some(0) => self.cancel(),
+                    Some(1) => self.line(),
+                    Some(2) => self.circle(),
+                    Some(3) => self.arc(),
+                    Some(4) => self.extrude_sketch(),
+                    Some(5) => self.rectangle(),
+                    Some(6) => self.pull(),
+                    Some(7) => self.hole(),
+                    Some(8) => self.ask(Request::Fillet),
+                    Some(9) => self.move_body(selected),
+                    Some(10) => self.rotate_body(selected),
+                    Some(11) => self.combine(selected),
+                    Some(12) => self.measure_tool(),
+                    Some(13) => self.profile_solid(ShapeKind::Revolve),
+                    Some(14) => self.profile_solid(ShapeKind::Loft),
+                    Some(15) => self.ask(Request::Chamfer),
+                    Some(16) => self.shell(),
+                    Some(17) => self.rect_sketch(),
+                    Some(18) => self.polygon(),
+                    Some(19) => self.ask(Request::Pattern(selected)),
+                    Some(20) => self.profile_solid(ShapeKind::Sweep),
+                    Some(21) => self.profile_solid(ShapeKind::Pipe),
+                    _ => {}
                 }
-            });
+            },
+        );
     }
 
     /// The profile under the cursor, or the chosen one with an arrow showing the
@@ -3099,22 +3531,25 @@ impl Modeling {
     }
 
     pub fn status_bar(&self, ctx: &egui::Context, preview_error: Option<&str>) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            let error = self.error.as_deref().or(preview_error);
-            let message = error.or(self.status.as_deref()).unwrap_or(self.hint_text());
-            let colour = if error.is_some() {
-                Color32::LIGHT_RED
-            } else {
-                ui.visuals().text_color()
-            };
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(message.lines().next().unwrap_or("")).color(colour),
+        egui::TopBottomPanel::bottom("status")
+            .show_separator_line(false)
+            .frame(crate::theme::status_frame(ctx))
+            .show(ctx, |ui| {
+                let error = self.error.as_deref().or(preview_error);
+                let message = error.or(self.status.as_deref()).unwrap_or(self.hint_text());
+                let colour = if error.is_some() {
+                    Color32::LIGHT_RED
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(message.lines().next().unwrap_or("")).color(colour),
+                    )
+                    .truncate(true),
                 )
-                .truncate(true),
-            )
-            .on_hover_text(message);
-        });
+                .on_hover_text(message);
+            });
     }
 
     pub fn controls(
@@ -3149,6 +3584,7 @@ impl Modeling {
             });
         }
         let mut quick_turn = None;
+        let mut placement = None;
         match &mut self.tool {
             Tool::Extrude {
                 profile, height, ..
@@ -3450,6 +3886,13 @@ impl Modeling {
                 for (k, value) in offset.iter_mut().enumerate() {
                     numeric(ui, AXES[k], value, false);
                 }
+                if ui.button("Place on Face").clicked() {
+                    placement = Some(*id);
+                }
+            }
+            Tool::PlaceOnFace { .. } => {
+                ui.label("Click a flat face on another body");
+                ui.label(egui::RichText::new("Shift toggles snapping").weak());
             }
             Tool::Rotate { id, axis, angle } => {
                 ui.label(egui::RichText::new(doc.body_info(*id).name).strong());
@@ -3481,6 +3924,9 @@ impl Modeling {
                 });
             }
             _ => {}
+        }
+        if let Some(id) = placement {
+            self.place_on_face(id);
         }
         if let Some(step) = quick_turn {
             if let Tool::Rotate { angle, .. } = &mut self.tool {
@@ -4661,6 +5107,53 @@ mod tests {
     }
 
     #[test]
+    fn face_grid_stops_at_voids_and_joins_at_triangle_seams() {
+        let triangles = [
+            [[0., 0.], [2., 0.], [2., 2.]],
+            [[0., 0.], [2., 2.], [0., 2.]],
+            [[0., 6.], [2., 6.], [2., 9.]],
+            [[0., 6.], [2., 9.], [0., 9.]],
+        ];
+        assert_eq!(face_grid_intervals(&triangles, 0, 1.), [(0., 2.), (6., 9.)]);
+    }
+
+    #[test]
+    fn place_body_uses_destination_grid_and_undoes_as_one_move() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0., 0., 0.], [20., 14., 8.]).unwrap(),
+            Body::new([24., 0., 0.], [4., 6., 3.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let [host, moving] = [ids[0], ids[1]];
+        let mut model = Modeling::default();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let at = cursor(view, [9.35, 6.65, 8.]);
+        model.place_on_face(moving);
+        model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+        assert_eq!(model.face.unwrap().owner.0, host);
+        assert_eq!(model.snapped.as_ref().unwrap().1.point, [9., 7., 8.]);
+        assert!(!model.face_lines(&doc, &kernel, None, view).is_empty());
+        assert_eq!(doc.bodies()[1].bounds().0, [24., 0., 0.]);
+        let preview = model.placement_view(moving, view);
+        assert_eq!(cursor(preview, [26., 3., 0.]), cursor(view, [9., 7., 8.]));
+        model.snap.shift = true;
+        model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+        let free = model.snapped.as_ref().unwrap().1.point;
+        assert!(distance(free, [9.35, 6.65, 8.]) < 1e-5);
+        model.snap.shift = false;
+        model.press(at, view, &shown, &mut doc, &kernel);
+        assert!(!model.active());
+        assert_eq!(doc.bodies()[1].bounds(), ([7., 4., 8.], [11., 10., 11.]));
+        assert_eq!(doc.bodies()[0].bounds().1, [20., 14., 8.]);
+        doc.undo();
+        assert_eq!(doc.bodies()[1].bounds().0, [24., 0., 0.]);
+        doc.redo();
+        assert_eq!(doc.bodies()[1].bounds().0, [7., 4., 8.]);
+    }
+
+    #[test]
     fn hovered_face_shows_its_grid_markers_and_edge_extent() {
         let kernel = OcctKernel::default();
         let mut doc = extruded_block(&kernel);
@@ -4676,7 +5169,10 @@ mod tests {
             ([0, 1], [0., 0.], [20., 10.])
         );
         // 1 mm grid inside a 20 x 10 face: 19 + 9 lines, plus the two centre lines.
-        assert_eq!(model.face_lines(view).len(), 19 + 9 + 2);
+        assert_eq!(
+            model.face_lines(&doc, &kernel, None, view).len(),
+            19 + 9 + 2
+        );
         // Markers: only points on the top face (z = 8): 4 corners, 4 midpoints,
         // the face centre.
         assert!(model.markers.iter().all(|m| m.point[2] == 8.));
@@ -4696,9 +5192,17 @@ mod tests {
         };
         assert_eq!(place.area, Some(area));
         assert_eq!(place.uv, [6., 3.]);
-        // With snapping off only the centre lines remain.
+        // Snap and grid visibility are independent.
         model.snap.on = false;
-        assert_eq!(model.face_lines(view).len(), 2);
+        assert_eq!(model.face_lines(&doc, &kernel, None, view).len(), 30);
+        assert_eq!(
+            Modeling::default()
+                .face_lines(&doc, &kernel, Some(area.owner), view)
+                .len(),
+            30
+        );
+        model.grid = false;
+        assert!(model.face_lines(&doc, &kernel, None, view).is_empty());
         model.cancel();
         assert!(model.face.is_none() && model.markers.is_empty());
     }

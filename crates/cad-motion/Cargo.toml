@@ -1,0 +1,8 @@
+[package]
+name = "cad-motion"
+version.workspace = true
+edition.workspace = true
+description = "Release on wheels: rolling motion of a body pushed by recorded forces, and its preview widget"
+
+[dependencies]
+egui = "0.27.2"

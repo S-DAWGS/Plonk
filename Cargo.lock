@@ -416,6 +416,13 @@ name = "cad-model"
 version = "0.1.0"
 
 [[package]]
+name = "cad-motion"
+version = "0.1.0"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "cad-occt"
 version = "0.1.0"
 dependencies = [
@@ -436,8 +443,10 @@ dependencies = [
  "bytemuck",
  "cad-io",
  "cad-model",
+ "cad-motion",
  "cad-occt",
  "cad-sim",
+ "cc",
  "egui",
  "egui-wgpu",
  "egui-winit",

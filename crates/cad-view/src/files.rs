@@ -129,35 +129,27 @@ impl Files {
         if doc.bodies().is_empty() {
             return Some("Nothing to export: the model is empty.".into());
         }
+        let mut kernel_volume = 0.;
+        for (index, body) in doc.bodies().iter().enumerate() {
+            let evaluated = kernel.evaluate(body);
+            match evaluated.as_ref() {
+                Ok(solid) => kernel_volume += solid.facts.volume,
+                Err(error) => {
+                    return Some(format!("STL export failed on body {}: {error}", index + 1))
+                }
+            }
+        }
+        let (bytes, check) = match cad_io::prepare_stl(doc, kernel) {
+            Ok(result) => result,
+            Err(error) => return Some(format!("STL export failed: {error}")),
+        };
         let path = self.export_path("Export STL for 3D printing", "STL mesh", &["stl"])?;
-        let mut bytes = Vec::new();
-        let result = cad_io::write_stl(doc, kernel, &mut bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|_| fs::write(&path, &bytes).map_err(|e| e.to_string()))
-            .and_then(|()| cad_io::read_stl(&bytes));
-        Some(match result {
-            Ok(triangles) => {
-                let check = cad_io::check_stl(&triangles);
-                let kernel_volume: f64 = doc
-                    .bodies()
-                    .iter()
-                    .filter_map(|b| {
-                        kernel
-                            .evaluate(b)
-                            .as_ref()
-                            .as_ref()
-                            .ok()
-                            .map(|e| e.facts.volume)
-                    })
-                    .sum();
+        Some(match fs::write(&path, bytes) {
+            Ok(()) => {
                 format!(
-                    "Exported {} ({} triangles, closed {}, volume {:.3} mm³ vs {:.3} mm³ in the model)",
-                    path.display(),
-                    check.triangles,
-                    if check.closed { "yes" } else { "no" },
-                    check.volume,
-                    kernel_volume
-                )
+                "Exported {} ({} triangles, closed, volume {:.3} mm³ vs {:.3} mm³ in the model)",
+                path.display(), check.triangles, check.volume, kernel_volume
+            )
             }
             Err(error) => format!("STL export failed: {error}"),
         })

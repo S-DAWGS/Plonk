@@ -45,6 +45,21 @@ pub fn write_stl(
     Ok(count)
 }
 
+/// Prepare an STL only if its serialized mesh is closed and consistently oriented.
+/// Call this before opening or replacing a destination file.
+pub fn prepare_stl(
+    doc: &Document,
+    kernel: &impl Tessellator,
+) -> Result<(Vec<u8>, StlCheck), String> {
+    let mut bytes = Vec::new();
+    write_stl(doc, kernel, &mut bytes).map_err(|error| error.to_string())?;
+    let check = check_stl(&read_stl(&bytes)?);
+    if !check.closed || !check.oriented || !check.volume.is_finite() || check.volume <= 0. {
+        return Err("STL requires a closed, oriented mesh with positive volume. Combine touching bodies with Union or export them separately.".into());
+    }
+    Ok((bytes, check))
+}
+
 /// Parse a binary STL into triangles.
 pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>, String> {
     if bytes.len() < 84 {

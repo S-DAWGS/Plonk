@@ -179,19 +179,26 @@ impl Renderer {
             corner(1., 1.),
             corner(-1., 1.),
         ];
-        points.extend_from_slice(&scene.vertices);
-        // Lines become ribbons of constant on-screen width that share the depth
-        // buffer, so solids hide the grid and edges behind them.
-        let mut ribbon = |a: [f32; 3], b: [f32; 3], color: [f32; 3], width: f32, bias: f32| {
+        let full = [self.config.width as f32, self.config.height as f32];
+        let to_full = |[cx, cy, depth]: [f32; 3]| {
+            [
+                (2. * x + (cx + 1.) * w) / full[0] - 1.,
+                1. - (2. * y + (1. - cy) * h) / full[1],
+                depth,
+            ]
+        };
+        // Grid and geometry share a depth buffer. Only the grid and backdrop
+        // extend below the toolbar and side panels.
+        let ribbon = |a: [f32; 3], b: [f32; 3], color: [f32; 3], width: f32, bias: f32| {
             let dir = egui::vec2((b[0] - a[0]) * w, (b[1] - a[1]) * h);
             if dir.length_sq() < 1e-8 {
-                return;
+                return [[0.; 6]; 6];
             }
-            let unit = dir.normalized();
-            let vertex = |p: [f32; 3], side: f32| {
+            let side = dir.normalized().rot90() * width * pixels;
+            let vertex = |p: [f32; 3], sign: f32| {
                 [
-                    p[0] - unit.y * side * width * pixels / w,
-                    p[1] + unit.x * side * width * pixels / h,
+                    p[0] + sign * side.x / w,
+                    p[1] + sign * side.y / h,
                     (p[2] - bias).max(0.),
                     color[0],
                     color[1],
@@ -199,14 +206,31 @@ impl Renderer {
                 ]
             };
             let [a0, a1, b0, b1] = [vertex(a, -1.), vertex(a, 1.), vertex(b, -1.), vertex(b, 1.)];
-            points.extend([a0, b0, b1, a0, b1, a1]);
+            [a0, b0, b1, a0, b1, a1]
         };
-        for line in &scene.lines {
-            ribbon(line.a, line.b, line.color, line.width * 0.5, line.bias);
+        for line in &scene.background_grid {
+            points.extend(
+                ribbon(line.a, line.b, line.color, line.width * 0.5, line.bias).map(
+                    |[a, b, z, r, g, b2]| {
+                        let [x, y, z] = to_full([a, b, z]);
+                        [x, y, z, r, g, b2]
+                    },
+                ),
+            );
         }
-        // The selected body's silhouette, in gold.
+        let backdrop_end = points.len() as u32;
+        points.extend_from_slice(&scene.vertices);
+        for line in &scene.lines {
+            points.extend(ribbon(
+                line.a,
+                line.b,
+                line.color,
+                line.width * 0.5,
+                line.bias,
+            ));
+        }
         for &[a, b] in &scene.outline {
-            ribbon(a, b, [1., 0.74, 0.25], 1.1, 0.0008);
+            points.extend(ribbon(a, b, [1., 0.74, 0.25], 1.1, 0.0008));
         }
         let buffer = (!points.is_empty()).then(|| {
             self.device
@@ -245,10 +269,11 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             if let Some(buffer) = &buffer {
-                pass.set_viewport(x, y, w, h, 0., 1.);
                 pass.set_pipeline(&self.pipeline);
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..points.len() as u32, 0..1);
+                pass.draw(0..backdrop_end, 0..1);
+                pass.set_viewport(x, y, w, h, 0., 1.);
+                pass.draw(backdrop_end..points.len() as u32, 0..1);
             }
         }
         let screen = egui_wgpu::ScreenDescriptor {

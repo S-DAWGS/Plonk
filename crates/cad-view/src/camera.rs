@@ -29,14 +29,15 @@ pub struct Line {
     pub bias: f32,
 }
 
-/// Viewport background, also used to fade grid lines out towards the horizon.
-pub const BACKGROUND: [f32; 3] = [0.055, 0.066, 0.082];
+/// Viewport background.
+pub const BACKGROUND: [f32; 3] = [0.035, 0.041, 0.054];
 
 #[derive(Default)]
 pub struct Projection {
     pub vertices: Vec<[f32; 6]>,
     pub outline: Vec<[[f32; 3]; 2]>,
-    /// B-rep edges and grid lines.
+    pub background_grid: Vec<Line>,
+    /// B-rep edges, face grids and other scene markings.
     pub lines: Vec<Line>,
     /// Bodies on locked layers: drawn, but picks that land on them return nothing.
     pub locked: std::collections::HashSet<BodyId>,
@@ -45,6 +46,53 @@ pub struct Projection {
 }
 
 impl Projection {
+    pub fn tint_body(
+        &mut self,
+        id: BodyId,
+        view: View,
+        cell_mm: f64,
+        color: impl Fn([f64; 3]) -> Option<[f32; 3]>,
+    ) {
+        let owners = std::mem::take(&mut self.owners);
+        let vertices = std::mem::take(&mut self.vertices);
+        let mut pending = Vec::new();
+        for (owner, triangle) in owners.into_iter().zip(vertices.chunks_exact(3)) {
+            let triangle = [triangle[0], triangle[1], triangle[2]];
+            if owner.0 != id {
+                self.owners.push(owner);
+                self.vertices.extend(triangle);
+                continue;
+            }
+            let world = triangle.map(|[x, y, z, ..]| DVec3::from_array(view.unproject([x, y], z)));
+            let edge = (world[1] - world[0])
+                .length()
+                .max((world[2] - world[0]).length())
+                .max((world[2] - world[1]).length());
+            let levels = (edge / (cell_mm * 1.5)).log2().ceil().clamp(0., 5.) as usize;
+            pending.push((triangle, levels));
+            while let Some(([a, b, c], depth)) = pending.pop() {
+                if depth == 0 {
+                    let point = |[x, y, z, ..]: [f32; 6]| view.unproject([x, y], z);
+                    self.owners.push(owner);
+                    self.vertices.extend([a, b, c].map(|mut vertex| {
+                        if let Some(rgb) = color(point(vertex)) {
+                            vertex[3..].copy_from_slice(&rgb);
+                        }
+                        vertex
+                    }));
+                } else {
+                    let midpoint =
+                        |p: [f32; 6], q: [f32; 6]| std::array::from_fn(|i| (p[i] + q[i]) * 0.5);
+                    let (ab, bc, ca) = (midpoint(a, b), midpoint(b, c), midpoint(c, a));
+                    pending.extend(
+                        [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+                            .map(|tri| (tri, depth - 1)),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn highlight_face(&mut self, selection: (BodyId, FaceId)) {
         for (&owner, triangle) in self.owners.iter().zip(self.vertices.chunks_exact_mut(3)) {
             if owner == selection {
@@ -110,6 +158,29 @@ impl View {
         self
     }
 
+    /// Move an orthographic view's centre by a world-space vector.
+    pub fn following(mut self, displacement: DVec3) -> Self {
+        self.centre += displacement;
+        self
+    }
+
+    pub fn including_bounds(mut self, low: [f64; 3], high: [f64; 3]) -> Self {
+        let low = DVec3::from_array(low).min(self.centre - self.radius);
+        let high = DVec3::from_array(high).max(self.centre + self.radius);
+        self.centre = 0.5 * (low + high);
+        self.radius = 0.5 * (high - low).max_element();
+        self
+    }
+
+    pub fn unproject(self, clip: [f32; 2], depth: f32) -> [f64; 3] {
+        let point = Vec3::new(
+            clip[0] / self.horizontal,
+            clip[1] / self.vertical,
+            (0.5 - depth) * 4.,
+        );
+        (self.centre + (self.rotation.conjugate() * point).as_dvec3() * self.radius).to_array()
+    }
+
     pub fn project(self, point: [f64; 3]) -> [f32; 3] {
         let q = self.rotation * ((DVec3::from_array(point) - self.centre) / self.radius).as_vec3();
         [q.x * self.horizontal, q.y * self.vertical, 0.5 - q.z * 0.25]
@@ -160,76 +231,73 @@ impl View {
         [q.x, q.y, q.z]
     }
 
-    /// Ground grid on Z = 0 around the view centre: fine lines every `minor`, heavier
-    /// ones every `major`, tinted X and Y axes, fading towards the edge.
-    pub fn grid(self, zoom: f32) -> Vec<Line> {
-        self.grid_on(zoom, PlaneAxis::XY, 0.)
-    }
-
-    pub fn grid_on(self, zoom: f32, orientation: PlaneAxis, offset: f64) -> Vec<Line> {
-        let [u, v] = orientation.planar_axes();
-        let normal = orientation.perpendicular_axis();
-        // Visible world width is about 2 * radius / (0.53 * zoom); aim for ~30 cells.
-        let visible = 2. * self.radius / (0.53 * f64::from(zoom.max(0.1)));
-        let minor = nice_step(visible / 30.);
-        let major = if nice_mantissa(minor) == 5. {
-            minor * 2.
-        } else {
-            minor * 5.
-        };
-        // Stay inside the depth range: |q| < 1.9 in normalised view units.
-        let reach = 1.9 * self.radius;
-        let height = (self.centre[normal] - offset).abs();
-        if height >= reach {
-            return Vec::new();
+    /// Draw the entire visible workplane. Bounds are in the scene's clip space
+    /// and can include the area behind the translucent panels.
+    pub fn grid_on(self, bounds: [[f32; 2]; 2], orientation: PlaneAxis, offset: f64) -> Vec<Line> {
+        let axes = orientation.planar_axes();
+        let axis = orientation.perpendicular_axis();
+        let mut origin = [0.; 3];
+        let mut normal = [0.; 3];
+        origin[axis] = offset;
+        normal[axis] = 1.;
+        let [[left, bottom], [right, top]] = bounds;
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        for corner in [[left, bottom], [left, top], [right, bottom], [right, top]] {
+            let Some(point) = self.on_plane(corner, origin, normal) else {
+                return Vec::new();
+            };
+            for (i, world_axis) in axes.into_iter().enumerate() {
+                low[i] = low[i].min(point[world_axis]);
+                high[i] = high[i].max(point[world_axis]);
+            }
         }
-        let half = (reach * reach - height * height).sqrt();
-        let (cx, cy) = (self.centre[u], self.centre[v]);
+        let span = [0, 1].map(|i| high[i] - low[i]);
+        // Keep regular spacing even at shallow angles, with a bounded line count.
+        let minor = nice_step((span[0].max(span[1]) / 48.).max(span[0].min(span[1]) / 30.));
+        let major = if nice_mantissa(minor) == 5. { 2 } else { 5 };
         let mut lines = Vec::new();
-        let count = (half / minor).ceil() as i64;
-        for axis in 0..2 {
-            let base = if axis == 0 { cx } else { cy };
-            let first = ((base - half) / minor).ceil() as i64;
-            for k in first..=first + 2 * count {
-                let at = k as f64 * minor;
-                if (at - base).abs() > half {
-                    continue;
-                }
-                let on_axis = k == 0;
-                let heavy = (at / major - (at / major).round()).abs() < 1e-6;
-                let (color, width) = if on_axis {
-                    // The line X = 0 runs along Y and vice versa.
+        for i in 0..2 {
+            let other = 1 - i;
+            let first = (low[i] / minor).floor() as i64;
+            let last = (high[i] / minor).ceil() as i64;
+            for k in first..=last {
+                let (color, width) = if k == 0 {
                     (
-                        [[0.62, 0.26, 0.26], [0.26, 0.52, 0.32], [0.28, 0.47, 0.7]]
-                            [if axis == 0 { v } else { u }],
-                        1.8,
+                        [[0.47, 0.15, 0.17], [0.15, 0.36, 0.23], [0.17, 0.29, 0.52]][axes[other]],
+                        1.5,
                     )
-                } else if heavy {
-                    ([0.20, 0.23, 0.27], 1.3)
+                } else if k % major == 0 {
+                    ([0.105, 0.126, 0.16], 1.1)
                 } else {
-                    ([0.13, 0.15, 0.18], 1.0)
+                    ([0.066, 0.081, 0.107], 0.85)
                 };
-                // Split into short pieces so each fades by its own distance.
-                let span = (half * half - (at - base).powi(2)).max(0.).sqrt();
-                let other = if axis == 0 { cy } else { cx };
-                let pieces = 24;
-                for j in 0..pieces {
-                    let t0 = other - span + 2. * span * f64::from(j) / f64::from(pieces);
-                    let t1 = other - span + 2. * span * f64::from(j + 1) / f64::from(pieces);
-                    let point = |t: f64| {
-                        let mut p = [0.; 3];
-                        p[normal] = offset;
-                        (p[u], p[v]) = if axis == 0 { (at, t) } else { (t, at) };
-                        p
+                let [a, b] = [low[other] - minor, high[other] + minor].map(|along| {
+                    let mut point = origin;
+                    point[axes[i]] = k as f64 * minor;
+                    point[axes[other]] = along;
+                    Vec3::from_array(self.project(point))
+                });
+                // Preserve depth where it intersects geometry, while continuing the
+                // background at either end. Split at the depth clamps before drawing.
+                let delta = b.z - a.z;
+                let depths = [0.001, 0.998];
+                let mut cuts = [0., 1., 1., 1.];
+                if delta.abs() > f32::EPSILON {
+                    for (index, depth) in depths.into_iter().enumerate() {
+                        cuts[index + 1] = ((depth - a.z) / delta).clamp(0., 1.);
+                    }
+                    cuts.sort_by(f32::total_cmp);
+                }
+                for pair in cuts.windows(2).filter(|pair| pair[0] < pair[1]) {
+                    let point = |t| {
+                        let mut p = a.lerp(b, t);
+                        p.z = p.z.clamp(depths[0], depths[1]);
+                        p.to_array()
                     };
-                    let mid = point(0.5 * (t0 + t1));
-                    let d = ((mid[u] - cx).powi(2) + (mid[v] - cy).powi(2)).sqrt() / half;
-                    let fade = (1. - d * d).clamp(0., 1.) as f32;
-                    let color =
-                        [0, 1, 2].map(|i| BACKGROUND[i] + (color[i] - BACKGROUND[i]) * fade);
                     lines.push(Line {
-                        a: self.project(point(t0)),
-                        b: self.project(point(t1)),
+                        a: point(pair[0]),
+                        b: point(pair[1]),
                         color,
                         width,
                         bias: 0.,
@@ -293,7 +361,7 @@ pub fn project_bodies<'a>(
     view: View,
     selected: Option<BodyId>,
 ) -> Projection {
-    project_scene(bodies, kernel, view, selected, None)
+    project_scene(bodies, kernel, |_| view, selected, None)
 }
 
 /// Shaded triangles, B-rep edge lines and the selection silhouette for every body.
@@ -301,12 +369,13 @@ pub fn project_bodies<'a>(
 pub fn project_scene<'a>(
     bodies: impl IntoIterator<Item = (BodyId, &'a Body)>,
     kernel: &impl Tessellator,
-    view: View,
+    body_view: impl Fn(BodyId) -> View,
     selected: Option<BodyId>,
     hovered: Option<(BodyId, FaceId)>,
 ) -> Projection {
     let mut projection = Projection::default();
     for (id, body) in bodies {
+        let view = body_view(id);
         let mesh = kernel.tessellate(body);
         let normals: Vec<DVec3> = mesh
             .triangles
@@ -415,6 +484,14 @@ pub fn frontmost_face(
     projected: &Projection,
     position: [f32; 2],
 ) -> Option<((BodyId, FaceId), f32)> {
+    nearest_face(projected, position, |_| true)
+}
+
+pub fn nearest_face(
+    projected: &Projection,
+    position: [f32; 2],
+    include: impl Fn((BodyId, FaceId)) -> bool,
+) -> Option<((BodyId, FaceId), f32)> {
     use glam::Vec2;
     let point = Vec2::from_array(position);
     let mut closest = 1.0;
@@ -424,6 +501,9 @@ pub fn frontmost_face(
         .iter()
         .zip(projected.vertices.chunks_exact(3))
     {
+        if !include(owner) {
+            continue;
+        }
         let xy = |vertex: usize| Vec2::new(triangle[vertex][0], triangle[vertex][1]);
         let ab = xy(1) - xy(0);
         let ac = xy(2) - xy(0);
@@ -435,7 +515,7 @@ pub fn frontmost_face(
         let b = ap.perp_dot(ac) / area;
         let c = ab.perp_dot(ap) / area;
         let a = 1.0 - b - c;
-        if a >= 0.0 && b >= 0.0 && c >= 0.0 {
+        if a >= -1e-6 && b >= -1e-6 && c >= -1e-6 {
             let depth = a * triangle[0][2] + b * triangle[1][2] + c * triangle[2][2];
             if depth >= 0.0 && depth < closest {
                 closest = depth;
@@ -465,30 +545,33 @@ mod tests {
     }
 
     #[test]
-    fn grid_stays_in_depth_range_and_fades_out() {
-        let doc = Document::from_bodies(vec![Body::new([0.; 3], [20., 10., 8.]).unwrap()]);
-        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
-        let lines = view.grid(1.);
-        assert!(lines.len() > 100);
-        assert!(lines
-            .iter()
-            .all(|l| [l.a[2], l.b[2]].iter().all(|z| (0.0..1.0).contains(z))));
-        // Lines near the rim are close to the background colour.
-        let dim = lines
-            .iter()
-            .filter(|l| {
-                l.color
-                    .iter()
-                    .zip(BACKGROUND)
-                    .all(|(c, b)| (c - b).abs() < 0.01)
-            })
-            .count();
-        assert!(dim > 0);
-        // Tinted axis lines exist: red X axis and green Y axis.
+    fn grid_covers_the_canvas_without_fading() {
+        let camera = Camera {
+            yaw: 0.,
+            pitch: std::f32::consts::FRAC_PI_2,
+            zoom: 1.,
+        };
+        let bounds = [[-1.6, -1.2], [1.4, 1.3]];
+        let view = View::new(&[], &camera, 1.5);
+        let lines = view.grid_on(bounds, PlaneAxis::XY, 0.);
+        assert!(lines.len() > 30 && lines.len() < 120);
+        assert!(lines.iter().all(|line| {
+            let axis = usize::from(line.a[0] == line.b[0]);
+            line.a[axis] < bounds[0][axis]
+                && line.b[axis] > bounds[1][axis]
+                && [line.a[2], line.b[2]]
+                    .into_iter()
+                    .all(|z| (0.0..1.0).contains(&z))
+        }));
         assert!(lines.iter().any(|l| l.color[0] > l.color[1] + 0.1));
         assert!(lines.iter().any(|l| l.color[1] > l.color[0] + 0.1));
-        // Zooming in picks a finer grid.
-        assert!(view.grid(4.).len() >= lines.len());
+        let oblique = View::new(&[], &Camera::default(), 1.5).grid_on(bounds, PlaneAxis::XY, 0.);
+        assert!(oblique
+            .iter()
+            .any(|line| line.a[2] == 0.998 || line.b[2] == 0.998));
+        assert!(oblique
+            .iter()
+            .all(|l| (0.0..1.0).contains(&l.a[2]) && (0.0..1.0).contains(&l.b[2])));
     }
 
     #[test]

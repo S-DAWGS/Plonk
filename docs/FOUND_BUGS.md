@@ -1,4 +1,6 @@
-# Findings at 8ac73d6
+# Findings from the example regression suite
+
+CasCADe 0.5.1 resolves the two export and codec defects found at `8ac73d6`. The scene header still belongs on the first line.
 
 Run the reproduction commands from the checkout root. They use the existing `cad-cli` commands.
 
@@ -20,9 +22,13 @@ bracket_stl="$(mktemp /tmp/cascade-bracket.XXXXXX)"
 
 A successful export reports a closed, oriented mesh, or the exporter reports why these two touching bodies cannot be exported as one printable mesh.
 
-**Actual**
+**At `8ac73d6`**
 
-Export exits successfully with 24 triangles. The reread exits 1 with `closed=false oriented=false`, despite matching the kernel volume of 14,976 mm³. Each body exports as a closed, oriented mesh by itself. The welded scene mesh uses the shared edge from (0, 0, 5) to (0, 32, 5) four times. The regression suite checks each body's mesh and the aggregate volume and allows the scene-level topology failure for this fixture. Combine the two bodies with Union before exporting a one-piece bracket.
+Export exits successfully with 24 triangles. The reread exits 1 with `closed=false oriented=false`, despite matching the kernel volume of 14,976 mm³. Each body exports as a closed, oriented mesh by itself. The welded scene mesh uses the shared edge from (0, 0, 5) to (0, 32, 5) four times. The regression suite checks each body's mesh and the aggregate volume and records the raw scene-level topology failure.
+
+**CasCADe 0.5.1**
+
+The CLI and Mac app validate the serialized mesh before writing. The original bracket reports the closed-mesh requirement immediately. Combining its two bodies with Union produces a closed and oriented STL with a volume of **14,976 mm³**.
 
 ## Normalizing a layered legacy drilled box writes an unreadable scene
 
@@ -49,9 +55,13 @@ SCENE
 
 The normalized version 8 scene reopens with the same drilled body and layer metadata.
 
-**Actual**
+**At `8ac73d6`**
 
-The first check passes with one valid 1,499.469035 mm³ solid. Normalizing writes the relative form `drilled-box 0 0 0 20 10 8 0.5 0.5 2` under the version 8 header. The reader expects eleven numbers for `drilled-box` in version 8, so the second check exits 1 with `line 3: expected box x y z width depth height`. The version 8 gallery scene uses boxes to exercise layers and metadata.
+The first check passes with one valid 1,499.469035 mm³ solid. Normalizing writes the relative form `drilled-box 0 0 0 20 10 8 0.5 0.5 2` under the version 8 header. The reader expects eleven numbers for `drilled-box` in version 8, so the second check exits 1 with `line 3: expected box x y z width depth height`.
+
+**CasCADe 0.5.1**
+
+Layered scenes accept both the legacy 11-number cutter and the 9-number relative bore. The reproduction normalizes and reopens with the same bore and its layer name. The codec test also covers the version 9–12 headers.
 
 ## Scene header placement
 

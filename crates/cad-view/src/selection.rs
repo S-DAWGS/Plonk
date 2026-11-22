@@ -143,7 +143,7 @@ mod tests {
         let mut doc = Document::from_bodies(vec![body]);
         let id = doc.id_at(0).unwrap();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
-        let scene = project_scene(doc.ids().zip(doc.bodies()), &kernel, view, None, None);
+        let scene = project_scene(doc.ids().zip(doc.bodies()), &kernel, |_| view, None, None);
         let result = kernel.evaluate(&doc.bodies()[0]);
         let solid = result.as_ref().as_ref().unwrap();
         let top = solid

@@ -21,6 +21,7 @@ pub enum Action {
     Chamfer,
     Shell,
     Move,
+    Center,
     Rotate,
     Combine,
     Measure,
@@ -69,6 +70,12 @@ const COMMANDS: &[Command] = &[
     command(Chamfer, "Chamfer", "K", "bevel edge"),
     command(Shell, "Shell", "W", "hollow thickness"),
     command(Move, "Move", "M", "translate"),
+    command(
+        Center,
+        "Center on XY origin",
+        "⇧C",
+        "align move centre translate",
+    ),
     command(Rotate, "Rotate", "T", "turn angle"),
     command(Combine, "Combine", "U", "boolean union subtract intersect"),
     command(Measure, "Measure", "D", "distance"),
@@ -109,6 +116,11 @@ const fn command(
     }
 }
 
+/// The bundled UI font has no Shift glyph. Key matching keeps the compact token.
+pub fn shortcut_label(keys: &str) -> String {
+    keys.replace('⇧', "Shift+")
+}
+
 pub fn shortcut(key: &str, command: bool, shift: bool) -> Option<Action> {
     let key = key.to_ascii_uppercase();
     match (key.as_str(), command, shift) {
@@ -120,7 +132,7 @@ pub fn shortcut(key: &str, command: bool, shift: bool) -> Option<Action> {
     let modifier = match (command, shift, key.as_str()) {
         (true, true, _) => "⇧⌘",
         (true, false, _) => "⌘",
-        (false, true, "E" | "I" | "R" | "P") => "⇧",
+        (false, true, "C" | "E" | "I" | "R" | "P") => "⇧",
         _ => "",
     };
     let keys = format!("{modifier}{key}");
@@ -243,7 +255,11 @@ impl Palette {
                             for (index, command) in results.into_iter().enumerate() {
                                 let row = ui.selectable_label(
                                     index == self.choice,
-                                    format!("{}    {}", command.title, command.keys),
+                                    format!(
+                                        "{}    {}",
+                                        command.title,
+                                        shortcut_label(command.keys)
+                                    ),
                                 );
                                 if (up || down || search.changed()) && index == self.choice {
                                     row.scroll_to_me(None);
@@ -279,8 +295,11 @@ mod tests {
         assert_eq!(find("step import"), [Request(File::ImportStep)]);
         assert_eq!(find("lathe"), [Revolve]);
         assert_eq!(find("taper"), [Loft]);
+        assert_eq!(shortcut_label("⇧P"), "Shift+P");
         assert_eq!(shortcut("p", false, false), Some(Pull));
         assert_eq!(shortcut("p", false, true), Some(Polygon));
+        assert_eq!(shortcut("c", false, false), Some(Circle));
+        assert_eq!(shortcut("c", false, true), Some(Center));
         assert_eq!(shortcut("q", false, false), Some(Polygon));
         assert_eq!(shortcut("v", false, false), Some(Revolve));
         assert_eq!(shortcut("j", false, false), Some(Loft));

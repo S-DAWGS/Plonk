@@ -1,7 +1,8 @@
 //! Left-hand outliner: layers with show/lock switches, and the bodies and sketches
 //! on each. Names rename on double-click; a dropdown moves an item between layers.
+use crate::theme::Icon;
 use cad_model::{BodyId, Document, SketchId};
-use egui::{Color32, RichText};
+use egui::RichText;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
@@ -30,18 +31,16 @@ impl Outliner {
     ) -> Option<BodyId> {
         let mut clicked = None;
         egui::SidePanel::left("outliner")
-            .exact_width(200.)
-            .resizable(false)
+            .default_width(175.)
+            .width_range(155. ..=300.)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(crate::theme::sidebar_frame(ctx))
             .show(ctx, |ui| {
-                ui.add_space(8.);
                 ui.horizontal(|ui| {
-                    ui.heading("Outliner");
+                    ui.heading("Layers");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("➕ Layer")
-                            .on_hover_text("Add a layer")
-                            .clicked()
-                        {
+                        if ui.small_button("+").on_hover_text("Add a layer").clicked() {
                             let index = doc.add_layer(&format!("Layer {}", doc.layers().len() + 1));
                             self.renaming =
                                 Some((Item::Layer(index), doc.layers()[index].name.clone()));
@@ -76,14 +75,6 @@ impl Outliner {
                                 for (id, count) in sketches {
                                     self.sketch_row(ui, doc, id, count);
                                 }
-                                if doc.ids().all(|id| doc.body_info(id).layer != layer)
-                                    && doc
-                                        .sketches()
-                                        .iter()
-                                        .all(|(id, _)| doc.sketch_info(*id).layer != layer)
-                                {
-                                    ui.label(RichText::new("empty").weak().italics());
-                                }
                             });
                             ui.add_space(4.);
                         }
@@ -102,14 +93,21 @@ impl Outliner {
             {
                 doc.layer_mut(index).unwrap().visible = visible;
             }
-            let mut locked = layer.locked;
-            let lock = if locked { "🔒" } else { "🔓" };
-            if ui
-                .toggle_value(&mut locked, lock)
-                .on_hover_text("Locked items stay visible but can't be selected or edited")
-                .changed()
+            let icon = if layer.locked {
+                Icon::Lock
+            } else {
+                Icon::Unlock
+            };
+            if icon
+                .button(ui, "Lock layer", layer.locked, false)
+                .on_hover_text(if layer.locked {
+                    "Unlock layer"
+                } else {
+                    "Lock layer"
+                })
+                .clicked()
             {
-                doc.layer_mut(index).unwrap().locked = locked;
+                doc.layer_mut(index).unwrap().locked = !layer.locked;
             }
             if let Named::Renamed(name) =
                 self.name_response(ui, Item::Layer(index), &layer.name, false)
@@ -203,7 +201,7 @@ impl Outliner {
         }
         let label = egui::SelectableLabel::new(selected, name);
         let response = ui
-            .add_sized([96., 18.], label)
+            .add_sized([72., 20.], label)
             .on_hover_text("Double-click to rename");
         if response.double_clicked() {
             self.renaming = Some((item, name.to_string()));
@@ -225,12 +223,8 @@ enum Named {
 
 /// Eye toggle: bright when shown, dim when hidden.
 fn eye(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
-    let colour = if *visible {
-        Color32::from_gray(220)
-    } else {
-        Color32::from_gray(90)
-    };
-    let mut response = ui.add(egui::Button::new(RichText::new("👁").color(colour)).frame(false));
+    let icon = if *visible { Icon::Eye } else { Icon::EyeOff };
+    let mut response = icon.button(ui, "Visibility", false, false);
     if response.clicked() {
         *visible = !*visible;
         response.mark_changed();

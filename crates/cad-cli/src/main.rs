@@ -31,8 +31,8 @@ fn run() -> Result<(), String> {
                     return Err(format!("Body {}: {error}", index + 1));
                 }
             }
-            let mut bytes = Vec::new();
-            let count = cad_io::write_stl(&doc, &kernel, &mut bytes).map_err(|e| e.to_string())?;
+            let (bytes, check) = cad_io::prepare_stl(&doc, &kernel)?;
+            let count = check.triangles;
             fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.to_string_lossy()))?;
             let t = kernel.tolerance();
             println!(

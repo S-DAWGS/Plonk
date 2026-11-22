@@ -1,0 +1,3 @@
+cadscene 1 mm
+# Clamp X− and apply 10 N in −Z to X+. At E = 200,000 MPa, the beam formula gives 0.0200 mm.
+box 0 0 0 100 10 10

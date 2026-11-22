@@ -1,0 +1,104 @@
+#import <AppKit/AppKit.h>
+
+extern void cascade_menu_action(int tag);
+
+@interface CascadeMenuTarget : NSObject
+@end
+
+@implementation CascadeMenuTarget
+- (void)choose:(NSMenuItem *)item { cascade_menu_action((int)item.tag); }
+@end
+
+static CascadeMenuTarget *target;
+static NSMenuItem *undo, *redo, *layers, *inspector, *grid, *snap, *opacity;
+
+static NSMenu *submenu(NSMenu *bar, NSString *title) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    [bar addItem:item];
+    item.submenu = menu;
+    return menu;
+}
+
+static NSMenuItem *standard(NSMenu *menu, NSString *title, SEL selector, NSString *key) {
+    return [menu addItemWithTitle:title action:selector keyEquivalent:key];
+}
+
+static NSMenuItem *command(NSMenu *menu, NSString *title, NSString *key,
+                           NSEventModifierFlags modifiers, int tag) {
+    NSMenuItem *item = standard(menu, title, @selector(choose:), key);
+    item.target = target;
+    item.tag = tag;
+    item.keyEquivalentModifierMask = modifiers;
+    return item;
+}
+
+void cascade_install_menu(void) {
+    target = [CascadeMenuTarget new];
+    const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    const NSEventModifierFlags shift = NSEventModifierFlagShift;
+    NSMenu *bar = [NSMenu new];
+    NSMenu *app = submenu(bar, @"CasCADe");
+    standard(app, @"About CasCADe", @selector(orderFrontStandardAboutPanel:), @"");
+    [app addItem:NSMenuItem.separatorItem];
+    standard(app, @"Hide CasCADe", @selector(hide:), @"h");
+    standard(app, @"Hide Others", @selector(hideOtherApplications:), @"h").keyEquivalentModifierMask =
+        cmd | NSEventModifierFlagOption;
+    standard(app, @"Show All", @selector(unhideAllApplications:), @"");
+    [app addItem:NSMenuItem.separatorItem];
+    standard(app, @"Quit CasCADe", @selector(terminate:), @"q");
+
+    NSMenu *file = submenu(bar, @"File");
+    command(file, @"Open…", @"o", cmd, 1);
+    standard(file, @"Close Window", @selector(performClose:), @"w");
+    [file addItem:NSMenuItem.separatorItem];
+    command(file, @"Save", @"s", cmd, 2);
+    command(file, @"Save As…", @"s", cmd | shift, 3);
+    [file addItem:NSMenuItem.separatorItem];
+    command(file, @"Import STEP…", @"", 0, 4);
+    NSMenu *export = submenu(file, @"Export");
+    command(export, @"STL…", @"", 0, 5);
+    command(export, @"STEP…", @"", 0, 6);
+
+    NSMenu *edit = submenu(bar, @"Edit");
+    edit.autoenablesItems = NO;
+    undo = command(edit, @"Undo", @"z", cmd, 7);
+    redo = command(edit, @"Redo", @"z", cmd | shift, 8);
+
+    NSMenu *view = submenu(bar, @"View");
+    layers = command(view, @"Layers Sidebar", @"", 0, 9);
+    inspector = command(view, @"Inspector", @"", 0, 10);
+    [view addItem:NSMenuItem.separatorItem];
+    grid = command(view, @"Show Grid", @"", 0, 11);
+    snap = command(view, @"Snap to Grid", @"", 0, 12);
+    command(view, @"Reset View", @"", 0, 13);
+    [view addItem:NSMenuItem.separatorItem];
+    opacity = command(view, @"Reduce Transparency", @"", 0, 14);
+    standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")
+        .keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;
+
+    NSMenu *window = submenu(bar, @"Window");
+    standard(window, @"Minimise", @selector(performMiniaturize:), @"m");
+    standard(window, @"Zoom", @selector(performZoom:), @"");
+    [window addItem:NSMenuItem.separatorItem];
+    standard(window, @"Bring All to Front", @selector(arrangeInFront:), @"");
+    NSApp.windowsMenu = window;
+
+    NSMenu *help = submenu(bar, @"Help");
+    command(help, @"Search Commands…", @"k", cmd, 15);
+    NSApp.helpMenu = help;
+    NSApp.mainMenu = bar;
+}
+
+void cascade_update_menu(unsigned state) {
+    undo.enabled = (state & 1) != 0;
+    redo.enabled = (state & 2) != 0;
+    NSMenuItem *toggles[] = {layers, inspector, grid, snap, opacity};
+    for (unsigned i = 0; i < 5; i++) {
+        toggles[i].state = state & (1u << (i + 2)) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+bool cascade_system_reduce_transparency(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+}

@@ -1,6 +1,8 @@
 //! Three-dimensional, small-strain finite elements on an axis-aligned cuboid.
 //! Inputs use mm, N and MPa. Each hexahedral cell is split into six P1 tetrahedra.
 
+mod solid;
+pub use solid::{Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
 
 type Vec3 = [f64; 3];
@@ -86,7 +88,7 @@ fn mises([xx, yy, zz, xy, yz, zx]: Strain) -> f64 {
     .sqrt()
 }
 
-fn rule(permutation: [usize; 3], step: Vec3, lambda: f64, mu: f64) -> TetRule {
+fn rule(permutation: [usize; 3], step: Vec3, constitutive: impl Fn(Strain) -> Strain) -> TetRule {
     let mut corners = [[0; 3]; 4];
     for (i, axis) in permutation.into_iter().enumerate() {
         corners[i + 1] = corners[i];
@@ -106,7 +108,7 @@ fn rule(permutation: [usize; 3], step: Vec3, lambda: f64, mu: f64) -> TetRule {
             _ => [0., 0., z, 0., y, x],
         }
     });
-    let stresses = strains.map(|strain| stress(strain, lambda, mu));
+    let stresses = strains.map(constitutive);
     let volume = determinant.abs() / 6.;
     let stiffness =
         std::array::from_fn(|i| std::array::from_fn(|j| volume * dot(strains[i], stresses[j])));
@@ -196,7 +198,7 @@ fn solve(
         }
         rr = next;
     }
-    Err("The displacement solve did not converge. Try a less slender block.")
+    Err("The displacement solve did not converge. Try a coarser grid or check the supports and material.")
 }
 
 impl Tension {
@@ -221,7 +223,7 @@ impl Tension {
         let mu = self.young_mpa / (2. * (1. + self.poisson));
         let lambda =
             self.poisson * self.young_mpa / ((1. + self.poisson) * (1. - 2. * self.poisson));
-        let rules = PERMUTATIONS.map(|p| rule(p, h, lambda, mu));
+        let rules = PERMUTATIONS.map(|p| rule(p, h, |strain| stress(strain, lambda, mu)));
         let cells =
             || (0..n).flat_map(|i| (0..n).flat_map(move |j| (0..n).map(move |k| [i, j, k])));
         let dofs = |base: [usize; 3], rule: &TetRule| -> [usize; 12] {

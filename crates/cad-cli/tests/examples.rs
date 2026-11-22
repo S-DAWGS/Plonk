@@ -239,3 +239,23 @@ fn cli_check_accepts_each_example() {
         );
     }
 }
+
+#[test]
+fn printable_export_rejects_the_touching_bracket_and_accepts_its_union() {
+    let raw = cad_io::decode(cad_io::DEMO).unwrap();
+    let kernel = OcctKernel::default();
+    let error = cad_io::prepare_stl(&raw, &kernel).unwrap_err();
+    assert!(error.contains("Combine touching bodies with Union"));
+    let united = raw.bodies()[0]
+        .drawn()
+        .with_feature(cad_model::Feature::Boolean {
+            op: cad_model::BooleanOp::Union,
+            body: Box::new(raw.bodies()[1].clone()),
+        })
+        .unwrap();
+    let fused = Document::from_bodies(vec![united]);
+    assert!(kernel.evaluate(&fused.bodies()[0]).is_ok());
+    let (_, stl) = cad_io::prepare_stl(&fused, &kernel).unwrap();
+    assert!(stl.closed && stl.oriented);
+    assert!((stl.volume - 14_976.).abs() < 1e-6);
+}

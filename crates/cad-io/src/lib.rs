@@ -7,7 +7,7 @@ use std::io::{self, Write};
 mod profile_solid;
 mod stl;
 mod workplane;
-pub use stl::{check_stl, read_stl, write_stl, StlCheck};
+pub use stl::{check_stl, prepare_stl, read_stl, write_stl, StlCheck};
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
 const SWEEP: &str = "cadscene 12 mm";
@@ -347,7 +347,10 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let mut values = [0.; 11];
         let count = match (drilled, version) {
             (false, _) => 6,
-            (true, 3..=4 | 10..) => 9,
+            (true, 3..=4) => 9,
+            // Earlier versions 5–9 could save either representation in a layered
+            // scene. The encoder writes the relative form for all versions since 3.
+            (true, 5..) if fields.clone().count() == 9 => 9,
             _ => 11,
         };
         for value in &mut values[..count] {
@@ -776,6 +779,26 @@ mod tests {
             reopened.bodies()[0].cutter().unwrap().parameters(),
             ([12., 8., 0.], 2., 12.)
         );
+    }
+
+    #[test]
+    fn layered_legacy_drill_round_trips_after_normalization() {
+        for version in [8, 9, 10, 11, 12] {
+            let input = format!(
+                "cadscene {version} mm\nlayer 1 0 Parts\ndrilled-box 0 0 0 20 10 8 6 4 -1 2 10\nmeta 0 1 Drilled block\n"
+            );
+            let doc = decode(&input).unwrap();
+            let mut bytes = Vec::new();
+            encode(&doc, &mut bytes).unwrap();
+            let encoded = std::str::from_utf8(&bytes).unwrap();
+            assert!(encoded.contains("drilled-box 0 0 0 20 10 8 0.3 0.4 2"));
+            let reopened = decode(encoded).unwrap();
+            assert_eq!(reopened.bodies(), doc.bodies());
+            assert_eq!(
+                reopened.body_info(reopened.id_at(0).unwrap()).name,
+                "Drilled block"
+            );
+        }
     }
 
     #[test]
