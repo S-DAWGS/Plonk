@@ -1,0 +1,12 @@
+[package]
+name = "cad-fit"
+version.workspace = true
+edition.workspace = true
+description = "Fit Check and Motion Studio geometry: clearance, collisions, hinge and slider sweeps"
+
+[dependencies]
+cad-model = { path = "../cad-model" }
+glam = "0.25.0"
+
+[dev-dependencies]
+cad-occt = { path = "../cad-occt" }

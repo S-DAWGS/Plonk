@@ -12,6 +12,7 @@ const OCCT_LIBS: &[&str] = &[
     "TKXSBase",
     "TKDE",
     "TKOffset",
+    "TKFeat",
     "TKFillet",
     "TKBool",
     "TKBO",

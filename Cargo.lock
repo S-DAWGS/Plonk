@@ -405,6 +405,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-fit"
+version = "0.1.0"
+dependencies = [
+ "cad-model",
+ "cad-occt",
+ "glam",
+]
+
+[[package]]
 name = "cad-io"
 version = "0.1.0"
 dependencies = [
@@ -441,6 +450,7 @@ name = "cad-view"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cad-fit",
  "cad-io",
  "cad-model",
  "cad-motion",

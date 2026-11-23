@@ -59,6 +59,9 @@ void cascade_install_menu(void) {
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, 5);
     command(export, @"STEP…", @"", 0, 6);
+    [export addItem:NSMenuItem.separatorItem];
+    command(export, @"Open in Cura", @"", 0, 16);
+    command(export, @"Slice & Export…", @"", 0, 17);
 
     NSMenu *edit = submenu(bar, @"Edit");
     edit.autoenablesItems = NO;
@@ -72,6 +75,10 @@ void cascade_install_menu(void) {
     grid = command(view, @"Show Grid", @"", 0, 11);
     snap = command(view, @"Snap to Grid", @"", 0, 12);
     command(view, @"Reset View", @"", 0, 13);
+    [view addItem:NSMenuItem.separatorItem];
+    command(view, @"Motion Studio", @"", 0, 18);
+    command(view, @"Fit Check", @"", 0, 19);
+    command(view, @"Enclosure Tools", @"", 0, 20);
     [view addItem:NSMenuItem.separatorItem];
     opacity = command(view, @"Reduce Transparency", @"", 0, 14);
     standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")

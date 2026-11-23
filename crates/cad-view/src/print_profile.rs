@@ -1,0 +1,225 @@
+//! Print profiles for direct slicing. The printer is fixed: CasCADe has verified
+//! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13.0. A profile picks a
+//! material and a quality. Each material also says how much gap a fit needs,
+//! and Fit Check judges its verdicts by that.
+//!
+//! For any other printer or preset, use Open in Cura.
+use cad_fit::Allowance;
+
+pub struct Material {
+    pub name: &'static str,
+    pub nozzle_c: u32,
+    pub bed_c: u32,
+    /// Typical gaps for parts printed in this material on this printer.
+    pub allowance: Allowance,
+    pub note: &'static str,
+}
+
+pub struct Quality {
+    pub name: &'static str,
+    pub layer_mm: f64,
+}
+
+pub const MATERIALS: [Material; 2] = [
+    Material {
+        name: "PLA",
+        nozzle_c: 205,
+        bed_c: 60,
+        allowance: Allowance {
+            tight_below: 0.10,
+            loose_above: 0.40,
+        },
+        note: "Stiff and accurate.",
+    },
+    Material {
+        name: "PETG",
+        nozzle_c: 235,
+        bed_c: 80,
+        allowance: Allowance {
+            tight_below: 0.15,
+            loose_above: 0.50,
+        },
+        note: "Tougher, but it swells a little: fits need more room.",
+    },
+];
+
+pub const QUALITIES: [Quality; 3] = [
+    Quality {
+        name: "Fine",
+        layer_mm: 0.12,
+    },
+    Quality {
+        name: "Standard",
+        layer_mm: 0.2,
+    },
+    Quality {
+        name: "Draft",
+        layer_mm: 0.28,
+    },
+];
+
+/// The first layer stays 0.2 mm whatever the quality, so it sticks to the bed.
+const FIRST_LAYER_MM: f64 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintProfile {
+    pub material: usize,
+    pub quality: usize,
+}
+
+impl Default for PrintProfile {
+    /// PLA at standard quality: the preset verified first.
+    fn default() -> Self {
+        Self {
+            material: 0,
+            quality: 1,
+        }
+    }
+}
+
+impl PrintProfile {
+    pub fn material(&self) -> &'static Material {
+        &MATERIALS[self.material.min(MATERIALS.len() - 1)]
+    }
+
+    pub fn quality(&self) -> &'static Quality {
+        &QUALITIES[self.quality.min(QUALITIES.len() - 1)]
+    }
+
+    pub fn allowance(&self) -> Allowance {
+        self.material().allowance
+    }
+
+    /// One line for the panel, e.g. "PLA 205 / 60 °C · 0.20 mm layers · 20% infill".
+    pub fn summary(&self) -> String {
+        let (m, q) = (self.material(), self.quality());
+        format!(
+            "0.4 mm nozzle · {} {} / {} °C · {:.2} mm layers · 20% infill",
+            m.name, m.nozzle_c, m.bed_c, q.layer_mm
+        )
+    }
+
+    /// CuraEngine `-s` settings: for the machine, then for the extruder.
+    pub fn settings(&self) -> (Vec<String>, Vec<String>) {
+        let (m, q) = (self.material(), self.quality());
+        let machine = vec![
+            format!("layer_height={}", q.layer_mm),
+            format!("layer_height_0={FIRST_LAYER_MM}"),
+            format!("infill_sparse_thickness={}", q.layer_mm),
+            format!("material_bed_temperature={}", m.bed_c),
+            format!("material_bed_temperature_layer_0={}", m.bed_c),
+        ];
+        let extruder = vec![
+            format!("material_print_temperature={}", m.nozzle_c),
+            format!("material_print_temperature_layer_0={}", m.nozzle_c),
+        ];
+        (machine, extruder)
+    }
+
+    /// As text for the settings file: `material=PETG` and `quality=Fine` lines.
+    pub fn to_text(self) -> String {
+        format!(
+            "material={}\nquality={}\n",
+            self.material().name,
+            self.quality().name
+        )
+    }
+
+    /// Read the settings file; anything missing or unknown keeps its default.
+    pub fn from_text(text: &str) -> Self {
+        let mut profile = Self::default();
+        for line in text.lines() {
+            match line.split_once('=') {
+                Some(("material", name)) => {
+                    if let Some(i) = MATERIALS.iter().position(|m| m.name == name.trim()) {
+                        profile.material = i;
+                    }
+                }
+                Some(("quality", name)) => {
+                    if let Some(i) = QUALITIES.iter().position(|q| q.name == name.trim()) {
+                        profile.quality = i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        profile
+    }
+
+    /// The profile chosen last time (in the app's support folder), or the default.
+    pub fn load() -> Self {
+        std::fs::read_to_string(settings_file())
+            .map_or_else(|_| Self::default(), |t| Self::from_text(&t))
+    }
+
+    /// Remember this profile for next time. A failure only costs the memory.
+    pub fn save(&self) {
+        let file = settings_file();
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(file, self.to_text());
+    }
+
+    /// Material and quality choices. Returns true when either changed.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let before = *self;
+        ui.horizontal(|ui| {
+            ui.label("Material");
+            for (index, material) in MATERIALS.iter().enumerate() {
+                ui.selectable_value(&mut self.material, index, material.name);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            for (index, quality) in QUALITIES.iter().enumerate() {
+                ui.selectable_value(&mut self.quality, index, quality.name)
+                    .on_hover_text(format!("{} mm layers", quality.layer_mm));
+            }
+        });
+        ui.label(egui::RichText::new(self.material().note).weak());
+        *self != before
+    }
+}
+
+fn settings_file() -> std::path::PathBuf {
+    crate::recovery::application_data().join("print-profile.txt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_choice_is_remembered_as_text() {
+        let petg_draft = PrintProfile {
+            material: 1,
+            quality: 2,
+        };
+        assert_eq!(petg_draft.to_text(), "material=PETG\nquality=Draft\n");
+        assert_eq!(PrintProfile::from_text(&petg_draft.to_text()), petg_draft);
+        // Unknown or missing names fall back to the defaults.
+        assert_eq!(
+            PrintProfile::from_text("material=Nylon\n"),
+            PrintProfile::default()
+        );
+    }
+
+    #[test]
+    fn settings_follow_the_material_and_quality() {
+        let petg_fine = PrintProfile {
+            material: 1,
+            quality: 0,
+        };
+        let (machine, extruder) = petg_fine.settings();
+        assert!(machine.contains(&"layer_height=0.12".to_string()));
+        assert!(machine.contains(&"layer_height_0=0.2".to_string()));
+        assert!(machine.contains(&"material_bed_temperature=80".to_string()));
+        assert!(extruder.contains(&"material_print_temperature=235".to_string()));
+        assert_eq!(petg_fine.allowance().tight_below, 0.15);
+        assert_eq!(
+            PrintProfile::default().summary(),
+            "0.4 mm nozzle · PLA 205 / 60 °C · 0.20 mm layers · 20% infill"
+        );
+    }
+}

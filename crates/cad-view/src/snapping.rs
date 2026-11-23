@@ -147,6 +147,18 @@ pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
                 point: centre,
                 kind: SnapKind::Centre,
             }),
+            Curve::Bezier { a, b, .. } => {
+                for point in [a, b] {
+                    out.push(Target {
+                        point,
+                        kind: SnapKind::Endpoint,
+                    });
+                }
+                out.push(Target {
+                    point: curve.at(0.5),
+                    kind: SnapKind::Midpoint,
+                });
+            }
             Curve::Arc {
                 centre, start, end, ..
             } => {

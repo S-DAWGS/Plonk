@@ -1,0 +1,1050 @@
+//! What the mouse and keyboard do while a tool is active: moving, pressing, and
+//! committing the result (Enter, or the second click).
+use super::*;
+
+impl Modeling {
+    pub fn motion(&mut self, pos: [f32; 2], view: View) {
+        let snap = self.snap;
+        match &mut self.tool {
+            Tool::DragHandle {
+                from, to, normal, ..
+            } => {
+                if let Some(p) = view.on_plane(pos, *from, *normal) {
+                    *to = if snap.active() {
+                        // Snap within the plane: only the in-plane coordinates round.
+                        let along = (0..3)
+                            .max_by(|&a, &b| normal[a].abs().total_cmp(&normal[b].abs()))
+                            .unwrap();
+                        std::array::from_fn(|i| if i == along { p[i] } else { snap.apply(p[i]) })
+                    } else {
+                        p
+                    };
+                }
+            }
+            Tool::SketchExtrude {
+                anchor,
+                per_mm,
+                distance,
+            } => {
+                let d = [pos[0] - anchor[0], pos[1] - anchor[1]];
+                let along = (d[0] * per_mm[0] + d[1] * per_mm[1])
+                    / (per_mm[0] * per_mm[0] + per_mm[1] * per_mm[1]);
+                *distance = snap.apply(f64::from(along));
+            }
+            Tool::Corner { end, .. } => {
+                if let Some(p) = view.on_xy(pos) {
+                    *end = p.map(|v| snap.apply(v));
+                }
+            }
+            Tool::Extrude { anchor, height, .. } => {
+                *height = snap.apply(view.pull_distance(pos[1] - *anchor))
+            }
+            Tool::DragFace {
+                anchor,
+                per_mm,
+                offset,
+                ..
+            } => {
+                let d = [pos[0] - anchor[0], pos[1] - anchor[1]];
+                let along = (d[0] * per_mm[0] + d[1] * per_mm[1])
+                    / (per_mm[0] * per_mm[0] + per_mm[1] * per_mm[1]);
+                *offset = snap.apply(f64::from(along));
+            }
+            Tool::PushFace {
+                anchor,
+                per_mm,
+                offset,
+                ..
+            }
+            | Tool::OffsetFace {
+                anchor,
+                per_mm,
+                offset,
+                ..
+            } => {
+                let d = [pos[0] - anchor[0], pos[1] - anchor[1]];
+                let along = (d[0] * per_mm[0] + d[1] * per_mm[1])
+                    / (per_mm[0] * per_mm[0] + per_mm[1] * per_mm[1]);
+                *offset = snap.apply(f64::from(along));
+            }
+            Tool::Move {
+                offset,
+                drag: Some(drag),
+                ..
+            } => {
+                let d = [pos[0] - drag.anchor[0], pos[1] - drag.anchor[1]];
+                let p = drag.per_mm;
+                let along = (d[0] * p[0] + d[1] * p[1]) / (p[0] * p[0] + p[1] * p[1]);
+                offset[drag.axis] = drag.start + snap.apply(f64::from(along));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn press(
+        &mut self,
+        pos: [f32; 2],
+        view: View,
+        display: &Projection,
+        doc: &mut Document,
+        kernel: &OcctKernel,
+    ) {
+        self.error = None;
+        if let Tool::PlaceOnFace { id, .. } = self.tool {
+            let Some((_, _, offset)) = self.placement_target(id, pos, view, display, doc, kernel)
+            else {
+                self.error = Some("Point at a flat face on another body".into());
+                return;
+            };
+            if offset.iter().all(|value| value.abs() < 1e-9) {
+                self.cancel();
+                self.status = Some("Already on face".into());
+                return;
+            }
+            self.tool = Tool::Move {
+                id,
+                offset,
+                drag: None,
+            };
+            self.commit_motion(doc, kernel);
+            if self.error.is_some() {
+                self.tool = Tool::PlaceOnFace {
+                    id,
+                    offset: Some(offset),
+                };
+            } else {
+                self.cancel();
+                self.status = Some("Placed on face".into());
+            }
+            return;
+        }
+        if let Some(tool) = &mut self.shape_tool {
+            tool.press(pos, view, doc, self.snap);
+            return;
+        }
+        if self.sketching() {
+            self.status = None;
+            if self.sketch_plane().is_none() && doc.active_workplane().is_none() {
+                self.sketch_face = camera::pick(display, pos)
+                    .and_then(|(id, face)| face_area(doc, kernel, id, face));
+            }
+            let plane = self
+                .sketch_plane()
+                .unwrap_or_else(|| sketch_plane_at(pos, display, doc, kernel));
+            let Some(point) = self.snapped_at(pos).map(|s| s.point).or_else(|| {
+                snapping::on_plane(
+                    pos,
+                    view,
+                    plane.origin,
+                    plane.normal,
+                    &[],
+                    [1., 1.],
+                    0.,
+                    self.snap,
+                )
+                .map(|s| s.point)
+            }) else {
+                self.error = Some("Orbit so the sketch plane is not edge-on.".into());
+                return;
+            };
+            let same = |a: Point, b: Point| distance(a, b) < 1e-9;
+            match self.tool {
+                Tool::SketchLine { .. } => {
+                    self.tool = Tool::SketchLine { plane: Some(plane) };
+                    match (self.sketch_points.first(), self.sketch_points.last()) {
+                        // A repeated click on the last point does nothing.
+                        (_, Some(&last)) if same(last, point) => {}
+                        // Clicking the first point again closes the shape.
+                        (Some(&first), _)
+                            if same(first, point) && self.sketch_points.len() >= 3 =>
+                        {
+                            self.sketch_points.push(point);
+                            self.finish_line(doc);
+                        }
+                        _ => self.sketch_points.push(point),
+                    }
+                }
+                Tool::SketchCircle { centre: None, .. } => {
+                    self.tool = Tool::SketchCircle {
+                        plane: Some(plane),
+                        centre: Some(point),
+                    };
+                }
+                Tool::SketchCircle {
+                    centre: Some(centre),
+                    ..
+                } => {
+                    let radius = distance(centre, point);
+                    if radius > 1e-9 {
+                        self.sketch_radius = radius;
+                        let curve = Curve::Circle {
+                            centre,
+                            normal: plane.normal,
+                            radius,
+                        };
+                        self.add_curve(doc, curve, "a circle");
+                    }
+                }
+                Tool::SketchArc { centre: None, .. } => {
+                    self.tool = Tool::SketchArc {
+                        plane: Some(plane),
+                        centre: Some(point),
+                        start: None,
+                    };
+                }
+                Tool::SketchArc {
+                    centre: Some(centre),
+                    start: None,
+                    ..
+                } => {
+                    if distance(centre, point) > 1e-9 {
+                        self.tool = Tool::SketchArc {
+                            plane: Some(plane),
+                            centre: Some(centre),
+                            start: Some(point),
+                        };
+                    }
+                }
+                Tool::SketchArc {
+                    centre: Some(centre),
+                    start: Some(start),
+                    ..
+                } => {
+                    // The end lies on the circle, in the direction of the click.
+                    let r = distance(centre, start);
+                    let d = distance(centre, point);
+                    if d > 1e-9 && !same(point, start) {
+                        let end = [0, 1, 2].map(|i| centre[i] + (point[i] - centre[i]) * r / d);
+                        let curve = Curve::Arc {
+                            centre,
+                            normal: plane.normal,
+                            start,
+                            end,
+                        };
+                        self.add_curve(doc, curve, "an arc");
+                    }
+                }
+                Tool::SketchRect { start: None, .. } => {
+                    self.tool = Tool::SketchRect {
+                        plane: Some(plane),
+                        start: Some(point),
+                    };
+                }
+                Tool::SketchRect {
+                    start: Some(start), ..
+                } => {
+                    if let Some(corners) = rect_corners(start, point, plane.normal) {
+                        self.add_shape(doc, corners.to_vec(), "a rectangle");
+                    }
+                }
+                Tool::SketchPolygon { centre: None, .. } => {
+                    self.tool = Tool::SketchPolygon {
+                        plane: Some(plane),
+                        centre: Some(point),
+                    };
+                }
+                Tool::SketchPolygon {
+                    centre: Some(centre),
+                    ..
+                } => {
+                    if let Some(corners) =
+                        polygon_corners(centre, point, plane.normal, self.polygon_sides)
+                    {
+                        let label = format!("a {}-sided polygon", self.polygon_sides);
+                        self.add_shape(doc, corners, &label);
+                    }
+                }
+                Tool::SketchSpline { .. } => {
+                    self.tool = Tool::SketchSpline { plane: Some(plane) };
+                    match (self.sketch_points.first(), self.sketch_points.last()) {
+                        (_, Some(&last)) if same(last, point) => {}
+                        // Clicking the first point again closes the spline smoothly.
+                        (Some(&first), _)
+                            if same(first, point) && self.sketch_points.len() >= 3 =>
+                        {
+                            self.finish_spline(doc, true);
+                        }
+                        _ => self.sketch_points.push(point),
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match self.tool {
+            Tool::ExtrudePick => {
+                let Some(profile) = profile_under(pos, view, doc) else {
+                    self.error = Some(
+                        "Click inside a closed sketch shape (draw one with Line, Circle or Arc)."
+                            .into(),
+                    );
+                    return;
+                };
+                let (profile, host) = host_face(profile, doc, kernel);
+                // Closed shapes inside this one, on its plane, become holes through it.
+                self.extrude_holes = closed_loops(&doc.visible_curves())
+                    .into_iter()
+                    .filter(|inner| {
+                        inner.area() < profile.area() - 1e-9
+                            && inner.outline().iter().all(|p| {
+                                profile.plane_distance(*p).abs() < 1e-6 && profile.contains(*p)
+                            })
+                    })
+                    .map(|mut inner| {
+                        inner.normal = profile.normal;
+                        inner
+                    })
+                    .collect();
+                let at = centroid(&profile);
+                let ahead = [0, 1, 2].map(|i| at[i] + profile.normal[i]);
+                let (a, b) = (view.project(at), view.project(ahead));
+                let per_mm = [b[0] - a[0], b[1] - a[1]];
+                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                    self.error = Some(
+                        "The shape faces straight at you. Orbit a little, then pick it.".into(),
+                    );
+                    return;
+                }
+                self.extrude = Some((profile, host));
+                self.extrude_hover = None;
+                self.tool = Tool::SketchExtrude {
+                    anchor: pos,
+                    per_mm,
+                    distance: 0.,
+                };
+            }
+            Tool::SketchExtrude { distance, .. } => {
+                if distance != 0. {
+                    self.commit(doc, kernel);
+                }
+            }
+            Tool::OffsetOutline { .. } => match profile_under(pos, view, doc) {
+                Some(profile) => {
+                    self.outline = Some(profile);
+                    self.outline_preview = None;
+                    self.tool = Tool::OffsetOutline { picked: true };
+                }
+                None => self.error = Some("Click inside a closed sketch shape.".into()),
+            },
+            Tool::FacePointPick { .. } | Tool::RemoveFace { .. } => {
+                let offset = matches!(self.tool, Tool::FacePointPick { offset: true });
+                let Some((id, face)) = camera::pick(display, pos) else {
+                    self.error = Some("Click a face of a body.".into());
+                    return;
+                };
+                let Some((point, normal)) = face_point(pos, view, doc, kernel, id, face) else {
+                    self.error = Some("Couldn't find that point on the face; try again.".into());
+                    return;
+                };
+                if !offset {
+                    self.tool = Tool::RemoveFace { id, point };
+                    return;
+                }
+                let ahead = [0, 1, 2].map(|i| point[i] + normal[i]);
+                let (a, b) = (view.project(point), view.project(ahead));
+                let per_mm = [b[0] - a[0], b[1] - a[1]];
+                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                    self.error = Some(
+                        "This face points straight at you. Orbit a little, then drag it.".into(),
+                    );
+                    return;
+                }
+                self.tool = Tool::OffsetFace {
+                    id,
+                    point,
+                    anchor: pos,
+                    per_mm,
+                    offset: 0.,
+                };
+            }
+            Tool::Rectangle if camera::pick(display, pos).is_some() => {
+                // First corner on a body's flat face: draw in that face's plane.
+                let plane = sketch_plane_at(pos, display, doc, kernel);
+                let point = self.snapped_at(pos).map(|s| s.point).or_else(|| {
+                    snapping::on_plane(
+                        pos,
+                        view,
+                        plane.origin,
+                        plane.normal,
+                        &[],
+                        [1., 1.],
+                        0.,
+                        self.snap,
+                    )
+                    .map(|s| s.point)
+                });
+                let Some(point) = point else {
+                    self.error = Some("Orbit so the face is not edge-on.".into());
+                    return;
+                };
+                self.sketch_face = camera::pick(display, pos)
+                    .and_then(|(id, face)| face_area(doc, kernel, id, face));
+                self.tool = Tool::FaceCorner {
+                    plane,
+                    start: point,
+                    end: point,
+                };
+            }
+            Tool::FaceCorner { plane, start, .. } => {
+                let end = self.snapped_at(pos).map(|s| s.point).or_else(|| {
+                    snapping::on_plane(
+                        pos,
+                        view,
+                        plane.origin,
+                        plane.normal,
+                        &[],
+                        [1., 1.],
+                        0.,
+                        self.snap,
+                    )
+                    .map(|s| s.point)
+                });
+                let Some(corners) = end.and_then(|end| rect_corners(start, end, plane.normal))
+                else {
+                    self.error = Some("Choose a corner with both width and depth.".into());
+                    return;
+                };
+                let profile = Profile {
+                    curves: (0..4)
+                        .map(|i| Curve::Line {
+                            a: corners[i],
+                            b: corners[(i + 1) % 4],
+                        })
+                        .collect(),
+                    normal: plane.normal,
+                };
+                // Then pull it out of the face as a new body, like Extrude.
+                let at = centroid(&profile);
+                let ahead = [0, 1, 2].map(|i| at[i] + profile.normal[i]);
+                let (a, b) = (view.project(at), view.project(ahead));
+                let per_mm = [b[0] - a[0], b[1] - a[1]];
+                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                    self.error =
+                        Some("The face points straight at you. Orbit a little, then draw.".into());
+                    return;
+                }
+                self.extrude = Some((profile, None));
+                self.extrude_holes.clear();
+                self.tool = Tool::SketchExtrude {
+                    anchor: pos,
+                    per_mm,
+                    distance: 0.,
+                };
+            }
+            Tool::Rectangle | Tool::Corner { .. } => {
+                let snap = self.snap;
+                let hovered = self.snapped_at(pos).map(|s| [s.point[0], s.point[1]]);
+                let Some(p) = hovered.or_else(|| view.on_xy(pos).map(|p| p.map(|v| snap.apply(v))))
+                else {
+                    self.error = Some("Orbit above the XY plane to draw.".into());
+                    return;
+                };
+                if let Tool::Corner { start, .. } = self.tool {
+                    let profile = Rectangle::between(start, p);
+                    if profile.width == 0. || profile.depth == 0. {
+                        self.error = Some("Choose a corner with both width and depth.".into());
+                        return;
+                    }
+                    self.tool = Tool::Extrude {
+                        profile,
+                        anchor: pos[1],
+                        height: 0.,
+                    };
+                } else {
+                    self.tool = Tool::Corner { start: p, end: p };
+                }
+            }
+            Tool::Extrude { .. } => {
+                self.motion(pos, view);
+                self.commit(doc, kernel);
+            }
+            Tool::HolePick | Tool::Hole(_) => {
+                let Some((id, face)) = camera::pick(display, pos) else {
+                    self.error = Some("Click a flat face of a body.".into());
+                    return;
+                };
+                let Some(index) = doc.index_of(id) else {
+                    return;
+                };
+                let body = &doc.bodies()[index];
+                let evaluated = kernel.evaluate(body);
+                let plane = match evaluated.as_ref() {
+                    Ok(solid) => solid.mesh.planes.get(face.0).copied().flatten(),
+                    Err(e) => {
+                        self.error = Some(e.clone());
+                        return;
+                    }
+                };
+                let Some(plane) = plane else {
+                    // While placing, a click inside the previewed bore keeps the placement.
+                    if !matches!(self.tool, Tool::Hole(_)) {
+                        self.error = Some("Pick a flat face. Holes start on a planar face.".into());
+                    }
+                    return;
+                };
+                let on_face = |p: &Point| {
+                    let d: f64 = (0..3)
+                        .map(|i| (p[i] - plane.origin[i]) * plane.normal[i])
+                        .sum();
+                    d.abs() < 1e-6
+                };
+                let snapped = self
+                    .snapped_at(pos)
+                    .map(|s| s.point)
+                    .filter(on_face)
+                    .or_else(|| {
+                        snapping::on_plane(
+                            pos,
+                            view,
+                            plane.origin,
+                            plane.normal,
+                            &[],
+                            [1., 1.],
+                            0.,
+                            self.snap,
+                        )
+                        .map(|s| s.point)
+                    });
+                let Some(point) = snapped else {
+                    self.error = Some("Orbit so the face is not edge-on, then click it.".into());
+                    return;
+                };
+                let area = face_area(doc, kernel, id, face);
+                self.tool = Tool::Hole(HolePlacement::new(id, plane, point, area));
+            }
+            Tool::FilletPick { hover } | Tool::Fillet { hover, .. } => match hover {
+                Some(edge) => {
+                    self.hint = None;
+                    match self.tool {
+                        // Shift-click adds more edges of the same body to one step.
+                        Tool::Fillet { edge: first, .. } if self.snap.shift => {
+                            if edge.id == first.id
+                                && edge != first
+                                && !self.more_edges.contains(&edge)
+                            {
+                                self.more_edges.push(edge);
+                            }
+                        }
+                        _ => {
+                            self.more_edges.clear();
+                            self.tool = Tool::Fillet { edge, hover: None };
+                        }
+                    }
+                }
+                // With an edge already chosen, a click elsewhere keeps it.
+                None if matches!(self.tool, Tool::Fillet { .. }) => {}
+                None => {
+                    self.error = Some("Move onto a straight edge until it highlights.".into());
+                }
+            },
+            Tool::PickFace => {
+                let Some((id, face)) = camera::pick(display, pos) else {
+                    self.error = Some("Press on a flat face of a body, then drag.".into());
+                    return;
+                };
+                let Some(index) = doc.index_of(id) else {
+                    return;
+                };
+                let body = &doc.bodies()[index];
+                let evaluated = kernel.evaluate(body);
+                let plane = match evaluated.as_ref() {
+                    Ok(solid) => solid.mesh.planes.get(face.0).copied().flatten(),
+                    Err(e) => {
+                        self.error = Some(e.clone());
+                        return;
+                    }
+                };
+                // Only the six outer faces of the block can move: an axis-aligned plane
+                // lying on the block's boundary.
+                let outer = plane.and_then(|plane| {
+                    let axis = (0..3).find(|&a| (plane.normal[a].abs() - 1.).abs() < 1e-9)?;
+                    let positive = plane.normal[axis] > 0.;
+                    let boundary =
+                        body.origin()[axis] + if positive { body.size()[axis] } else { 0. };
+                    ((plane.origin[axis] - boundary).abs() < 1e-9)
+                        .then_some((plane, axis, positive))
+                });
+                // A plain block resizes; any other flat face is swept out or in.
+                let block = matches!(
+                    body,
+                    Body::Box(_) | Body::RectPrism { .. } | Body::DrilledBox { .. }
+                ) && !body.features().iter().any(|f| {
+                    matches!(
+                        f,
+                        Feature::Boolean { .. }
+                            | Feature::Shell { .. }
+                            | Feature::Push { .. }
+                            | Feature::Extrude { .. }
+                    )
+                });
+                let Some((plane, axis, positive)) = outer.filter(|_| block) else {
+                    let Some(plane) = plane else {
+                        self.error = Some("Pull a flat face. Curved faces can't be pulled.".into());
+                        return;
+                    };
+                    let at = view
+                        .on_plane(pos, plane.origin, plane.normal)
+                        .unwrap_or(plane.origin);
+                    let ahead = [0, 1, 2].map(|i| at[i] + plane.normal[i]);
+                    let (a, b) = (view.project(at), view.project(ahead));
+                    let per_mm = [b[0] - a[0], b[1] - a[1]];
+                    if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                        self.error = Some(
+                            "This face points straight at you. Orbit a little, then pull it."
+                                .into(),
+                        );
+                        return;
+                    }
+                    self.tool = Tool::PushFace {
+                        id,
+                        point: at,
+                        // `+ 0.` turns -0 into 0, so saved files read cleanly.
+                        normal: plane.normal.map(|v| v + 0.),
+                        anchor: pos,
+                        per_mm,
+                        offset: 0.,
+                    };
+                    return;
+                };
+                let at = view
+                    .on_plane(pos, plane.origin, plane.normal)
+                    .unwrap_or(plane.origin);
+                let mut ahead = at;
+                ahead[axis] += if positive { 1. } else { -1. };
+                let (a, b) = (view.project(at), view.project(ahead));
+                let per_mm = [b[0] - a[0], b[1] - a[1]];
+                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                    self.error = Some(
+                        "This face points straight at you. Orbit a little, then pull it.".into(),
+                    );
+                    return;
+                }
+                self.tool = Tool::DragFace {
+                    id,
+                    axis,
+                    positive,
+                    anchor: pos,
+                    per_mm,
+                    offset: 0.,
+                };
+            }
+            Tool::Move {
+                offset, drag: None, ..
+            } if self.axis_hover.is_some() => {
+                let axis = self.axis_hover.unwrap();
+                let Some((centre, _)) = self.arrows(doc) else {
+                    return;
+                };
+                let mut ahead = centre;
+                ahead[axis] += 1.;
+                let (a, b) = (view.project(centre), view.project(ahead));
+                let per_mm = [b[0] - a[0], b[1] - a[1]];
+                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
+                    self.error = Some("That arrow points straight at you. Orbit a little.".into());
+                    return;
+                }
+                if let Tool::Move { drag, .. } = &mut self.tool {
+                    *drag = Some(AxisDrag {
+                        axis,
+                        anchor: pos,
+                        per_mm,
+                        start: offset[axis],
+                    });
+                }
+            }
+            Tool::Trim { .. } => {
+                let (viewport, _) = self.reach;
+                let Some((index, t)) = curve_near(pos, view, doc, viewport) else {
+                    self.error = Some("Click on a sketch curve.".into());
+                    return;
+                };
+                match trim_pieces(doc, index, t) {
+                    Ok(pieces) => match doc.replace_curves(vec![(index, pieces)]) {
+                        Ok(()) => self.status = Some("Trimmed".into()),
+                        Err(e) => self.error = Some(e.into()),
+                    },
+                    Err(e) => self.error = Some(e),
+                }
+                self.tool = Tool::Trim { hover: None };
+            }
+            Tool::RoundCorner => {
+                let (viewport, _) = self.reach;
+                match round_corner(pos, view, doc, viewport, self.corner_radius) {
+                    Ok(swaps) => match doc.replace_curves(swaps) {
+                        Ok(()) => self.status = Some("Rounded the corner".into()),
+                        Err(e) => self.error = Some(e.into()),
+                    },
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Tool::SplitPick | Tool::Split { .. } => {
+                let Some((id, _)) = camera::pick(display, pos) else {
+                    if let Tool::SplitPick = self.tool {
+                        self.error = Some("Click the body to split.".into());
+                    }
+                    return;
+                };
+                self.choose_split_body(doc, id);
+                self.committed = Some(id);
+            }
+            Tool::DraftPick | Tool::Draft { .. } => {
+                let Some((id, face)) = camera::pick(display, pos) else {
+                    if let Tool::DraftPick = self.tool {
+                        self.error = Some("Click a flat side face of a body.".into());
+                    }
+                    return;
+                };
+                let body = &doc.bodies()[doc.index_of(id).unwrap()];
+                let evaluated = kernel.evaluate(body);
+                let Some(plane) = evaluated
+                    .as_ref()
+                    .as_ref()
+                    .ok()
+                    .and_then(|e| e.mesh.planes.get(face.0).copied().flatten())
+                else {
+                    self.error = Some("Draft works on flat faces.".into());
+                    return;
+                };
+                // Pull along the world axis the face is most side-on to.
+                let axis = (0..3)
+                    .min_by(|&a, &b| plane.normal[a].abs().total_cmp(&plane.normal[b].abs()))
+                    .unwrap();
+                if self.draft_axis == axis || plane.normal[self.draft_axis].abs() > 0.99 {
+                    self.draft_axis = if plane.normal[2].abs() < 0.99 {
+                        2
+                    } else {
+                        axis
+                    };
+                }
+                let point = view
+                    .on_plane(pos, plane.origin, plane.normal)
+                    .unwrap_or(plane.origin);
+                self.tool = Tool::Draft {
+                    id,
+                    point,
+                    normal: plane.normal.map(|v| v + 0.),
+                };
+            }
+            Tool::PatternPick | Tool::Pattern { .. } => {
+                let Some((id, _)) = camera::pick(display, pos) else {
+                    if let Tool::PatternPick = self.tool {
+                        self.error = Some("Click the body to mirror or repeat.".into());
+                    }
+                    return;
+                };
+                self.choose_pattern_body(doc, id);
+                self.committed = Some(id);
+            }
+            Tool::ShellPick | Tool::Shell { .. } => {
+                let Some((id, face)) = camera::pick(display, pos) else {
+                    if let Tool::ShellPick = self.tool {
+                        self.error = Some("Click a flat face of a body.".into());
+                    }
+                    return;
+                };
+                let body = &doc.bodies()[doc.index_of(id).unwrap()];
+                let evaluated = kernel.evaluate(body);
+                let plane = evaluated
+                    .as_ref()
+                    .as_ref()
+                    .ok()
+                    .and_then(|e| e.mesh.planes.get(face.0).copied().flatten());
+                let Some(plane) = plane else {
+                    self.error = Some("Pick a flat face to leave open.".into());
+                    return;
+                };
+                let point = view
+                    .on_plane(pos, plane.origin, plane.normal)
+                    .unwrap_or(plane.origin);
+                self.tool = Tool::Shell {
+                    id,
+                    point,
+                    normal: plane.normal,
+                };
+                self.face = face_area(doc, kernel, id, face);
+                self.sketch_face = self.face;
+            }
+            Tool::Measure { first, second } => {
+                // Worked out where the press lands, not where the last hover was.
+                let (viewport, reach) = self.reach;
+                self.measure_hover =
+                    measure_point(pos, view, display, doc, kernel, viewport, reach);
+                let Some((point, _)) = self.measure_hover else {
+                    self.error = Some("Point at a body or the ground to measure.".into());
+                    return;
+                };
+                self.tool = match (first, second) {
+                    // A second click on the same point (a double-click) changes nothing.
+                    (Some(first), None) if distance(first, point) < 1e-9 => return,
+                    (_, Some(second)) if distance(second, point) < 1e-9 => return,
+                    (Some(first), None) => Tool::Measure {
+                        first: Some(first),
+                        second: Some(point),
+                    },
+                    _ => Tool::Measure {
+                        first: Some(point),
+                        second: None,
+                    },
+                };
+            }
+            Tool::CombinePick { first } => {
+                let Some((id, _)) = camera::pick(display, pos) else {
+                    self.error = Some("Click on a body.".into());
+                    return;
+                };
+                self.tool = match first {
+                    Some(target) if target != id => Tool::Combine {
+                        target,
+                        tool: id,
+                        op: BooleanOp::Union,
+                    },
+                    _ => Tool::CombinePick { first: Some(id) },
+                };
+                self.committed = Some(first.unwrap_or(id));
+            }
+            Tool::TransformPick { .. } | Tool::Move { .. } | Tool::Rotate { .. } => {
+                let Some((id, _)) = camera::pick(display, pos) else {
+                    if let Tool::TransformPick { .. } = self.tool {
+                        self.error = Some("Click on a body.".into());
+                    }
+                    return;
+                };
+                self.status = None;
+                self.tool = match self.tool {
+                    Tool::TransformPick { rotate: true } => Tool::Rotate {
+                        id,
+                        axis: 2,
+                        angle: 0.,
+                    },
+                    Tool::Rotate { axis, .. } => Tool::Rotate {
+                        id,
+                        axis,
+                        angle: 0.,
+                    },
+                    _ => Tool::Move {
+                        id,
+                        offset: [0.; 3],
+                        drag: None,
+                    },
+                };
+                self.committed = Some(id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn commit(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        if let Tool::Move { .. } | Tool::Rotate { .. } = self.tool {
+            return self.commit_motion(doc, kernel);
+        }
+        if let Tool::DragHandle {
+            index,
+            which,
+            from,
+            to,
+            ..
+        } = self.tool
+        {
+            self.tool = Tool::Select;
+            if distance(from, to) > 1e-9 {
+                match doc.replace_curves(handle_swaps(doc, index, which, from, to)) {
+                    Ok(()) => self.status = Some("Moved a sketch point".into()),
+                    Err(e) => self.error = Some(e.into()),
+                }
+            }
+            self.selected_curve = Some(index);
+            return;
+        }
+        if let Some((id, pieces)) = self.split_pieces(doc) {
+            let result = pieces.and_then(|(low, high)| {
+                for piece in [&low, &high] {
+                    kernel
+                        .evaluate(piece)
+                        .as_ref()
+                        .as_ref()
+                        .map_err(|_| "The plane must cut through the body".to_string())?;
+                }
+                doc.split(id, low, high).map_err(str::to_owned)
+            });
+            match result {
+                Ok(_) => {
+                    self.cancel();
+                    self.committed = Some(id);
+                    self.status = Some("Split into two bodies".into());
+                }
+                Err(e) => self.error = Some(e),
+            }
+            return;
+        }
+        if let Some(copies) = self.pattern_copies(doc) {
+            let result = copies.and_then(|copies| {
+                for copy in &copies {
+                    kernel
+                        .evaluate(copy)
+                        .as_ref()
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                }
+                Ok(doc.add_all(copies))
+            });
+            match result {
+                Ok(ids) => {
+                    self.status = Some(format!(
+                        "Made {} cop{}",
+                        ids.len(),
+                        if ids.len() == 1 { "y" } else { "ies" }
+                    ));
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
+        if let Tool::Combine { target, tool, op } = self.tool {
+            let Some((_, candidate)) = self.candidate(doc) else {
+                return;
+            };
+            let names = (doc.body_info(target).name, doc.body_info(tool).name);
+            let result = candidate.and_then(|body| {
+                kernel
+                    .evaluate(&body)
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                doc.combine(target, tool, body).map_err(str::to_owned)
+            });
+            match result {
+                Ok(()) => {
+                    self.cancel();
+                    self.committed = Some(target);
+                    self.status = Some(match op {
+                        BooleanOp::Union => format!("Joined {} into {}", names.1, names.0),
+                        BooleanOp::Subtract => format!("Cut {} out of {}", names.1, names.0),
+                        BooleanOp::Intersect => {
+                            format!("Kept where {} and {} overlap", names.0, names.1)
+                        }
+                    });
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
+        if let Some(candidate) = self.new_body(doc) {
+            let result = candidate.and_then(|body| {
+                kernel
+                    .evaluate(&body)
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                let id = doc.next_body_id();
+                doc.add(body);
+                Ok(id)
+            });
+            match result {
+                Ok(id) => {
+                    self.committed = Some(id);
+                    self.cancel();
+                    self.status = Some("Extruded a new body".into());
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
+        if let Some((id, candidate)) = self.candidate(doc) {
+            let result = candidate.and_then(|body| {
+                kernel
+                    .evaluate(&body)
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                doc.modify(id, body).map_err(str::to_owned)
+            });
+            match result {
+                Ok(()) => {
+                    self.committed = Some(id);
+                    self.cancel();
+                }
+                Err(error) => {
+                    if self.dragging() {
+                        self.tool = Tool::PickFace;
+                    }
+                    self.error = Some(error);
+                }
+            }
+            return;
+        }
+        let (edit, candidate) = match self.tool {
+            Tool::Extrude {
+                profile, height, ..
+            } => (
+                None,
+                Body::extrude_rectangle(profile.base, profile.width, profile.depth, height),
+            ),
+            _ => return,
+        };
+        let result = candidate.map_err(str::to_owned).and_then(|body| {
+            kernel
+                .evaluate(&body)
+                .as_ref()
+                .as_ref()
+                .map_err(Clone::clone)?;
+            if let Some(id) = edit {
+                doc.resize(id, body.size())?;
+            } else {
+                doc.add(body);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.committed = doc.ids().last();
+                self.cancel();
+            }
+            Err(error) => {
+                if edit.is_some() {
+                    self.tool = Tool::PickFace;
+                }
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Applies a move or turn as one undo step and stays on the same body, ready
+    /// for the next one.
+    pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        let candidate = self.candidate(doc);
+        if let Tool::Move { drag, .. } = &mut self.tool {
+            *drag = None;
+        }
+        let Some((id, result)) = candidate else {
+            return;
+        };
+        let result = result.and_then(|body| {
+            kernel
+                .evaluate(&body)
+                .as_ref()
+                .as_ref()
+                .map_err(Clone::clone)?;
+            doc.modify(id, body).map_err(str::to_owned)
+        });
+        match result {
+            Ok(()) => {
+                self.committed = Some(id);
+                self.error = None;
+                match &mut self.tool {
+                    Tool::Move { offset, .. } => {
+                        self.status = Some(format!("Moved by {} mm", format_point(*offset)));
+                        *offset = [0.; 3];
+                    }
+                    Tool::Rotate { axis, angle, .. } => {
+                        self.status =
+                            Some(format!("Turned {}° about {}", round(*angle), AXES[*axis]));
+                        *angle = 0.;
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+}

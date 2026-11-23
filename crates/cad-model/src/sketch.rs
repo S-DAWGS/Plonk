@@ -21,6 +21,13 @@ pub enum Curve {
         start: Point,
         end: Point,
     },
+    /// Cubic Bézier: from `a` to `b`, pulled towards the handles `c1` and `c2`.
+    Bezier {
+        a: Point,
+        c1: Point,
+        c2: Point,
+        b: Point,
+    },
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -76,13 +83,92 @@ impl Curve {
                     return Err("An arc's ends must be distinct points on its circle");
                 }
             }
+            Self::Bezier { a, c1, c2, b } => {
+                if ![a, c1, c2, b].iter().all(|p| finite(p)) || length(sub(*b, *a)) < 1e-9 {
+                    return Err("A spline piece needs two distinct ends");
+                }
+            }
         }
         Ok(())
     }
 
+    /// The point a fraction `t` (0 to 1) along the curve's parameter. A circle starts
+    /// where its samples start.
+    pub fn at(&self, t: f64) -> Point {
+        match *self {
+            Self::Line { a, b } => [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t),
+            Self::Bezier { a, c1, c2, b } => {
+                let s = 1. - t;
+                [0, 1, 2].map(|i| {
+                    s * s * s * a[i]
+                        + 3. * s * s * t * c1[i]
+                        + 3. * s * t * t * c2[i]
+                        + t * t * t * b[i]
+                })
+            }
+            Self::Circle {
+                centre,
+                normal,
+                radius,
+            } => {
+                let u = perpendicular(normal);
+                let v = cross(normal, u);
+                let angle = TAU * t;
+                [0, 1, 2].map(|i| centre[i] + radius * (angle.cos() * u[i] + angle.sin() * v[i]))
+            }
+            Self::Arc {
+                centre,
+                normal,
+                start,
+                ..
+            } => {
+                let angle = self.sweep().unwrap() * t;
+                let u = sub(start, centre);
+                let v = cross(normal, u);
+                [0, 1, 2].map(|i| centre[i] + angle.cos() * u[i] + angle.sin() * v[i])
+            }
+        }
+    }
+
+    /// The part of the curve between parameters `t0` < `t1`, as the same kind of
+    /// curve (a circle's part is an arc). `None` if it would be too short.
+    pub fn piece(&self, t0: f64, t1: f64) -> Option<Self> {
+        let piece = match *self {
+            Self::Line { .. } => Self::Line {
+                a: self.at(t0),
+                b: self.at(t1),
+            },
+            Self::Arc { centre, normal, .. } | Self::Circle { centre, normal, .. } => Self::Arc {
+                centre,
+                normal,
+                start: self.at(t0),
+                end: self.at(t1),
+            },
+            Self::Bezier { .. } => {
+                // Blossoming: the cubic restricted to [t0, t1] is again a cubic.
+                let d = (t1 - t0) / 3.;
+                let deriv = |t: f64| {
+                    let h = 1e-6;
+                    let (p, q) = (self.at((t - h).max(0.)), self.at((t + h).min(1.)));
+                    let span = (t + h).min(1.) - (t - h).max(0.);
+                    [0, 1, 2].map(|i| (q[i] - p[i]) / span)
+                };
+                let (a, b) = (self.at(t0), self.at(t1));
+                let (da, db) = (deriv(t0), deriv(t1));
+                Self::Bezier {
+                    a,
+                    c1: [0, 1, 2].map(|i| a[i] + da[i] * d),
+                    c2: [0, 1, 2].map(|i| b[i] - db[i] * d),
+                    b,
+                }
+            }
+        };
+        piece.validate().ok().map(|()| piece)
+    }
+
     pub fn radius(&self) -> Option<f64> {
         match self {
-            Self::Line { .. } => None,
+            Self::Line { .. } | Self::Bezier { .. } => None,
             Self::Circle { radius, .. } => Some(*radius),
             Self::Arc { centre, start, .. } => Some(length(sub(*start, *centre))),
         }
@@ -109,6 +195,7 @@ impl Curve {
     pub fn samples(&self) -> Vec<Point> {
         match *self {
             Self::Line { a, b } => vec![a, b],
+            Self::Bezier { .. } => (0..=24).map(|k| self.at(f64::from(k) / 24.)).collect(),
             Self::Circle {
                 centre,
                 normal,
@@ -149,6 +236,12 @@ impl Curve {
     pub fn map_points(&self, f: impl Fn(Point) -> Point) -> Self {
         match *self {
             Self::Line { a, b } => Self::Line { a: f(a), b: f(b) },
+            Self::Bezier { a, c1, c2, b } => Self::Bezier {
+                a: f(a),
+                c1: f(c1),
+                c2: f(c2),
+                b: f(b),
+            },
             Self::Circle {
                 centre,
                 normal,
@@ -175,7 +268,7 @@ impl Curve {
     /// End points of a line or arc, in drawing order.
     pub fn ends(&self) -> Option<(Point, Point)> {
         match *self {
-            Self::Line { a, b } => Some((a, b)),
+            Self::Line { a, b } | Self::Bezier { a, b, .. } => Some((a, b)),
             Self::Arc { start, end, .. } => Some((start, end)),
             Self::Circle { .. } => None,
         }
@@ -186,6 +279,12 @@ impl Curve {
     pub fn reversed(&self) -> Self {
         match *self {
             Self::Line { a, b } => Self::Line { a: b, b: a },
+            Self::Bezier { a, c1, c2, b } => Self::Bezier {
+                a: b,
+                c1: c2,
+                c2: c1,
+                b: a,
+            },
             Self::Arc {
                 centre,
                 normal,
@@ -364,6 +463,54 @@ pub fn closed_loops(curves: &[Curve]) -> Vec<Profile> {
         }
     }
     loops
+}
+
+/// Smooth cubic pieces through `points` (Catmull-Rom tangents). With `closed`, the
+/// last point joins back to the first.
+pub fn spline_through(points: &[Point], closed: bool) -> Vec<Curve> {
+    let n = points.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let tangent = |i: usize| -> Point {
+        let (prev, next) = if closed {
+            (points[(i + n - 1) % n], points[(i + 1) % n])
+        } else {
+            (points[i.saturating_sub(1)], points[(i + 1).min(n - 1)])
+        };
+        let span = if closed || (i > 0 && i + 1 < n) {
+            2.
+        } else {
+            1.
+        };
+        [0, 1, 2].map(|k| (next[k] - prev[k]) / span)
+    };
+    let segments = if closed { n } else { n - 1 };
+    (0..segments)
+        .map(|i| {
+            let j = (i + 1) % n;
+            let (a, b) = (points[i], points[j]);
+            let (ta, tb) = (tangent(i), tangent(j));
+            Curve::Bezier {
+                a,
+                c1: [0, 1, 2].map(|k| a[k] + ta[k] / 3.),
+                c2: [0, 1, 2].map(|k| b[k] - tb[k] / 3.),
+                b,
+            }
+        })
+        .filter(|c| c.validate().is_ok())
+        .collect()
+}
+
+/// Unit normal of the plane holding these curves, if they span one.
+pub fn curves_normal(curves: &[Curve]) -> Option<Point> {
+    for curve in curves {
+        if let Curve::Circle { normal, .. } | Curve::Arc { normal, .. } = curve {
+            return Some(*normal);
+        }
+    }
+    let points: Vec<Point> = curves.iter().flat_map(|c| c.samples()).collect();
+    plane_normal(&points)
 }
 
 /// Newell's normal of a closed polygon, if it has any area.

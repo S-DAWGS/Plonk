@@ -1,12 +1,20 @@
+use crate::display_mesh::{DisplayMesh, DisplayMeshes};
 use cad_model::{Body, BodyId, FaceId, Surface, Tessellator};
 use cad_model::{PlaneAxis, Workplane};
-use glam::{DVec3, Quat, Vec3};
+use glam::{DMat3, DVec3, Quat, Vec3};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
+    /// Sideways shift of the view, in view units (fractions of the scene size).
+    pub pan: [f32; 2],
+    /// Perspective instead of the flat (orthographic) view.
+    pub perspective: bool,
+    /// Frame this centre and radius instead of the whole model (zoom to selection).
+    pub focus: Option<([f64; 3], f64)>,
 }
 impl Default for Camera {
     fn default() -> Self {
@@ -14,9 +22,15 @@ impl Default for Camera {
             yaw: -0.65,
             pitch: 0.52,
             zoom: 1.0,
+            pan: [0., 0.],
+            perspective: false,
+            focus: None,
         }
     }
 }
+
+/// Distance of the perspective eye from the view centre, in view units.
+const EYE: f32 = 3.5;
 
 /// A depth-tested line drawn as a ribbon `width` logical pixels wide. `bias` pulls it
 /// slightly towards the viewer so edges win over the faces they bound.
@@ -32,12 +46,33 @@ pub struct Line {
 /// Viewport background.
 pub const BACKGROUND: [f32; 3] = [0.035, 0.041, 0.054];
 
+/// One body on screen: its cached display mesh and how it's drawn this frame.
+/// The GPU projects and lights it (see `body.wgsl`); the CPU never touches its
+/// triangles again unless X-ray or a simulation colour map needs them.
+pub struct ShownBody {
+    pub id: BodyId,
+    pub mesh: Rc<DisplayMesh>,
+    pub view: View,
+    /// Face under the pointer, drawn a little brighter.
+    pub hovered: Option<FaceId>,
+    /// Selected face, tinted amber.
+    pub selected_face: Option<FaceId>,
+}
+
+/// Everything the viewport draws in one frame.
 #[derive(Default)]
 pub struct Projection {
+    /// Bodies the GPU draws from their cached meshes.
+    pub bodies: Vec<ShownBody>,
+    /// Clay display: one neutral material instead of the direction colours.
+    pub clay: bool,
+    /// Triangles worked out on the CPU, already in screen space with colour:
+    /// [x, y, depth, r, g, b] per corner. Used for X-ray and simulation colours.
     pub vertices: Vec<[f32; 6]>,
     pub outline: Vec<[[f32; 3]; 2]>,
     pub background_grid: Vec<Line>,
-    /// B-rep edges, face grids and other scene markings.
+    pub model_edges: Vec<Line>,
+    /// Face grids, sketches, tool overlays and other scene markings.
     pub lines: Vec<Line>,
     /// Bodies on locked layers: drawn, but picks that land on them return nothing.
     pub locked: std::collections::HashSet<BodyId>,
@@ -53,6 +88,7 @@ impl Projection {
         cell_mm: f64,
         color: impl Fn([f64; 3]) -> Option<[f32; 3]>,
     ) {
+        self.move_to_cpu(|body| body.id == id);
         let owners = std::mem::take(&mut self.owners);
         let vertices = std::mem::take(&mut self.vertices);
         let mut pending = Vec::new();
@@ -94,6 +130,9 @@ impl Projection {
     }
 
     pub fn highlight_face(&mut self, selection: (BodyId, FaceId)) {
+        for body in self.bodies.iter_mut().filter(|b| b.id == selection.0) {
+            body.selected_face = Some(selection.1);
+        }
         for (&owner, triangle) in self.owners.iter().zip(self.vertices.chunks_exact_mut(3)) {
             if owner == selection {
                 for vertex in triangle {
@@ -106,9 +145,68 @@ impl Projection {
     }
 
     pub fn surface(&self, (body, face): (BodyId, FaceId)) -> Surface {
-        self.faces[&body][face.0]
+        match self.bodies.iter().find(|b| b.id == body) {
+            Some(shown) => shown.mesh.surfaces[face.0],
+            None => self.faces[&body][face.0],
+        }
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.vertices.len() / 3
+            + self
+                .bodies
+                .iter()
+                .map(|b| b.mesh.triangle_count())
+                .sum::<usize>()
+    }
+
+    /// Work out the matching bodies' shaded triangles on the CPU and stop drawing
+    /// them on the GPU. X-ray needs this to sort triangles back to front, and the
+    /// simulation needs it to colour triangles by stress or pressure.
+    pub fn move_to_cpu(&mut self, which: impl Fn(&ShownBody) -> bool) {
+        let (moved, kept) = std::mem::take(&mut self.bodies)
+            .into_iter()
+            .partition(which);
+        self.bodies = kept;
+        for body in moved {
+            let ShownBody {
+                id,
+                mesh,
+                view,
+                hovered,
+                selected_face,
+            } = body;
+            for (face, triangle) in mesh.cpu_triangles(view, hovered, self.clay) {
+                self.owners.push((id, face));
+                self.vertices.extend(triangle);
+            }
+            self.faces.insert(id, mesh.surfaces.clone());
+            if let Some(face) = selected_face {
+                self.highlight_face((id, face));
+            }
+        }
     }
 }
+
+/// Per-body camera numbers for the GPU, laid out like `Camera` in `body.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BodyCamera {
+    pub rotation: [[f32; 4]; 4],
+    /// World centre of the view, and 1 / its radius.
+    pub centre: [f32; 4],
+    /// Pan x, pan y, horizontal and vertical scale.
+    pub pan_scale: [f32; 4],
+    /// Perspective (0 or 1), clay (0 or 1), hovered face, selected face (−1: none).
+    pub style: [f32; 4],
+    /// Where the body is posed (a hinge angle, a slider position): applied to its
+    /// mesh before the camera. Identity when it sits where it was modelled.
+    pub model: [[f32; 4]; 4],
+}
+
+// SAFETY: `#[repr(C)]` and nothing but f32, so no padding and every bit pattern is valid.
+unsafe impl bytemuck::Zeroable for BodyCamera {}
+unsafe impl bytemuck::Pod for BodyCamera {}
 
 /// The same orthographic transform drives drawing, XY snapping and face dragging.
 #[derive(Clone, Copy)]
@@ -118,6 +216,11 @@ pub struct View {
     rotation: Quat,
     horizontal: f32,
     vertical: f32,
+    pan: [f32; 2],
+    perspective: bool,
+    /// A body drawn somewhere other than where it was modelled: p' = R p + t,
+    /// applied before the camera (Motion Studio playback). `None` for most views.
+    pose: Option<(DMat3, DVec3)>,
 }
 
 impl View {
@@ -128,7 +231,9 @@ impl View {
             low = low.min(DVec3::from_array(l));
             high = high.max(DVec3::from_array(h));
         }
-        let (centre, radius) = if bodies.is_empty() {
+        let (centre, radius) = if let Some((centre, radius)) = camera.focus {
+            (DVec3::from_array(centre), radius.max(1.))
+        } else if bodies.is_empty() {
             (DVec3::ZERO, 16.)
         } else {
             let centre = low * 0.5 + high * 0.5;
@@ -142,6 +247,89 @@ impl View {
             rotation,
             horizontal: 0.53 * camera.zoom / aspect.max(1.),
             vertical: 0.53 * camera.zoom * aspect.min(1.),
+            pan: camera.pan,
+            perspective: camera.perspective,
+            pose: None,
+        }
+    }
+
+    /// This view for a body moved by `rotation` then `shift`. Drawing, edges and
+    /// mouse picks all follow; the body's mesh itself is not rebuilt.
+    pub fn posed(mut self, rotation: DMat3, shift: DVec3) -> Self {
+        self.pose = Some((rotation, shift));
+        self
+    }
+
+    /// View units moved by a cursor move of `delta` in clip space, for panning.
+    pub fn pan_delta(self, delta: [f32; 2]) -> [f32; 2] {
+        [delta[0] / self.horizontal, delta[1] / self.vertical]
+    }
+
+    /// A direction on the body, turned with its pose (normals for lighting).
+    pub fn posed_direction(self, v: Vec3) -> Vec3 {
+        match self.pose {
+            Some((r, _)) => (r * v.as_dvec3()).as_vec3(),
+            None => v,
+        }
+    }
+
+    pub fn is_perspective(self) -> bool {
+        self.perspective
+    }
+
+    pub fn rotation(self) -> Quat {
+        self.rotation
+    }
+
+    /// The GPU's copy of this view (see `body.wgsl`), for a body drawn with it.
+    pub fn uniform(self) -> BodyCamera {
+        let rotation = glam::Mat4::from_quat(self.rotation);
+        let centre = self.centre.as_vec3();
+        BodyCamera {
+            rotation: rotation.to_cols_array_2d(),
+            centre: [centre.x, centre.y, centre.z, (1. / self.radius) as f32],
+            pan_scale: [self.pan[0], self.pan[1], self.horizontal, self.vertical],
+            style: [f32::from(u8::from(self.perspective)), 0., -1., -1.],
+            model: self
+                .pose
+                .map_or(glam::Mat4::IDENTITY, |(r, t)| {
+                    glam::Mat4::from_cols(
+                        r.x_axis.as_vec3().extend(0.),
+                        r.y_axis.as_vec3().extend(0.),
+                        r.z_axis.as_vec3().extend(0.),
+                        t.as_vec3().extend(1.),
+                    )
+                })
+                .to_cols_array_2d(),
+        }
+    }
+
+    /// Where the mouse ray through `clip` starts and which way it points (world).
+    /// The view ray through `clip`: a start point and a unit direction. For a
+    /// posed view the ray is given in the body's own (modelled) frame, so it can be
+    /// tested straight against the body's mesh.
+    pub fn ray(self, clip: [f32; 2]) -> (DVec3, DVec3) {
+        let (start, direction) = self.world_ray(clip);
+        match self.pose {
+            Some((r, t)) => (r.transpose() * (start - t), r.transpose() * direction),
+            None => (start, direction),
+        }
+    }
+
+    fn world_ray(self, clip: [f32; 2]) -> (DVec3, DVec3) {
+        let inverse = self.rotation.conjugate();
+        let on_screen = Vec3::new(
+            clip[0] / self.horizontal + self.pan[0],
+            clip[1] / self.vertical + self.pan[1],
+            0.,
+        );
+        if self.perspective {
+            let eye = Vec3::new(self.pan[0], self.pan[1], EYE);
+            let start = self.centre + (inverse * eye).as_dvec3() * self.radius;
+            (start, (inverse * (on_screen - eye)).as_dvec3().normalize())
+        } else {
+            let start = self.centre + (inverse * on_screen).as_dvec3() * self.radius;
+            (start, (inverse * Vec3::Z).as_dvec3())
         }
     }
 
@@ -178,24 +366,37 @@ impl View {
             clip[1] / self.vertical,
             (0.5 - depth) * 4.,
         );
-        (self.centre + (self.rotation.conjugate() * point).as_dvec3() * self.radius).to_array()
+        let world = self.centre + (self.rotation.conjugate() * point).as_dvec3() * self.radius;
+        match self.pose {
+            Some((r, t)) => (r.transpose() * (world - t)).to_array(),
+            None => world.to_array(),
+        }
     }
 
     pub fn project(self, point: [f64; 3]) -> [f32; 3] {
-        let q = self.rotation * ((DVec3::from_array(point) - self.centre) / self.radius).as_vec3();
-        [q.x * self.horizontal, q.y * self.vertical, 0.5 - q.z * 0.25]
+        let point = match self.pose {
+            Some((r, t)) => r * DVec3::from_array(point) + t,
+            None => DVec3::from_array(point),
+        };
+        let q = self.rotation * ((point - self.centre) / self.radius).as_vec3();
+        let (x, y) = (q.x - self.pan[0], q.y - self.pan[1]);
+        let s = if self.perspective {
+            EYE / (EYE - q.z).max(0.2)
+        } else {
+            1.
+        };
+        [
+            x * s * self.horizontal,
+            y * s * self.vertical,
+            0.5 - q.z * 0.25,
+        ]
     }
 
     pub fn on_xy(self, clip: [f32; 2]) -> Option<[f64; 2]> {
-        let inverse = self.rotation.conjugate();
-        let ray = (inverse * Vec3::Z).as_dvec3();
+        let (start, ray) = self.ray(clip);
         if ray.z.abs() < 0.02 {
             return None;
         }
-        let start = self.centre
-            + (inverse * Vec3::new(clip[0] / self.horizontal, clip[1] / self.vertical, 0.))
-                .as_dvec3()
-                * self.radius;
         let point = start - ray * (start.z / ray.z);
         // Unsnapped: the modelling tools apply the snap setting.
         Some([point.x, point.y])
@@ -203,17 +404,12 @@ impl View {
 
     /// Where the view ray through `clip` meets the plane through `origin` with `normal`.
     pub fn on_plane(self, clip: [f32; 2], origin: [f64; 3], normal: [f64; 3]) -> Option<[f64; 3]> {
-        let inverse = self.rotation.conjugate();
-        let ray = (inverse * Vec3::Z).as_dvec3();
+        let (start, ray) = self.ray(clip);
         let normal = DVec3::from_array(normal);
         let facing = ray.dot(normal);
         if facing.abs() < 1e-6 {
             return None;
         }
-        let start = self.centre
-            + (inverse * Vec3::new(clip[0] / self.horizontal, clip[1] / self.vertical, 0.))
-                .as_dvec3()
-                * self.radius;
         let t = (DVec3::from_array(origin) - start).dot(normal) / facing;
         Some((start + ray * t).to_array())
     }
@@ -361,98 +557,76 @@ pub fn project_bodies<'a>(
     view: View,
     selected: Option<BodyId>,
 ) -> Projection {
-    project_scene(bodies, kernel, |_| view, selected, None)
+    project_scene(bodies, kernel, |_| view, selected.as_slice(), None)
 }
 
 /// Shaded triangles, B-rep edge lines and the selection silhouette for every body.
 /// `hovered` brightens one face.
+#[cfg(test)]
 pub fn project_scene<'a>(
     bodies: impl IntoIterator<Item = (BodyId, &'a Body)>,
     kernel: &impl Tessellator,
     body_view: impl Fn(BodyId) -> View,
-    selected: Option<BodyId>,
+    selected: &[BodyId],
     hovered: Option<(BodyId, FaceId)>,
 ) -> Projection {
-    let mut projection = Projection::default();
+    let mut meshes = DisplayMeshes::default();
+    project_scene_styled(
+        bodies,
+        kernel,
+        &mut meshes,
+        body_view,
+        selected,
+        hovered,
+        false,
+    )
+}
+
+/// Every shown body for this frame: its cached mesh, model edges and, when
+/// selected, its outline. Only the edges are projected here; the GPU does the
+/// triangles.
+pub fn project_scene_styled<'a>(
+    bodies: impl IntoIterator<Item = (BodyId, &'a Body)>,
+    kernel: &impl Tessellator,
+    meshes: &mut DisplayMeshes,
+    body_view: impl Fn(BodyId) -> View,
+    selected: &[BodyId],
+    hovered: Option<(BodyId, FaceId)>,
+    clay: bool,
+) -> Projection {
+    let mut projection = Projection {
+        clay,
+        ..Projection::default()
+    };
     for (id, body) in bodies {
         let view = body_view(id);
-        let mesh = kernel.tessellate(body);
-        let normals: Vec<DVec3> = mesh
-            .triangles
-            .iter()
-            .map(|tri| {
-                let [a, b, c] = tri.map(|i| DVec3::from_array(mesh.vertices[i]));
-                (b - a).cross(c - a).normalize_or_zero()
-            })
-            .collect();
-        // Curved faces shade smoothly: average the triangle normals at each vertex.
-        let mut smooth: HashMap<(usize, usize), DVec3> = HashMap::new();
-        for ((tri, &face), n) in mesh
-            .triangles
-            .iter()
-            .zip(&mesh.triangle_faces)
-            .zip(&normals)
-        {
-            if mesh.faces[face.0] != Surface::Plane {
-                for &v in tri {
-                    *smooth.entry((v, face.0)).or_default() += *n;
-                }
-            }
+        let mesh = meshes.get(kernel.shared_mesh(body));
+        mesh.edge_lines(view, &mut projection.model_edges);
+        if selected.contains(&id) {
+            mesh.silhouette(view, &mut projection.outline);
         }
-        // Mesh edges between triangles of different B-rep faces are the model's edges.
-        let mut owners: HashMap<(usize, usize), (usize, bool)> = HashMap::new();
-        let mut silhouette = HashMap::new();
-        for (index, (tri, &face)) in mesh.triangles.iter().zip(&mesh.triangle_faces).enumerate() {
-            let projected = tri.map(|i| view.project(mesh.vertices[i]));
-            let [a, b, c] = projected;
-            let facing = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.;
-            for (x, y) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                let edge = (x.min(y), x.max(y));
-                match owners.insert(edge, (face.0, facing)) {
-                    Some((other, _)) if other != face.0 => projection.lines.push(Line {
-                        a: view.project(mesh.vertices[x]),
-                        b: view.project(mesh.vertices[y]),
-                        color: [0.03, 0.035, 0.045],
-                        width: 1.2,
-                        bias: 0.0004,
-                    }),
-                    _ => {}
-                }
-                if selected == Some(id) {
-                    if let Some(other) = silhouette.insert(edge, facing) {
-                        if other != facing {
-                            projection.outline.push([
-                                view.project(mesh.vertices[x]),
-                                view.project(mesh.vertices[y]),
-                            ]);
-                        }
-                    }
-                }
-            }
-            projection.owners.push((id, face));
-            let lit = hovered == Some((id, face));
-            for (k, &v) in tri.iter().enumerate() {
-                let normal = smooth
-                    .get(&(v, face.0))
-                    .map_or(normals[index], |n| n.normalize_or_zero());
-                let mut color = face_colour(mesh.faces[face.0], normal.as_vec3(), view.rotation);
-                if lit {
-                    color = color * 1.12 + Vec3::splat(0.035);
-                }
-                let [x, y, z] = projected[k];
-                projection
-                    .vertices
-                    .push([x, y, z, color.x, color.y, color.z]);
-            }
-        }
-        projection.faces.insert(id, mesh.faces);
+        projection.bodies.push(ShownBody {
+            id,
+            mesh,
+            view,
+            hovered: hovered
+                .filter(|(body, _)| *body == id)
+                .map(|(_, face)| face),
+            selected_face: None,
+        });
     }
     projection
 }
 
 /// Direction palette (Z blue, Y teal, X sand, curved terracotta) under a key light and
 /// a fill light fixed to the camera, so every visible face stays readable.
-fn face_colour(surface: Surface, normal: Vec3, rotation: Quat) -> Vec3 {
+pub(crate) fn face_colour(surface: Surface, normal: Vec3, rotation: Quat, clay: bool) -> Vec3 {
+    if clay {
+        let seen = rotation * normal;
+        let key = Vec3::new(-0.30, 0.46, 0.84).normalize();
+        let diffuse = 0.5 + 0.5 * seen.dot(key);
+        return Vec3::new(0.58, 0.56, 0.52) * (0.37 + 0.63 * diffuse.powf(1.5));
+    }
     let n = normal.abs();
     let (base, sign) = match surface {
         Surface::Plane if n.z >= n.x && n.z >= n.y => (Vec3::new(0.27, 0.46, 0.68), normal.z),
@@ -523,6 +697,16 @@ pub fn nearest_face(
             }
         }
     }
+    // Bodies on the GPU: cast the mouse ray at their cached triangles instead.
+    for body in &projected.bodies {
+        let wanted = |face| include((body.id, face));
+        if let Some((face, depth)) = body.mesh.hit(body.view, position, wanted) {
+            if depth < closest {
+                closest = depth;
+                hit = Some(((body.id, face), depth));
+            }
+        }
+    }
     hit
 }
 
@@ -530,6 +714,79 @@ pub fn nearest_face(
 mod tests {
     use super::*;
     use cad_model::{BoxKernel, Document};
+
+    /// A busy scene for timing: 25 drilled, rounded blocks (about 60k triangles).
+    pub(crate) fn busy_scene() -> Document {
+        use cad_model::Feature;
+        let mut bodies = Vec::new();
+        for i in 0..5 {
+            for j in 0..5 {
+                let (x, y) = (f64::from(i) * 30., f64::from(j) * 30.);
+                let mut body = Body::extrude_rectangle([x, y, 0.], 20., 20., 10.)
+                    .unwrap()
+                    .with_feature(Feature::Hole {
+                        centre: [x + 10., y + 10., 10.],
+                        direction: [0., 0., -1.],
+                        diameter: 8.,
+                    })
+                    .unwrap();
+                for (cx, cy) in [(x, y), (x + 20., y), (x + 20., y + 20.), (x, y + 20.)] {
+                    body = body
+                        .with_feature(Feature::Fillet {
+                            start: [cx, cy, 0.],
+                            end: [cx, cy, 10.],
+                            radius: 3.,
+                        })
+                        .unwrap();
+                }
+                bodies.push(body);
+            }
+        }
+        Document::from_bodies(bodies)
+    }
+
+    /// `cargo test --release -p cad-view frame_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn frame_cost() {
+        let kernel = cad_occt::OcctKernel::default();
+        let doc = busy_scene();
+        let camera = Camera::default();
+        let view = View::new(doc.bodies(), &camera, 1.5);
+        let mut meshes = DisplayMeshes::default();
+        let mut frame = || {
+            let scene = project_scene_styled(
+                doc.ids().zip(doc.bodies()),
+                &kernel,
+                &mut meshes,
+                |_| view,
+                &[],
+                None,
+                false,
+            );
+            meshes.end_frame();
+            scene
+        };
+        let first = frame();
+        let triangles: usize = doc
+            .bodies()
+            .iter()
+            .map(|b| kernel.tessellate(b).triangles.len())
+            .sum();
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(frame());
+        }
+        let per_frame = start.elapsed().as_secs_f64() * 1000. / 50.;
+        let start = std::time::Instant::now();
+        let mut hits = 0;
+        for k in 0..200 {
+            let t = f32::from(k as u16) / 200.;
+            hits += usize::from(pick(&first, [t * 1.6 - 0.8, 0.3 - t * 0.6]).is_some());
+        }
+        let per_pick = start.elapsed().as_secs_f64() * 1000. / 200.;
+        println!("{triangles} triangles · scene {per_frame:.2} ms/frame · pick {per_pick:.3} ms ({hits}/200 hit)");
+    }
     #[test]
     fn edges_are_face_boundaries_not_diagonals() {
         let doc = Document::from_bodies(vec![Body::new([0.; 3], [2., 3., 4.]).unwrap()]);
@@ -541,7 +798,7 @@ mod tests {
             None,
         );
         // A box has 12 edges; its 6 face diagonals are not edges.
-        assert_eq!(projection.lines.len(), 12);
+        assert_eq!(projection.model_edges.len(), 12);
     }
 
     #[test]
@@ -550,6 +807,7 @@ mod tests {
             yaw: 0.,
             pitch: std::f32::consts::FRAC_PI_2,
             zoom: 1.,
+            ..Camera::default()
         };
         let bounds = [[-1.6, -1.2], [1.4, 1.3]];
         let view = View::new(&[], &camera, 1.5);
@@ -586,8 +844,12 @@ mod tests {
                 id,
             )
         };
-        let normal = draw(None);
-        let selected = draw(doc.id_at(0));
+        let mut normal = draw(None);
+        let mut selected = draw(doc.id_at(0));
+        // Selecting adds an outline only: the shaded triangles stay the same.
+        normal.move_to_cpu(|_| true);
+        selected.move_to_cpu(|_| true);
+        assert!(!normal.vertices.is_empty());
         assert_eq!(selected.vertices, normal.vertices);
         assert!(normal.outline.is_empty());
         assert_eq!(selected.outline.len(), 6);
@@ -600,6 +862,7 @@ mod tests {
             yaw: 0.,
             pitch: std::f32::consts::FRAC_PI_2,
             zoom: 1.,
+            ..Camera::default()
         };
         let projection = vertices(doc.ids().zip(doc.bodies()), &BoxKernel, &camera, 1., None);
         assert_eq!(pick(&projection, [0., 0.]), None);
@@ -627,6 +890,7 @@ mod tests {
             yaw: 0.,
             pitch: std::f32::consts::FRAC_PI_2,
             zoom: 1.,
+            ..Camera::default()
         };
         let scenes = [
             include_str!("../../../examples/drilled-block.cadscene"),
@@ -756,6 +1020,7 @@ mod tests {
             yaw: 0.0,
             pitch: std::f32::consts::FRAC_PI_2,
             zoom: 1.0,
+            ..Camera::default()
         };
         let front = Body::new([0., 0., 3.], [2.; 3]).unwrap();
         let back = Body::new([0.; 3], [2.; 3]).unwrap();
@@ -773,14 +1038,16 @@ mod tests {
     fn fits_all_demo_triangles_in_landscape_and_portrait() {
         let doc = cad_io::decode(cad_io::DEMO).unwrap();
         for aspect in [0.5, 2.0] {
-            let v = vertices(
+            let mut scene = vertices(
                 doc.ids().zip(doc.bodies()),
                 &BoxKernel,
                 &Camera::default(),
                 aspect,
                 None,
-            )
-            .vertices;
+            );
+            // Worked out on the CPU here, exactly as the GPU would place them.
+            scene.move_to_cpu(|_| true);
+            let v = scene.vertices;
             assert_eq!(v.len(), 72);
             assert!(v
                 .iter()

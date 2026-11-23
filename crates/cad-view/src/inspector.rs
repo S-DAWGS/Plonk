@@ -5,9 +5,12 @@ use cad_occt::OcctKernel;
 #[derive(Default)]
 pub struct Inspector {
     selected: Option<BodyId>,
+    /// More bodies selected with Shift-click or a box, after `selected`.
+    extra: Vec<BodyId>,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
     fields: [String; 3],
+    history: crate::history::History,
 }
 
 impl Inspector {
@@ -16,6 +19,7 @@ impl Inspector {
     }
 
     pub fn select(&mut self, doc: &Document, hit: Option<((BodyId, FaceId), Surface)>) {
+        self.extra.clear();
         self.selected = hit
             .map(|((id, _), _)| id)
             .filter(|&id| doc.index_of(id).is_some());
@@ -24,11 +28,13 @@ impl Inspector {
     }
 
     pub fn select_body(&mut self, doc: &Document, id: BodyId) {
+        self.extra.clear();
         self.selected = Some(id);
         self.reset(doc);
     }
 
     pub fn select_edge(&mut self, doc: &Document, hit: Option<EdgeHit>) {
+        self.extra.clear();
         self.selected = hit.map(|edge| edge.body);
         self.reset(doc);
         self.edge = hit;
@@ -47,10 +53,43 @@ impl Inspector {
     }
 
     pub fn delete(&mut self, doc: &mut Document) {
-        if let Some(id) = self.selected {
+        for id in self.all(doc) {
             doc.delete(id);
         }
         self.select(doc, None);
+    }
+
+    /// Every selected body that still exists: the first one, then the others.
+    pub fn all(&self, doc: &Document) -> Vec<BodyId> {
+        self.selected
+            .into_iter()
+            .chain(self.extra.iter().copied())
+            .filter(|&id| doc.index_of(id).is_some())
+            .collect()
+    }
+
+    /// Shift-click: add a body to the selection, or take it out if it is in it.
+    pub fn toggle_body(&mut self, doc: &Document, id: BodyId) {
+        if self.selected.is_none() {
+            return self.select_body(doc, id);
+        }
+        if self.selected == Some(id) {
+            self.selected = (!self.extra.is_empty()).then(|| self.extra.remove(0));
+            self.reset(doc);
+        } else if let Some(at) = self.extra.iter().position(|&e| e == id) {
+            self.extra.remove(at);
+        } else {
+            self.extra.push(id);
+        }
+    }
+
+    /// Box select: add bodies (without taking any out).
+    pub fn add_bodies(&mut self, doc: &Document, ids: &[BodyId]) {
+        for &id in ids {
+            if !self.all(doc).contains(&id) {
+                self.toggle_body(doc, id);
+            }
+        }
     }
 
     pub fn face_label(&self) -> Option<String> {
@@ -106,6 +145,16 @@ impl Inspector {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+        self.draw_body(ui, doc, kernel);
+        if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
+            ui.separator();
+            if self.history.ui(ui, doc, kernel, id) {
+                self.reset(doc);
+            }
+        }
+    }
+
+    fn draw_body(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
         let ctx = ui.ctx().clone();
         let (enter, escape) = ctx.input(|input| {
             (
@@ -126,7 +175,10 @@ impl Inspector {
             && !body.features().iter().any(|f| {
                 matches!(
                     f,
-                    Feature::Boolean { .. } | Feature::Shell { .. } | Feature::Push { .. }
+                    Feature::Boolean { .. }
+                        | Feature::Shell { .. }
+                        | Feature::Push { .. }
+                        | Feature::Draft { .. }
                 )
             });
         if !sized {

@@ -140,6 +140,25 @@ pub(crate) mod bridge {
         fn compound_add(compound: Pin<&mut TopoDS_Shape>, shape: &TopoDS_Shape) -> Result<()>;
         fn write_step(shape: &TopoDS_Shape, path: &str) -> Result<()>;
         fn read_step(path: &str) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// A closed outline offset by `distance` (out if positive), as edge records.
+        fn offset_outline(segments: &[f64], distance: f64) -> Result<Vec<f64>>;
+        /// The boundary of a face, 19 numbers per edge (see occt.cpp).
+        fn face_loops(shape: &TopoDS_Shape, index: u32) -> Result<Vec<f64>>;
+        /// Remove the face nearest (x, y, z) and heal the solid.
+        fn remove_face(
+            shape: &TopoDS_Shape,
+            x: f64,
+            y: f64,
+            z: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Move the face nearest (x, y, z) along its normal; neighbours follow.
+        fn offset_face(
+            shape: &TopoDS_Shape,
+            x: f64,
+            y: f64,
+            z: f64,
+            distance: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
         /// Sweep the flat face through p facing n by `distance` (out if positive).
         #[allow(clippy::too_many_arguments)]
         fn push_face(
@@ -152,19 +171,25 @@ pub(crate) mod bridge {
             nz: f64,
             distance: f64,
         ) -> Result<UniquePtr<TopoDS_Shape>>;
-        /// Fillet (or chamfer, with `bevel`) straight edges given as 6 numbers each.
+        /// Fillet (or chamfer, with `bevel`) edges given as ends and middle, 9 numbers each.
         fn round_edges(
             shape: &TopoDS_Shape,
             ends: &[f64],
             size: f64,
             bevel: bool,
         ) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// Tilt a flat face: face point, normal, pull direction, neutral point (12 numbers).
+        fn draft_face(
+            shape: &TopoDS_Shape,
+            v: &[f64],
+            degrees: f64,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
         /// A copy placed by a 3x3 matrix (rows) and a shift.
         fn transform(shape: &TopoDS_Shape, m: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;
         /// Each solid of a STEP file as its own STEP text.
         fn step_solids(path: &str) -> Result<Vec<String>>;
         fn step_text_shape(text: &str) -> Result<UniquePtr<TopoDS_Shape>>;
-        /// A closed outline (10 numbers per segment, see occt.cpp) swept by (dx, dy, dz).
+        /// A closed outline (13 numbers per segment, see occt.cpp) swept by (dx, dy, dz).
         fn make_profile_prism(
             segments: &[f64],
             dx: f64,

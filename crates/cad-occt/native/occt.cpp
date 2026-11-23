@@ -22,6 +22,17 @@
 #include <Interface_Static.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <TopExp_Explorer.hxx>
+#include <BRepAlgoAPI_Defeaturing.hxx>
+#include <BRepOffsetAPI_MakeOffset.hxx>
+#include <BRepOffset_MakeOffset.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepTools.hxx>
+#include <BRepTools_WireExplorer.hxx>
+#include <gp_Circ.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <TColgp_Array1OfPnt.hxx>
+#include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <gp_Trsf.hxx>
 #include <sstream>
@@ -316,6 +327,22 @@ TopoDS_Edge line_edge(const TopoDS_Shape& shape, double x1, double y1, double z1
     throw std::runtime_error("the selected edge no longer exists on this body");
 }
 
+// The edge from a to b (a closed edge has a == b) whose middle point is m.
+TopoDS_Edge edge_through(const TopoDS_Shape& shape, const double* v) {
+    for (const TopoDS_Edge& edge : physical_edges(shape)) {
+        TopoDS_Vertex v1, v2;
+        TopExp::Vertices(edge, v1, v2);
+        const gp_Pnt a = BRep_Tool::Pnt(v1), b = BRep_Tool::Pnt(v2);
+        const bool ends = (near(a, v[0], v[1], v[2]) && near(b, v[3], v[4], v[5])) ||
+                          (near(a, v[3], v[4], v[5]) && near(b, v[0], v[1], v[2]));
+        if (!ends) continue;
+        BRepAdaptor_Curve curve(edge);
+        const gp_Pnt middle = curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()));
+        if (middle.Distance(gp_Pnt(v[6], v[7], v[8])) <= 1e-5) return edge;
+    }
+    throw std::runtime_error("the selected edge no longer exists on this body");
+}
+
 // The flat face containing (px, py, pz) whose outward normal is (nx, ny, nz).
 TopoDS_Face flat_face(const TopoDS_Shape& shape, double px, double py, double pz, double nx,
                       double ny, double nz) {
@@ -336,6 +363,113 @@ TopoDS_Face flat_face(const TopoDS_Shape& shape, double px, double py, double pz
 }
 
 }  // namespace
+
+namespace {
+// Append one record (19 numbers, see face_loops) per edge of `wire`, in order.
+void push_wire(rust::Vec<double>& out, double loop, const TopoDS_Wire& wire, const TopoDS_Face* face) {
+    auto push = [&](const gp_XYZ& p) {
+        out.push_back(p.X());
+        out.push_back(p.Y());
+        out.push_back(p.Z());
+    };
+    BRepTools_WireExplorer it;
+    if (face) it.Init(wire, *face); else it.Init(wire);
+    for (; it.More(); it.Next()) {
+        const TopoDS_Edge& edge = it.Current();
+        if (BRep_Tool::Degenerated(edge)) continue;
+        BRepAdaptor_Curve curve(edge);
+        double first = curve.FirstParameter(), last = curve.LastParameter();
+        if (edge.Orientation() == TopAbs_REVERSED) std::swap(first, last);
+        const GeomAbs_CurveType type = curve.GetType();
+        out.push_back(loop);
+        out.push_back(type == GeomAbs_Line ? 0. : type == GeomAbs_Circle ? 1. : 2.);
+        out.push_back(static_cast<double>(type));
+        push(curve.Value(first).XYZ());
+        push(curve.Value(0.5 * (first + last)).XYZ());
+        push(curve.Value(last).XYZ());
+        if (type == GeomAbs_Circle) {
+            const gp_Circ circle = curve.Circle();
+            push(circle.Location().XYZ());
+            push(circle.Axis().Direction().XYZ());
+            out.push_back(circle.Radius());
+        } else {
+            for (int k = 0; k < 7; ++k) out.push_back(0.);
+        }
+    }
+}
+}  // namespace
+
+// The boundary of face `index` (0-based, in TopExp map order, as in tessellate):
+// 19 numbers per edge, outer wire first, edges in wire order:
+// loop, kind (0 line, 1 circle or arc, 2 other), curve type code, start, middle,
+// end (in the wire's direction), centre, axis (circles), radius.
+rust::Vec<double> face_loops(const TopoDS_Shape& shape, uint32_t index) {
+    return guarded("face outline", [&] {
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(shape, TopAbs_FACE, faces);
+        if (index >= static_cast<uint32_t>(faces.Extent()))
+            throw std::runtime_error("no such face");
+        const TopoDS_Face face = TopoDS::Face(faces(static_cast<int>(index) + 1));
+        const TopoDS_Wire outer = BRepTools::OuterWire(face);
+        std::vector<TopoDS_Wire> wires{outer};
+        for (TopExp_Explorer it(face, TopAbs_WIRE); it.More(); it.Next()) {
+            const TopoDS_Wire wire = TopoDS::Wire(it.Current());
+            if (!wire.IsSame(outer)) wires.push_back(wire);
+        }
+        rust::Vec<double> out;
+        for (size_t loop = 0; loop < wires.size(); ++loop)
+            push_wire(out, static_cast<double>(loop), wires[loop], &face);
+        return out;
+    });
+}
+
+namespace {
+// The face nearest to (x, y, z), within half a millimetre.
+TopoDS_Face face_near(const TopoDS_Shape& shape, double x, double y, double z) {
+    const TopoDS_Vertex point = BRepBuilderAPI_MakeVertex(gp_Pnt(x, y, z));
+    TopoDS_Face best;
+    double nearest = 0.5;
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+        BRepExtrema_DistShapeShape distance(point, it.Current());
+        if (distance.IsDone() && distance.Value() < nearest) {
+            nearest = distance.Value();
+            best = TopoDS::Face(it.Current());
+        }
+    }
+    if (best.IsNull()) throw std::runtime_error("the chosen face no longer exists on this body");
+    return best;
+}
+}  // namespace
+
+// Remove the face at (x, y, z) and heal the solid around it (defeaturing).
+std::unique_ptr<TopoDS_Shape> remove_face(const TopoDS_Shape& shape, double x, double y, double z) {
+    return guarded("delete face", [&] {
+        BRepAlgoAPI_Defeaturing defeature;
+        defeature.SetShape(shape);
+        defeature.AddFaceToRemove(face_near(shape, x, y, z));
+        defeature.SetRunParallel(Standard_False);
+        defeature.SetToFillHistory(Standard_False);
+        defeature.Build();
+        if (!defeature.IsDone() || defeature.HasErrors())
+            throw std::runtime_error("the faces around it can't be extended to close the gap");
+        return std::make_unique<TopoDS_Shape>(defeature.Shape());
+    });
+}
+
+// Move the face at (x, y, z) `distance` along its outward normal; its neighbours
+// stretch to meet it.
+std::unique_ptr<TopoDS_Shape> offset_face(const TopoDS_Shape& shape, double x, double y, double z,
+                                          double distance) {
+    return guarded("offset face", [&] {
+        BRepOffset_MakeOffset maker;
+        maker.Initialize(shape, 0., 1e-6, BRepOffset_Skin, Standard_False, Standard_False,
+                         GeomAbs_Intersection, Standard_False);
+        maker.SetOffsetOnFace(face_near(shape, x, y, z), distance);
+        maker.MakeOffsetShape();
+        if (!maker.IsDone()) throw std::runtime_error("the neighbouring faces can't follow that far");
+        return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
 
 // Sweep one flat face straight out (distance > 0, adding material) or in (cutting).
 std::unique_ptr<TopoDS_Shape> push_face(const TopoDS_Shape& shape, double px, double py, double pz,
@@ -366,24 +500,40 @@ std::unique_ptr<TopoDS_Shape> push_face(const TopoDS_Shape& shape, double px, do
 std::unique_ptr<TopoDS_Shape> round_edges(const TopoDS_Shape& shape, rust::Slice<const double> ends,
                                           double size, bool bevel) {
     return guarded(bevel ? "chamfer" : "fillet", [&] {
-        if (ends.size() == 0 || ends.size() % 6 != 0)
-            throw std::runtime_error("edges need 6 numbers each");
+        if (ends.size() == 0 || ends.size() % 9 != 0)
+            throw std::runtime_error("edges need 9 numbers each");
+        // Edges that continue smoothly from a picked edge are rounded with it.
         if (bevel) {
             BRepFilletAPI_MakeChamfer maker(shape);
-            for (size_t i = 0; i < ends.size(); i += 6)
-                maker.Add(size, line_edge(shape, ends[i], ends[i + 1], ends[i + 2], ends[i + 3],
-                                          ends[i + 4], ends[i + 5]));
+            for (size_t i = 0; i < ends.size(); i += 9)
+                maker.Add(size, edge_through(shape, ends.data() + i));
             maker.Build();
             if (!maker.IsDone()) throw std::runtime_error("Open CASCADE could not build these chamfers");
             return std::make_unique<TopoDS_Shape>(maker.Shape());
         }
         BRepFilletAPI_MakeFillet maker(shape);
-        for (size_t i = 0; i < ends.size(); i += 6)
-            maker.Add(size, line_edge(shape, ends[i], ends[i + 1], ends[i + 2], ends[i + 3],
-                                      ends[i + 4], ends[i + 5]));
+        for (size_t i = 0; i < ends.size(); i += 9)
+            maker.Add(size, edge_through(shape, ends.data() + i));
         maker.Build();
         if (!maker.IsDone()) throw std::runtime_error("Open CASCADE could not build these fillets");
         return std::make_unique<TopoDS_Shape>(maker.Shape());
+    });
+}
+
+// Tilt one flat face by `degrees` about where it meets the neutral plane (through
+// `neutral`, across the pull direction). v: face point, face normal, direction, neutral.
+std::unique_ptr<TopoDS_Shape> draft_face(const TopoDS_Shape& shape, rust::Slice<const double> v,
+                                         double degrees) {
+    return guarded("draft", [&] {
+        if (v.size() != 12) throw std::runtime_error("draft needs 12 numbers");
+        const TopoDS_Face face = flat_face(shape, v[0], v[1], v[2], v[3], v[4], v[5]);
+        const gp_Dir direction(v[6], v[7], v[8]);
+        BRepOffsetAPI_DraftAngle draft(shape);
+        draft.Add(face, direction, degrees * M_PI / 180., gp_Pln(gp_Pnt(v[9], v[10], v[11]), direction));
+        if (!draft.AddDone()) throw std::runtime_error("this face can't be drafted in that direction");
+        draft.Build();
+        if (!draft.IsDone()) throw std::runtime_error("Open CASCADE could not draft this face");
+        return std::make_unique<TopoDS_Shape>(draft.Shape());
     });
 }
 
@@ -586,17 +736,46 @@ std::unique_ptr<TopoDS_Shape> unify(const TopoDS_Shape& shape) {
     });
 }
 
-// Each segment is 10 numbers: a kind (0 line, 1 arc, 2 circle) and 9 values.
-// Line: a, b. Arc: start, a point on the arc, end. Circle: centre, normal, radius.
+static TopoDS_Face profile_face(rust::Slice<const double> segments);
+
+// A closed planar outline grown (distance > 0) or shrunk by `distance`, corners
+// rounded with arcs. Records as in face_loops, one loop per resulting wire.
+rust::Vec<double> offset_outline(rust::Slice<const double> segments, double distance) {
+    return guarded("offset outline", [&] {
+        BRepOffsetAPI_MakeOffset maker(profile_face(segments), GeomAbs_Arc);
+        maker.Perform(distance);
+        if (!maker.IsDone()) throw std::runtime_error("the outline can't be offset that far");
+        rust::Vec<double> out;
+        double loop = 0.;
+        for (TopExp_Explorer it(maker.Shape(), TopAbs_WIRE); it.More(); it.Next())
+            push_wire(out, loop++, TopoDS::Wire(it.Current()), nullptr);
+        if (out.empty()) throw std::runtime_error("nothing is left at that offset");
+        return out;
+    });
+}
+
+// Each segment is 13 numbers: a kind (0 line, 1 arc, 2 circle, 3 cubic Bezier) and
+// four points. Line: a, b. Arc: start, a point on the arc, end. Circle: centre,
+// normal, (radius, 0, 0). Bezier: a, c1, c2, b.
 static TopoDS_Wire curve_wire(rust::Slice<const double> segments, bool closed) {
-    if (segments.size() == 0 || segments.size() % 10 != 0)
+    if (segments.size() == 0 || segments.size() % 13 != 0)
         throw std::runtime_error("malformed segment list");
     BRepBuilderAPI_MakeWire wire;
-    for (size_t i = 0; i < segments.size(); i += 10) {
+    for (size_t i = 0; i < segments.size(); i += 13) {
         const double* v = segments.data() + i;
         const gp_Pnt p(v[1], v[2], v[3]), q(v[4], v[5], v[6]), r(v[7], v[8], v[9]);
         TopoDS_Edge edge;
         switch (static_cast<int>(v[0])) {
+        case 3: {
+            TColgp_Array1OfPnt poles(1, 4);
+            poles(1) = p;
+            poles(2) = q;
+            poles(3) = r;
+            poles(4) = gp_Pnt(v[10], v[11], v[12]);
+            Handle(Geom_BezierCurve) bezier = new Geom_BezierCurve(poles);
+            edge = BRepBuilderAPI_MakeEdge(bezier).Edge();
+            break;
+        }
         case 0:
             edge = BRepBuilderAPI_MakeEdge(p, q).Edge();
             break;

@@ -86,11 +86,40 @@ impl Solid {
         Self::wrap(bridge::push_face(&self.0, px, py, pz, nx, ny, nz, distance))
     }
 
+    /// Remove the face nearest `point` and heal the solid.
+    pub fn remove_face(&self, point: Point) -> Result<Self, String> {
+        check("delete face", &point, &[1.])?;
+        Self::wrap(bridge::remove_face(&self.0, point[0], point[1], point[2]))
+    }
+
+    /// Move the face nearest `point` by `distance` along its normal.
+    pub fn offset_face(&self, point: Point, distance: f64) -> Result<Self, String> {
+        check("offset face", &point, &[distance.abs()])?;
+        Self::wrap(bridge::offset_face(
+            &self.0, point[0], point[1], point[2], distance,
+        ))
+    }
+
     /// Fillet (or chamfer) several straight edges together.
-    pub fn round(&self, edges: &[[Point; 2]], size: f64, bevel: bool) -> Result<Self, String> {
-        let ends: Vec<f64> = edges.iter().flat_map(|[a, b]| [*a, *b].concat()).collect();
+    pub fn round(&self, edges: &[[Point; 3]], size: f64, bevel: bool) -> Result<Self, String> {
+        let ends: Vec<f64> = edges.iter().flat_map(|e| e.concat()).collect();
         check("edges", &ends, &[size])?;
         Self::wrap(bridge::round_edges(&self.0, &ends, size, bevel))
+    }
+
+    /// Tilt the flat face through `point` (outward `normal`) by `degrees`, pivoting on
+    /// the plane through `neutral` across `direction`.
+    pub fn draft(
+        &self,
+        point: Point,
+        normal: Point,
+        direction: Point,
+        neutral: Point,
+        degrees: f64,
+    ) -> Result<Self, String> {
+        let v = [point, normal, direction, neutral].concat();
+        check("draft", &v, &[degrees.abs()])?;
+        Self::wrap(bridge::draft_face(&self.0, &v, degrees))
     }
 
     /// A copy placed by a matrix and shift.
@@ -213,7 +242,7 @@ impl Solid {
             .collect();
         Ok(TriMesh {
             planes,
-            mesh: Mesh {
+            mesh: Rc::new(Mesh {
                 faces: data
                     .faces
                     .iter()
@@ -232,7 +261,7 @@ impl Solid {
                     .collect(),
                 vertices,
                 triangles,
-            },
+            }),
             manifold: data.manifold,
             unmatched_edges: data.unmatched_edges as usize,
             overused_edges: data.overused_edges as usize,
@@ -251,22 +280,23 @@ impl Solid {
     }
 }
 
-/// A profile as the bridge's segment list: 10 numbers per curve.
+/// A profile as the bridge's segment list: 13 numbers per curve.
 fn segments(curves: &[Curve]) -> Vec<f64> {
     let mut out = Vec::new();
     for curve in curves {
-        let (kind, values): (f64, [Point; 3]) = match *curve {
-            Curve::Line { a, b } => (0., [a, b, [0.; 3]]),
+        let (kind, values): (f64, [Point; 4]) = match *curve {
+            Curve::Line { a, b } => (0., [a, b, [0.; 3], [0.; 3]]),
             Curve::Arc { start, end, .. } => {
                 // Any point strictly inside the arc fixes it; use the middle sample.
                 let samples = curve.samples();
-                (1., [start, samples[samples.len() / 2], end])
+                (1., [start, samples[samples.len() / 2], end, [0.; 3]])
             }
             Curve::Circle {
                 centre,
                 normal,
                 radius,
-            } => (2., [centre, normal, [radius, 0., 0.]]),
+            } => (2., [centre, normal, [radius, 0., 0.], [0.; 3]]),
+            Curve::Bezier { a, c1, c2, b } => (3., [a, c1, c2, b]),
         };
         out.push(kind);
         out.extend(values.iter().flatten());
@@ -285,6 +315,7 @@ fn profile_numbers(profile: &Profile, distance: f64) -> Vec<f64> {
     for curve in &profile.curves {
         match *curve {
             Curve::Line { a, b } => out.extend([[0.; 3], a, b].concat()),
+            Curve::Bezier { a, c1, c2, b } => out.extend([[3., 0., 0.], a, c1, c2, b].concat()),
             Curve::Arc {
                 centre,
                 normal,
@@ -334,7 +365,8 @@ impl Default for Tolerance {
 /// still give a non-manifold mesh, e.g. where a bore touches a wall along a line.
 #[derive(Clone, Debug)]
 pub struct TriMesh {
-    pub mesh: Mesh,
+    /// Shared, so the viewport can hold on to it (and its GPU copy) without copying.
+    pub mesh: Rc<Mesh>,
     /// For each face of `mesh.faces`: its plane if the face is planar.
     pub planes: Vec<Option<Plane>>,
     pub manifold: bool,
@@ -403,6 +435,28 @@ fn recipe_bits(body: &Body) -> Vec<u64> {
     out
 }
 
+/// Hash of an imported part's STEP text. The text can be megabytes and the cache is
+/// asked about every body every frame, so each file is hashed once and remembered by
+/// its shared pointer (a `Weak`, so a forgotten import frees its text).
+fn step_hash(step: &std::sync::Arc<String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Weak};
+    thread_local! {
+        static KNOWN: RefCell<Vec<(Weak<String>, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    KNOWN.with_borrow_mut(|known| {
+        if let Some((_, hash)) = known.iter().find(|(w, _)| w.as_ptr() == Arc::as_ptr(step)) {
+            return *hash;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        step.hash(&mut hasher);
+        let hash = hasher.finish();
+        known.retain(|(w, _)| w.strong_count() > 0);
+        known.push((Arc::downgrade(step), hash));
+        hash
+    })
+}
+
 fn recipe(body: &Body) -> RecipeKey {
     let through = match body {
         Body::DrilledBox { hole, .. } => {
@@ -414,14 +468,9 @@ fn recipe(body: &Body) -> RecipeKey {
     let import = match body {
         Body::Imported {
             step, placement, ..
-        } => {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            step.hash(&mut hasher);
-            std::iter::once(hasher.finish())
-                .chain(placement.iter().map(|v| v.to_bits()))
-                .collect()
-        }
+        } => std::iter::once(step_hash(step))
+            .chain(placement.iter().map(|v| v.to_bits()))
+            .collect(),
         _ => Vec::new(),
     };
     RecipeKey {
@@ -504,11 +553,20 @@ fn recipe(body: &Body) -> RecipeKey {
                     normal,
                     distance,
                 } => [[6., 0., 0.], *point, *normal, [*distance, 0., 0.]].concat(),
+                Feature::RemoveFace { point } => [[9., 0., 0.], *point].concat(),
+                Feature::OffsetFace { point, distance } => [[10., *distance, 0.], *point].concat(),
                 Feature::Round { edges, size, bevel } => {
                     let mut v = vec![7., f64::from(u8::from(*bevel)), *size];
-                    v.extend(edges.iter().flat_map(|[a, b]| [*a, *b].concat()));
+                    v.extend(edges.iter().flat_map(|e| e.concat()));
                     v
                 }
+                Feature::Draft {
+                    point,
+                    normal,
+                    direction,
+                    neutral,
+                    angle,
+                } => [[8., *angle, 0.], *point, *normal, *direction, *neutral].concat(),
                 Feature::Boolean { op, body } => {
                     let bits = recipe_bits(body);
                     [
@@ -523,11 +581,176 @@ fn recipe(body: &Body) -> RecipeKey {
     }
 }
 
+/// One edge of a face boundary, read exactly from the B-rep.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryEdge {
+    /// A line, arc or full circle, as a sketch curve (arcs run counter-clockwise
+    /// about their normal from `start` to `end`).
+    Exact(Curve),
+    /// A curve that isn't a line or a circle (an ellipse, B-spline, ...): its
+    /// geometry type and points along it in the boundary's direction.
+    Unsupported {
+        kind: &'static str,
+        points: [Point; 3],
+    },
+}
+
+/// A flat face's boundary: the outer loop first, then each hole, edges in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceBoundary {
+    pub loops: Vec<Vec<BoundaryEdge>>,
+}
+
+impl FaceBoundary {
+    /// The loops as exact curves, or `None` when any edge is unsupported.
+    pub fn exact_loops(&self) -> Option<Vec<Vec<Curve>>> {
+        self.loops
+            .iter()
+            .map(|edges| {
+                edges
+                    .iter()
+                    .map(|e| match e {
+                        BoundaryEdge::Exact(curve) => Some(*curve),
+                        BoundaryEdge::Unsupported { .. } => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Every unsupported edge, with its loop.
+    pub fn unsupported(&self) -> Vec<(usize, &'static str, [Point; 3])> {
+        self.loops
+            .iter()
+            .enumerate()
+            .flat_map(|(l, edges)| {
+                edges.iter().filter_map(move |e| match e {
+                    BoundaryEdge::Unsupported { kind, points } => Some((l, *kind, *points)),
+                    BoundaryEdge::Exact(_) => None,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Name of an OCCT GeomAbs_CurveType code.
+fn curve_type_name(code: f64) -> &'static str {
+    match code as i64 {
+        0 => "line",
+        1 => "circle",
+        2 => "ellipse",
+        3 => "hyperbola",
+        4 => "parabola",
+        5 => "Bézier curve",
+        6 => "B-spline curve",
+        7 => "offset curve",
+        _ => "free-form curve",
+    }
+}
+
+impl Evaluated {
+    /// The flat face whose outward normal points along `direction`, the one furthest
+    /// out that way when several do (the outside face of a plate, not a pocket floor).
+    pub fn face_facing(&self, direction: Point) -> Option<usize> {
+        let l = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
+        let d = direction.map(|v| v / l);
+        let dot = |a: Point, b: Point| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        self.mesh
+            .planes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.map(|p| (i, p)))
+            .filter(|(_, p)| dot(p.normal, d) > 1. - 1e-6)
+            .max_by(|a, b| dot(a.1.origin, d).total_cmp(&dot(b.1.origin, d)))
+            .map(|(i, _)| i)
+    }
+}
+
+impl Solid {
+    /// The exact boundary of face `index` (as numbered in the mesh), outer loop first.
+    pub fn face_boundary(&self, index: usize) -> Result<FaceBoundary, String> {
+        let raw = bridge::face_loops(&self.0, index as u32).map_err(|e| e.to_string())?;
+        Ok(FaceBoundary::from_records(&raw))
+    }
+}
+
+/// A closed planar outline grown (`distance` > 0) or shrunk, corners rounded with
+/// arcs, read exactly. Lines and arcs stay lines and arcs.
+pub fn offset_outline(profile: &Profile, distance: f64) -> Result<FaceBoundary, String> {
+    profile.validate().map_err(str::to_owned)?;
+    let raw =
+        bridge::offset_outline(&segments(&profile.curves), distance).map_err(|e| e.to_string())?;
+    Ok(FaceBoundary::from_records(&raw))
+}
+
+impl FaceBoundary {
+    /// Parse the bridge's 19-number edge records.
+    fn from_records(raw: &[f64]) -> Self {
+        let mut loops: Vec<Vec<BoundaryEdge>> = Vec::new();
+        for r in raw.chunks_exact(19) {
+            let p = |i: usize| [r[i], r[i + 1], r[i + 2]];
+            let (start, middle, end, centre, axis, radius) =
+                (p(3), p(6), p(9), p(12), p(15), r[18]);
+            let edge = match r[1] as i64 {
+                0 => BoundaryEdge::Exact(Curve::Line { a: start, b: end }),
+                1 => {
+                    let gap = (0..3).map(|i| (start[i] - end[i]).powi(2)).sum::<f64>();
+                    if gap.sqrt() < 1e-9 {
+                        BoundaryEdge::Exact(Curve::Circle {
+                            centre,
+                            normal: axis,
+                            radius,
+                        })
+                    } else {
+                        // Choose the normal so the arc runs counter-clockwise from
+                        // start through the middle to the end.
+                        let arc = |normal: Point| Curve::Arc {
+                            centre,
+                            normal,
+                            start,
+                            end,
+                        };
+                        let forward = arc(axis);
+                        let on = |c: &Curve| {
+                            let m = c.at(0.5);
+                            let gap = (0..3).map(|i| (m[i] - middle[i]).powi(2)).sum::<f64>();
+                            gap.sqrt() < 1e-6 * radius.max(1.)
+                        };
+                        if on(&forward) {
+                            BoundaryEdge::Exact(forward)
+                        } else {
+                            BoundaryEdge::Exact(arc(axis.map(|v| -v)))
+                        }
+                    }
+                }
+                _ => BoundaryEdge::Unsupported {
+                    kind: curve_type_name(r[2]),
+                    points: [start, middle, end],
+                },
+            };
+            let l = r[0] as usize;
+            while loops.len() <= l {
+                loops.push(Vec::new());
+            }
+            loops[l].push(edge);
+        }
+        FaceBoundary { loops }
+    }
+}
+
+/// A finished shape, and the frame it was last asked for.
+struct Cached {
+    shape: Rc<Result<Evaluated, String>>,
+    used: u64,
+}
+
 /// Evaluates body recipes with Open CASCADE and caches each distinct recipe.
 #[derive(Default)]
 pub struct OcctKernel {
     tolerance: Tolerance,
-    cache: RefCell<HashMap<RecipeKey, Rc<Result<Evaluated, String>>>>,
+    cache: RefCell<HashMap<RecipeKey, Cached>>,
+    /// Counts calls to [`OcctKernel::forget_unused`], one per drawn frame.
+    frame: Cell<u64>,
     booleans: Cell<usize>,
     fillets: Cell<usize>,
 }
@@ -542,12 +765,38 @@ impl OcctKernel {
 
     pub fn evaluate(&self, body: &Body) -> Rc<Result<Evaluated, String>> {
         let key = recipe(body);
-        if let Some(hit) = self.cache.borrow().get(&key) {
-            return hit.clone();
+        let now = self.frame.get();
+        if let Some(hit) = self.cache.borrow_mut().get_mut(&key) {
+            hit.used = now;
+            return hit.shape.clone();
         }
-        let result = Rc::new(self.build(body));
-        self.cache.borrow_mut().insert(key, result.clone());
-        result
+        let shape = Rc::new(self.build(body));
+        let cached = Cached {
+            shape: shape.clone(),
+            used: now,
+        };
+        self.cache.borrow_mut().insert(key, cached);
+        shape
+    }
+
+    /// Call once per drawn frame. Dragging a face or a fillet size builds a new
+    /// solid at every mouse position; without this they would pile up forever.
+    /// Shapes on screen are asked for every frame, so they always stay; anything
+    /// unused for 120 frames goes once more than 64 shapes are kept.
+    pub fn forget_unused(&self) {
+        const KEEP: usize = 64;
+        const FRAMES: u64 = 120;
+        let now = self.frame.get() + 1;
+        self.frame.set(now);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() > KEEP {
+            cache.retain(|_, c| now - c.used <= FRAMES);
+        }
+    }
+
+    /// How many shapes are cached (for tests).
+    pub fn cached_shapes(&self) -> usize {
+        self.cache.borrow().len()
     }
 
     /// Read a STEP file as one imported body per solid, each with its bounding box.
@@ -641,6 +890,101 @@ impl OcctKernel {
             }
         }
         (low > 0.).then_some(low)
+    }
+
+    /// The largest fillet (or, with `bevel`, chamfer) size that the kernel builds on
+    /// all `edges` of `base` together, found by bisection to 1e-7 mm below `upper`.
+    /// Each try is a full evaluation with the same checks as applying it. `None`
+    /// when not even a tiny size works.
+    pub fn largest_round(
+        &self,
+        base: &Body,
+        edges: &[[Point; 3]],
+        bevel: bool,
+        upper: f64,
+    ) -> Option<f64> {
+        let works = |size: f64| {
+            base.drawn()
+                .with_feature(Feature::Round {
+                    edges: edges.to_vec(),
+                    size,
+                    bevel,
+                })
+                .is_ok_and(|body| self.evaluate(&body).is_ok())
+        };
+        if !upper.is_finite() || upper <= 0. {
+            return None;
+        }
+        if works(upper) {
+            return Some(upper);
+        }
+        let (mut low, mut high) = (0., upper);
+        while high - low > 1e-7 {
+            let mid = 0.5 * (low + high);
+            if works(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        (low > 0. && works(low)).then_some(low)
+    }
+
+    /// Width (mm) of the narrowest flat face left beside the given straight edges of
+    /// `base` after `rounded` was made from it: for each flat face of `base` that an
+    /// edge lies on, the extent across the edge of the same plane's faces in
+    /// `rounded`, measured from its triangles; 0 when the face is gone. `None` when
+    /// the edges lie on no flat face or a body can't be built.
+    pub fn flat_strip(&self, base: &Body, rounded: &Body, edges: &[[Point; 3]]) -> Option<f64> {
+        let before = self.evaluate(base);
+        let before = before.as_ref().as_ref().ok()?;
+        let after = self.evaluate(rounded);
+        let after = after.as_ref().as_ref().ok()?;
+        let dot = |a: Point, b: Point| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let sub = |a: Point, b: Point| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let mut narrowest: Option<f64> = None;
+        for &[a, b, _] in edges {
+            let along = sub(b, a);
+            let length = dot(along, along).sqrt();
+            if length < 1e-9 {
+                continue;
+            }
+            for plane in before.mesh.planes.iter().flatten() {
+                let on = |p: Point| dot(plane.normal, sub(p, plane.origin)).abs() < 1e-6;
+                if !on(a) || !on(b) {
+                    continue;
+                }
+                let n = plane.normal;
+                let across = [
+                    n[1] * along[2] - n[2] * along[1],
+                    n[2] * along[0] - n[0] * along[2],
+                    n[0] * along[1] - n[1] * along[0],
+                ]
+                .map(|v| v / length);
+                let mesh = &after.mesh.mesh;
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (face, other) in after.mesh.planes.iter().enumerate() {
+                    let Some(other) = other else { continue };
+                    let same = dot(other.normal, n) > 1. - 1e-9
+                        && dot(n, sub(other.origin, plane.origin)).abs() < 1e-6;
+                    if !same {
+                        continue;
+                    }
+                    for (t, f) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
+                        if f.0 == face {
+                            for &i in t {
+                                let w = dot(mesh.vertices[i], across);
+                                lo = lo.min(w);
+                                hi = hi.max(w);
+                            }
+                        }
+                    }
+                }
+                let width = if lo.is_finite() { hi - lo } else { 0. };
+                narrowest = Some(narrowest.map_or(width, |w: f64| w.min(width)));
+            }
+        }
+        narrowest
     }
 
     fn build(&self, body: &Body) -> Result<Evaluated, String> {
@@ -807,6 +1151,48 @@ impl OcctKernel {
                 }
                 Ok(pushed)
             }
+            Feature::Draft {
+                point,
+                normal,
+                direction,
+                neutral,
+                angle,
+            } => {
+                let drafted = solid
+                    .draft(point, normal, direction, neutral, angle)
+                    .map_err(|e| format!("Draft {angle}° (step {step}) failed: {e}"))?;
+                let facts = drafted.facts()?;
+                if !facts.valid || facts.solids != 1 {
+                    return Err(format!(
+                        "Draft {angle}° (step {step}) gave an invalid solid. Try a smaller angle or another face."
+                    ));
+                }
+                Ok(drafted)
+            }
+            Feature::RemoveFace { point } => {
+                let healed = solid
+                    .remove_face(point)
+                    .map_err(|e| format!("Delete face (step {step}) failed: {e}"))?;
+                let facts = healed.facts()?;
+                if !facts.valid || facts.solids != 1 {
+                    return Err(format!(
+                        "Delete face (step {step}) left an invalid solid; the faces around it can't close the gap."
+                    ));
+                }
+                Ok(healed)
+            }
+            Feature::OffsetFace { point, distance } => {
+                let moved = solid
+                    .offset_face(point, distance)
+                    .map_err(|e| format!("Offset face {distance} mm (step {step}) failed: {e}"))?;
+                let facts = moved.facts()?;
+                if !facts.valid || facts.solids != 1 {
+                    return Err(format!(
+                        "Offset face {distance} mm (step {step}) gave an invalid solid. Try a smaller distance."
+                    ));
+                }
+                Ok(moved)
+            }
             Feature::Round { edges, size, bevel } => {
                 self.fillets.set(self.fillets.get() + 1);
                 let what = if bevel { "Chamfer" } else { "Fillet" };
@@ -884,11 +1270,19 @@ impl Tessellator for OcctKernel {
     /// shown instead and the error stays available through [`OcctKernel::evaluate`].
     fn tessellate(&self, body: &Body) -> Mesh {
         match self.evaluate(body).as_ref() {
-            Ok(evaluated) => evaluated.mesh.mesh.clone(),
+            Ok(evaluated) => (*evaluated.mesh.mesh).clone(),
             Err(error) => {
                 eprintln!("Open CASCADE evaluation failed, showing analytic mesh: {error}");
                 BoxKernel.tessellate(body)
             }
+        }
+    }
+
+    /// The cached mesh itself: no copy, and the same pointer every frame.
+    fn shared_mesh(&self, body: &Body) -> Rc<Mesh> {
+        match self.evaluate(body).as_ref() {
+            Ok(evaluated) => evaluated.mesh.mesh.clone(),
+            Err(_) => Rc::new(self.tessellate(body)),
         }
     }
 }
@@ -919,6 +1313,460 @@ mod tests {
                     / 6.
             })
             .sum()
+    }
+
+    /// Height (mm) of the flat front face (y = 0, facing -Y) left on a body, measured
+    /// from its triangles; 0 when the face is gone.
+    fn front_strip(e: &Evaluated) -> f64 {
+        let mesh = &e.mesh.mesh;
+        let mut height: f64 = 0.;
+        for (face, plane) in e.mesh.planes.iter().enumerate() {
+            let Some(plane) = plane else { continue };
+            if plane.normal[1] > -1. + 1e-9 || plane.origin[1].abs() > 1e-6 {
+                continue;
+            }
+            let zs: Vec<f64> = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.triangle_faces)
+                .filter(|(_, f)| f.0 == face)
+                .flat_map(|(t, _)| t.map(|i| mesh.vertices[i][2]))
+                .collect();
+            let (lo, hi) = zs
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), z| {
+                    (l.min(*z), h.max(*z))
+                });
+            height = height.max(hi - lo);
+        }
+        height
+    }
+
+    #[test]
+    fn largest_verified_rounds_meet_flush_to_a_micron() {
+        let kernel = OcctKernel::default();
+        let block = Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap();
+        let top = [[0., 0., 10.], [30., 0., 10.], [15., 0., 10.]];
+        let bottom = [[0., 0., 0.], [30., 0., 0.], [15., 0., 0.]];
+        for bevel in [false, true] {
+            // 5 mm on both rims would meet exactly; the kernel refuses that.
+            let exact = block
+                .with_feature(Feature::Round {
+                    edges: vec![top, bottom],
+                    size: 5.,
+                    bevel,
+                })
+                .unwrap();
+            assert!(kernel.evaluate(&exact).is_err());
+            let max = kernel
+                .largest_round(&block, &[top, bottom], bevel, 5.)
+                .unwrap();
+            assert!(max < 5. && 5. - max < 1e-4, "{max}");
+            let rounded = block
+                .with_feature(Feature::Round {
+                    edges: vec![top, bottom],
+                    size: max,
+                    bevel,
+                })
+                .unwrap();
+            let strip = kernel.flat_strip(&block, &rounded, &[top, bottom]).unwrap();
+            // The front face is what's left between the rims: 10 - 2·max.
+            assert!(
+                (strip - (10. - 2. * max)).abs() < 1e-9 && strip < 2e-4,
+                "{strip}"
+            );
+            println!(
+                "bevel {bevel}: requested 5 mm, largest verified {max:.9} mm, strip {strip:.9} mm"
+            );
+            let old = kernel.flat_strip(&block, &block, &[top, bottom]).unwrap();
+            assert!((old - 10.).abs() < 1e-9);
+        }
+    }
+
+    /// SVG close-up of the body's cross-section at x = 15 where the front rims meet:
+    /// height z 4.85..5.15 mm (1000 px/mm), depth y -0.02..0.06 mm (stretched,
+    /// 5000 px/mm). The flat front face (normal -Y) is red, the fillets blue.
+    fn section_svg(e: &Evaluated, title: &str) -> String {
+        let mesh = &e.mesh.mesh;
+        let x0 = 15.;
+        let (y0, y1, z0, z1) = (-0.02, 0.06, 4.85, 5.15);
+        let (left, top, w, h) = (90., 50., 400., 300.);
+        let to = |y: f64, z: f64| {
+            (
+                left + (y - y0) / (y1 - y0) * w,
+                top + (z1 - z) / (z1 - z0) * h,
+            )
+        };
+        let mut out = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='560' height='420' font-family='sans-serif'>\n<rect width='100%' height='100%' fill='white'/>\n<defs><clipPath id='c'><rect x='{left}' y='{top}' width='{w}' height='{h}'/></clipPath></defs>\n"
+        );
+        for k in 0..=8 {
+            let y = y0 + f64::from(k) * 0.01;
+            let (sx, _) = to(y, z0);
+            out += &format!(
+                "<line x1='{sx}' y1='{top}' x2='{sx}' y2='{}' stroke='#ddd'/>\n",
+                top + h
+            );
+            out += &format!(
+                "<text x='{sx}' y='{}' font-size='10' text-anchor='middle'>{y:.2}</text>\n",
+                top + h + 14.
+            );
+        }
+        for k in 0..=6 {
+            let z = z0 + f64::from(k) * 0.05;
+            let (_, sz) = to(y0, z);
+            out += &format!(
+                "<line x1='{left}' y1='{sz}' x2='{}' y2='{sz}' stroke='#ddd'/>\n",
+                left + w
+            );
+            out += &format!(
+                "<text x='{}' y='{}' font-size='10' text-anchor='end'>{z:.2}</text>\n",
+                left - 6.,
+                sz + 3.
+            );
+        }
+        out += "<g clip-path='url(#c)'>\n";
+        for (t, face) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
+            let flat_front = e.mesh.planes[face.0]
+                .is_some_and(|p| p.normal[1] < -1. + 1e-9 && p.origin[1].abs() < 1e-6);
+            let p = t.map(|i| mesh.vertices[i]);
+            let mut hits = Vec::new();
+            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+                if (a[0] - x0) * (b[0] - x0) < 0. {
+                    let f = (x0 - a[0]) / (b[0] - a[0]);
+                    hits.push((a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f));
+                }
+            }
+            if let [(ya, za), (yb, zb)] = hits[..] {
+                let ((sx1, sy1), (sx2, sy2)) = (to(ya, za), to(yb, zb));
+                let (colour, width) = if flat_front {
+                    ("#dc2626", 5)
+                } else {
+                    ("#1d4ed8", 2)
+                };
+                out += &format!(
+                    "<line x1='{sx1:.2}' y1='{sy1:.2}' x2='{sx2:.2}' y2='{sy2:.2}' stroke='{colour}' stroke-width='{width}'/>\n"
+                );
+            }
+        }
+        out += "</g>\n";
+        out += &format!(
+            "<rect x='{left}' y='{top}' width='{w}' height='{h}' fill='none' stroke='#999'/>\n"
+        );
+        out += &format!("<text x='{left}' y='28' font-size='14'>{title}</text>\n");
+        out += &format!("<text x='{}' y='{}' font-size='11' text-anchor='middle'>depth y (mm, stretched 5×)</text>\n", left + w / 2., top + h + 32.);
+        out += &format!("<text x='16' y='{}' font-size='11' transform='rotate(-90 16 {})' text-anchor='middle'>height z (mm)</text>\n", top + h / 2., top + h / 2.);
+        out += &format!("<text x='{left}' y='{}' font-size='11' fill='#555'>Section of the Open CASCADE solid at x = 15 mm. Red: flat front face. Blue: fillets.</text>\n</svg>\n", top + h + 52.);
+        out
+    }
+
+    #[test]
+    #[ignore = "writes close-ups: CLOSEUP_DIR=... cargo test -- --ignored closeups"]
+    fn closeups() {
+        let dir = std::env::var("CLOSEUP_DIR").unwrap();
+        let kernel = OcctKernel::default();
+        let block = Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap();
+        let top = [[0., 0., 10.], [30., 0., 10.], [15., 0., 10.]];
+        let bottom = [[0., 0., 0.], [30., 0., 0.], [15., 0., 0.]];
+        let max = kernel
+            .largest_round(&block, &[top, bottom], false, 5.)
+            .unwrap();
+        for (name, size) in [("before-4.95", 4.95), ("after-max", max)] {
+            let body = block
+                .with_feature(Feature::Round {
+                    edges: vec![top, bottom],
+                    size,
+                    bevel: false,
+                })
+                .unwrap();
+            let e = kernel.evaluate(&body);
+            let e = e.as_ref().as_ref().unwrap();
+            let strip = kernel.flat_strip(&block, &body, &[top, bottom]).unwrap();
+            let title = format!("Fillet {size:.9} mm on both rims: flat strip {strip:.9} mm");
+            println!("{name}: {title}");
+            std::fs::write(format!("{dir}/{name}.svg"), section_svg(e, &title)).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "investigation: run with --ignored --nocapture"]
+    fn investigate_flush_rims() {
+        let kernel = OcctKernel::default();
+        let block = Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap();
+        let top = [[0., 0., 10.], [30., 0., 10.], [15., 0., 10.]];
+        let bottom = [[0., 0., 0.], [30., 0., 0.], [15., 0., 0.]];
+        let report = |label: &str, body: Result<Body, &str>| {
+            let body = body.unwrap();
+            match kernel.evaluate(&body).as_ref() {
+                Ok(e) => println!(
+                    "{label:<40} ok   strip {:>10.6} mm  faces {:>2}  volume {:.4}",
+                    front_strip(e),
+                    e.facts.faces,
+                    e.facts.volume
+                ),
+                Err(err) => println!("{label:<40} FAIL {err}"),
+            }
+        };
+        // The old hint: largest radius for the bottom rim after a 5 mm top fillet.
+        let topped = block
+            .with_feature(Feature::Fillet {
+                start: top[0],
+                end: top[1],
+                radius: 5.,
+            })
+            .unwrap();
+        let hint = kernel
+            .largest_fillet(&topped, bottom[0], bottom[1], 5.)
+            .unwrap();
+        println!(
+            "old hint: searched {hint:.6} mm, shown {} mm, strip left {:.4} mm",
+            (hint * 100.).floor() / 100.,
+            10. - 5. - (hint * 100.).floor() / 100.
+        );
+        for bevel in [false, true] {
+            let kind = if bevel { "chamfer" } else { "fillet" };
+            for size in [5.0, 4.99999, 4.9999, 4.999, 4.99, 4.95, 4.9] {
+                let one = |edges: Vec<[Point; 3]>| Feature::Round { edges, size, bevel };
+                let seq = block
+                    .with_feature(one(vec![top]))
+                    .and_then(|b| b.with_feature(one(vec![bottom])));
+                report(&format!("{kind} {size} top then bottom"), seq);
+                let both = block.with_feature(one(vec![top, bottom]));
+                report(&format!("{kind} {size} both together"), both);
+            }
+        }
+    }
+
+    #[test]
+    fn dragged_shapes_are_forgotten_but_shown_ones_stay() {
+        let kernel = OcctKernel::default();
+        let shown = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap();
+        // A drag: 100 in-between heights, one per frame, the shown body every frame.
+        for k in 0..100 {
+            let dragged =
+                Body::extrude_rectangle([40., 0., 0.], 20., 10., 1. + f64::from(k)).unwrap();
+            kernel.evaluate(&shown);
+            kernel.evaluate(&dragged);
+            kernel.forget_unused();
+        }
+        assert_eq!(kernel.cached_shapes(), 101);
+        for _ in 0..121 {
+            kernel.evaluate(&shown);
+            kernel.forget_unused();
+        }
+        // Old drag steps go until 64 shapes are left (recent ones stay for undo).
+        assert_eq!(kernel.cached_shapes(), 64);
+        for _ in 0..500 {
+            kernel.evaluate(&shown);
+            kernel.forget_unused();
+        }
+        assert_eq!(kernel.cached_shapes(), 64);
+        assert!(kernel.evaluate(&shown).is_ok());
+    }
+
+    #[test]
+    fn outlines_offset_with_round_corners() {
+        use cad_model::{closed_loops, Curve};
+        let corners = [[0., 0., 0.], [20., 0., 0.], [20., 10., 0.], [0., 10., 0.]];
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect();
+        let rect = closed_loops(&lines).remove(0);
+        let area = |b: &FaceBoundary| {
+            let loops = b.exact_loops().unwrap();
+            assert_eq!(loops.len(), 1);
+            closed_loops(&loops[0])[0].area()
+        };
+        // Out by 2: 24 x 14 with four quarter-circle corners of radius 2.
+        let grown = offset_outline(&rect, 2.).unwrap();
+        let expected = 200. + 2. * 2. * (20. + 10.) + std::f64::consts::PI * 4.;
+        assert!((area(&grown) - expected).abs() < 0.2, "{}", area(&grown));
+        let arcs = grown.exact_loops().unwrap()[0]
+            .iter()
+            .filter(|c| matches!(c, Curve::Arc { .. }))
+            .count();
+        assert_eq!(arcs, 4);
+        // In by 2: a sharp 16 x 6 rectangle.
+        let shrunk = offset_outline(&rect, -2.).unwrap();
+        assert!((area(&shrunk) - 96.).abs() < 1e-6, "{}", area(&shrunk));
+        // In by more than half the width: nothing left.
+        assert!(offset_outline(&rect, -6.).is_err());
+        // A circle grows to a bigger circle.
+        let circle = closed_loops(&[Curve::Circle {
+            centre: [0.; 3],
+            normal: [0., 0., 1.],
+            radius: 5.,
+        }])
+        .remove(0);
+        let big = offset_outline(&circle, 1.5).unwrap().exact_loops().unwrap();
+        assert!(
+            matches!(big[0][..], [Curve::Circle { radius, .. }] if (radius - 6.5).abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn delete_and_offset_faces() {
+        let kernel = OcctKernel::default();
+        let volume = |body: &Body| {
+            kernel
+                .evaluate(body)
+                .as_ref()
+                .as_ref()
+                .map(|e| (e.facts.volume, e.facts.faces))
+                .map_err(Clone::clone)
+        };
+        let block = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap();
+        // A 2 mm fillet on one vertical edge, then delete the fillet's face: back to a block.
+        let rounded = block
+            .with_feature(Feature::Fillet {
+                start: [20., 0., 0.],
+                end: [20., 0., 8.],
+                radius: 2.,
+            })
+            .unwrap();
+        let on_fillet = {
+            let c = 2. - 2. * std::f64::consts::FRAC_1_SQRT_2;
+            [20. - c, c, 4.]
+        };
+        let healed = rounded
+            .with_feature(Feature::RemoveFace { point: on_fillet })
+            .unwrap();
+        let (v, faces) = volume(&healed).unwrap();
+        assert!((v - 1600.).abs() < 1e-6 && faces == 6, "{v} {faces}");
+        // A through-hole's wall deleted: the hole closes up.
+        let drilled = block
+            .with_feature(Feature::Hole {
+                centre: [10., 5., 8.],
+                direction: [0., 0., -1.],
+                diameter: 4.,
+            })
+            .unwrap();
+        let filled = drilled
+            .with_feature(Feature::RemoveFace {
+                point: [12., 5., 4.],
+            })
+            .unwrap();
+        assert!((volume(&filled).unwrap().0 - 1600.).abs() < 1e-6);
+        // Offset the top face up 3 mm: the sides stretch, 20 × 10 × 11.
+        let taller = block
+            .with_feature(Feature::OffsetFace {
+                point: [10., 5., 8.],
+                distance: 3.,
+            })
+            .unwrap();
+        assert!((volume(&taller).unwrap().0 - 2200.).abs() < 1e-6);
+        // On a drafted side the neighbours follow the slope, unlike a straight push.
+        let drafted = block
+            .with_feature(Feature::Draft {
+                point: [10., 0., 4.],
+                normal: [0., -1., 0.],
+                direction: [0., 0., 1.],
+                neutral: [0.; 3],
+                angle: 10.,
+            })
+            .unwrap();
+        let grown = drafted
+            .with_feature(Feature::OffsetFace {
+                point: [10., 5., 8.],
+                distance: 2.,
+            })
+            .unwrap();
+        let (before, after) = (volume(&drafted).unwrap().0, volume(&grown).unwrap().0);
+        // The new 2 mm slab narrows with the drafted front face as it rises.
+        let t = 10f64.to_radians().tan();
+        let slab = 20. * 2. * (10. - 8. * t - t);
+        assert!(
+            (after - before - slab).abs() < 1e-6,
+            "{} vs {slab}",
+            after - before
+        );
+    }
+
+    #[test]
+    fn curved_fillets_splines_and_draft() {
+        use cad_model::{spline_through, Curve, Profile};
+        let kernel = OcctKernel::default();
+        let volume = |body: &Body| {
+            kernel
+                .evaluate(body)
+                .as_ref()
+                .as_ref()
+                .map(|e| e.facts.volume)
+                .map_err(Clone::clone)
+        };
+        // A 10 mm tall disc of radius 5; round its top circular edge with r = 1.
+        let disc = Body::extrude_profile(
+            Profile {
+                curves: vec![Curve::Circle {
+                    centre: [0.; 3],
+                    normal: [0., 0., 1.],
+                    radius: 5.,
+                }],
+                normal: [0., 0., 1.],
+            },
+            10.,
+        )
+        .unwrap();
+        let built = kernel.evaluate(&disc);
+        let top = built
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Circle && e.points[0][2] > 9.)
+            .unwrap();
+        let mid = top.points[top.points.len() / 2];
+        let ends = [top.points[0], top.points[top.points.len() - 1], mid];
+        let rounded = disc
+            .with_feature(Feature::Round {
+                edges: vec![ends],
+                size: 1.,
+                bevel: false,
+            })
+            .unwrap();
+        // Pappus: corner area r²(1 - π/4) swept round at radius R - r(10 - 3π)/(12 - 3π).
+        let pi = std::f64::consts::PI;
+        let removed = 2. * pi * (5. - (10. - 3. * pi) / (12. - 3. * pi)) * (1. - pi / 4.);
+        let v = volume(&rounded).unwrap();
+        assert!((v - (250. * pi - removed)).abs() < 1e-4, "{v}");
+        // A closed smooth spline through four points extrudes into a valid solid.
+        let curves = spline_through(
+            &[[0., 0., 0.], [10., 0., 0.], [10., 8., 0.], [0., 8., 0.]],
+            true,
+        );
+        assert_eq!(curves.len(), 4);
+        let blob = Body::extrude_profile(
+            Profile {
+                curves,
+                normal: [0., 0., 1.],
+            },
+            3.,
+        )
+        .unwrap();
+        let e = kernel.evaluate(&blob);
+        let facts = &e.as_ref().as_ref().unwrap().facts;
+        assert!(
+            facts.valid && facts.volume > 3. * 60. && facts.volume < 3. * 130.,
+            "{facts:?}"
+        );
+        // Draft the front face 5° about its bottom edge: a wedge of h²·tan5°/2 · width.
+        let block = Body::extrude_rectangle([0.; 3], 20., 10., 10.).unwrap();
+        let drafted = block
+            .with_feature(Feature::Draft {
+                point: [10., 0., 5.],
+                normal: [0., -1., 0.],
+                direction: [0., 0., 1.],
+                neutral: [0., 0., 0.],
+                angle: 5.,
+            })
+            .unwrap();
+        let change = volume(&drafted).unwrap() - 2000.;
+        let wedge = 0.5 * 100. * 5f64.to_radians().tan() * 20.;
+        assert!((change.abs() - wedge).abs() < 1e-3, "{change} vs {wedge}");
     }
 
     #[test]
@@ -960,9 +1808,9 @@ mod tests {
         assert!((v - 30. * 20. * 3.).abs() < 1e-6, "{v}");
         // All four vertical edges rounded with r = 2 in one step.
         let corners = [[0., 0.], [30., 0.], [30., 20.], [0., 20.]];
-        let edges: Vec<[Point; 2]> = corners
+        let edges: Vec<[Point; 3]> = corners
             .iter()
-            .map(|&[x, y]| [[x, y, 0.], [x, y, 12.]])
+            .map(|&[x, y]| [[x, y, 0.], [x, y, 12.], [x, y, 6.]])
             .collect();
         let rounded = block
             .with_feature(Feature::Round {

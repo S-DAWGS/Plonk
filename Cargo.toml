@@ -5,3 +5,23 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
+
+# Release: one codegen unit plus thin LTO lets the optimiser see across crates
+# (egui, wgpu, glam and our own). Slower to build, faster to run. Rust already
+# targets Apple's M1 CPU by default on Apple Silicon, so no target-cpu flag.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Tests and debug builds: optimise our code a little and libraries a lot, so the
+# test suite and `cargo run` aren't crawling through unoptimised maths.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Except OCCT's build crate: its build script runs CMake, and a changed opt-level
+# would trigger a full Open CASCADE rebuild (30+ minutes) for no runtime gain.
+[profile.dev.package.occt-sys]
+opt-level = 0

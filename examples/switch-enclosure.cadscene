@@ -1,0 +1,23 @@
+cadscene 15 mm
+layer 1 0 Parts
+layer 1 0 Sketches
+extrude-rect 0 0 0 60 40 25
+shell 30 20 25 0 0 1 2
+begin union
+prism 0 0 1 22
+seg circle 52 32 1 0 0 1 3.5
+end
+begin subtract
+extrude-rect 10 -1 12 14 4 4
+end
+meta 0 1 Base
+extrude-rect 0 0 25.3 60 40 2
+begin union
+extrude-rect 44 30 21.3 12 2 4.2
+end
+meta 0 1 Lid
+extrude-rect 12 -3 12.25 4 6 3.5
+meta 0 1 Switch knob
+study hinge #1 0 40 25.3 -1 0 0 100 0
+study slider #2 1 0 0 0 7.5
+study fit #2 14 1 15.75 #0 17 1 16 - - - Knob top in slot

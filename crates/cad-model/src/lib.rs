@@ -7,7 +7,7 @@ mod workplane;
 pub use bore::{Cylinder, ThroughHole};
 pub use motion::Motion;
 pub use profile_solid::{sweep_start, ProfileSolid};
-pub use sketch::{closed_loops, perpendicular, Curve, Profile};
+pub use sketch::{closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
 pub use workplane::{PlaneAxis, Workplane};
 
 pub type Point = [f64; 3];
@@ -93,11 +93,26 @@ pub enum Feature {
         normal: Point,
         distance: f64,
     },
-    /// Fillet (or, with `bevel`, chamfer) several straight edges together.
+    /// Remove the face through `point` and heal the solid around it.
+    RemoveFace { point: Point },
+    /// Move the face through `point` `distance` along its outward normal, its
+    /// neighbouring faces stretching to follow.
+    OffsetFace { point: Point, distance: f64 },
+    /// Fillet (or, with `bevel`, chamfer) edges together: each edge by its two ends
+    /// and its middle point, so curved edges (circles, arcs) are found too.
     Round {
-        edges: Vec<[Point; 2]>,
+        edges: Vec<[Point; 3]>,
         size: f64,
         bevel: bool,
+    },
+    /// Tilt the flat face through `point` (outward `normal`) by `angle` degrees,
+    /// pivoting on the plane through `neutral` across the pull `direction`.
+    Draft {
+        point: Point,
+        normal: Point,
+        direction: Point,
+        neutral: Point,
+        angle: f64,
     },
     /// Combine with another whole body, kept here as its own recipe so the result
     /// rebuilds exactly and later steps (holes, fillets) can follow.
@@ -203,13 +218,30 @@ impl Feature {
                 normal: *normal,
                 distance: *distance,
             },
+            Self::RemoveFace { point } => Self::RemoveFace {
+                point: follow(*point),
+            },
+            Self::OffsetFace { point, distance } => Self::OffsetFace {
+                point: follow(*point),
+                distance: *distance,
+            },
             Self::Round { edges, size, bevel } => Self::Round {
-                edges: edges
-                    .iter()
-                    .map(|[a, b]| [follow(*a), follow(*b)])
-                    .collect(),
+                edges: edges.iter().map(|e| e.map(follow)).collect(),
                 size: *size,
                 bevel: *bevel,
+            },
+            Self::Draft {
+                point,
+                normal,
+                direction,
+                neutral,
+                angle,
+            } => Self::Draft {
+                point: follow(*point),
+                normal: *normal,
+                direction: *direction,
+                neutral: follow(*neutral),
+                angle: *angle,
             },
             // The other body keeps its place when this one is resized.
             Self::Boolean { .. } => self.clone(),
@@ -284,16 +316,39 @@ impl Feature {
                     return Err("Push needs a finite, nonzero distance");
                 }
             }
+            Self::RemoveFace { point } => {
+                if !finite(point) {
+                    return Err("Pick a face of the body");
+                }
+            }
+            Self::OffsetFace { point, distance } => {
+                if !finite(point) || !distance.is_finite() || *distance == 0. {
+                    return Err("Offset needs a face and a finite, nonzero distance");
+                }
+            }
             Self::Round { edges, size, .. } => {
-                if edges.is_empty()
-                    || edges
-                        .iter()
-                        .any(|[a, b]| !finite(a) || !finite(b) || a == b)
-                {
-                    return Err("Pick straight edges with two distinct end points");
+                if edges.is_empty() || edges.iter().any(|e| !e.iter().all(finite)) {
+                    return Err("Pick edges of the body");
                 }
                 if !size.is_finite() || *size <= 0. {
                     return Err("The size must be a positive number of millimetres");
+                }
+            }
+            Self::Draft {
+                point,
+                normal,
+                direction,
+                neutral,
+                angle,
+            } => {
+                if ![point, normal, direction, neutral]
+                    .iter()
+                    .all(|p| finite(p))
+                {
+                    return Err("Draft needs a face, a pull direction and a pivot plane");
+                }
+                if !angle.is_finite() || angle.abs() < 1e-6 || angle.abs() >= 45. {
+                    return Err("Draft angle must be between 0 and 45 degrees");
                 }
             }
             Self::Boolean { .. } => {}
@@ -395,6 +450,16 @@ impl Body {
             | Self::Imported { features, .. } => features,
             _ => &[],
         }
+    }
+
+    /// The same body built with a different list of steps (for editing history).
+    pub fn with_steps(&self, features: Vec<Feature>) -> Result<Self, &'static str> {
+        for feature in &features {
+            feature.validate()?;
+        }
+        self.drawn()
+            .with_features(features)
+            .ok_or("This body has no editable steps")
     }
 
     /// The same body with its feature list replaced.
@@ -544,6 +609,14 @@ impl Body {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BodyId(usize);
 
+impl BodyId {
+    /// The id as a number. It never changes while a scene is open (undo brings a
+    /// deleted body back under the same number), so text can refer to bodies by it.
+    pub fn number(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Debug)]
 enum Edit {
     Add(BodyId, Body),
@@ -559,6 +632,18 @@ enum Edit {
     Group(Vec<Edit>),
     /// Sketch curves deleted: index (ascending), curve and its sketch.
     RemoveCurves(Vec<(usize, Curve, SketchId)>),
+    /// One curve swapped for zero or more curves in the same sketch.
+    ReplaceCurve {
+        index: usize,
+        before: Curve,
+        after: Vec<Curve>,
+        sketch: SketchId,
+    },
+    /// Motion and fit setup changed (see `Document::change_study`).
+    Study {
+        before: Vec<String>,
+        after: Vec<String>,
+    },
 }
 
 /// A named group of bodies and sketches that can be hidden or locked together.
@@ -613,6 +698,9 @@ pub struct Document {
     layers: Vec<Layer>,
     body_info: std::collections::HashMap<BodyId, ItemInfo>,
     sketch_info: std::collections::HashMap<SketchId, ItemInfo>,
+    /// Motion Studio joints and Fit Check entries, as the app writes them (see
+    /// `cad_fit::Study`). Carried through save and load; not part of undo.
+    study: Vec<String>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
@@ -631,6 +719,7 @@ impl Default for Document {
             layers: vec![Layer::new("Parts"), Layer::new("Sketches")],
             body_info: Default::default(),
             sketch_info: Default::default(),
+            study: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -638,6 +727,33 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Motion and fit setup lines, saved with the scene. Bodies are written as
+    /// `#n`, with `n` a [`BodyId::number`].
+    pub fn study(&self) -> &[String] {
+        &self.study
+    }
+
+    /// Replace the study without an undo step (loading a scene).
+    pub fn set_study(&mut self, lines: Vec<String>) {
+        self.study = lines;
+    }
+
+    /// Change the study as one undo step. Nothing happens if it's the same.
+    pub fn change_study(&mut self, lines: Vec<String>) {
+        if lines != self.study {
+            let before = self.study.clone();
+            self.commit(Edit::Study {
+                before,
+                after: lines,
+            });
+        }
+    }
+
+    /// The live body with this [`BodyId::number`].
+    pub fn body_numbered(&self, number: usize) -> Option<BodyId> {
+        self.ids.iter().copied().find(|id| id.0 == number)
+    }
+
     pub fn from_bodies(bodies: Vec<Body>) -> Self {
         Self {
             ids: (0..bodies.len()).map(BodyId).collect(),
@@ -883,6 +999,45 @@ impl Document {
         ids
     }
 
+    /// Replace curves as one undoable step: each `(index, new curves)` swaps the curve
+    /// at `index` (before any of these swaps) for zero or more curves in its sketch.
+    pub fn replace_curves(&mut self, swaps: Vec<(usize, Vec<Curve>)>) -> Result<(), &'static str> {
+        let mut swaps = swaps;
+        // From the back, so earlier indices stay valid.
+        swaps.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut edits = Vec::new();
+        for (index, after) in swaps {
+            if index >= self.curves.len() {
+                return Err("No such sketch curve");
+            }
+            for curve in &after {
+                curve.validate()?;
+            }
+            edits.push(Edit::ReplaceCurve {
+                index,
+                before: self.curves[index],
+                after,
+                sketch: self.curve_sketch[index],
+            });
+        }
+        self.commit(Edit::Group(edits));
+        Ok(())
+    }
+
+    /// Replace `id` by two pieces, `first` in its place and `second` as a new body,
+    /// as one undoable step.
+    pub fn split(&mut self, id: BodyId, first: Body, second: Body) -> Result<BodyId, &'static str> {
+        let index = self.index_of(id).ok_or("body no longer exists")?;
+        let new = BodyId(self.next_id);
+        self.next_id += 1;
+        let edits = vec![
+            Edit::Resize(id, self.bodies[index].clone(), first),
+            Edit::Add(new, second),
+        ];
+        self.commit(Edit::Group(edits));
+        Ok(new)
+    }
+
     /// Delete sketch curves by index as one undoable step.
     pub fn remove_curves(&mut self, indices: &[usize]) -> Result<(), &'static str> {
         let mut indices = indices.to_vec();
@@ -964,6 +1119,20 @@ impl Document {
                     self.curve_sketch.remove(index);
                 }
             }
+            Edit::Study { after, .. } => self.study = after.clone(),
+            Edit::ReplaceCurve {
+                index,
+                after,
+                sketch,
+                ..
+            } => {
+                self.curves.remove(*index);
+                self.curve_sketch.remove(*index);
+                for (k, curve) in after.iter().enumerate() {
+                    self.curves.insert(index + k, *curve);
+                    self.curve_sketch.insert(index + k, *sketch);
+                }
+            }
         }
     }
 
@@ -995,6 +1164,7 @@ impl Document {
                 self.bodies.insert(index, body.clone());
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
+            Edit::Study { before, .. } => self.study = before.clone(),
             // Curves are only ever appended, so the last ones are this edit's.
             Edit::Sketch(_, curves) => {
                 let keep = self.curves.len() - curves.len();
@@ -1011,6 +1181,19 @@ impl Document {
                     self.curves.insert(index, curve);
                     self.curve_sketch.insert(index, sketch);
                 }
+            }
+            Edit::ReplaceCurve {
+                index,
+                before,
+                after,
+                sketch,
+            } => {
+                for _ in 0..after.len() {
+                    self.curves.remove(*index);
+                    self.curve_sketch.remove(*index);
+                }
+                self.curves.insert(*index, *before);
+                self.curve_sketch.insert(*index, *sketch);
             }
         }
     }
@@ -1048,6 +1231,12 @@ pub struct Mesh {
 /// Display and exchange consume this boundary independently of document history.
 pub trait Tessellator {
     fn tessellate(&self, body: &Body) -> Mesh;
+
+    /// The mesh behind a shared pointer. Kernels that cache meshes return the same
+    /// pointer for the same shape, which lets the viewport reuse its GPU copy.
+    fn shared_mesh(&self, body: &Body) -> std::rc::Rc<Mesh> {
+        std::rc::Rc::new(self.tessellate(body))
+    }
 }
 pub struct BoxKernel;
 impl Tessellator for BoxKernel {

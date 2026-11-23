@@ -9,6 +9,7 @@ cad-io = { path = "../cad-io" }
 cad-occt = { path = "../cad-occt" }
 cad-sim = { path = "../cad-sim" }
 cad-motion = { path = "../cad-motion" }
+cad-fit = { path = "../cad-fit" }
 winit = "0.29.15"
 wgpu = "0.19.4"
 pollster = "0.3.0"

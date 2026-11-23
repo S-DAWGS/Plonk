@@ -2,7 +2,7 @@
 use std::cell::OnceCell;
 use winit::event_loop::EventLoopProxy;
 
-thread_local! { static EVENTS: OnceCell<EventLoopProxy<i32>> = const { OnceCell::new() }; }
+thread_local! { static EVENTS: OnceCell<EventLoopProxy<crate::AppEvent>> = const { OnceCell::new() }; }
 
 extern "C" {
     fn cascade_install_menu();
@@ -14,12 +14,12 @@ extern "C" {
 extern "C" fn cascade_menu_action(tag: i32) {
     EVENTS.with(|slot| {
         if let Some(events) = slot.get() {
-            let _ = events.send_event(tag);
+            let _ = events.send_event(crate::AppEvent::Menu(tag));
         }
     });
 }
 
-pub fn install(events: EventLoopProxy<i32>) {
+pub fn install(events: EventLoopProxy<crate::AppEvent>) {
     if EVENTS.with(|slot| slot.set(events)).is_ok() {
         // Called by winit on the AppKit main thread once the application has started.
         unsafe { cascade_install_menu() }

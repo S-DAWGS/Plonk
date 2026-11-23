@@ -1,0 +1,33 @@
+file: docs/face-dxf/mounting-plate-top.dxf
+reader: FreeCAD 1.1.3 Import.readDXF
+outline: 4 edges, kinds ['Line']
+outline size: 60.000000000 x 40.000000000 mm
+perimeter: 200.000000000 mm (expected 200)
+hole 1: diameter 4.000000000 mm, centre (5.000000000, 5.000000000), edge distances x 5.000000000 / 55.000000000, y 5.000000000 / 35.000000000
+hole 2: diameter 4.000000000 mm, centre (55.000000000, 5.000000000), edge distances x 55.000000000 / 5.000000000, y 5.000000000 / 35.000000000
+hole 3: diameter 4.000000000 mm, centre (5.000000000, 35.000000000), edge distances x 5.000000000 / 55.000000000, y 35.000000000 / 5.000000000
+hole 4: diameter 4.000000000 mm, centre (55.000000000, 35.000000000), edge distances x 55.000000000 / 5.000000000, y 35.000000000 / 5.000000000
+hole centre spacing: 50.000000000 x 30.000000000 mm (expected 50 x 30)
+
+file: docs/face-dxf/mounting-plate-tilted-top.dxf
+reader: FreeCAD 1.1.3 Import.readDXF
+outline: 4 edges, kinds ['Line']
+outline size: 60.000000000 x 40.000000000 mm
+perimeter: 200.000000000 mm (expected 200)
+hole 1: diameter 4.000000000 mm, centre (5.000000000, 5.000000000), edge distances x 5.000000000 / 55.000000000, y 5.000000000 / 35.000000000
+hole 2: diameter 4.000000000 mm, centre (55.000000000, 5.000000000), edge distances x 55.000000000 / 5.000000000, y 5.000000000 / 35.000000000
+hole 3: diameter 4.000000000 mm, centre (5.000000000, 35.000000000), edge distances x 5.000000000 / 55.000000000, y 35.000000000 / 5.000000000
+hole 4: diameter 4.000000000 mm, centre (55.000000000, 35.000000000), edge distances x 55.000000000 / 5.000000000, y 35.000000000 / 5.000000000
+hole centre spacing: 50.000000000 x 30.000000000 mm (expected 50 x 30)
+
+Rounded-corner plate (5 mm corner arcs; expected perimeter 200 - 40 + 10π = 191.415926536 mm):
+file: docs/face-dxf/mounting-plate-rounded-top.dxf
+reader: FreeCAD 1.1.3 Import.readDXF
+outline: 8 edges, kinds ['Circle', 'Line']
+outline size: 60.000000000 x 40.000000000 mm
+perimeter: 191.415926536 mm (expected 200)
+hole 1: diameter 4.000000000 mm, centre (5.000000000, 5.000000000), edge distances x 5.000000000 / 55.000000000, y 5.000000000 / 35.000000000
+hole 2: diameter 4.000000000 mm, centre (55.000000000, 5.000000000), edge distances x 55.000000000 / 5.000000000, y 5.000000000 / 35.000000000
+hole 3: diameter 4.000000000 mm, centre (5.000000000, 35.000000000), edge distances x 5.000000000 / 55.000000000, y 35.000000000 / 5.000000000
+hole 4: diameter 4.000000000 mm, centre (55.000000000, 35.000000000), edge distances x 55.000000000 / 5.000000000, y 35.000000000 / 5.000000000
+hole centre spacing: 50.000000000 x 30.000000000 mm (expected 50 x 30)

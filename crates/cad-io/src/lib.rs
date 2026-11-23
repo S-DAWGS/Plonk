@@ -4,12 +4,20 @@ use cad_model::{
 };
 use std::io::{self, Write};
 
+mod dxf;
+mod dxf_read;
+pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
 mod stl;
+pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
 mod workplane;
 pub use stl::{check_stl, prepare_stl, read_stl, write_stl, StlCheck};
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
+const FACES: &str = "cadscene 14 mm";
+/// Version 15 adds `study` lines: Motion Studio joints and Fit Check entries.
+const STUDY: &str = "cadscene 15 mm";
+const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
 const PROFILE_SOLIDS: &str = "cadscene 10 mm";
@@ -38,9 +46,12 @@ pub fn decode(text: &str) -> Result<Document, String> {
         Some(PROFILE_SOLIDS) => 10,
         Some(WORKPLANES) => 11,
         Some(SWEEP) => 12,
+        Some(SHAPING) => 13,
+        Some(FACES) => 14,
+        Some(STUDY) => 15,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES} or {SWEEP}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES} or {STUDY}"
             ));
         }
     };
@@ -56,11 +67,19 @@ pub fn decode(text: &str) -> Result<Document, String> {
     let mut nested: Vec<(BooleanOp, usize, Vec<Body>)> = Vec::new();
     // An `import` line: its box, placement and line number, and STEP text so far.
     let mut importing: Option<([f64; 18], usize, String)> = None;
+    let mut study: Vec<String> = Vec::new();
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        // Motion and fit setup: kept as text for the app to read.
+        if version >= 15 && importing.is_none() {
+            if let Some(rest) = line.strip_prefix("study ") {
+                study.push(rest.trim().to_string());
+                continue;
+            }
         }
         let mut fields = line.split_whitespace();
         let at = || format!("line {}: expected box x y z width depth height", index + 2);
@@ -97,7 +116,8 @@ pub fn decode(text: &str) -> Result<Document, String> {
             finish(&mut pending, &mut bodies)?;
             let bad = || {
                 format!(
-                    "line {lineno}: expected round fillet|chamfer size, then 6 numbers per edge"
+                    "line {lineno}: expected round fillet|chamfer size, then {} numbers per edge",
+                    if version >= 13 { 9 } else { 6 }
                 )
             };
             let bevel = match fields.next() {
@@ -108,12 +128,23 @@ pub fn decode(text: &str) -> Result<Document, String> {
             let numbers = fields
                 .map(|f| f.parse::<f64>().map_err(|_| bad()))
                 .collect::<Result<Vec<_>, _>>()?;
-            if numbers.len() < 7 || (numbers.len() - 1) % 6 != 0 {
+            // Version 13 adds each edge's middle point; older files have straight
+            // edges, whose middle is halfway.
+            let per = if version >= 13 { 9 } else { 6 };
+            if numbers.len() < per + 1 || (numbers.len() - 1) % per != 0 {
                 return Err(bad());
             }
             let edges = numbers[1..]
-                .chunks_exact(6)
-                .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]]])
+                .chunks_exact(per)
+                .map(|c| {
+                    let (a, b) = ([c[0], c[1], c[2]], [c[3], c[4], c[5]]);
+                    let mid = if per == 9 {
+                        [c[6], c[7], c[8]]
+                    } else {
+                        [0, 1, 2].map(|i| 0.5 * (a[i] + b[i]))
+                    };
+                    [a, b, mid]
+                })
                 .collect();
             let body = bodies
                 .last_mut()
@@ -272,7 +303,61 @@ pub fn decode(text: &str) -> Result<Document, String> {
             });
             continue;
         }
-        if version >= 6 && matches!(kind, Some("line" | "circle" | "arc")) {
+        if version >= 14 && matches!(kind, Some("removeface" | "offsetface")) {
+            finish(&mut pending, &mut bodies)?;
+            let name = kind.unwrap();
+            let count = if name == "removeface" { 3 } else { 4 };
+            let bad = || format!("line {lineno}: expected {name} and {count} numbers");
+            let v = fields
+                .map(|f| f.parse::<f64>().map_err(|_| bad()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if v.len() != count {
+                return Err(bad());
+            }
+            let point = [v[0], v[1], v[2]];
+            let feature = if name == "removeface" {
+                Feature::RemoveFace { point }
+            } else {
+                Feature::OffsetFace {
+                    point,
+                    distance: v[3],
+                }
+            };
+            let body = bodies
+                .last_mut()
+                .ok_or_else(|| format!("line {lineno}: feature before any body"))?;
+            *body = body
+                .drawn()
+                .with_feature(feature)
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            continue;
+        }
+        if version >= 13 && kind == Some("draft") {
+            finish(&mut pending, &mut bodies)?;
+            let bad = || format!("line {lineno}: expected draft and 13 numbers");
+            let v = fields
+                .map(|f| f.parse::<f64>().map_err(|_| bad()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if v.len() != 13 {
+                return Err(bad());
+            }
+            let p = |i: usize| [v[i], v[i + 1], v[i + 2]];
+            let body = bodies
+                .last_mut()
+                .ok_or_else(|| format!("line {lineno}: feature before any body"))?;
+            *body = body
+                .drawn()
+                .with_feature(Feature::Draft {
+                    point: p(0),
+                    normal: p(3),
+                    direction: p(6),
+                    neutral: p(9),
+                    angle: v[12],
+                })
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            continue;
+        }
+        if version >= 6 && matches!(kind, Some("line" | "circle" | "arc" | "bezier")) {
             let curve = parse_curve(kind.unwrap(), &mut fields, lineno)?;
             if sketches.is_empty() {
                 sketches.push((None, Vec::new()));
@@ -396,6 +481,12 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let id = doc.id_at(index).expect("meta follows a body");
         doc.set_body_info(id, info);
     }
+    // In the file a body is `#position`; in the document it's `#number`.
+    let study = study
+        .iter()
+        .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
+        .collect();
+    doc.set_study(study);
     Ok(doc)
 }
 
@@ -466,8 +557,12 @@ fn parse_curve<'a>(
     let count = match name {
         "line" => 6,
         "circle" => 7,
-        "arc" => 12,
-        _ => return Err(format!("line {lineno}: expected line, circle or arc")),
+        "arc" | "bezier" => 12,
+        _ => {
+            return Err(format!(
+                "line {lineno}: expected line, circle, arc or bezier"
+            ))
+        }
     };
     let bad = || format!("line {lineno}: expected {name} and {count} numbers");
     let mut v = Vec::with_capacity(count);
@@ -490,6 +585,12 @@ fn parse_curve<'a>(
             centre: p(0),
             normal: p(3),
             radius: v[6],
+        },
+        "bezier" => Curve::Bezier {
+            a: p(0),
+            c1: p(3),
+            c2: p(6),
+            b: p(9),
         },
         _ => Curve::Arc {
             centre: p(0),
@@ -526,6 +627,7 @@ fn curve_text(curve: &Curve) -> String {
             start,
             end,
         } => format!("arc {}", join(&[centre, normal, start, end])),
+        Curve::Bezier { a, c1, c2, b } => format!("bezier {}", join(&[a, c1, c2, b])),
     }
 }
 
@@ -577,10 +679,30 @@ fn write_features(out: &mut impl Write, features: &[Feature]) -> io::Result<()> 
             Feature::Round { edges, size, bevel } => {
                 let kind = if *bevel { "chamfer" } else { "fillet" };
                 write!(out, "round {kind} {size}")?;
-                for [[x1, y1, z1], [x2, y2, z2]] in edges {
-                    write!(out, " {x1} {y1} {z1} {x2} {y2} {z2}")?;
+                for edge in edges {
+                    for v in edge.concat() {
+                        write!(out, " {v}")?;
+                    }
                 }
                 writeln!(out)?;
+            }
+            Feature::RemoveFace { point: [x, y, z] } => writeln!(out, "removeface {x} {y} {z}")?,
+            Feature::OffsetFace {
+                point: [x, y, z],
+                distance,
+            } => writeln!(out, "offsetface {x} {y} {z} {distance}")?,
+            Feature::Draft {
+                point,
+                normal,
+                direction,
+                neutral,
+                angle,
+            } => {
+                write!(out, "draft")?;
+                for v in [*point, *normal, *direction, *neutral].concat() {
+                    write!(out, " {v}")?;
+                }
+                writeln!(out, " {angle}")?;
             }
             Feature::Boolean { op, body } => {
                 writeln!(out, "begin {}", op.keyword())?;
@@ -628,7 +750,54 @@ fn write_body(out: &mut impl Write, body: &Body) -> io::Result<()> {
     Ok(())
 }
 
+/// `line` with every `#n` body reference passed through `map`; `None` if any
+/// body can't be mapped.
+fn map_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String> {
+    let words: Option<Vec<String>> = line
+        .split_whitespace()
+        .map(
+            |word| match word.strip_prefix('#').map(str::parse::<usize>) {
+                Some(Ok(n)) => map(n).map(|m| format!("#{m}")),
+                _ => Some(word.to_string()),
+            },
+        )
+        .collect();
+    words.map(|w| w.join(" "))
+}
+
 pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
+    let mut text = Vec::new();
+    encode_lines(doc, &mut text)?;
+    // Splines, edges with middle points and drafts need version 13; it reads every
+    // older line too, so the whole file takes the newer header.
+    let body = String::from_utf8_lossy(&text);
+    let (first, rest) = body.split_once('\n').unwrap_or((&body, ""));
+    let shaping = rest.lines().any(|line| {
+        let word = line.split_whitespace().next().unwrap_or("");
+        let second = line.split_whitespace().nth(1).unwrap_or("");
+        matches!(word, "bezier" | "round" | "draft")
+            || (matches!(word, "seg" | "path") && second == "bezier")
+    });
+    let faces = rest.lines().any(|line| {
+        matches!(
+            line.split_whitespace().next(),
+            Some("removeface" | "offsetface")
+        )
+    });
+    let header = if !doc.study().is_empty() {
+        STUDY
+    } else if faces {
+        FACES
+    } else if shaping {
+        SHAPING
+    } else {
+        first
+    };
+    writeln!(out, "{header}")?;
+    out.write_all(rest.as_bytes())
+}
+
+fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
     let solids = doc.bodies().iter().any(|b| {
         b.profile().is_some()
             || b.features()
@@ -723,6 +892,15 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             }
         }
     }
+    // Bodies by position in the file; lines about deleted bodies are left out.
+    for line in doc.study() {
+        let by_position = map_bodies(line, |n| {
+            doc.body_numbered(n).and_then(|id| doc.index_of(id))
+        });
+        if let Some(line) = by_position {
+            writeln!(out, "study {line}")?;
+        }
+    }
     Ok(())
 }
 
@@ -813,7 +991,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 13 mm").is_err());
+        assert!(decode("cadscene 16 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -869,6 +1047,123 @@ mod tests {
         ] {
             assert!(decode(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The tilted mounting-plate fixture: the flat plate turned 30° about X, then
+    /// 20° about Z, then lifted 15 mm. Run with FIXTURE_DIR to rewrite the file.
+    #[test]
+    fn tilted_mounting_plate_fixture() {
+        use cad_model::Motion;
+        let flat = include_str!("../../../examples/fixtures/mounting-plate.cadscene");
+        let plate = decode(flat).unwrap().bodies()[0].clone();
+        let tilted = plate
+            .moved(&Motion::rotation(0, 30., [0.; 3]))
+            .and_then(|b| b.moved(&Motion::rotation(2, 20., [0.; 3])))
+            .and_then(|b| b.moved(&Motion::translation([0., 0., 15.])))
+            .unwrap();
+        let mut bytes = Vec::new();
+        encode(&Document::from_bodies(vec![tilted]), &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        if let Ok(dir) = std::env::var("FIXTURE_DIR") {
+            std::fs::write(format!("{dir}/mounting-plate-tilted.cadscene"), &text).unwrap();
+        }
+        let stored = include_str!("../../../examples/fixtures/mounting-plate-tilted.cadscene");
+        assert_eq!(
+            decode(stored).unwrap().bodies(),
+            decode(&text).unwrap().bodies()
+        );
+    }
+
+    #[test]
+    fn study_lines_round_trip_in_version_15() {
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap()]);
+        doc.set_study(vec![
+            "slider #0 1 0 0 0 7.5".into(),
+            "fit #0 0 0 2 #0 2 0 0 - - - Top".into(),
+        ]);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("cadscene 15 mm\n"), "{text}");
+        assert!(text.contains("\nstudy slider #0 1 0 0 0 7.5\n"));
+        assert_eq!(decode(&text).unwrap().study(), doc.study());
+        // Study edits undo; lines about a deleted body stay out of the file.
+        let mut two = Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap(); 2]);
+        let second = two.id_at(1).unwrap().number();
+        two.change_study(vec![format!("slider #{second} 1 0 0 0 5")]);
+        assert_eq!(two.study().len(), 1);
+        let first = two.id_at(0).unwrap();
+        two.delete(first);
+        let mut bytes = Vec::new();
+        encode(&two, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\nstudy slider #0 1 0 0 0 5\n"), "{text}");
+        two.undo();
+        two.undo();
+        assert!(two.study().is_empty());
+        // Without a study the file keeps its older header.
+        let mut plain = Vec::new();
+        encode(
+            &Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap()]),
+            &mut plain,
+        )
+        .unwrap();
+        assert!(!String::from_utf8(plain).unwrap().contains("15 mm"));
+    }
+
+    #[test]
+    fn deleted_and_offset_faces_round_trip_in_version_14() {
+        let text =
+            "cadscene 14 mm\nextrude-rect 0 0 0 20 10 8\nremoveface 12 5 4\noffsetface 10 5 8 3\n";
+        let doc = decode(text).unwrap();
+        assert_eq!(
+            doc.bodies()[0].features(),
+            &[
+                Feature::RemoveFace {
+                    point: [12., 5., 4.]
+                },
+                Feature::OffsetFace {
+                    point: [10., 5., 8.],
+                    distance: 3.
+                }
+            ]
+        );
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let written = String::from_utf8(bytes).unwrap();
+        assert!(written.starts_with("cadscene 14 mm\n"), "{written}");
+        assert_eq!(decode(&written).unwrap().bodies(), doc.bodies());
+        assert!(decode("cadscene 13 mm\nextrude-rect 0 0 0 1 1 1\nremoveface 0 0 1").is_err());
+    }
+
+    #[test]
+    fn splines_curved_rounds_and_drafts_round_trip_in_version_13() {
+        let text = "cadscene 9 mm\nextrude-rect 0 0 0 20 10 10\nround fillet 1 0 0 0 0 0 10\nbezier 0 20 0 3 23 0 6 23 0 9 20 0\n";
+        let mut doc = decode(text).unwrap();
+        // An old straight-edge round gains its middle point.
+        let Feature::Round { edges, .. } = &doc.bodies()[0].features()[0] else {
+            panic!()
+        };
+        assert_eq!(edges[0][2], [0., 0., 5.]);
+        let drafted = doc.bodies()[0]
+            .with_feature(Feature::Draft {
+                point: [10., 0., 5.],
+                normal: [0., -1., 0.],
+                direction: [0., 0., 1.],
+                neutral: [0.; 3],
+                angle: 5.,
+            })
+            .unwrap();
+        let id = doc.ids().next().unwrap();
+        doc.modify(id, drafted).unwrap();
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let written = String::from_utf8(bytes).unwrap();
+        assert!(written.starts_with("cadscene 13 mm\n"), "{written}");
+        let again = decode(&written).unwrap();
+        assert_eq!(again.bodies(), doc.bodies());
+        assert_eq!(again.curves(), doc.curves());
+        assert!(matches!(again.curves()[0], Curve::Bezier { .. }));
     }
 
     #[test]

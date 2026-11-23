@@ -1,0 +1,1404 @@
+use super::curve_edits::crossings;
+use super::*;
+use crate::camera::{project_bodies, Camera};
+
+fn cursor(view: View, p: [f64; 3]) -> [f32; 2] {
+    let [x, y, _] = view.project(p);
+    [x, y]
+}
+
+#[test]
+fn draw_pull_drag_and_reopen() {
+    let mut doc = Document::default();
+    let kernel = OcctKernel::default();
+    let mut model = Modeling::default();
+    let camera = Camera::default();
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let blank = Projection::default();
+    model.rectangle();
+    for p in [[0., 0., 0.], [20., 10., 0.]] {
+        let hit = cursor(view, p);
+        model.motion(hit, view);
+        model.press(hit, view, &blank, &mut doc, &kernel);
+    }
+    assert!(doc.bodies().is_empty());
+    let end = cursor(view, [20., 10., 8.]);
+    model.motion(end, view);
+    assert_eq!(model.readout(&doc).as_deref(), Some("Height 8 mm"));
+    assert!(doc.bodies().is_empty());
+    model.press(end, view, &blank, &mut doc, &kernel);
+    let id = doc.id_at(0).unwrap();
+    let check = |doc: &Document, h: f64| {
+        let body = &doc.bodies()[doc.index_of(id).unwrap()];
+        assert_eq!(body.extrusion(), Some(([0.; 3], h)));
+        let exact = kernel.evaluate(body);
+        let solid = exact.as_ref().as_ref().unwrap();
+        assert!(solid.mesh.manifold && solid.facts.valid);
+        assert_eq!((solid.facts.solids, solid.facts.planar_faces), (1, 6));
+        assert!((solid.facts.volume - h * 200.).abs() < 1e-6);
+        println!("height {h} mm, OCCT volume {:.12} mm³", solid.facts.volume);
+    };
+    check(&doc, 8.);
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let displayed = project_bodies(doc.ids().zip(doc.bodies()), &kernel, view, None);
+    model.pull();
+    model.press(
+        cursor(view, [10., 5., 8.]),
+        view,
+        &displayed,
+        &mut doc,
+        &kernel,
+    );
+    assert!(model.dragging());
+    model.motion(cursor(view, [10., 5., 12.]), view);
+    assert_eq!(
+        model.readout(&doc).as_deref(),
+        Some("+Z 4 mm → Height 12 mm")
+    );
+    check(&doc, 8.);
+    model.commit(&mut doc, &kernel);
+    check(&doc, 12.);
+    assert!(doc.undo());
+    check(&doc, 8.);
+    assert!(doc.undo());
+    assert!(doc.bodies().is_empty());
+    assert!(doc.redo() && doc.redo());
+    check(&doc, 12.);
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let decoded = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(decoded.bodies(), doc.bodies());
+    assert_eq!(kernel.booleans(), 0);
+}
+
+#[test]
+fn cancel_incomplete_profile_and_extrude_downwards() {
+    let mut doc = Document::default();
+    let view = View::new(&[], &Camera::default(), 1.);
+    let kernel = OcctKernel::default();
+    let blank = Projection::default();
+    let mut model = Modeling::default();
+    model.rectangle();
+    model.press(cursor(view, [3., 2., 0.]), view, &blank, &mut doc, &kernel);
+    model.commit(&mut doc, &kernel);
+    model.press(cursor(view, [3., 9., 0.]), view, &blank, &mut doc, &kernel);
+    assert!(model.error.is_some());
+    model.cancel();
+    assert!(!doc.undo());
+    for cancel in [true, false] {
+        model.rectangle();
+        for p in [[23., 12., 0.], [3., 2., 0.]] {
+            model.press(cursor(view, p), view, &blank, &mut doc, &kernel);
+        }
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_some());
+        assert!(doc.bodies().is_empty());
+        model.motion(cursor(view, [3., 2., -8.]), view);
+        if cancel {
+            model.cancel();
+            assert!(!doc.undo());
+        } else {
+            model.commit(&mut doc, &kernel);
+        }
+    }
+    let body = &doc.bodies()[0];
+    assert_eq!(body.origin(), [3., 2., -8.]);
+    assert_eq!(body.extrusion(), Some(([3., 2., 0.], -8.)));
+    let exact = kernel.evaluate(body);
+    assert!((exact.as_ref().as_ref().unwrap().facts.volume - 1600.).abs() < 1e-6);
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    assert_eq!(
+        cad_io::decode(std::str::from_utf8(&bytes).unwrap())
+            .unwrap()
+            .bodies(),
+        doc.bodies()
+    );
+}
+
+const PI: f64 = std::f64::consts::PI;
+
+fn volume(doc: &Document, kernel: &OcctKernel) -> f64 {
+    let evaluated = kernel.evaluate(&doc.bodies()[0]);
+    let solid = evaluated.as_ref().as_ref().unwrap();
+    assert!(solid.facts.valid && solid.facts.solids == 1 && solid.mesh.manifold);
+    solid.facts.volume
+}
+
+fn display(doc: &Document, kernel: &OcctKernel, view: View) -> Projection {
+    project_bodies(doc.ids().zip(doc.bodies()), kernel, view, None)
+}
+
+/// Draw 20 x 10 mm on XY and extrude 8 mm through the normal tool path.
+fn extruded_block(kernel: &OcctKernel) -> Document {
+    let mut doc = Document::default();
+    let mut model = Modeling::default();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let blank = Projection::default();
+    model.rectangle();
+    for p in [[0., 0., 0.], [20., 10., 0.], [20., 10., 8.]] {
+        let at = cursor(view, p);
+        model.motion(at, view);
+        model.press(at, view, &blank, &mut doc, kernel);
+    }
+    doc
+}
+
+const VIEWPORT: [f32; 2] = [1500., 1000.];
+
+/// The acceptance part: block, top hole, rounded vertical edge, history, reopen, STL.
+#[test]
+fn mounting_block_hole_fillet_history_and_stl() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let block = 1600.;
+    let drilled = 1600. - 32. * PI;
+    let rounded = drilled - 8. * (1. - PI / 4.);
+    let measure = |doc: &Document, want: f64, label: &str| {
+        let got = volume(doc, &kernel);
+        println!(
+            "{label}: kernel volume {got:.12} mm³, error {:+e}",
+            got - want
+        );
+        assert!((got - want).abs() <= 1e-6, "{label}: {got} vs {want}");
+    };
+    measure(&doc, block, "extruded");
+
+    // Hole: click the top face near its middle; the centre snaps to X 10, Y 5.
+    let camera = Camera::default();
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.hole();
+    model.press(
+        cursor(view, [10.2, 4.9, 8.]),
+        view,
+        &shown,
+        &mut doc,
+        &kernel,
+    );
+    let Tool::Hole(place) = model.tool else {
+        panic!("no hole placement: {:?}", model.error)
+    };
+    assert_eq!((place.axes, place.uv), ([0, 1], [10., 5.]));
+    assert_eq!(place.plane.normal, [0., 0., 1.]);
+    assert_eq!(place.centre(), [10., 5., 8.]);
+    assert_eq!(model.readout(&doc).as_deref(), Some("X 10, Y 5 mm · Ø4 mm"));
+    assert_eq!(model.diameter, 4.);
+    // The preview evaluates the cut without adding history.
+    let preview = model.preview(&doc, &kernel);
+    let shown_volume = kernel
+        .evaluate(&preview[0].1)
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .facts
+        .volume;
+    assert!((shown_volume - drilled).abs() <= 1e-6);
+    assert_eq!(doc.history_depth(), 1);
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(doc.history_depth(), 2);
+    measure(&doc, drilled, "drilled");
+
+    // Fillet: hover the vertical corner edge nearest the viewer and click it.
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, view);
+    let corner = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]]
+        .into_iter()
+        .min_by(|a, b| {
+            let depth = |c: &[f64; 2]| view.project([c[0], c[1], 4.])[2];
+            depth(a).total_cmp(&depth(b))
+        })
+        .unwrap();
+    let mid = cursor(view, [corner[0], corner[1], 4.]);
+    model.fillet();
+    model.hover(mid, view, &shown, &doc, &kernel, VIEWPORT, 10.);
+    let Tool::FilletPick { hover: Some(edge) } = model.tool else {
+        panic!("no edge under the cursor")
+    };
+    let mut ends = [edge.start, edge.end];
+    ends.sort_by(|a, b| a[2].total_cmp(&b[2]));
+    assert_eq!(
+        ends,
+        [[corner[0], corner[1], 0.], [corner[0], corner[1], 8.]]
+    );
+    model.press(mid, view, &shown, &mut doc, &kernel);
+    assert!(matches!(model.tool, Tool::Fillet { .. }));
+    assert_eq!(model.radius, 1.);
+    assert_eq!(model.readout(&doc).as_deref(), Some("R 1 mm"));
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    measure(&doc, rounded, "drilled and filleted");
+
+    // Undo the fillet, undo the hole, then redo both.
+    assert!(doc.undo());
+    measure(&doc, drilled, "undo fillet");
+    assert!(doc.undo());
+    measure(&doc, block, "undo hole");
+    assert!(doc.redo());
+    measure(&doc, drilled, "redo hole");
+    assert!(doc.redo());
+    measure(&doc, rounded, "redo fillet");
+
+    // Save and reopen.
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    println!("{text}");
+    assert!(text.starts_with("cadscene 5 mm\n"));
+    let reopened = cad_io::decode(&text).unwrap();
+    assert_eq!(reopened.bodies(), doc.bodies());
+    measure(&reopened, rounded, "reopened");
+
+    // Export STL, then re-read the file bytes and measure them.
+    let mut stl = Vec::new();
+    let count = cad_io::write_stl(&reopened, &kernel, &mut stl).unwrap();
+    let check = cad_io::check_stl(&cad_io::read_stl(&stl).unwrap());
+    println!(
+        "STL {count} triangles: {check:?}, mesh error {:+.6} mm³",
+        check.volume - rounded
+    );
+    assert_eq!(check.triangles as u32, count);
+    assert!(check.closed && check.oriented);
+    let bounds = [check.low, check.high].concat();
+    for (got, want) in bounds.iter().zip([0., 0., 0., 20., 10., 8.]) {
+        assert!(
+            (f64::from(*got) - want).abs() <= 1e-6,
+            "STL bounds {bounds:?}"
+        );
+    }
+    // Chords sit inside the bore and fillet arcs, so the mesh volume is close but not exact.
+    assert!((check.volume - rounded).abs() < 0.05);
+    // Repeated redraws and picks reused the cached solids.
+    assert_eq!((kernel.booleans(), kernel.fillets()), (1, 1));
+}
+
+#[test]
+fn side_face_hole_uses_the_face_normal() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    // Look at the +X face.
+    let camera = Camera {
+        yaw: -std::f32::consts::FRAC_PI_2,
+        pitch: 0.2,
+        zoom: 1.,
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.hole();
+    model.press(
+        cursor(view, [20., 5.2, 3.9]),
+        view,
+        &shown,
+        &mut doc,
+        &kernel,
+    );
+    let Tool::Hole(place) = model.tool else {
+        panic!("no placement: {:?}", model.error)
+    };
+    assert_eq!(place.plane.normal, [1., 0., 0.]);
+    assert_eq!((place.axes, place.uv), ([1, 2], [5., 4.]));
+    model.commit(&mut doc, &kernel);
+    let got = volume(&doc, &kernel);
+    println!("side hole volume {got:.12}");
+    assert!((got - (1600. - 80. * PI)).abs() <= 1e-6);
+    assert_eq!(
+        doc.bodies()[0].features(),
+        &[Feature::Hole {
+            centre: [20., 5., 4.],
+            direction: [-1., 0., 0.],
+            diameter: 4.
+        }]
+    );
+}
+
+#[test]
+fn escape_cancels_previews_and_diagonals_are_never_edges() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    // Top-face points on both diagonals, away from every real edge.
+    model.fillet();
+    for p in [[5., 2.5, 8.], [15., 7.5, 8.], [5., 7.5, 8.], [10., 5., 8.]] {
+        model.hover(cursor(view, p), view, &shown, &doc, &kernel, VIEWPORT, 10.);
+        assert!(
+            matches!(model.tool, Tool::FilletPick { hover: None }),
+            "{p:?}"
+        );
+    }
+    // The real top front edge is selectable along its length.
+    model.hover(
+        cursor(view, [10., 0., 8.]),
+        view,
+        &shown,
+        &doc,
+        &kernel,
+        VIEWPORT,
+        10.,
+    );
+    assert!(matches!(model.tool, Tool::FilletPick { hover: Some(_) }));
+    // An impossible radius previews an error and the committed body stays usable.
+    model.press(cursor(view, [10., 0., 8.]), view, &shown, &mut doc, &kernel);
+    model.radius = 9.;
+    let (_, candidate) = model.candidate(&doc).unwrap();
+    let error = kernel
+        .evaluate(&candidate.unwrap())
+        .as_ref()
+        .as_ref()
+        .err()
+        .cloned();
+    println!("{error:?}");
+    assert!(error.unwrap().contains("Fillet 9 mm"));
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("Fillet 9 mm"));
+    let previewed: Vec<Body> = model
+        .preview(&doc, &kernel)
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(previewed, doc.bodies());
+    assert_eq!(doc.history_depth(), 1);
+    assert!((volume(&doc, &kernel) - 1600.).abs() <= 1e-6);
+    // Escape on a hole preview leaves no history either.
+    model.cancel();
+    model.hole();
+    model.press(cursor(view, [10., 5., 8.]), view, &shown, &mut doc, &kernel);
+    assert!(matches!(model.tool, Tool::Hole(_)));
+    model.cancel();
+    assert!(!model.active());
+    assert_eq!(doc.history_depth(), 1);
+    assert!(doc.bodies()[0].features().is_empty());
+}
+
+/// Press on a face point and drag the cursor to where that point should go.
+fn pull_face(
+    doc: &mut Document,
+    kernel: &OcctKernel,
+    camera: &Camera,
+    from: Point,
+    to: Point,
+) -> Modeling {
+    let view = View::new(doc.bodies(), camera, 1.5);
+    let shown = display(doc, kernel, view);
+    let mut model = Modeling::default();
+    model.pull();
+    model.press(cursor(view, from), view, &shown, doc, kernel);
+    assert!(model.dragging(), "{:?}", model.error);
+    model.motion(cursor(view, to), view);
+    model.commit(doc, kernel);
+    model
+}
+
+#[test]
+fn pull_side_and_bottom_faces_keep_features() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let id = doc.id_at(0).unwrap();
+    let camera = Camera::default();
+    // +X face out by 2 mm: width 22, origin unchanged.
+    pull_face(&mut doc, &kernel, &camera, [20., 5., 4.], [22., 5., 4.]);
+    assert_eq!(
+        (doc.bodies()[0].origin(), doc.bodies()[0].size()),
+        ([0.; 3], [22., 10., 8.])
+    );
+    assert!((volume(&doc, &kernel) - 1760.).abs() <= 1e-6);
+    // -Y face (front) out by 3 mm: the block grows towards -Y.
+    pull_face(&mut doc, &kernel, &camera, [10., 0., 4.], [10., -3., 4.]);
+    assert_eq!(
+        (doc.bodies()[0].origin(), doc.bodies()[0].size()),
+        ([0., -3., 0.], [22., 13., 8.])
+    );
+    // Drill the top, then pull the bottom face down 2 mm: still a through-hole.
+    let model_view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, model_view);
+    let mut model = Modeling::default();
+    model.hole();
+    model.press(
+        cursor(model_view, [10., 4., 8.]),
+        model_view,
+        &shown,
+        &mut doc,
+        &kernel,
+    );
+    model.commit(&mut doc, &kernel);
+    let below = Camera {
+        yaw: -0.65,
+        pitch: -0.52,
+        zoom: 1.,
+        ..Camera::default()
+    };
+    pull_face(&mut doc, &kernel, &below, [15., 2., 0.], [15., 2., -2.]);
+    let body = &doc.bodies()[doc.index_of(id).unwrap()];
+    assert_eq!(
+        (body.origin(), body.size()),
+        ([0., -3., -2.], [22., 13., 10.])
+    );
+    assert_eq!(body.features().len(), 1);
+    let want = 22. * 13. * 10. - std::f64::consts::PI * 4. * 10.;
+    assert!(
+        (volume(&doc, &kernel) - want).abs() <= 1e-6,
+        "{}",
+        volume(&doc, &kernel)
+    );
+    // Each pull is one undo step.
+    assert_eq!(doc.history_depth(), 5);
+    assert!(doc.undo());
+    assert_eq!(doc.bodies()[0].size(), [22., 13., 8.]);
+}
+
+#[test]
+fn hole_faces_cannot_be_pulled() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.hole();
+    model.press(cursor(view, [10., 5., 8.]), view, &shown, &mut doc, &kernel);
+    model.commit(&mut doc, &kernel);
+    // Look straight down the bore and press on its wall.
+    let top = Camera {
+        yaw: 0.,
+        pitch: 1.2,
+        zoom: 1.,
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &top, 1.5);
+    let shown = display(&doc, &kernel, view);
+    model.pull();
+    model.press(
+        cursor(view, [10., 6.9, 6.]),
+        view,
+        &shown,
+        &mut doc,
+        &kernel,
+    );
+    assert!(!model.dragging());
+    assert!(
+        model
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Curved faces"),
+        "{:?}",
+        model.error
+    );
+    model.cancel();
+    assert_eq!(doc.history_depth(), 2);
+}
+
+#[test]
+fn pulled_faces_carry_the_fillet_and_hole_with_them() {
+    let kernel = OcctKernel::default();
+    let text =
+        "cadscene 5 mm\nextrude-rect 0 0 0 20 10 8\nhole 10 5 8 0 0 -1 4\nfillet 20 0 0 20 0 8 1\n";
+    let mut doc = cad_io::decode(text).unwrap();
+    let camera = Camera::default();
+    // +X face out 4 mm: the filleted corner edge moves to X 24.
+    let model = pull_face(&mut doc, &kernel, &camera, [20., 6., 3.], [24., 6., 3.]);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    let pi = std::f64::consts::PI;
+    let want = 24. * 10. * 8. - 32. * pi - 8. * (1. - pi / 4.);
+    assert!((volume(&doc, &kernel) - want).abs() <= 1e-6);
+    // Top face up 2 mm: the vertical fillet edge grows, the hole stays through.
+    let model = pull_face(&mut doc, &kernel, &camera, [4., 5., 8.], [4., 5., 10.]);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(
+        doc.bodies()[0].features(),
+        &[
+            Feature::Hole {
+                centre: [10., 5., 10.],
+                direction: [0., 0., -1.],
+                diameter: 4.
+            },
+            Feature::Fillet {
+                start: [24., 0., 0.],
+                end: [24., 0., 10.],
+                radius: 1.
+            },
+        ]
+    );
+    let want = 24. * 10. * 10. - 40. * pi - 10. * (1. - pi / 4.);
+    assert!((volume(&doc, &kernel) - want).abs() <= 1e-6);
+    assert!(doc.undo() && doc.undo());
+    assert_eq!(
+        doc.bodies()[0].features()[1],
+        Feature::Fillet {
+            start: [20., 0., 0.],
+            end: [20., 0., 8.],
+            radius: 1.
+        }
+    );
+}
+
+#[test]
+fn snap_steps_shift_and_free_readout() {
+    let snap = Snap {
+        on: true,
+        step: 0.1,
+        shift: false,
+    };
+    assert_eq!(snap.apply(2.34567), 2.3);
+    assert_eq!(Snap { step: 5., ..snap }.apply(12.6), 15.);
+    let free = Snap {
+        shift: true,
+        ..snap
+    };
+    assert!(!free.active());
+    assert_eq!(free.apply(2.34567), 2.34567);
+    assert!(Snap {
+        on: false,
+        shift: true,
+        ..snap
+    }
+    .active());
+
+    // With snap off, a rectangle corner keeps the exact cursor position.
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let blank = Projection::default();
+    let mut model = Modeling::default();
+    model.snap.on = false;
+    model.rectangle();
+    model.press(cursor(view, [0., 0., 0.]), view, &blank, &mut doc, &kernel);
+    model.motion(cursor(view, [7.25, 3.5, 0.]), view);
+    let Tool::Corner { end, .. } = model.tool else {
+        panic!()
+    };
+    assert!(
+        (end[0] - 7.25).abs() < 1e-3 && (end[1] - 3.5).abs() < 1e-3,
+        "{end:?}"
+    );
+    assert!(model.readout(&doc).unwrap().ends_with("· free"));
+    // Snap back on at 0.5 mm.
+    model.snap = Snap {
+        on: true,
+        step: 0.5,
+        shift: false,
+    };
+    model.motion(cursor(view, [7.3, 3.6, 0.]), view);
+    let Tool::Corner { end, .. } = model.tool else {
+        panic!()
+    };
+    assert_eq!(end, [7.5, 3.5]);
+    assert_eq!(model.readout(&doc).unwrap(), "7.5 × 3.5 mm");
+}
+
+#[test]
+fn hover_snaps_a_corner_and_a_hole_centre_to_geometry() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    // A rectangle started near the block's far corner starts exactly on it.
+    model.rectangle();
+    let near = cursor(view, [20.3, 10.2, 0.]);
+    model.hover(near, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    model.press(near, view, &shown, &mut doc, &kernel);
+    let Tool::Corner { start, .. } = model.tool else {
+        panic!("{:?}", model.error)
+    };
+    assert_eq!(start, [20., 10.]);
+    // A hole lined up with the top edges' midpoints lands in the exact middle,
+    // even with a 0.5 mm grid that would round 9.7 to 9.5.
+    model.cancel();
+    model.snap.step = 0.5;
+    model.hole();
+    let p = cursor(view, [9.7, 5.2, 8.]);
+    model.hover(p, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    model.press(p, view, &shown, &mut doc, &kernel);
+    let Tool::Hole(place) = model.tool else {
+        panic!("{:?}", model.error)
+    };
+    assert_eq!(place.centre(), [10., 5., 8.]);
+}
+
+/// Click world points with the current tool, hovering first like a real pointer.
+fn click(model: &mut Modeling, doc: &mut Document, kernel: &OcctKernel, view: View, p: Point) {
+    let shown = display(doc, kernel, view);
+    let at = cursor(view, p);
+    model.hover(at, view, &shown, doc, kernel, VIEWPORT, 12.);
+    model.press(at, view, &shown, doc, kernel);
+}
+
+#[test]
+fn offset_workplanes_make_loft_sections_without_construction_bodies() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let camera = Camera::default();
+    let mut model = Modeling::default();
+    for (name, offset, radius) in [("Base", 0., 10.), ("Cap", 12., 4.)] {
+        let index = doc.add_workplane(
+            cad_model::Workplane::new(name, cad_model::PlaneAxis::XY, offset).unwrap(),
+        );
+        doc.activate_workplane(Some(index)).unwrap();
+        model.workplane_changed();
+        let view =
+            View::new(doc.bodies(), &camera, 1.5).including_workplane(doc.active_workplane());
+        model.circle();
+        click(&mut model, &mut doc, &kernel, view, [0., 0., offset]);
+        click(&mut model, &mut doc, &kernel, view, [radius, 0., offset]);
+        assert_eq!(
+            doc.curves().last(),
+            Some(&Curve::Circle {
+                centre: [0., 0., offset],
+                normal: [0., 0., 1.],
+                radius
+            })
+        );
+    }
+    assert!(doc.bodies().is_empty());
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(reopened.active_workplane().unwrap().offset(), 12.);
+    let body = Body::from_profile_solid(cad_model::ProfileSolid::Loft {
+        sections: closed_loops(reopened.curves()),
+    })
+    .unwrap();
+    let evaluated = kernel.evaluate(&body);
+    let solid = evaluated.as_ref().as_ref().unwrap();
+    assert!((solid.facts.volume - 624. * std::f64::consts::PI).abs() < 1e-6);
+    assert!(solid.mesh.manifold);
+}
+
+#[test]
+fn explicit_vertical_plane_overrides_the_visible_face() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [20., 10., 8.]).unwrap()]);
+    let index = doc.add_workplane(
+        cad_model::Workplane::new("Front datum", cad_model::PlaneAxis::XZ, 3.).unwrap(),
+    );
+    doc.activate_workplane(Some(index)).unwrap();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5)
+        .including_workplane(doc.active_workplane());
+    let mut model = Modeling::default();
+    model.line();
+    click(&mut model, &mut doc, &kernel, view, [8., 3., 4.]);
+    click(&mut model, &mut doc, &kernel, view, [12., 3., 4.]);
+    model.finish_line(&mut doc);
+    assert_eq!(
+        doc.curves(),
+        &[Curve::Line {
+            a: [8., 3., 4.],
+            b: [12., 3., 4.]
+        }]
+    );
+}
+
+#[test]
+fn closed_and_open_polylines_on_the_ground() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let mut model = Modeling::default();
+    model.line();
+    for p in [
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [10., 0., 0.],
+        [10., 10., 0.],
+        [0., 10., 0.],
+    ] {
+        click(&mut model, &mut doc, &kernel, view, p);
+    }
+    // The repeated click added nothing.
+    assert_eq!(model.sketch_points.len(), 4);
+    assert!(doc.curves().is_empty());
+    // Near the first point the cursor snaps onto it and closes the square.
+    click(&mut model, &mut doc, &kernel, view, [0.2, 0.3, 0.]);
+    assert_eq!(doc.curves().len(), 4, "{:?}", model.error);
+    assert_eq!(
+        doc.curves()[3],
+        Curve::Line {
+            a: [0., 10., 0.],
+            b: [0., 0., 0.]
+        }
+    );
+    assert_eq!(doc.history_depth(), 1);
+    assert!(model.sketch_points.is_empty());
+    // An open polyline finishes with Enter (finish_line).
+    click(&mut model, &mut doc, &kernel, view, [20., 0., 0.]);
+    click(&mut model, &mut doc, &kernel, view, [25., 3., 0.]);
+    model.finish_line(&mut doc);
+    assert_eq!(doc.curves().len(), 5);
+    assert!(doc.undo());
+    assert_eq!(doc.curves().len(), 4);
+    assert!(doc.undo());
+    assert!(doc.curves().is_empty());
+    assert!(doc.redo() && doc.redo());
+    assert_eq!(doc.curves().len(), 5);
+    // Escape part-way adds nothing.
+    click(&mut model, &mut doc, &kernel, view, [-5., -5., 0.]);
+    click(&mut model, &mut doc, &kernel, view, [-8., -5., 0.]);
+    model.cancel();
+    assert_eq!((doc.curves().len(), doc.history_depth()), (5, 2));
+}
+
+#[test]
+fn circle_on_a_face_and_arc_on_the_ground() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let mut model = Modeling::default();
+    model.circle();
+    click(&mut model, &mut doc, &kernel, view, [6., 5., 8.]);
+    assert_eq!(model.sketch_plane().map(|p| p.normal), Some([0., 0., 1.]));
+    assert_eq!(model.readout(&doc).as_deref(), Some("R 0 mm"));
+    click(&mut model, &mut doc, &kernel, view, [6., 2., 8.]);
+    assert_eq!(
+        doc.curves(),
+        &[Curve::Circle {
+            centre: [6., 5., 8.],
+            normal: [0., 0., 1.],
+            radius: 3.
+        }]
+    );
+    assert_eq!(model.status.as_deref(), Some("Added a circle"));
+    // Arc on the ground, away from the block: centre, start, then an end click
+    // off the circle that lands on it.
+    model.arc();
+    for p in [[30., 0., 0.], [35., 0., 0.], [30., 7., 0.]] {
+        click(&mut model, &mut doc, &kernel, view, p);
+    }
+    let Curve::Arc {
+        centre,
+        start,
+        end,
+        normal,
+    } = doc.curves()[1]
+    else {
+        panic!("{:?}", doc.curves())
+    };
+    assert_eq!(
+        (centre, start, normal),
+        ([30., 0., 0.], [35., 0., 0.], [0., 0., 1.])
+    );
+    assert!((end[0] - 30.).abs() < 1e-9 && (end[1] - 5.).abs() < 1e-9);
+    let sweep = doc.curves()[1].sweep().unwrap();
+    assert!((sweep - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    // Saved and reopened, the sketch stays the same.
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(reopened.curves(), doc.curves());
+    assert_eq!(reopened.bodies(), doc.bodies());
+}
+
+#[test]
+fn face_grid_stops_at_voids_and_joins_at_triangle_seams() {
+    let triangles = [
+        [[0., 0.], [2., 0.], [2., 2.]],
+        [[0., 0.], [2., 2.], [0., 2.]],
+        [[0., 6.], [2., 6.], [2., 9.]],
+        [[0., 6.], [2., 9.], [0., 9.]],
+    ];
+    assert_eq!(face_grid_intervals(&triangles, 0, 1.), [(0., 2.), (6., 9.)]);
+}
+
+#[test]
+fn place_body_uses_destination_grid_and_undoes_as_one_move() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::from_bodies(vec![
+        Body::new([0., 0., 0.], [20., 14., 8.]).unwrap(),
+        Body::new([24., 0., 0.], [4., 6., 3.]).unwrap(),
+    ]);
+    let ids: Vec<_> = doc.ids().collect();
+    let [host, moving] = [ids[0], ids[1]];
+    let mut model = Modeling::default();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let at = cursor(view, [9.35, 6.65, 8.]);
+    model.place_on_face(moving);
+    model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    assert_eq!(model.face.unwrap().owner.0, host);
+    assert_eq!(model.snapped.as_ref().unwrap().1.point, [9., 7., 8.]);
+    assert!(!model.face_lines(&doc, &kernel, None, view).is_empty());
+    assert_eq!(doc.bodies()[1].bounds().0, [24., 0., 0.]);
+    let preview = model.placement_view(moving, view);
+    assert_eq!(cursor(preview, [26., 3., 0.]), cursor(view, [9., 7., 8.]));
+    model.snap.shift = true;
+    model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    let free = model.snapped.as_ref().unwrap().1.point;
+    assert!(distance(free, [9.35, 6.65, 8.]) < 1e-5);
+    model.snap.shift = false;
+    model.press(at, view, &shown, &mut doc, &kernel);
+    assert!(!model.active());
+    assert_eq!(doc.bodies()[1].bounds(), ([7., 4., 8.], [11., 10., 11.]));
+    assert_eq!(doc.bodies()[0].bounds().1, [20., 14., 8.]);
+    doc.undo();
+    assert_eq!(doc.bodies()[1].bounds().0, [24., 0., 0.]);
+    doc.redo();
+    assert_eq!(doc.bodies()[1].bounds().0, [7., 4., 8.]);
+}
+
+#[test]
+fn hovered_face_shows_its_grid_markers_and_edge_extent() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.hole();
+    let over_top = cursor(view, [6.3, 3.4, 8.]);
+    model.hover(over_top, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    let area = model.face.expect("top face under the cursor");
+    assert_eq!(
+        (area.axes, area.low, area.high),
+        ([0, 1], [0., 0.], [20., 10.])
+    );
+    // 1 mm grid inside a 20 x 10 face: 19 + 9 lines, plus the two centre lines.
+    assert_eq!(
+        model.face_lines(&doc, &kernel, None, view).len(),
+        19 + 9 + 2
+    );
+    // Markers: only points on the top face (z = 8): 4 corners, 4 midpoints,
+    // the face centre.
+    assert!(model.markers.iter().all(|m| m.point[2] == 8.));
+    let count = |k: SnapKind| model.markers.iter().filter(|m| m.kind == k).count();
+    assert_eq!(
+        (
+            count(SnapKind::Endpoint),
+            count(SnapKind::Midpoint),
+            count(SnapKind::FaceCentre)
+        ),
+        (4, 4, 1)
+    );
+    // The placed hole keeps the face extent for its edge distances.
+    model.press(over_top, view, &shown, &mut doc, &kernel);
+    let Tool::Hole(place) = model.tool else {
+        panic!("{:?}", model.error)
+    };
+    assert_eq!(place.area, Some(area));
+    assert_eq!(place.uv, [6., 3.]);
+    // Snap and grid visibility are independent.
+    model.snap.on = false;
+    assert_eq!(model.face_lines(&doc, &kernel, None, view).len(), 30);
+    assert_eq!(
+        Modeling::default()
+            .face_lines(&doc, &kernel, Some(area.owner), view)
+            .len(),
+        30
+    );
+    model.grid = false;
+    assert!(model.face_lines(&doc, &kernel, None, view).is_empty());
+    model.cancel();
+    assert!(model.face.is_none() && model.markers.is_empty());
+}
+
+#[test]
+fn extrude_a_drawn_square_into_a_new_body() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let corners = [[0., 0., 0.], [20., 0., 0.], [20., 10., 0.], [0., 10., 0.]];
+    doc.sketch(
+        (0..4)
+            .map(|i| Curve::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect(),
+    )
+    .unwrap();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.extrude_sketch();
+    let inside = cursor(view, [10., 5., 0.]);
+    model.hover(inside, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+    assert!(model.extrude_hover.is_some());
+    model.press(inside, view, &shown, &mut doc, &kernel);
+    assert!(
+        matches!(model.tool, Tool::SketchExtrude { .. }),
+        "{:?}",
+        model.error
+    );
+    model.motion(cursor(view, [10., 5., 8.]), view);
+    assert_eq!(model.readout(&doc).as_deref(), Some("8 mm · new body"));
+    // The preview shows the new body before it exists.
+    assert_eq!(model.preview(&doc, &kernel).len(), 1);
+    assert!(doc.bodies().is_empty());
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.bodies().len(), 1, "{:?}", model.error);
+    assert!((volume(&doc, &kernel) - 1600.).abs() <= 1e-6);
+    assert!(doc.undo());
+    assert!(doc.bodies().is_empty());
+}
+
+#[test]
+fn a_circle_on_the_top_face_cuts_a_pocket_or_adds_a_boss() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    doc.sketch(vec![Curve::Circle {
+        centre: [10., 5., 8.],
+        normal: [0., 0., 1.],
+        radius: 2.,
+    }])
+    .unwrap();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    for (depth, want, mode) in [
+        (-3., 1600. - 12. * std::f64::consts::PI, "cut"),
+        (5., 1600. + 20. * std::f64::consts::PI, "join"),
+    ] {
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.extrude_sketch();
+        let inside = cursor(view, [10.5, 5., 8.]);
+        model.hover(inside, view, &shown, &doc, &kernel, VIEWPORT, 12.);
+        model.press(inside, view, &shown, &mut doc, &kernel);
+        let Some((profile, host)) = model.extrude.clone() else {
+            panic!("{:?}", model.error)
+        };
+        assert_eq!((profile.normal, host), ([0., 0., 1.], doc.id_at(0)));
+        model.motion(cursor(view, [10., 5., 8. + depth]), view);
+        assert_eq!(model.readout(&doc), Some(format!("{depth} mm · {mode}")));
+        model.commit(&mut doc, &kernel);
+        let got = volume(&doc, &kernel);
+        println!("{mode} {depth} mm: {got:.9}");
+        assert!((got - want).abs() <= 1e-6, "{got} vs {want}");
+        assert!(doc.undo());
+    }
+}
+
+#[test]
+fn hidden_and_locked_items_drop_out_of_picking_snapping_and_extrude() {
+    let kernel = OcctKernel::default();
+    let mut doc = extruded_block(&kernel);
+    doc.sketch(vec![Curve::Circle {
+        centre: [10., 5., 8.],
+        normal: [0., 0., 1.],
+        radius: 2.,
+    }])
+    .unwrap();
+    let id = doc.id_at(0).unwrap();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let top = cursor(view, [6., 3., 8.]);
+    // Locked: drawn and still hiding what is behind it, but a pick returns nothing.
+    let mut shown = display(&doc, &kernel, view);
+    assert!(camera::pick(&shown, top).is_some());
+    let parts = cad_model::PARTS_LAYER;
+    doc.layer_mut(parts).unwrap().locked = true;
+    shown.locked = doc.ids().filter(|&id| doc.is_body_locked(id)).collect();
+    assert!(camera::pick(&shown, top).is_none());
+    // Locked bodies still offer snap points; hidden ones don't.
+    assert!(!snapping::targets(&doc, &kernel).is_empty());
+    doc.layer_mut(parts).unwrap().locked = false;
+    let mut info = doc.body_info(id);
+    info.visible = false;
+    doc.set_body_info(id, info);
+    let targets = snapping::targets(&doc, &kernel);
+    // Only the sketch circle's centre is left.
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    // A hidden sketch can't be picked for Extrude.
+    let inside = cursor(view, [10.5, 5., 8.]);
+    assert!(profile_under(inside, view, &doc).is_some());
+    doc.layer_mut(cad_model::SKETCH_LAYER).unwrap().visible = false;
+    assert!(profile_under(inside, view, &doc).is_none());
+    assert!(snapping::targets(&doc, &kernel).is_empty());
+}
+
+#[test]
+fn sketch_rectangles_polygons_washers_and_patterns() {
+    let up = [0., 0., 1.];
+    let rect = rect_corners([0., 0., 0.], [20., 10., 0.], up).unwrap();
+    assert_eq!(rect[2], [20., 10., 0.]);
+    assert!(rect_corners([0.; 3], [5., 0., 0.], up).is_none());
+    let hex = polygon_corners([0.; 3], [10., 0., 0.], up, 6).unwrap();
+    assert_eq!(hex.len(), 6);
+    assert!((hex[1][0] - 5.).abs() < 1e-9 && (hex[1][1] - 75f64.sqrt()).abs() < 1e-9);
+
+    // A square with a circle inside extrudes as a washer-like plate.
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let square: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            a: rect[i],
+            b: rect[(i + 1) % 4],
+        })
+        .collect();
+    doc.sketch(square).unwrap();
+    doc.sketch(vec![Curve::Circle {
+        centre: [10., 5., 0.],
+        normal: up,
+        radius: 3.,
+    }])
+    .unwrap();
+    let loops = closed_loops(&doc.visible_curves());
+    let outer = loops
+        .iter()
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap();
+    let mut model = Modeling {
+        extrude: Some((outer.clone(), None)),
+        extrude_holes: loops
+            .iter()
+            .filter(|l| l.area() < outer.area())
+            .cloned()
+            .collect(),
+        tool: Tool::SketchExtrude {
+            anchor: [0., 0.],
+            per_mm: [0., 0.01],
+            distance: 4.,
+        },
+        ..Modeling::default()
+    };
+    let plate = model.new_body(&doc).unwrap().unwrap();
+    let volume = kernel
+        .evaluate(&plate)
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .facts
+        .volume;
+    assert!(
+        (volume - (800. - std::f64::consts::PI * 36.)).abs() < 1e-6,
+        "{volume}"
+    );
+
+    // A row of 3 makes 2 copies 25 mm apart, as one undo step.
+    doc.add(plate);
+    let id = doc.ids().next().unwrap();
+    model.cancel();
+    model.pattern(&doc, Some(id));
+    model.pattern.kind = PatternKind::Row;
+    model.pattern.count = 3;
+    model.pattern.spacing = 25.;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.bodies().len(), 3);
+    assert_eq!(doc.bodies()[2].origin()[0], 50.);
+    doc.undo();
+    assert_eq!(doc.bodies().len(), 1);
+    // Mirrored and joined across its own high X side: one body twice as long.
+    model.pattern(&doc, Some(id));
+    model.pattern.kind = PatternKind::Mirror;
+    model.pattern.join = true;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.bodies().len(), 1);
+    let joined = kernel.evaluate(&doc.bodies()[0]);
+    let v = joined.as_ref().as_ref().unwrap().facts.volume;
+    assert!(
+        (v - 2. * (800. - std::f64::consts::PI * 36.)).abs() < 1e-6,
+        "{v}"
+    );
+}
+
+#[test]
+fn shift_click_adds_edges_to_one_fillet() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut corners = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]];
+    corners.sort_by(|a, b| {
+        let depth = |c: &[f64; 2]| view.project([c[0], c[1], 4.])[2];
+        depth(a).total_cmp(&depth(b))
+    });
+    let mut model = Modeling::default();
+    model.fillet();
+    for (k, corner) in corners[..2].iter().enumerate() {
+        let at = cursor(view, [corner[0], corner[1], 4.]);
+        model.snap.shift = k > 0;
+        model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 10.);
+        model.press(at, view, &shown, &mut doc, &kernel);
+    }
+    assert_eq!(model.more_edges.len(), 1);
+    assert_eq!(model.readout(&doc).as_deref(), Some("R 1 mm × 2 edges"));
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(doc.history_depth(), 2);
+    let v = kernel
+        .evaluate(&doc.bodies()[0])
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .facts
+        .volume;
+    assert!(
+        (v - (1600. - 2. * (1. - std::f64::consts::FRAC_PI_4) * 8.)).abs() < 1e-6,
+        "{v}"
+    );
+}
+
+#[test]
+fn trim_round_corners_and_drag_handles() {
+    let mut doc = Document::default();
+    // A plus sign: one horizontal line crossed by a vertical one.
+    doc.sketch(vec![Curve::Line {
+        a: [0., 0., 0.],
+        b: [20., 0., 0.],
+    }])
+    .unwrap();
+    doc.sketch(vec![Curve::Line {
+        a: [10., -5., 0.],
+        b: [10., 5., 0.],
+    }])
+    .unwrap();
+    assert_eq!(crossings(&doc, 0), vec![0.5]);
+    // Trimming the right half leaves the left half.
+    let pieces = trim_pieces(&doc, 0, 0.8).unwrap();
+    assert_eq!(
+        pieces,
+        vec![Curve::Line {
+            a: [0., 0., 0.],
+            b: [10., 0., 0.]
+        }]
+    );
+    doc.replace_curves(vec![(0, pieces)]).unwrap();
+    // A circle crossed twice keeps the arc on the far side of the click.
+    doc.sketch(vec![Curve::Circle {
+        centre: [10., 0., 0.],
+        normal: [0., 0., 1.],
+        radius: 3.,
+    }])
+    .unwrap();
+    let circle = doc.curves().len() - 1;
+    assert_eq!(crossings(&doc, circle).len(), 2);
+    let arc = trim_pieces(&doc, circle, 0.0).unwrap();
+    assert!(matches!(arc[0], Curve::Arc { .. }), "{arc:?}");
+    assert!(doc.undo());
+
+    // Round the corner of an L made of two lines.
+    let mut doc = Document::default();
+    doc.sketch(vec![
+        Curve::Line {
+            a: [0., 10., 0.],
+            b: [0., 0., 0.],
+        },
+        Curve::Line {
+            a: [0., 0., 0.],
+            b: [10., 0., 0.],
+        },
+    ])
+    .unwrap();
+    let view = View::new(&[], &Camera::default(), 1.5);
+    let at = cursor(view, [0., 0., 0.]);
+    let swaps = round_corner(at, view, &doc, VIEWPORT, 2.).unwrap();
+    doc.replace_curves(swaps).unwrap();
+    assert_eq!(doc.curves().len(), 3);
+    let Some(Curve::Arc { centre, .. }) =
+        doc.curves().iter().find(|c| matches!(c, Curve::Arc { .. }))
+    else {
+        panic!("{:?}", doc.curves())
+    };
+    assert!(distance(*centre, [2., 2., 0.]) < 1e-9);
+    // The trimmed lines and the arc still form one connected chain.
+    let ends: Vec<Point> = doc
+        .curves()
+        .iter()
+        .flat_map(|c| {
+            let (a, b) = c.ends().unwrap();
+            [a, b]
+        })
+        .collect();
+    assert!(ends.iter().any(|p| distance(*p, [0., 2., 0.]) < 1e-9));
+    assert!(ends.iter().any(|p| distance(*p, [2., 0., 0.]) < 1e-9));
+    assert!(round_corner(at, view, &doc, VIEWPORT, 50.).is_err());
+
+    // Dragging the shared end of two lines moves both.
+    let mut doc = Document::default();
+    doc.sketch(vec![
+        Curve::Line {
+            a: [0., 0., 0.],
+            b: [5., 0., 0.],
+        },
+        Curve::Line {
+            a: [5., 0., 0.],
+            b: [5., 5., 0.],
+        },
+    ])
+    .unwrap();
+    let swaps = handle_swaps(&doc, 0, 1, [5., 0., 0.], [6., 1., 0.]);
+    assert_eq!(swaps.len(), 2);
+    doc.replace_curves(swaps).unwrap();
+    assert_eq!(doc.curves()[1].ends().unwrap().0, [6., 1., 0.]);
+    assert!(doc.undo());
+    assert_eq!(doc.curves()[0].ends().unwrap().1, [5., 0., 0.]);
+}
+
+#[test]
+fn perspective_pan_section_and_box_select() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
+    doc.add(Body::extrude_rectangle([40., 0., 0.], 10., 10., 8.).unwrap());
+    // Picking stays exact with a perspective, panned view.
+    let camera = Camera {
+        perspective: true,
+        pan: [0.2, -0.1],
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let p = [7., 3., 0.];
+    let hit = view.on_xy(cursor(view, p)).unwrap();
+    assert!(
+        (hit[0] - 7.).abs() < 1e-4 && (hit[1] - 3.).abs() < 1e-4,
+        "{hit:?}"
+    );
+    // Section across X keeps the low side of everything.
+    let shown = sectioned(
+        doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+        0,
+        &kernel,
+    );
+    assert_eq!(shown.len(), 1, "the far body is cut away completely");
+    let v = kernel
+        .evaluate(&shown[0].1)
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .facts
+        .volume;
+    assert!((v - 1600.).abs() < 1e-6, "{v}");
+    // A box around the left block selects only it.
+    let flat = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let (a, b) = (cursor(flat, [-1., -1., 0.]), cursor(flat, [21., 11., 8.]));
+    let (lo, hi) = (
+        [a[0].min(b[0]), a[1].min(b[1])],
+        [a[0].max(b[0]), a[1].max(b[1])],
+    );
+    let picked = bodies_in_box(lo, hi, flat, &doc, &kernel);
+    assert_eq!(picked, vec![doc.ids().next().unwrap()]);
+}
+
+#[test]
+fn max_rounds_both_rims_until_the_strip_is_gone() {
+    let kernel = OcctKernel::default();
+    for chamfer in [false, true] {
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap());
+        let id = doc.ids().next().unwrap();
+        let built = kernel.evaluate(&doc.bodies()[0]);
+        let edges = &built.as_ref().as_ref().unwrap().edges;
+        // The front face's top and bottom rims, along X at y = 0.
+        let rim = |z: f64| {
+            let e = edges
+                .iter()
+                .find(|e| {
+                    let (a, b) = (e.points[0], e.points[e.points.len() - 1]);
+                    a[1].abs() < 1e-9 && b[1].abs() < 1e-9 && a[2] == z && b[2] == z
+                })
+                .unwrap();
+            EdgePick::from_edge(id, e)
+        };
+        let mut model = Modeling::default();
+        if chamfer {
+            model.chamfer();
+            model.chamfer_distance = 5.;
+        } else {
+            model.fillet();
+            model.radius = 5.;
+        }
+        model.tool = Tool::Fillet {
+            edge: rim(10.),
+            hover: None,
+        };
+        model.more_edges = vec![rim(0.)];
+        // 5 mm on both rims is the exact meeting, which the kernel refuses.
+        let (_, typed) = model.candidate(&doc).unwrap();
+        assert!(kernel.evaluate(&typed.unwrap()).is_err());
+        model.apply_max(&doc, &kernel);
+        let (typed, max) = model.max_applied.unwrap();
+        assert_eq!(typed, 5.);
+        assert_eq!(model.size(), max);
+        assert!(max < 5. && 5. - max < 1e-4, "{max}");
+        let (_, rounded) = model.candidate(&doc).unwrap();
+        let rounded = rounded.unwrap();
+        let strip = kernel
+            .flat_strip(&doc.bodies()[0], &rounded, &model.fillet_edges().unwrap().1)
+            .unwrap();
+        assert!(strip < 2e-4, "{strip}");
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        assert!(kernel.evaluate(&doc.bodies()[0]).is_ok());
+    }
+}
+
+#[test]
+fn length_fields_show_the_exact_value() {
+    assert_eq!(exact_mm(4.999998435), "4.999998435");
+    assert_eq!(exact_mm(5.), "5");
+    assert_eq!(exact_mm(4.95), "4.95");
+    assert_eq!(exact_mm(-0.), "0");
+}
+
+#[test]
+fn offset_outline_adds_a_grown_copy_as_a_new_sketch() {
+    let mut doc = Document::default();
+    let corners = [[0., 0., 0.], [20., 0., 0.], [20., 10., 0.], [0., 10., 0.]];
+    doc.sketch(
+        (0..4)
+            .map(|i| Curve::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect(),
+    )
+    .unwrap();
+    let mut model = Modeling::default();
+    model.outline_tool();
+    model.outline = closed_loops(&doc.visible_curves()).into_iter().next();
+    model.tool = Tool::OffsetOutline { picked: true };
+    model.outline_distance = 3.;
+    model.commit_outline(&mut doc);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(
+        model.status.as_deref(),
+        Some("Added an outline 3 mm outside")
+    );
+    let mut areas: Vec<f64> = closed_loops(&doc.visible_curves())
+        .iter()
+        .map(|p| p.area())
+        .collect();
+    areas.sort_by(f64::total_cmp);
+    let grown = 26. * 16. - (4. - std::f64::consts::PI) * 9.;
+    assert!(
+        (areas[0] - 200.).abs() < 1e-9 && (areas[1] - grown).abs() < 0.3,
+        "{areas:?}"
+    );
+    // Shrinking too far leaves the document alone and says why.
+    model.outline = closed_loops(&doc.visible_curves()).into_iter().next();
+    model.tool = Tool::OffsetOutline { picked: true };
+    model.outline_distance = -50.;
+    model.commit_outline(&mut doc);
+    assert!(matches!(model.outline_result(), Some(Err(_))));
+    assert_eq!(closed_loops(&doc.visible_curves()).len(), 2);
+}
+
+#[test]
+fn rectangle_on_a_face_makes_a_new_body_on_it() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.rectangle();
+    for p in [[5., 2., 8.], [15., 8., 8.]] {
+        let at = cursor(view, p);
+        model.hover(at, view, &shown, &doc, &kernel, VIEWPORT, 10.);
+        // The click marker sits on the face, where the click will land.
+        let landing = model.snapped.as_ref().unwrap().1.point;
+        assert!((landing[2] - 8.).abs() < 1e-9, "{landing:?}");
+        model.press(at, view, &shown, &mut doc, &kernel);
+        assert!(model.error.is_none(), "{:?}", model.error);
+    }
+    let Tool::SketchExtrude { distance, .. } = &mut model.tool else {
+        panic!("expected the extrude step")
+    };
+    *distance = 3.;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.bodies().len(), 2);
+    let new = &doc.bodies()[1];
+    let v = kernel.evaluate(new).as_ref().as_ref().unwrap().facts.volume;
+    assert!((v - 180.).abs() < 1e-6, "{v}");
+    let (low, high) = new.bounds();
+    assert!((low[2] - 8.).abs() < 1e-9 && (high[2] - 11.).abs() < 1e-9);
+}

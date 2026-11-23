@@ -1,0 +1,628 @@
+//! Motion Studio: give a part a hinge or a slider, play it between its limits,
+//! and see how close it comes to the other parts and where it first collides.
+//!
+//! Playback never rebuilds a solid: the moving part is drawn posed on the GPU,
+//! and the checks run on its mesh moved into place (see `cad_fit`).
+use crate::camera::{Line, View};
+use cad_fit::{check_against, sweep, Joint, Part, Pose, Report, Study, Sweep};
+use cad_model::{Body, BodyId, Document, Tessellator};
+use cad_occt::OcctKernel;
+use egui::{Color32, RichText};
+use glam::DVec3;
+use std::{collections::HashMap, rc::Rc};
+
+/// Steps in a range check. The first collision is then narrowed down further.
+const SWEEP_STEPS: usize = 120;
+const RED: [f32; 3] = [0.95, 0.27, 0.22];
+const CYAN: [f32; 3] = [0.47, 0.90, 1.0];
+const AMBER: [f32; 3] = [1.0, 0.76, 0.30];
+
+#[derive(Default)]
+pub struct MotionStudio {
+    pub open: bool,
+    /// The joint being edited and played (by the body it moves).
+    chosen: Option<BodyId>,
+    /// Where each joint is now (degrees or mm). Missing means 0: as modelled.
+    positions: HashMap<BodyId, f64>,
+    playing: bool,
+    last_clock: Option<f64>,
+    keep_going: bool,
+    /// The range check for the chosen joint, and the inputs it was worked out for.
+    sweep: Option<(SweepInputs, Sweep)>,
+    /// The check at the current positions, for the readout and the viewport.
+    now: Option<Report>,
+    parts: PartCache,
+    note: Option<String>,
+}
+
+/// What a range check depends on: rerun it when any of these change.
+#[derive(Clone, PartialEq)]
+struct SweepInputs {
+    body: BodyId,
+    joint: Joint,
+    /// Every other part: its mesh (by pointer) and where it's posed.
+    others: Vec<(BodyId, usize, [u64; 12])>,
+}
+
+impl MotionStudio {
+    /// Forget positions and results (another scene was opened).
+    pub fn reset(&mut self) {
+        let open = self.open;
+        *self = Self::default();
+        self.open = open;
+    }
+
+    pub fn animating(&self) -> bool {
+        self.open && self.playing
+    }
+
+    /// Where `id` is drawn: posed by its joint while the studio is open.
+    pub fn model_view(&self, view: View, id: BodyId, study: &Study) -> View {
+        if !self.open {
+            return view;
+        }
+        match self.pose(study, id) {
+            Some(pose) => view.posed(pose.rotation, pose.shift),
+            None => view,
+        }
+    }
+
+    fn value(&self, id: BodyId) -> f64 {
+        self.positions.get(&id).copied().unwrap_or(0.)
+    }
+
+    fn pose(&self, study: &Study, id: BodyId) -> Option<Pose> {
+        let value = self.value(id);
+        (value != 0.)
+            .then(|| study.joint(id).map(|j| j.pose(value)))
+            .flatten()
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        study: &mut Study,
+        selected: Option<BodyId>,
+        kernel: &OcctKernel,
+    ) {
+        ui.heading("Motion Studio");
+        study.joints.retain(|(id, _)| doc.index_of(*id).is_some());
+        let name = |id: BodyId| doc.body_info(id).name;
+
+        // Joints in the scene; click one to work on it.
+        for (id, joint) in study.joints.clone() {
+            ui.horizontal(|ui| {
+                let kind = match joint {
+                    Joint::Hinge { .. } => "hinge",
+                    Joint::Slider { .. } => "slider",
+                };
+                let (from, to) = joint.limits();
+                let label = format!(
+                    "{} · {kind} {from}{u} → {to}{u}",
+                    name(id),
+                    u = joint.unit()
+                );
+                if ui
+                    .selectable_label(self.chosen == Some(id), label)
+                    .clicked()
+                {
+                    self.chosen = Some(id);
+                    self.playing = false;
+                }
+                if ui
+                    .small_button("Remove")
+                    .on_hover_text("Remove this joint")
+                    .clicked()
+                {
+                    study.joints.retain(|(other, _)| *other != id);
+                    self.positions.remove(&id);
+                }
+            });
+        }
+        if self.chosen.is_some_and(|id| study.joint(id).is_none()) {
+            self.chosen = None;
+        }
+
+        // Adding a joint to the selected body.
+        match selected.filter(|id| study.joint(*id).is_none()) {
+            Some(id) => {
+                let body = &doc.bodies()[doc.index_of(id).expect("selected body exists")];
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", name(id)));
+                    if ui
+                        .button("Add hinge")
+                        .on_hover_text("Turns about its back bottom edge, 0° to 90°")
+                        .clicked()
+                    {
+                        study.joints.push((id, default_hinge(body)));
+                        self.chosen = Some(id);
+                    }
+                    if ui
+                        .button("Add slider")
+                        .on_hover_text("Slides along X, 0 to 10 mm")
+                        .clicked()
+                    {
+                        study.joints.push((
+                            id,
+                            Joint::Slider {
+                                direction: [1., 0., 0.],
+                                from: 0.,
+                                to: 10.,
+                            },
+                        ));
+                        self.chosen = Some(id);
+                    }
+                });
+            }
+            None if study.joints.is_empty() => {
+                ui.label(RichText::new("Select a part, then add a hinge or a slider.").weak());
+            }
+            None => {}
+        }
+
+        let Some(id) = self.chosen else {
+            self.now = None;
+            return;
+        };
+        let Some(index) = study.joints.iter().position(|(j, _)| *j == id) else {
+            return;
+        };
+        ui.separator();
+        let changed = edit_joint(ui, &mut study.joints[index].1);
+        let joint = study.joints[index].1;
+        if let Err(problem) = joint.validate() {
+            ui.colored_label(Color32::LIGHT_RED, problem);
+            return;
+        }
+        if changed {
+            self.playing = false;
+        }
+
+        // Range check, rerun whenever the joint or any part changes.
+        let inputs = self.inputs(doc, study, id, kernel);
+        if self.sweep.as_ref().is_none_or(|(old, _)| *old != inputs) {
+            let others = self.other_parts(doc, study, id, kernel);
+            let body = &doc.bodies()[doc.index_of(id).expect("joint body exists")];
+            let result = sweep(id, &kernel.shared_mesh(body), &joint, &others, SWEEP_STEPS);
+            self.sweep = Some((inputs, result));
+        }
+        let first_collision = self
+            .sweep
+            .as_ref()
+            .and_then(|(_, s)| s.first_collision.as_ref().map(|c| c.value));
+
+        // Playback.
+        self.advance(ui, &joint, id, first_collision);
+        let (from, to) = joint.limits();
+        let mut value = joint.clamp(self.value(id));
+        ui.horizontal(|ui| {
+            let play = if self.playing { "Pause" } else { "▶ Play" };
+            if ui.button(play).clicked() {
+                if !self.playing && (value - to).abs() < 1e-9 {
+                    value = from;
+                }
+                self.playing = !self.playing;
+                self.last_clock = None;
+                self.note = None;
+            }
+            if ui.button("⟲").on_hover_text("Back to the start").clicked() {
+                value = from;
+                self.playing = false;
+            }
+            ui.checkbox(&mut self.keep_going, "Pass through collisions");
+        });
+        let range = from.min(to)..=from.max(to);
+        let unit = joint.unit();
+        if ui
+            .add(
+                egui::Slider::new(&mut value, range)
+                    .suffix(unit)
+                    .fixed_decimals(1),
+            )
+            .changed()
+        {
+            self.playing = false;
+        }
+        self.positions.insert(id, joint.clamp(value));
+        if let Some(note) = &self.note {
+            ui.label(RichText::new(note).color(Color32::from_rgb(255, 196, 92)));
+        }
+
+        // Readout at the current position.
+        let moving = self.part(doc, study, id, kernel);
+        let others = self.other_parts(doc, study, id, kernel);
+        let now = check_against(&moving, &others);
+        ui.separator();
+        ui.label(RichText::new(format!("At {:.1}{unit}", self.value(id))).strong());
+        if let Some(hit) = now.collisions.first() {
+            let [x, y, z] = hit.location;
+            ui.colored_label(
+                Color32::from_rgb(255, 110, 96),
+                format!(
+                    "Collides with {} at ({x:.1}, {y:.1}, {z:.1})",
+                    name(hit.parts[1])
+                ),
+            );
+        } else if let Some(gap) = now.clearance {
+            ui.label(format!(
+                "Clearance {:.3} mm to {}",
+                gap.mm,
+                name(gap.parts[1])
+            ));
+        } else {
+            ui.label(RichText::new("No other parts to check against").weak());
+        }
+        self.now = Some(now);
+
+        // Over the whole range.
+        if let Some((_, result)) = &self.sweep {
+            ui.label(RichText::new(format!("Whole range, {from}{unit} → {to}{unit}")).strong());
+            let mut go_to = None;
+            // Right before a collision the gap always closes to nothing, so the
+            // tightest gap only says something when the part moves freely.
+            if let Some((at, gap)) = result.tightest.filter(|_| result.first_collision.is_none()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Tightest {:.3} mm at {at:.1}{unit}", gap.mm));
+                    if ui.small_button("Go").clicked() {
+                        go_to = Some(at);
+                    }
+                });
+            }
+            match &result.first_collision {
+                Some(first) => {
+                    ui.horizontal_wrapped(|ui| {
+                        let with = first
+                            .collisions
+                            .first()
+                            .map_or_else(String::new, |c| name(c.parts[1]));
+                        ui.colored_label(
+                            Color32::from_rgb(255, 110, 96),
+                            format!("First collision at {:.2}{unit} with {with}", first.value),
+                        );
+                        if ui.small_button("Go").clicked() {
+                            go_to = Some(first.value);
+                        }
+                    });
+                }
+                None => {
+                    ui.label("No collisions over the whole range");
+                }
+            }
+            if let Some(at) = go_to {
+                self.positions.insert(id, at);
+                self.playing = false;
+            }
+        }
+    }
+
+    /// Move the playhead while playing; stop at the end, or at the first
+    /// collision unless asked to keep going.
+    fn advance(&mut self, ui: &egui::Ui, joint: &Joint, id: BodyId, collision: Option<f64>) {
+        let clock = ui.input(|i| i.time);
+        if !self.playing {
+            self.last_clock = None;
+            return;
+        }
+        let dt = self.last_clock.map_or(0., |last| clock - last);
+        self.last_clock = Some(clock);
+        let speed = match joint {
+            Joint::Hinge { .. } => 45.,
+            Joint::Slider { .. } => 10.,
+        };
+        let (from, to) = joint.limits();
+        let direction = (to - from).signum();
+        let before = joint.clamp(self.value(id));
+        let mut after = joint.clamp(before + direction * speed * dt);
+        if let Some(stop) = collision.filter(|_| !self.keep_going) {
+            if (before - stop) * direction < 0. && (after - stop) * direction >= 0. {
+                after = stop;
+                self.playing = false;
+                self.note = Some("Stopped at the first collision".into());
+            }
+        }
+        if (after - to).abs() < 1e-9 {
+            self.playing = false;
+        }
+        self.positions.insert(id, after);
+        ui.ctx().request_repaint();
+    }
+
+    fn inputs(
+        &self,
+        doc: &Document,
+        study: &Study,
+        id: BodyId,
+        kernel: &OcctKernel,
+    ) -> SweepInputs {
+        let others = doc
+            .ids()
+            .zip(doc.bodies())
+            .filter(|(other, _)| *other != id && doc.is_body_shown(*other))
+            .map(|(other, body)| {
+                let mesh = Rc::as_ptr(&kernel.shared_mesh(body)) as usize;
+                (other, mesh, pose_bits(self.pose(study, other)))
+            })
+            .collect();
+        SweepInputs {
+            body: id,
+            joint: *study.joint(id).expect("chosen joint exists"),
+            others,
+        }
+    }
+
+    /// `id` where it is now.
+    fn part(&mut self, doc: &Document, study: &Study, id: BodyId, kernel: &OcctKernel) -> Part {
+        let body = &doc.bodies()[doc.index_of(id).expect("part exists")];
+        let pose = self.pose(study, id);
+        self.parts.get(id, body, pose, kernel)
+    }
+
+    /// Every other shown part, where it is now.
+    fn other_parts(
+        &mut self,
+        doc: &Document,
+        study: &Study,
+        id: BodyId,
+        kernel: &OcctKernel,
+    ) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for (other, body) in doc.ids().zip(doc.bodies()) {
+            if other != id && doc.is_body_shown(other) {
+                let pose = self.pose(study, other);
+                parts.push(self.parts.get(other, body, pose, kernel));
+            }
+        }
+        self.parts.keep(doc);
+        parts
+    }
+
+    /// Hinge axis or slide direction, the current gap, and any collisions.
+    pub fn overlay_lines(&self, view: View, doc: &Document, study: &Study) -> Vec<Line> {
+        let mut lines = Vec::new();
+        if !self.open {
+            return lines;
+        }
+        let Some(id) = self.chosen else { return lines };
+        let (Some(joint), Some(index)) = (study.joint(id), doc.index_of(id)) else {
+            return lines;
+        };
+        let (low, high) = doc.bodies()[index].bounds();
+        let size = DVec3::from_array(high)
+            .distance(DVec3::from_array(low))
+            .max(10.);
+        let line = |a: DVec3, b: DVec3, color: [f32; 3], width: f32| Line {
+            a: on_top(view.project(a.to_array())),
+            b: on_top(view.project(b.to_array())),
+            color,
+            width,
+            bias: 0.,
+        };
+        match *joint {
+            Joint::Hinge { pivot, axis, .. } => {
+                let (p, a) = (
+                    DVec3::from_array(pivot),
+                    DVec3::from_array(axis).normalize_or_zero(),
+                );
+                lines.push(line(p - a * 0.15 * size, p + a * 1.15 * size, AMBER, 1.6));
+            }
+            Joint::Slider {
+                direction,
+                from,
+                to,
+            } => {
+                let centre = (DVec3::from_array(low) + DVec3::from_array(high)) / 2.;
+                let d = DVec3::from_array(direction).normalize_or_zero();
+                lines.push(line(centre + d * from, centre + d * to, AMBER, 1.6));
+            }
+        }
+        if let Some(report) = &self.now {
+            if report.collisions.is_empty() {
+                if let Some(gap) = report.clearance {
+                    let [a, b] = gap.points.map(DVec3::from_array);
+                    lines.push(line(a, b, CYAN, 2.));
+                }
+            }
+            for hit in &report.collisions {
+                lines.extend(cross(view, hit.location, RED));
+            }
+        }
+        lines
+    }
+}
+
+fn default_hinge(body: &Body) -> Joint {
+    let (low, high) = body.bounds();
+    Joint::Hinge {
+        pivot: [low[0], high[1], low[2]],
+        axis: [-1., 0., 0.],
+        from: 0.,
+        to: 90.,
+    }
+}
+
+/// The joint's fields. Returns true when anything changed.
+fn edit_joint(ui: &mut egui::Ui, joint: &mut Joint) -> bool {
+    let mut changed = false;
+    let number = |ui: &mut egui::Ui, value: &mut f64, unit: &str, speed: f64| {
+        ui.add(
+            egui::DragValue::new(value)
+                .speed(speed)
+                .suffix(unit)
+                .max_decimals(3),
+        )
+        .changed()
+    };
+    let mut direction_row = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let current = (0..3)
+                .max_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs()))
+                .unwrap_or(0);
+            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                if ui.selectable_label(current == axis, name).clicked() && current != axis {
+                    *v = [0.; 3];
+                    v[axis] = 1.;
+                    changed = true;
+                }
+            }
+            if ui.small_button("Flip").clicked() {
+                *v = v.map(|x| -x);
+                changed = true;
+            }
+        });
+    };
+    match joint {
+        Joint::Hinge { pivot, axis, .. } => {
+            direction_row(ui, "Axis", axis);
+            ui.horizontal(|ui| {
+                ui.label("Pivot");
+                for p in pivot.iter_mut() {
+                    changed |= number(ui, p, "", 0.1);
+                }
+            });
+        }
+        Joint::Slider { direction, .. } => direction_row(ui, "Along", direction),
+    }
+    let unit = joint.unit();
+    let (mut from, mut to) = joint.limits();
+    ui.horizontal(|ui| {
+        ui.label("From");
+        changed |= number(ui, &mut from, unit, 0.5);
+        ui.label("to");
+        changed |= number(ui, &mut to, unit, 0.5);
+    });
+    joint.set_limits(from, to);
+    changed
+}
+
+/// A projected point lifted in front of everything, so markers inside a part
+/// still show.
+fn on_top([x, y, _]: [f32; 3]) -> [f32; 3] {
+    [x, y, 0.0005]
+}
+
+/// A small X on screen at a world point.
+fn cross(view: View, at: [f64; 3], color: [f32; 3]) -> [Line; 2] {
+    let [x, y, _] = view.project(at);
+    let r = 0.022;
+    let line = |a: [f32; 2], b: [f32; 2]| Line {
+        a: [a[0], a[1], 0.0005],
+        b: [b[0], b[1], 0.0005],
+        color,
+        width: 2.4,
+        bias: 0.,
+    };
+    [
+        line([x - r, y - r], [x + r, y + r]),
+        line([x - r, y + r], [x + r, y - r]),
+    ]
+}
+
+fn pose_bits(pose: Option<Pose>) -> [u64; 12] {
+    pose.unwrap_or(Pose::IDENTITY).placement().map(f64::to_bits)
+}
+
+/// Parts by body, rebuilt only when the mesh or the pose changes.
+#[derive(Default)]
+struct PartCache {
+    kept: HashMap<BodyId, (usize, [u64; 12], Part)>,
+}
+
+impl PartCache {
+    fn get(&mut self, id: BodyId, body: &Body, pose: Option<Pose>, kernel: &OcctKernel) -> Part {
+        let mesh = kernel.shared_mesh(body);
+        let key = (Rc::as_ptr(&mesh) as usize, pose_bits(pose));
+        match self.kept.get(&id) {
+            Some((m, p, part)) if (*m, *p) == key => part.clone(),
+            _ => {
+                let part = Part::posed(id, &mesh, &pose.unwrap_or(Pose::IDENTITY));
+                self.kept.insert(id, (key.0, key.1, part.clone()));
+                part
+            }
+        }
+    }
+
+    fn keep(&mut self, doc: &Document) {
+        self.kept.retain(|id, _| doc.index_of(*id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = "../../examples/switch-enclosure.cadscene";
+
+    fn demo_scene() -> String {
+        let (mut doc, study) = cad_fit::demo::switch_enclosure();
+        let names = ["Base", "Lid", "Switch knob"];
+        for (id, name) in doc.ids().collect::<Vec<_>>().into_iter().zip(names) {
+            let mut info = doc.body_info(id);
+            info.name = name.into();
+            doc.set_body_info(id, info);
+        }
+        let lines = study.encode();
+        doc.set_study(lines);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// `cargo test -p cad-view write_switch_enclosure_example -- --ignored`
+    #[test]
+    #[ignore = "writes examples/switch-enclosure.cadscene"]
+    fn write_switch_enclosure_example() {
+        std::fs::write(EXAMPLE, demo_scene()).unwrap();
+    }
+
+    #[test]
+    fn the_example_file_is_the_demo_and_its_lid_catches_the_boss() {
+        let text = std::fs::read_to_string(EXAMPLE).expect("run write_switch_enclosure_example");
+        assert_eq!(
+            text,
+            demo_scene(),
+            "examples/switch-enclosure.cadscene is out of date"
+        );
+        let doc = cad_io::decode(&text).unwrap();
+        let study = Study::decode(doc.study(), |n| doc.body_numbered(n)).unwrap();
+        assert_eq!((study.joints.len(), study.fits.len()), (2, 1));
+        assert_eq!(doc.body_info(study.joints[0].0).name, "Lid");
+
+        // What the panel works out for the lid, through the same calls.
+        let kernel = OcctKernel::default();
+        let mut studio = MotionStudio {
+            open: true,
+            chosen: Some(study.joints[0].0),
+            ..MotionStudio::default()
+        };
+        let lid = study.joints[0].0;
+        let others = studio.other_parts(&doc, &study, lid, &kernel);
+        let body = &doc.bodies()[doc.index_of(lid).unwrap()];
+        let result = sweep(
+            lid,
+            &kernel.shared_mesh(body),
+            &study.joints[0].1,
+            &others,
+            SWEEP_STEPS,
+        );
+        let first = result.first_collision.unwrap();
+        assert!((first.value - 11.66).abs() < 0.05, "{}", first.value);
+        assert_eq!(doc.body_info(first.collisions[0].parts[1]).name, "Base");
+
+        // Posed at 45° the lid is drawn (and picked) swung open.
+        studio.positions.insert(lid, 45.);
+        let view = View::new(doc.bodies(), &crate::camera::Camera::default(), 1.5);
+        let posed = studio.model_view(view, lid, &study);
+        assert_ne!(
+            posed.project([30., 0., 27.3]),
+            view.project([30., 0., 27.3])
+        );
+        assert_eq!(
+            studio
+                .model_view(view, doc.id_at(0).unwrap(), &study)
+                .project([1., 2., 3.]),
+            view.project([1., 2., 3.])
+        );
+    }
+}

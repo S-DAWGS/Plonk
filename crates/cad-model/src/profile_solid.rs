@@ -35,6 +35,13 @@ fn tangent(curve: &Curve, end: Point) -> Result<Point, &'static str> {
         Curve::Line { a, b } => sub(b, a),
         Curve::Arc { centre, normal, .. } => cross(normal, sub(end, centre)),
         Curve::Circle { .. } => return Err("The sweep path must be open."),
+        Curve::Bezier { a, c1, c2, b } => {
+            if sub(end, a).iter().all(|v| v.abs() < 1e-9) {
+                sub(c1, a)
+            } else {
+                sub(b, c2)
+            }
+        }
     };
     let length = dot(direction, direction).sqrt();
     if !length.is_finite() || length < 1e-9 {

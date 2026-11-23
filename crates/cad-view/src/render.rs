@@ -1,4 +1,7 @@
-use std::{borrow::Cow, sync::Arc};
+use crate::camera::BodyCamera;
+use crate::display::DisplayMode;
+use crate::display_mesh::{Corner, DisplayMesh};
+use std::{borrow::Cow, collections::HashMap, rc::Rc, sync::Arc};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
@@ -8,12 +11,213 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    depth_only: wgpu::RenderPipeline,
+    translucent: wgpu::RenderPipeline,
     /// Multisample count for the 3D pass (4 when the adapter supports it).
     samples: u32,
     depth: wgpu::TextureView,
     /// Multisampled colour target, resolved into the swap-chain frame.
     msaa: Option<wgpu::TextureView>,
     ui: egui_wgpu::Renderer,
+    /// Bodies, projected and lit on the GPU (`body.wgsl`).
+    bodies: BodyPass,
+    /// Background, CPU triangles and line ribbons, rewritten each frame into the
+    /// same buffer (it only grows) instead of a fresh allocation per frame.
+    scratch: Option<wgpu::Buffer>,
+}
+
+/// Pipelines and buffers for drawing bodies from their cached meshes.
+struct BodyPass {
+    shaded: wgpu::RenderPipeline,
+    depth_only: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    /// One camera slot per body, each `stride` bytes apart (the GPU's alignment).
+    cameras: wgpu::Buffer,
+    cameras_group: wgpu::BindGroup,
+    slots: usize,
+    stride: u64,
+    /// Each shown mesh's triangles on the GPU, uploaded once and kept while shown.
+    /// The `Rc` keeps the pointer key valid.
+    meshes: HashMap<*const DisplayMesh, (Rc<DisplayMesh>, wgpu::Buffer)>,
+}
+
+impl BodyPass {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("body shading"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("body.wgsl"))),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("body camera"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<BodyCamera>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("body"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = |write_mask| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("body pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vertex",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Corner>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, 1 => Float32x3, 2 => Uint32, 3 => Uint32
+                        ],
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fragment",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                multiview: None,
+            })
+        };
+        let stride = u64::from(device.limits().min_uniform_buffer_offset_alignment)
+            .max(std::mem::size_of::<BodyCamera>() as u64);
+        let (cameras, cameras_group) = Self::camera_slots(device, &layout, stride, 16);
+        Self {
+            shaded: pipeline(wgpu::ColorWrites::ALL),
+            depth_only: pipeline(wgpu::ColorWrites::empty()),
+            layout,
+            cameras,
+            cameras_group,
+            slots: 16,
+            stride,
+            meshes: HashMap::new(),
+        }
+    }
+
+    fn camera_slots(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        stride: u64,
+        slots: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let cameras = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("body cameras"),
+            size: stride * slots as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("body cameras"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &cameras,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<BodyCamera>() as u64),
+                }),
+            }],
+        });
+        (cameras, group)
+    }
+
+    /// Upload new meshes, let go of ones no longer shown, and write this frame's
+    /// camera for each body. Returns the vertex count per body, in draw order.
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &crate::camera::Projection,
+    ) -> Vec<(*const DisplayMesh, u32)> {
+        let shown: std::collections::HashSet<_> =
+            scene.bodies.iter().map(|b| Rc::as_ptr(&b.mesh)).collect();
+        self.meshes.retain(|key, _| shown.contains(key));
+        for body in &scene.bodies {
+            self.meshes
+                .entry(Rc::as_ptr(&body.mesh))
+                .or_insert_with(|| {
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("body triangles"),
+                        contents: bytemuck::cast_slice(&body.mesh.corners),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    (body.mesh.clone(), buffer)
+                });
+        }
+        if scene.bodies.len() > self.slots {
+            self.slots = scene.bodies.len().next_power_of_two();
+            (self.cameras, self.cameras_group) =
+                Self::camera_slots(device, &self.layout, self.stride, self.slots);
+        }
+        if !scene.bodies.is_empty() {
+            let mut bytes = vec![0u8; self.stride as usize * scene.bodies.len()];
+            for (slot, body) in bytes
+                .chunks_exact_mut(self.stride as usize)
+                .zip(&scene.bodies)
+            {
+                let mut camera = body.view.uniform();
+                let face = |f: Option<cad_model::FaceId>| f.map_or(-1., |f| f.0 as f32);
+                camera.style[1] = f32::from(u8::from(scene.clay));
+                camera.style[2] = face(body.hovered);
+                camera.style[3] = face(body.selected_face);
+                let size = std::mem::size_of::<BodyCamera>();
+                slot[..size].copy_from_slice(bytemuck::bytes_of(&camera));
+            }
+            queue.write_buffer(&self.cameras, 0, &bytes);
+        }
+        scene
+            .bodies
+            .iter()
+            .map(|b| (Rc::as_ptr(&b.mesh), b.mesh.corners.len() as u32))
+            .collect()
+    }
+
+    /// Draw every body with `pipeline` (shaded, or depth only for wireframe).
+    fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        pipeline: &'a wgpu::RenderPipeline,
+        bodies: &[(*const DisplayMesh, u32)],
+    ) {
+        pass.set_pipeline(pipeline);
+        for (index, (key, corners)) in bodies.iter().enumerate() {
+            let (_, buffer) = &self.meshes[key];
+            pass.set_bind_group(
+                0,
+                &self.cameras_group,
+                &[(index as u64 * self.stride) as u32],
+            );
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*corners, 0..1);
+        }
+    }
 }
 
 fn target(
@@ -71,39 +275,69 @@ impl Renderer {
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("solid shading"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("solid.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
+                include_str!("solid.wgsl"),
+                "\n@fragment fn translucent(input: PixelInput) -> @location(0) vec4<f32> { return vec4<f32>(input.color, 0.23); }"
+            ))),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("solid pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vertex",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 24,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fragment",
-                targets: &[Some(config.format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..Default::default()
-            },
-            multiview: None,
-        });
+        let make_pipeline = |fragment, blend, write_mask, depth_write_enabled, depth_compare| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("solid pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vertex",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: fragment,
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend,
+                        write_mask,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled,
+                    depth_compare,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                multiview: None,
+            })
+        };
+        let pipeline = make_pipeline(
+            "fragment",
+            None,
+            wgpu::ColorWrites::ALL,
+            true,
+            wgpu::CompareFunction::Less,
+        );
+        let depth_only = make_pipeline(
+            "fragment",
+            None,
+            wgpu::ColorWrites::empty(),
+            true,
+            wgpu::CompareFunction::Less,
+        );
+        let translucent = make_pipeline(
+            "translucent",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::ColorWrites::ALL,
+            false,
+            wgpu::CompareFunction::Always,
+        );
         let depth = target(
             &device,
             wgpu::TextureFormat::Depth32Float,
@@ -114,12 +348,17 @@ impl Renderer {
         let msaa = (samples > 1)
             .then(|| target(&device, config.format, samples, config.width, config.height));
         let ui = egui_wgpu::Renderer::new(&device, config.format, None, 1);
+        let bodies = BodyPass::new(&device, config.format, samples);
         Ok(Self {
+            bodies,
+            scratch: None,
             surface,
             device,
             queue,
             config,
             pipeline,
+            depth_only,
+            translucent,
             samples,
             depth,
             msaa,
@@ -146,6 +385,7 @@ impl Renderer {
     pub fn draw(
         &mut self,
         scene: &crate::camera::Projection,
+        style: DisplayMode,
         viewport: egui::Rect,
         ctx: &egui::Context,
         output: egui::FullOutput,
@@ -219,7 +459,18 @@ impl Renderer {
             );
         }
         let backdrop_end = points.len() as u32;
-        points.extend_from_slice(&scene.vertices);
+        // Faces worked out on the CPU. X-ray draws them see-through, so they go
+        // back to front.
+        let face_start = points.len() as u32;
+        if style == DisplayMode::Xray {
+            let mut triangles: Vec<_> = scene.vertices.chunks_exact(3).collect();
+            let depth = |tri: &[[f32; 6]]| tri.iter().map(|v| v[2]).sum::<f32>();
+            triangles.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
+            points.extend(triangles.into_iter().flatten().copied());
+        } else {
+            points.extend_from_slice(&scene.vertices);
+        }
+        let face_end = points.len() as u32;
         for line in &scene.lines {
             points.extend(ribbon(
                 line.a,
@@ -229,17 +480,51 @@ impl Renderer {
                 line.bias,
             ));
         }
-        for &[a, b] in &scene.outline {
-            points.extend(ribbon(a, b, [1., 0.74, 0.25], 1.1, 0.0008));
+        let overlay_end = points.len() as u32;
+        // Model edges hidden behind faces: faint, for wireframe and X-ray.
+        if matches!(style, DisplayMode::Wireframe | DisplayMode::Xray) {
+            let color = if style == DisplayMode::Wireframe {
+                [0.25, 0.37, 0.51]
+            } else {
+                [0.39, 0.68, 0.86]
+            };
+            for line in &scene.model_edges {
+                let flatten = |[x, y, _]: [f32; 3]| [x, y, 0.0001];
+                points.extend(ribbon(flatten(line.a), flatten(line.b), color, 0.53, 0.));
+            }
         }
-        let buffer = (!points.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("scene triangles"),
-                    contents: bytemuck::cast_slice(&points),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-        });
+        let hidden_end = points.len() as u32;
+        if matches!(style, DisplayMode::ShadedEdges | DisplayMode::Wireframe) {
+            for line in &scene.model_edges {
+                let color = if style == DisplayMode::Wireframe {
+                    [0.60, 0.73, 0.86]
+                } else {
+                    line.color
+                };
+                points.extend(ribbon(line.a, line.b, color, line.width * 0.5, line.bias));
+            }
+        }
+        for &[a, b] in &scene.outline {
+            let at = |[x, y, z]: [f32; 3]| [x, y, if style == DisplayMode::Xray { 0. } else { z }];
+            points.extend(ribbon(at(a), at(b), [1., 0.74, 0.25], 1.1, 0.0008));
+        }
+        let outline_end = points.len() as u32;
+        let bytes: &[u8] = bytemuck::cast_slice(&points);
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|b| b.size() < bytes.len() as u64)
+        {
+            self.scratch = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene triangles and lines"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.scratch.as_ref().unwrap();
+        self.queue.write_buffer(buffer, 0, bytes);
+        let bodies = self.bodies.prepare(&self.device, &self.queue, scene);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -268,12 +553,41 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some(buffer) = &buffer {
+            {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_vertex_buffer(0, buffer.slice(..));
+                // Backdrop and grid fill the whole window, behind the glass panels.
                 pass.draw(0..backdrop_end, 0..1);
                 pass.set_viewport(x, y, w, h, 0., 1.);
-                pass.draw(backdrop_end..points.len() as u32, 0..1);
+                match style {
+                    DisplayMode::Wireframe => {
+                        // Draw faint edges without depth, then restore surface depth
+                        // so only visible edges get the bright pass.
+                        pass.draw(face_end..overlay_end, 0..1);
+                        pass.set_pipeline(&self.translucent);
+                        pass.draw(overlay_end..hidden_end, 0..1);
+                        pass.set_pipeline(&self.depth_only);
+                        pass.draw(face_start..face_end, 0..1);
+                        self.bodies
+                            .draw(&mut pass, &self.bodies.depth_only, &bodies);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_pipeline(&self.pipeline);
+                        pass.draw(hidden_end..outline_end, 0..1);
+                    }
+                    DisplayMode::Xray => {
+                        pass.draw(face_end..overlay_end, 0..1);
+                        pass.set_pipeline(&self.translucent);
+                        pass.draw(face_start..face_end, 0..1);
+                        pass.set_pipeline(&self.pipeline);
+                        pass.draw(overlay_end..outline_end, 0..1);
+                    }
+                    _ => {
+                        self.bodies.draw(&mut pass, &self.bodies.shaded, &bodies);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_pipeline(&self.pipeline);
+                        pass.draw(face_start..outline_end, 0..1);
+                    }
+                }
             }
         }
         let screen = egui_wgpu::ScreenDescriptor {

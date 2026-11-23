@@ -128,6 +128,12 @@ impl Curve {
                 a: m.point(a),
                 b: m.point(b),
             },
+            Self::Bezier { a, c1, c2, b } => Self::Bezier {
+                a: m.point(a),
+                c1: m.point(c1),
+                c2: m.point(c2),
+                b: m.point(b),
+            },
             Self::Circle {
                 centre,
                 normal,
@@ -228,11 +234,28 @@ impl Feature {
                 normal: m.vector(*normal),
                 distance: *distance,
             },
+            Self::Draft {
+                point,
+                normal,
+                direction,
+                neutral,
+                angle,
+            } => Self::Draft {
+                point: m.point(*point),
+                normal: m.vector(*normal),
+                direction: m.vector(*direction),
+                neutral: m.point(*neutral),
+                angle: *angle,
+            },
+            Self::RemoveFace { point } => Self::RemoveFace {
+                point: m.point(*point),
+            },
+            Self::OffsetFace { point, distance } => Self::OffsetFace {
+                point: m.point(*point),
+                distance: *distance,
+            },
             Self::Round { edges, size, bevel } => Self::Round {
-                edges: edges
-                    .iter()
-                    .map(|[a, b]| [m.point(*a), m.point(*b)])
-                    .collect(),
+                edges: edges.iter().map(|e| e.map(|p| m.point(p))).collect(),
                 size: *size,
                 bevel: *bevel,
             },
