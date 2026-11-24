@@ -127,6 +127,47 @@ pub fn edge_at(
     best.map(|(_, _, hit)| hit)
 }
 
+/// Box select in Edge mode: every visible edge whose middle point is inside the
+/// screen box from `a` to `b` (clip coordinates). Edges behind a face are left out.
+pub fn edges_in_box(
+    a: [f32; 2],
+    b: [f32; 2],
+    view: View,
+    scene: &Projection,
+    doc: &Document,
+    kernel: &OcctKernel,
+) -> Vec<EdgeHit> {
+    let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let mut hits = Vec::new();
+    for (body, recipe) in doc.ids().zip(doc.bodies()) {
+        if !doc.is_body_shown(body) || doc.is_body_locked(body) {
+            continue;
+        }
+        let evaluated = kernel.evaluate(recipe);
+        let Ok(solid) = evaluated.as_ref() else {
+            continue;
+        };
+        for (index, edge) in solid.edges.iter().enumerate() {
+            // The polyline's middle: a straight edge is just its two ends.
+            let n = edge.points.len();
+            if n == 0 {
+                continue;
+            }
+            let (a, b) = (edge.points[(n - 1) / 2], edge.points[n / 2]);
+            let middle = [0, 1, 2].map(|i| 0.5 * (a[i] + b[i]));
+            let [x, y, depth] = view.project(middle);
+            let inside = (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+            let hidden = camera::frontmost_face(scene, [x, y])
+                .is_some_and(|(_, front)| depth > front + 0.002);
+            if inside && (0. ..1.).contains(&depth) && !hidden {
+                hits.push(EdgeHit { body, index });
+            }
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

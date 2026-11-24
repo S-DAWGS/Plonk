@@ -9,6 +9,8 @@ pub struct Inspector {
     extra: Vec<BodyId>,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
+    /// More edges picked with Shift-click or a box in Edge mode, after `edge`.
+    more_edges: Vec<EdgeHit>,
     fields: [String; 3],
     history: crate::history::History,
 }
@@ -46,6 +48,38 @@ impl Inspector {
 
     pub fn selected_edge(&self) -> Option<EdgeHit> {
         self.edge
+    }
+
+    /// Every selected edge: the first one, then the others.
+    pub fn selected_edges(&self) -> Vec<EdgeHit> {
+        self.edge
+            .into_iter()
+            .chain(self.more_edges.iter().copied())
+            .collect()
+    }
+
+    /// Shift-click in Edge mode: add an edge, or take it out if it is selected.
+    pub fn toggle_edge(&mut self, doc: &Document, hit: EdgeHit) {
+        if self.edge.is_none() {
+            return self.select_edge(doc, Some(hit));
+        }
+        if self.edge == Some(hit) {
+            self.edge = (!self.more_edges.is_empty()).then(|| self.more_edges.remove(0));
+            self.selected = self.edge.map(|e| e.body);
+        } else if let Some(at) = self.more_edges.iter().position(|&e| e == hit) {
+            self.more_edges.remove(at);
+        } else {
+            self.more_edges.push(hit);
+        }
+    }
+
+    /// Box select in Edge mode: add edges (without taking any out).
+    pub fn add_edges(&mut self, doc: &Document, hits: &[EdgeHit]) {
+        for &hit in hits {
+            if !self.selected_edges().contains(&hit) {
+                self.toggle_edge(doc, hit);
+            }
+        }
     }
 
     pub fn selected(&self) -> Option<BodyId> {
@@ -105,6 +139,7 @@ impl Inspector {
     pub fn reset(&mut self, doc: &Document) {
         self.face = None;
         self.edge = None;
+        self.more_edges.clear();
         if let Some(index) = self.index(doc) {
             self.fields = doc.bodies()[index].size().map(|value| value.to_string());
         }

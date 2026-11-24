@@ -442,6 +442,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-pcb"
+version = "0.1.0"
+
+[[package]]
+name = "cad-sch"
+version = "0.1.0"
+dependencies = [
+ "cad-pcb",
+]
+
+[[package]]
 name = "cad-sim"
 version = "0.1.0"
 
@@ -455,6 +466,8 @@ dependencies = [
  "cad-model",
  "cad-motion",
  "cad-occt",
+ "cad-pcb",
+ "cad-sch",
  "cad-sim",
  "cc",
  "egui",

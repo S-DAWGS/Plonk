@@ -1,0 +1,7 @@
+[package]
+name = "cad-sch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-pcb = { path = "../cad-pcb" }

@@ -1,3 +1,7 @@
+mod animation;
+mod ar_export;
+mod board;
+mod board_editor;
 mod camera;
 mod commands;
 mod display;
@@ -13,12 +17,15 @@ mod mac_menu;
 mod modeling;
 mod motion_studio;
 mod outliner;
+mod part_tester;
 mod print;
 mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
 mod recovery;
 mod render;
+mod schematic;
+mod scratch;
 mod selection;
 mod shape_tools;
 mod simulation;
@@ -26,6 +33,7 @@ mod snapping;
 mod snapshot;
 mod stress;
 mod theme;
+mod thermal;
 mod wind;
 mod workplanes;
 use cad_model::{Body, BodyId, Document, Motion};
@@ -58,14 +66,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if smoke {
         args.next();
     }
-    let opened = args.next().map(PathBuf::from);
+    let mut opened = args.next().map(PathBuf::from);
+    let mut electronics = board_editor::Workspace::default();
+    // The scene's board as the Electronics workspace last loaded it, to tell
+    // whether it was edited there; and whether that workspace is showing.
+    let mut electronics_loaded: Option<cad_pcb::Pcb> = None;
+    let mut was_electronics = false;
+    if opened
+        .as_ref()
+        .and_then(|p| p.extension())
+        .is_some_and(|ext| ext == "cassch")
+    {
+        electronics.open_schematic(opened.take().unwrap());
+    }
     let scene = match &opened {
         Some(path) => fs::read_to_string(path)?,
         None if smoke => cad_io::DEMO.into(),
         None => "cadscene 1 mm".into(),
     };
     if args.next().is_some() {
-        return Err("usage: cad-view [--smoke] [SCENE]".into());
+        return Err("usage: cad-view [--smoke] [SCENE|SCHEMATIC.cassch]".into());
     }
     let mut doc = cad_io::decode(&scene)?;
     let snapshot_dir = if env::current_exe()?
@@ -149,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reload_study = true;
     // A different scene was opened: forget panel positions and picks too.
     let mut new_scene = true;
+    let mut animator = animation::Editor::default();
     let mut motion = motion_studio::MotionStudio::default();
     let mut fits = fit_check::FitCheckPanel::default();
     let mut enclosure_tools = enclosure::EnclosurePanel::default();
@@ -160,6 +181,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mac_menu::install(native_events.clone());
         }
         if let Event::UserEvent(AppEvent::Menu(tag)) = event {
+            match tag {
+                80 => electronics.tab = Some(board_editor::Tab::Schematic),
+                81 => electronics.tab = Some(board_editor::Tab::Board),
+                82 => electronics.tab = None,
+                1..=3 if electronics.tab.is_some() => electronics.file_command(tag, files.path.as_deref()),
+                _ if electronics.tab.is_some() => return,
+                _ => {}
+            }
+            if matches!(tag, 80..=82) || electronics.tab.is_some() {
+                window.request_redraw();
+                return;
+            }
             let request = match tag {
                 1 => Some(Request::Open),
                 2 => Some(Request::Save),
@@ -175,6 +208,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 18 => Some(Request::MotionStudio),
                 19 => Some(Request::FitCheck),
                 20 => Some(Request::Enclosure),
+                21 => Some(Request::Animate),
+                22 => Some(Request::ExportUsdz),
                 _ => None,
             };
             if let Some(request) = request {
@@ -218,6 +253,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let request = match action {
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
+                FileCommand::ImportKicad => Some(Request::ImportKicad),
+                FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
                     recent_to_open = files.recent().get(index).cloned();
                     None
@@ -245,6 +282,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let response = ui.on_window_event(&window, &event);
+        if matches!(&event, WindowEvent::KeyboardInput { event, .. }
+            if event.state == ElementState::Pressed && !event.repeat && event.logical_key == Key::Named(NamedKey::F8))
+        {
+            electronics.tab = if electronics.tab.is_some() { None } else { Some(board_editor::Tab::Schematic) };
+            window.request_redraw();
+            return;
+        }
+        if electronics.tab.is_some() && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Resized(_) | WindowEvent::RedrawRequested) {
+            if response.repaint { window.request_redraw(); }
+            return;
+        }
         if response.repaint {
             window.request_redraw();
         }
@@ -285,6 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cursor = None;
                 hovered = None;
                 modeling.clear_placement_hover();
+                animator.end_drag();
                 window.request_redraw();
                 if modeling.dragging() {
                     modeling.cancel();
@@ -307,6 +356,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 if palette.is_open() {
                     return;
+                }
+                if animator.open {
+                    if state == ElementState::Released && animator.end_drag() {
+                        window.request_redraw();
+                        return;
+                    }
+                    if state == ElementState::Pressed && !response.consumed {
+                        let hit = cursor
+                            .filter(|&(x, y)| {
+                                workspace.contains(egui::pos2(x as f32 / pixels, y as f32 / pixels))
+                            })
+                            .and_then(|point| {
+                                camera::pick(&displayed, clip(point))
+                                    .map(|(id, _)| (id, clip(point)))
+                            });
+                        if let Some((id, clip)) = hit {
+                            inspector.select_body(&doc, id);
+                            if animator.begin_drag(&doc, id, view, clip) {
+                                gesture = None;
+                                window.request_redraw();
+                                return;
+                            }
+                        }
+                    }
                 }
                 if modeling.active() {
                     if state == ElementState::Pressed && !response.consumed {
@@ -348,7 +421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             window.request_redraw();
                             return;
                         }
-                        if mode == Mode::Body && held.shift_key() {
+                        if matches!(mode, Mode::Body | Mode::Edge) && held.shift_key() {
                             boxing = Some(point);
                             return;
                         }
@@ -361,7 +434,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(end) = cursor {
                         let (a, b) = (clip(start), clip(end));
                         let scale = window.scale_factor();
-                        if (end.0 - start.0).hypot(end.1 - start.1) / scale < 4. {
+                        let click = (end.0 - start.0).hypot(end.1 - start.1) / scale < 4.;
+                        if mode == Mode::Edge {
+                            // Shift-click adds or removes one edge; a box adds every
+                            // visible edge whose middle is inside it.
+                            if click {
+                                let viewport = [workspace.width(), workspace.height()];
+                                if let Some(hit) =
+                                    selection::edge_at(b, view, &displayed, &doc, &kernel, viewport)
+                                {
+                                    inspector.toggle_edge(&doc, hit);
+                                }
+                            } else {
+                                let hits =
+                                    selection::edges_in_box(a, b, view, &displayed, &doc, &kernel);
+                                inspector.add_edges(&doc, &hits);
+                                modeling.status = Some(format!(
+                                    "{} edges selected  ·  L to fillet them all",
+                                    inspector.selected_edges().len()
+                                ));
+                            }
+                        } else if click {
                             // Shift-click adds or removes one body.
                             if let Some((body, _)) = camera::pick(&displayed, b) {
                                 inspector.toggle_body(&doc, body);
@@ -472,6 +565,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     window.request_redraw();
                     return;
                 }
+                if animator.open && animator.drag(view, clip(new)) {
+                    cursor = Some(new);
+                    window.request_redraw();
+                    return;
+                }
                 if let Some(start) = boxing {
                     modeling.box_rect = Some((clip(start), clip(new)));
                     cursor = Some(new);
@@ -566,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let key = match event.logical_key.as_ref() {
                     Key::Character(key) => key,
                     Key::Named(NamedKey::Escape) => "Esc",
+                    Key::Named(NamedKey::Space) => " ",
                     Key::Named(NamedKey::Backspace) => "Backspace",
                     _ => return,
                 };
@@ -580,6 +679,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gesture = None;
                     palette.toggle();
                 } else if !palette.is_open() && !response.consumed {
+                    if animator.open && !held.super_key() {
+                        if key == " " {
+                            animator.toggle_play(&doc, ctx.input(|input| input.time));
+                            window.request_redraw();
+                            return;
+                        }
+                        if key == "Esc" {
+                            modeling.ask(Request::Animate);
+                            window.request_redraw();
+                            return;
+                        }
+                    }
+                    // Space starts the last tool again, when no
+                    // tool is running.
+                    if key == " " && !held.super_key() && !modeling.active() {
+                        match modeling.last_command {
+                            Some(action) => {
+                                execute(
+                                    action,
+                                    &mut modeling,
+                                    &mut inspector,
+                                    &mut doc,
+                                    &mut camera,
+                                    &kernel,
+                                    &snapshot_dir,
+                                );
+                                modeling.status = Some(format!("Again: {}", action.title()));
+                            }
+                            None => {
+                                modeling.status =
+                                    Some("Space repeats the last tool: none used yet".into())
+                            }
+                        }
+                        window.request_redraw();
+                        return;
+                    }
                     let new_mode = match (held.super_key(), key) {
                         (false, "1") => Some(Mode::Sketch),
                         (false, "2") => Some(Mode::Edge),
@@ -606,11 +741,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                kernel.forget_unused();
                 let size = window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
+                // Switching between 3D and Electronics carries the board across:
+                // in, the editor gets the scene's board; out, edits rebuild it in 3D.
+                if electronics.tab.is_some() != was_electronics {
+                    was_electronics = electronics.tab.is_some();
+                    if was_electronics {
+                        match board::scene_board(&doc) {
+                            Some(scene) => {
+                                electronics.pcb = scene.clone();
+                                electronics_loaded = Some(scene);
+                            }
+                            None if electronics_loaded.is_some() => {
+                                // A scene without a board: start a fresh one.
+                                electronics.pcb = cad_pcb::Pcb::rectangle(70., 55.);
+                                electronics_loaded = None;
+                            }
+                            None => {}
+                        }
+                    } else if electronics_loaded.as_ref() != Some(&electronics.pcb)
+                        && (electronics_loaded.is_some() || !electronics.pcb.footprints.is_empty())
+                    {
+                        modeling.status = Some(
+                            match board::update(&mut doc, &kernel, &electronics.pcb) {
+                                Ok(message) => message,
+                                Err(error) => format!("The board couldn't be shown in 3D: {error}"),
+                            },
+                        );
+                        electronics_loaded = Some(electronics.pcb.clone());
+                    }
+                }
+                if electronics.tab.is_some() && recovery.is_empty() {
+                    let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                        electronics.show(ctx, files.path.as_deref());
+                    });
+                    ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
+                    let result = renderer.draw(
+                        &camera::Projection::default(), display_mode, ctx.screen_rect(), &ctx, output,
+                    );
+                    match result {
+                        Ok(()) if smoke => { println!("Presented Electronics workspace"); target.exit(); }
+                        Ok(()) => {}
+                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                            renderer.resize(size.width, size.height);
+                            window.request_redraw();
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => window.request_redraw(),
+                        Err(wgpu::SurfaceError::OutOfMemory) => target.exit(),
+                    }
+                    return;
+                }
+                kernel.forget_unused();
                 let mut render_view = view;
                 let mut selected_command = None;
                 let mut recovery_choice = None;
@@ -626,9 +810,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         start_slice =
                             print_panel.draw(ctx, print::body_count(&doc, &inspector.all(&doc)));
                     }
+                    if animator.open && modeling.active() {
+                        animator.open = false;
+                        animator.stop();
+                    }
                     let controls = modeling.toolbar(
                         ctx,
                         simulation.open,
+                        animator.open,
                         [show_layers, show_inspector],
                         [doc.can_undo(), doc.can_redo()],
                     );
@@ -643,9 +832,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         simulation.inlet.cancel_pick();
                     }
                     modeling.status_bar(ctx, preview_error.as_deref());
+                    if animator.open {
+                        animator.timeline(ctx, &doc);
+                    }
                     let studio =
                         (motion.open || fits.open || enclosure_tools.open) && !simulation.open;
-                    if show_inspector || simulation.open || modeling.active() || studio {
+                    if show_inspector
+                        || simulation.open
+                        || modeling.active()
+                        || studio
+                        || animator.open
+                    {
                         egui::SidePanel::right(if simulation.open {
                             "simulation-inspector"
                         } else {
@@ -661,7 +858,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .show_separator_line(false)
                         .frame(theme::sidebar_frame(ctx))
                         .show(ctx, |ui| {
-                            if !simulation.open {
+                            if !simulation.open && !animator.open {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.;
                                     ui.spacing_mut().button_padding.x = 4.;
@@ -702,7 +899,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     if simulation.open {
                                         preview_error = None;
+                                        simulation.material = print_panel.profile.material;
                                         simulation.show(ui, &doc, inspector.selected(), &kernel);
+                                    } else if animator.open {
+                                        mode = Mode::Body;
+                                        preview_error = None;
+                                        let selected = movable(&doc, &inspector);
+                                        animator.ui(ui, &mut doc, selected);
                                     } else if studio && !modeling.active() {
                                         preview_error = None;
                                         if motion.open {
@@ -774,7 +977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx.request_repaint();
                     }
                     workspace = ctx.available_rect();
-                    if !simulation.open {
+                    if !simulation.open && !animator.open {
                         modeling.tool_shelf(ctx, workspace, movable(&doc, &inspector));
                     }
                     let timeline_visible = simulation.timeline(ctx, workspace);
@@ -796,6 +999,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
                     modeling.overlay(ctx, &doc, workspace, render_view, timeline_visible);
+                    simulation.heat_overlay(ctx, workspace, render_view);
 
                     if !palette.is_open() {
                         display_mode.toolbar(ctx, workspace);
@@ -938,7 +1142,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             None
                         }
+                        Request::Animate => {
+                            animator.open = !animator.open;
+                            animator.stop();
+                            modeling.cancel();
+                            if animator.open {
+                                simulation.open = false;
+                                motion.open = false;
+                                fits.open = false;
+                                enclosure_tools.open = false;
+                                mode = Mode::Body;
+                                if let Some(id) = movable(&doc, &inspector).or_else(|| {
+                                    doc.ids().find(|&id| {
+                                        doc.is_body_shown(id) && !doc.is_body_locked(id)
+                                    })
+                                }) {
+                                    inspector.select_body(&doc, id);
+                                }
+                            }
+                            None
+                        }
                         Request::Simulation => {
+                            animator.open = false;
+                            animator.stop();
                             modeling.cancel();
                             simulation.inlet.cancel_pick();
                             simulation.toggle();
@@ -948,6 +1174,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None
                         }
                         Request::MotionStudio | Request::FitCheck | Request::Enclosure => {
+                            animator.open = false;
+                            animator.stop();
                             modeling.cancel();
                             simulation.open = false;
                             let panel = match request {
@@ -976,6 +1204,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None
                         }
                         Request::ExportStep => files.export_step(&doc, &kernel),
+                        Request::ExportUsdz => {
+                            files.export_usdz(&doc, &kernel, &inspector.all(&doc))
+                        }
                         Request::ExportFaceDxf => {
                             let (message, problems) =
                                 files.export_face_dxf(&doc, &kernel, inspector.selected_face());
@@ -984,6 +1215,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
                         Request::ImportDxf => files.import_dxf(&mut doc),
+                        Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
+                        Request::ExportKicad => files.export_kicad(&doc),
                         Request::Pattern(selected) => {
                             modeling.pattern(&doc, selected);
                             None
@@ -1025,6 +1258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // (not an undo step: nothing changed for the user).
                     doc.set_study(study.encode());
                     if new_scene {
+                        animator.reset();
                         motion.reset();
                         fits.reset();
                         new_scene = false;
@@ -1043,7 +1277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // preview gives it the next one.
                 let mut shown: Vec<(cad_model::BodyId, cad_model::Body)> = if modeling.active() {
                     modeling.preview(&doc, &kernel)
-                } else if simulation.open {
+                } else if simulation.open || animator.open {
                     doc.ids().zip(doc.bodies().iter().cloned()).collect()
                 } else {
                     doc.ids().zip(inspector.preview(&doc)).collect()
@@ -1051,7 +1285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
                 shown.retain(|(id, _)| doc.index_of(*id).is_none() || doc.is_body_shown(*id));
-                if let Some(axis) = modeling.section {
+                if let Some(axis) = modeling.section.filter(|_| !animator.open) {
                     shown = modeling::sectioned(shown, axis, &kernel);
                 }
                 let chosen =
@@ -1065,11 +1299,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &kernel,
                     &mut display_meshes,
                     |id| {
-                        let view = simulation.model_view(render_view, id);
-                        motion.model_view(modeling.placement_view(id, view), id, &study)
+                        if animator.open {
+                            animator.model_view(render_view, &doc, id)
+                        } else {
+                            let view = simulation.model_view(render_view, id);
+                            motion.model_view(modeling.placement_view(id, view), id, &study)
+                        }
                     },
                     &chosen,
-                    hovered.filter(|_| mode == Mode::Face && !simulation.moving_preview()),
+                    hovered.filter(|_| {
+                        mode == Mode::Face && !animator.open && !simulation.moving_preview()
+                    }),
                     display_mode == DisplayMode::Clay,
                 );
                 if modeling.grid {
@@ -1094,13 +1334,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Locked bodies are drawn but can't be picked.
                 points.locked = doc.ids().filter(|&id| doc.is_body_locked(id)).collect();
-                if !modeling.active() && !simulation.moving_preview() {
+                if !modeling.active() && !animator.open && !simulation.moving_preview() {
                     if let Some((id, face)) = inspector.selected_face() {
                         if !points.locked.contains(&id) {
                             points.highlight_face((id, face));
                         }
                     }
-                    if let Some(edge) = inspector.selected_edge() {
+                    for edge in inspector.selected_edges() {
                         points
                             .lines
                             .extend(edge.highlight(&doc, &kernel, render_view));
@@ -1146,8 +1386,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modeling.status = Some(error);
                     window.request_redraw();
                 }
-                let animation_at = (simulation.wants_redraw() || motion.animating())
-                    .then(|| now + std::time::Duration::from_millis(33));
+                let animation_at =
+                    (simulation.wants_redraw() || motion.animating() || animator.animating())
+                        .then(|| now + std::time::Duration::from_millis(33));
                 let print_at = print_panel
                     .busy()
                     .then(|| now + std::time::Duration::from_millis(100));
@@ -1227,6 +1468,9 @@ fn execute(
     kernel: &cad_occt::OcctKernel,
     snapshot_dir: &std::path::Path,
 ) {
+    if action.repeatable() {
+        modeling.last_command = Some(action);
+    }
     match action {
         Action::Request(request) => modeling.ask(request),
         Action::Display(_) | Action::CycleDisplay => {} // Handled by the viewport event loop.
@@ -1265,16 +1509,14 @@ fn execute(
             }
         }
         Action::Fillet | Action::Chamfer => {
-            let edge = inspector.selected_edge();
+            let edges = inspector.selected_edges();
             inspector.select(doc, None);
             if action == Action::Fillet {
                 modeling.fillet();
             } else {
                 modeling.chamfer();
             }
-            if let Some(edge) = edge {
-                modeling.use_selected_edge(doc, kernel, edge);
-            }
+            modeling.use_selected_edges(doc, kernel, &edges);
         }
         Action::Pattern => modeling.pattern(doc, movable(doc, inspector)),
         Action::Move => modeling.move_body(movable(doc, inspector)),

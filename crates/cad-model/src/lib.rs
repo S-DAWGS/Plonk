@@ -1,9 +1,11 @@
 //! Geometry is stored in millimetres, with a right-handed, Z-up coordinate system.
+mod animation;
 mod bore;
 mod motion;
 mod profile_solid;
 mod sketch;
 mod workplane;
+pub use animation::{Animation, AnimationKey, AnimationPose, MAX_TIME_MS};
 pub use bore::{Cylinder, ThroughHole};
 pub use motion::Motion;
 pub use profile_solid::{sweep_start, ProfileSolid};
@@ -644,6 +646,11 @@ enum Edit {
         before: Vec<String>,
         after: Vec<String>,
     },
+    /// The circuit board's file changed (see `Document::replace_board`).
+    Pcb {
+        before: Vec<String>,
+        after: Vec<String>,
+    },
 }
 
 /// A named group of bodies and sketches that can be hidden or locked together.
@@ -701,6 +708,10 @@ pub struct Document {
     /// Motion Studio joints and Fit Check entries, as the app writes them (see
     /// `cad_fit::Study`). Carried through save and load; not part of undo.
     study: Vec<String>,
+    /// The circuit board, as the lines of a KiCad `.kicad_pcb` file (see
+    /// `cad_pcb::kicad`). Saved with the scene; empty without a board.
+    pcb: Vec<String>,
+    animation: Animation,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
@@ -720,6 +731,8 @@ impl Default for Document {
             body_info: Default::default(),
             sketch_info: Default::default(),
             study: Vec::new(),
+            pcb: Vec::new(),
+            animation: Animation::default(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -749,9 +762,27 @@ impl Document {
         }
     }
 
+    /// The circuit board's KiCad file, line by line (empty without a board).
+    pub fn pcb(&self) -> &[String] {
+        &self.pcb
+    }
+
+    /// Attach a circuit board's KiCad file, or remove it with an empty list.
+    pub fn set_pcb(&mut self, lines: Vec<String>) {
+        self.pcb = lines;
+    }
+
     /// The live body with this [`BodyId::number`].
     pub fn body_numbered(&self, number: usize) -> Option<BodyId> {
         self.ids.iter().copied().find(|id| id.0 == number)
+    }
+
+    pub fn animation(&self) -> &Animation {
+        &self.animation
+    }
+
+    pub fn animation_mut(&mut self) -> &mut Animation {
+        &mut self.animation
     }
 
     pub fn from_bodies(bodies: Vec<Body>) -> Self {
@@ -1063,6 +1094,48 @@ impl Document {
         self.undo.len()
     }
 
+    /// Rebuild the circuit board as one undoable step: remove its old bodies,
+    /// add the new ones, and swap its file. Returns the new bodies' ids.
+    pub fn replace_board(
+        &mut self,
+        remove: &[BodyId],
+        add: Vec<Body>,
+        pcb: Vec<String>,
+    ) -> Vec<BodyId> {
+        let file = Edit::Pcb {
+            before: self.pcb.clone(),
+            after: pcb,
+        };
+        self.apply(&file);
+        let mut edits = vec![file];
+        // Applied one at a time, so each removal remembers its neighbour as it
+        // is then, and undo puts them back in order.
+        for &id in remove {
+            let Some(index) = self.index_of(id) else {
+                continue;
+            };
+            let edit = Edit::Delete {
+                id,
+                body: self.bodies[index].clone(),
+                next: self.id_at(index + 1),
+            };
+            self.apply(&edit);
+            edits.push(edit);
+        }
+        let mut ids = Vec::new();
+        for body in add {
+            let id = BodyId(self.next_id);
+            self.next_id += 1;
+            ids.push(id);
+            let edit = Edit::Add(id, body);
+            self.apply(&edit);
+            edits.push(edit);
+        }
+        self.undo.push(Edit::Group(edits));
+        self.redo.clear();
+        ids
+    }
+
     pub fn delete(&mut self, id: BodyId) -> bool {
         let Some(index) = self.index_of(id) else {
             return false;
@@ -1120,6 +1193,7 @@ impl Document {
                 }
             }
             Edit::Study { after, .. } => self.study = after.clone(),
+            Edit::Pcb { after, .. } => self.pcb = after.clone(),
             Edit::ReplaceCurve {
                 index,
                 after,
@@ -1165,6 +1239,7 @@ impl Document {
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
             Edit::Study { before, .. } => self.study = before.clone(),
+            Edit::Pcb { before, .. } => self.pcb = before.clone(),
             // Curves are only ever appended, so the last ones are this edit's.
             Edit::Sketch(_, curves) => {
                 let keep = self.curves.len() - curves.len();

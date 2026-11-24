@@ -708,6 +708,12 @@ impl Panel {
         Some((body, DVec3::from_array(self.release.offset_mm())))
     }
 
+    /// Air speed of the last finished run, if there is one (m/s).
+    pub fn recorded_speed(&self) -> Option<f64> {
+        self.field.as_ref()?;
+        self.last.as_ref().map(|(case, _)| case.speed)
+    }
+
     pub fn redraw(&self) -> bool {
         self.job.is_some()
             || self.field.is_some() && self.playback.playing

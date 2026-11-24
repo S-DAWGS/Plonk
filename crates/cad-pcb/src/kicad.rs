@@ -1,0 +1,753 @@
+//! Reading and writing KiCad `.kicad_pcb` files (KiCad 6 to 10).
+//!
+//! KiCad's Y axis points down the screen; ours points up. Every point is
+//! flipped on the way in and out. Angles need no change: a part turned
+//! counter-clockwise on screen is turned counter-clockwise either way.
+//!
+//! Read: the board outline (Edge.Cuts), thickness, nets, footprints with pads
+//! and courtyards, and top/bottom tracks and vias. Inner layers, copper pours
+//! and text are left out, with a note saying so.
+use crate::library::height_for;
+use crate::sexpr::{num, parse, write as write_sexp, Sexp};
+use crate::{
+    arc_points, Edge, Footprint, NetId, Pad, PadKind, PadShape, Pcb, Side, Track, Via, Xy,
+};
+use std::collections::HashMap;
+
+/// KiCad 6's first release. Older files use another format.
+const OLDEST: u64 = 20211014;
+/// KiCad 8's format: every newer KiCad opens it and upgrades it.
+const WRITTEN: u64 = 20240108;
+
+/// A board read from KiCad, and what was left out.
+#[derive(Debug)]
+pub struct Import {
+    pub pcb: Pcb,
+    pub notes: Vec<String>,
+}
+
+fn xy(s: &Sexp) -> Option<Xy> {
+    let n = s.numbers();
+    Some([*n.first()?, -*n.get(1)?])
+}
+
+fn point(parent: &Sexp, head: &str) -> Option<Xy> {
+    xy(parent.get(head)?)
+}
+
+fn layer(s: &Sexp) -> Option<&str> {
+    s.get("layer")?.arg(0)
+}
+
+/// Read a `.kicad_pcb` file.
+pub fn read(text: &str) -> Result<Import, String> {
+    let root = parse(text)?;
+    if root.head() != Some("kicad_pcb") {
+        return Err("This isn't a KiCad board file.".into());
+    }
+    let version = root
+        .get("version")
+        .and_then(Sexp::number_child)
+        .unwrap_or(0.) as u64;
+    if version < OLDEST {
+        return Err(
+            "This board is from KiCad 5 or older. Open it in KiCad and save it once to update it."
+                .into(),
+        );
+    }
+    let mut pcb = Pcb::default();
+    let mut notes = Vec::new();
+    if let Some(t) = root.get("general").and_then(|g| g.get("thickness")) {
+        pcb.thickness_mm = t.numbers().first().copied().unwrap_or(1.6);
+    }
+    // File net numbers to ours. KiCad 10 may name nets without a number.
+    let mut nets: HashMap<String, NetId> = HashMap::new();
+    for n in root.all("net") {
+        if let (Some(number), Some(name)) = (n.arg(0), n.arg(1)) {
+            let id = pcb.net(name);
+            nets.insert(number.into(), id);
+        }
+    }
+    let mut net_of = |pcb: &mut Pcb, s: &Sexp| -> NetId {
+        let Some(n) = s.get("net") else {
+            return NetId(0);
+        };
+        match (n.arg(0), n.arg(1)) {
+            (_, Some(name)) => pcb.net(name),
+            (Some(only), None) => match nets.get(only) {
+                Some(&id) => id,
+                // A bare name, or a number we haven't seen.
+                None if only.parse::<u64>().is_err() => pcb.net(only),
+                None => NetId(0),
+            },
+            _ => NetId(0),
+        }
+    };
+    let (mut inner, mut zones, mut skipped_edges) = (0, 0, 0);
+    for item in root.rest() {
+        match item.head() {
+            Some("gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly")
+                if layer(item) == Some("Edge.Cuts") =>
+            {
+                if !outline(item, &mut pcb.outline) {
+                    skipped_edges += 1;
+                }
+            }
+            Some("footprint" | "module") => {
+                let fp = footprint(item, &mut pcb, &mut net_of);
+                pcb.footprints.push(fp);
+            }
+            Some("segment" | "arc") => {
+                let side = match layer(item) {
+                    Some("F.Cu") => Side::Top,
+                    Some("B.Cu") => Side::Bottom,
+                    _ => {
+                        inner += 1;
+                        continue;
+                    }
+                };
+                let width = item
+                    .get("width")
+                    .and_then(Sexp::number_child)
+                    .unwrap_or(0.25);
+                let net = net_of(&mut pcb, item);
+                let (Some(start), Some(end)) = (point(item, "start"), point(item, "end")) else {
+                    continue;
+                };
+                let path = match point(item, "mid") {
+                    Some(mid) if item.head() == Some("arc") => arc_points(start, mid, end),
+                    _ => vec![start, end],
+                };
+                for w in path.windows(2) {
+                    pcb.tracks.push(Track {
+                        side,
+                        start: w[0],
+                        end: w[1],
+                        width,
+                        net,
+                    });
+                }
+            }
+            Some("via") => {
+                let Some(at) = point(item, "at") else {
+                    continue;
+                };
+                let size = |head| item.get(head).and_then(Sexp::number_child);
+                let net = net_of(&mut pcb, item);
+                pcb.vias.push(Via {
+                    at,
+                    diameter: size("size").unwrap_or(0.6),
+                    drill: size("drill").unwrap_or(0.3),
+                    net,
+                });
+            }
+            Some("zone") => zones += 1,
+            _ => {}
+        }
+    }
+    if inner > 0 {
+        notes.push(format!(
+            "{inner} track pieces on inner layers were left out: CasCADe handles two-layer boards."
+        ));
+    }
+    if zones > 0 {
+        notes.push(format!(
+            "{zones} copper pours were left out (they'll come back when KiCad refills them)."
+        ));
+    }
+    if skipped_edges > 0 {
+        notes.push(format!(
+            "{skipped_edges} board-edge shapes couldn't be read."
+        ));
+    }
+    if pcb.outline.is_empty() {
+        notes.push("The board has no outline (Edge.Cuts).".into());
+    }
+    Ok(Import { pcb, notes })
+}
+
+impl Sexp {
+    /// The first number in a list: `0.25` for `(width 0.25)`.
+    fn number_child(&self) -> Option<f64> {
+        self.numbers().first().copied()
+    }
+}
+
+/// Add an Edge.Cuts shape to the outline. False if it couldn't be read.
+fn outline(item: &Sexp, out: &mut Vec<Edge>) -> bool {
+    match item.head() {
+        Some("gr_line") => match (point(item, "start"), point(item, "end")) {
+            (Some(a), Some(b)) => out.push(Edge::Line { a, b }),
+            _ => return false,
+        },
+        Some("gr_arc") => match (point(item, "start"), point(item, "mid"), point(item, "end")) {
+            (Some(start), Some(mid), Some(end)) => out.push(Edge::Arc { start, mid, end }),
+            _ => return false,
+        },
+        Some("gr_circle") => match (point(item, "center"), point(item, "end")) {
+            (Some(centre), Some(end)) => out.push(Edge::Circle {
+                centre,
+                radius: (end[0] - centre[0]).hypot(end[1] - centre[1]),
+            }),
+            _ => return false,
+        },
+        Some("gr_rect") => match (point(item, "start"), point(item, "end")) {
+            (Some(a), Some(b)) => {
+                let c = [a, [b[0], a[1]], b, [a[0], b[1]]];
+                for i in 0..4 {
+                    out.push(Edge::Line {
+                        a: c[i],
+                        b: c[(i + 1) % 4],
+                    });
+                }
+            }
+            _ => return false,
+        },
+        Some("gr_poly") => {
+            let points: Vec<Xy> = item
+                .get("pts")
+                .map(|p| p.all("xy").filter_map(xy).collect())
+                .unwrap_or_default();
+            if points.len() < 3 {
+                return false;
+            }
+            for i in 0..points.len() {
+                out.push(Edge::Line {
+                    a: points[i],
+                    b: points[(i + 1) % points.len()],
+                });
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn footprint(
+    item: &Sexp,
+    pcb: &mut Pcb,
+    net_of: &mut impl FnMut(&mut Pcb, &Sexp) -> NetId,
+) -> Footprint {
+    let at = item.get("at");
+    let place = at.and_then(xy).unwrap_or([0., 0.]);
+    let rotation = at.and_then(|a| a.numbers().get(2).copied()).unwrap_or(0.);
+    let side = if layer(item) == Some("B.Cu") {
+        Side::Bottom
+    } else {
+        Side::Top
+    };
+    // KiCad 8+: (property "Reference" "U1"); KiCad 6–7: (fp_text reference "U1").
+    let field = |name: &str, old: &str| {
+        item.all("property")
+            .find(|p| p.arg(0) == Some(name))
+            .and_then(|p| p.arg(1))
+            .or_else(|| {
+                item.all("fp_text")
+                    .find(|t| t.arg(0) == Some(old))
+                    .and_then(|t| t.arg(1))
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+    let lib_id = item.arg(0).unwrap_or("").to_string();
+    // Courtyard: every point drawn on the courtyard layer.
+    let mut corners: Vec<Xy> = Vec::new();
+    for shape in item.rest() {
+        if !matches!(layer(shape), Some("F.CrtYd" | "B.CrtYd")) {
+            continue;
+        }
+        match shape.head() {
+            Some("fp_circle") => {
+                if let (Some(c), Some(e)) = (point(shape, "center"), point(shape, "end")) {
+                    let r = (e[0] - c[0]).hypot(e[1] - c[1]);
+                    corners.extend([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
+                }
+            }
+            Some("fp_poly") => {
+                if let Some(pts) = shape.get("pts") {
+                    corners.extend(pts.all("xy").filter_map(xy));
+                }
+            }
+            _ => corners.extend(
+                ["start", "mid", "end"]
+                    .iter()
+                    .filter_map(|h| point(shape, h)),
+            ),
+        }
+    }
+    let courtyard = (!corners.is_empty()).then(|| {
+        let lo = [0, 1].map(|i| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min));
+        let hi = [0, 1].map(|i| {
+            corners
+                .iter()
+                .map(|c| c[i])
+                .fold(f64::NEG_INFINITY, f64::max)
+        });
+        (lo, hi)
+    });
+    let pads = item
+        .all("pad")
+        .map(|p| {
+            let kind = match p.arg(1) {
+                Some("thru_hole") => PadKind::ThroughHole,
+                Some("np_thru_hole") => PadKind::Hole,
+                _ => PadKind::Smd,
+            };
+            let shape = match p.arg(2) {
+                Some("circle") => PadShape::Circle,
+                Some("oval") => PadShape::Oval,
+                Some("roundrect") => PadShape::RoundRect,
+                _ => PadShape::Rect,
+            };
+            let pad_at = p.get("at");
+            let size = p.get("size").map(|s| s.numbers()).unwrap_or_default();
+            // `(drill 1)` or `(drill oval 1 2)`: the first number either way.
+            let drill = p.get("drill").and_then(Sexp::number_child);
+            Pad {
+                number: p.arg(0).unwrap_or("").to_string(),
+                kind,
+                shape,
+                at: pad_at.and_then(xy).unwrap_or([0., 0.]),
+                // KiCad writes the pad's angle on the board; keep it relative.
+                rotation_deg: pad_at
+                    .and_then(|a| a.numbers().get(2).copied())
+                    .map_or(0., |a| a - rotation),
+                size: [
+                    size.first().copied().unwrap_or(1.),
+                    size.get(1).copied().unwrap_or(1.),
+                ],
+                drill,
+                net: net_of(pcb, p),
+            }
+        })
+        .collect();
+    Footprint {
+        reference: field("Reference", "reference"),
+        value: field("Value", "value"),
+        height_mm: height_for(&lib_id),
+        lib_id,
+        at: place,
+        rotation_deg: rotation,
+        side,
+        courtyard,
+        pads,
+    }
+}
+
+/// Stable made-up UUIDs, so the same board writes the same file.
+struct Ids(u64);
+
+impl Ids {
+    fn next(&mut self) -> Sexp {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let a = self.0;
+        let b = a.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15;
+        let hex = format!("{a:016x}{b:016x}");
+        Sexp::node(
+            "uuid",
+            [Sexp::string(format!(
+                "{}-{}-4{}-a{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[13..16],
+                &hex[17..20],
+                &hex[20..32]
+            ))],
+        )
+    }
+}
+
+fn at(p: Xy) -> [Sexp; 2] {
+    [num(p[0]), num(-p[1])]
+}
+
+fn layer_of(name: &str) -> Sexp {
+    Sexp::node("layer", [Sexp::string(name)])
+}
+
+fn stroke(width: f64) -> Sexp {
+    Sexp::node(
+        "stroke",
+        [
+            Sexp::node("width", [num(width)]),
+            Sexp::node("type", [Sexp::atom("solid")]),
+        ],
+    )
+}
+
+/// How a track or via names its net in KiCad 8's format: by number alone.
+fn net_number(id: NetId) -> Sexp {
+    Sexp::node("net", [Sexp::atom(id.0)])
+}
+
+/// How a pad names its net: number and name.
+fn net(pcb: &Pcb, id: NetId) -> Sexp {
+    Sexp::node("net", [Sexp::atom(id.0), Sexp::string(pcb.net_name(id))])
+}
+
+fn copper(side: Side) -> &'static str {
+    match side {
+        Side::Top => "F.Cu",
+        Side::Bottom => "B.Cu",
+    }
+}
+
+/// Write the board as a `.kicad_pcb` file KiCad 8 and newer can open.
+pub fn write(pcb: &Pcb) -> String {
+    let mut ids = Ids(0x5eed);
+    let mut items = vec![
+        Sexp::node("version", [Sexp::atom(WRITTEN)]),
+        Sexp::node("generator", [Sexp::string("casCADe")]),
+        Sexp::node("generator_version", [Sexp::string("0.1")]),
+        Sexp::node(
+            "general",
+            [
+                Sexp::node("thickness", [num(pcb.thickness_mm)]),
+                Sexp::node("legacy_teardrops", [Sexp::atom("no")]),
+            ],
+        ),
+        Sexp::node("paper", [Sexp::string("A4")]),
+        Sexp::node(
+            "layers",
+            [
+                (0, "F.Cu", "signal", None),
+                (31, "B.Cu", "signal", None),
+                (32, "B.Adhes", "user", Some("B.Adhesive")),
+                (33, "F.Adhes", "user", Some("F.Adhesive")),
+                (34, "B.Paste", "user", None),
+                (35, "F.Paste", "user", None),
+                (36, "B.SilkS", "user", Some("B.Silkscreen")),
+                (37, "F.SilkS", "user", Some("F.Silkscreen")),
+                (38, "B.Mask", "user", None),
+                (39, "F.Mask", "user", None),
+                (40, "Dwgs.User", "user", Some("User.Drawings")),
+                (41, "Cmts.User", "user", Some("User.Comments")),
+                (44, "Edge.Cuts", "user", None),
+                (45, "Margin", "user", None),
+                (46, "B.CrtYd", "user", Some("B.Courtyard")),
+                (47, "F.CrtYd", "user", Some("F.Courtyard")),
+                (48, "B.Fab", "user", None),
+                (49, "F.Fab", "user", None),
+            ]
+            .map(|(n, name, kind, long)| {
+                Sexp::list(
+                    [Sexp::atom(n), Sexp::string(name), Sexp::atom(kind)]
+                        .into_iter()
+                        .chain(long.map(Sexp::string)),
+                )
+            }),
+        ),
+        Sexp::node("setup", [Sexp::node("pad_to_mask_clearance", [num(0.)])]),
+    ];
+    for (i, n) in pcb.nets.iter().enumerate() {
+        items.push(Sexp::node("net", [Sexp::atom(i), Sexp::string(&n.name)]));
+    }
+    for fp in &pcb.footprints {
+        items.push(write_footprint(pcb, fp, &mut ids));
+    }
+    for edge in &pcb.outline {
+        let (head, points): (&str, Vec<(&str, Xy)>) = match *edge {
+            Edge::Line { a, b } => ("gr_line", vec![("start", a), ("end", b)]),
+            Edge::Arc { start, mid, end } => {
+                ("gr_arc", vec![("start", start), ("mid", mid), ("end", end)])
+            }
+            Edge::Circle { centre, radius } => (
+                "gr_circle",
+                vec![("center", centre), ("end", [centre[0] + radius, centre[1]])],
+            ),
+        };
+        let mut parts: Vec<Sexp> = points
+            .into_iter()
+            .map(|(h, p)| Sexp::node(h, at(p)))
+            .collect();
+        parts.extend([stroke(0.05), layer_of("Edge.Cuts"), ids.next()]);
+        items.push(Sexp::node(head, parts));
+    }
+    for t in &pcb.tracks {
+        items.push(Sexp::node(
+            "segment",
+            [
+                Sexp::node("start", at(t.start)),
+                Sexp::node("end", at(t.end)),
+                Sexp::node("width", [num(t.width)]),
+                layer_of(copper(t.side)),
+                net_number(t.net),
+                ids.next(),
+            ],
+        ));
+    }
+    for v in &pcb.vias {
+        items.push(Sexp::node(
+            "via",
+            [
+                Sexp::node("at", at(v.at)),
+                Sexp::node("size", [num(v.diameter)]),
+                Sexp::node("drill", [num(v.drill)]),
+                Sexp::node("layers", [Sexp::string("F.Cu"), Sexp::string("B.Cu")]),
+                net_number(v.net),
+                ids.next(),
+            ],
+        ));
+    }
+    write_sexp(&Sexp::node("kicad_pcb", items))
+}
+
+fn write_footprint(pcb: &Pcb, fp: &Footprint, ids: &mut Ids) -> Sexp {
+    let (face, silk, fab, court) = match fp.side {
+        Side::Top => ("F", "F.SilkS", "F.Fab", "F.CrtYd"),
+        Side::Bottom => ("B", "B.SilkS", "B.Fab", "B.CrtYd"),
+    };
+    let text = |name: &str, value: &str, y: f64, layer: &str, ids: &mut Ids| {
+        Sexp::node(
+            "property",
+            [
+                Sexp::string(name),
+                Sexp::string(value),
+                Sexp::node("at", [num(0.), num(y), num(fp.rotation_deg)]),
+                layer_of(layer),
+                ids.next(),
+                Sexp::node(
+                    "effects",
+                    [Sexp::node(
+                        "font",
+                        [
+                            Sexp::node("size", [num(1.), num(1.)]),
+                            Sexp::node("thickness", [num(0.15)]),
+                        ],
+                    )],
+                ),
+            ],
+        )
+    };
+    let (lo, hi) = fp.courtyard.unwrap_or(([-1., -1.], [1., 1.]));
+    let mut parts = vec![
+        Sexp::string(&fp.lib_id),
+        layer_of(copper(fp.side)),
+        ids.next(),
+        Sexp::node(
+            "at",
+            [
+                at(fp.at)[0].clone(),
+                at(fp.at)[1].clone(),
+                num(fp.rotation_deg),
+            ],
+        ),
+        text("Reference", &fp.reference, lo[1] - 1.5, silk, ids),
+        text("Value", &fp.value, -hi[1] - 1.5, fab, ids),
+        Sexp::node(
+            "fp_rect",
+            [
+                Sexp::node("start", at(lo)),
+                Sexp::node("end", at(hi)),
+                stroke(0.05),
+                Sexp::node("fill", [Sexp::atom("none")]),
+                layer_of(court),
+                ids.next(),
+            ],
+        ),
+    ];
+    for p in &fp.pads {
+        let (kind, layers): (&str, Vec<String>) = match p.kind {
+            PadKind::Smd => (
+                "smd",
+                ["Cu", "Paste", "Mask"]
+                    .iter()
+                    .map(|l| format!("{face}.{l}"))
+                    .collect(),
+            ),
+            PadKind::ThroughHole => ("thru_hole", vec!["*.Cu".into(), "*.Mask".into()]),
+            PadKind::Hole => ("np_thru_hole", vec!["*.Cu".into(), "*.Mask".into()]),
+        };
+        let shape = match p.shape {
+            PadShape::Rect => "rect",
+            PadShape::Circle => "circle",
+            PadShape::Oval => "oval",
+            PadShape::RoundRect => "roundrect",
+        };
+        let mut pad = vec![
+            Sexp::string(&p.number),
+            Sexp::atom(kind),
+            Sexp::atom(shape),
+            Sexp::node(
+                "at",
+                [
+                    at(p.at)[0].clone(),
+                    at(p.at)[1].clone(),
+                    num(fp.rotation_deg + p.rotation_deg),
+                ],
+            ),
+            Sexp::node("size", [num(p.size[0]), num(p.size[1])]),
+        ];
+        if let Some(d) = p.drill {
+            pad.push(Sexp::node("drill", [num(d)]));
+        }
+        pad.push(Sexp::node("layers", layers.into_iter().map(Sexp::string)));
+        if p.shape == PadShape::RoundRect {
+            pad.push(Sexp::node("roundrect_rratio", [num(0.25)]));
+        }
+        if p.net != NetId(0) {
+            pad.push(net(pcb, p.net));
+        }
+        pad.push(ids.next());
+        parts.push(Sexp::node("pad", pad));
+    }
+    Sexp::node("footprint", parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::part;
+
+    /// A small hand-written KiCad 8 board: a 40 × 30 mm rectangle with one
+    /// rounded corner, a resistor turned 90°, an M3 hole, a track and a via.
+    const BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.2))
+  (net 0 "") (net 1 "GND") (net 2 "+5V")
+  (gr_line (start 100 100) (end 136 100) (layer "Edge.Cuts"))
+  (gr_arc (start 136 100) (mid 138.828427 101.171573) (end 140 104) (layer "Edge.Cuts"))
+  (gr_line (start 140 104) (end 140 130) (layer "Edge.Cuts"))
+  (gr_line (start 140 130) (end 100 130) (layer "Edge.Cuts"))
+  (gr_line (start 100 130) (end 100 100) (layer "Edge.Cuts"))
+  (footprint "Resistor_SMD:R_0805_2012Metric" (layer "F.Cu") (at 120 110 90)
+    (property "Reference" "R1" (at 0 -1.65 90) (layer "F.SilkS"))
+    (property "Value" "10k" (at 0 1.65 90) (layer "F.Fab"))
+    (fp_line (start -1.68 0.95) (end 1.68 0.95) (layer "F.CrtYd"))
+    (fp_line (start -1.68 -0.95) (end 1.68 -0.95) (layer "F.CrtYd"))
+    (pad "1" smd roundrect (at -0.9125 0 90) (size 1.025 1.4) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "GND"))
+    (pad "2" smd roundrect (at 0.9125 0 90) (size 1.025 1.4) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "+5V")))
+  (module "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 104 126)
+    (fp_text reference "H1" (at 0 -4) (layer "F.SilkS"))
+    (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+  (segment (start 120 109.0875) (end 130 109.0875) (width 0.3) (layer "B.Cu") (net 1))
+  (segment (start 1 1) (end 2 2) (width 0.2) (layer "In1.Cu") (net 1))
+  (via (at 130 109.0875) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+  (zone (net 1) (layer "B.Cu"))
+)"#;
+
+    #[test]
+    fn reads_a_kicad_board() {
+        let Import { pcb, notes } = read(BOARD).unwrap();
+        assert_eq!(pcb.thickness_mm, 1.2);
+        // Y is flipped: KiCad's 100..130 down becomes -130..-100 up.
+        let (lo, hi) = pcb.bounds().unwrap();
+        assert!((lo[0] - 100.).abs() < 1e-6 && (hi[0] - 140.).abs() < 1e-6);
+        assert!((lo[1] + 130.).abs() < 1e-6 && (hi[1] + 100.).abs() < 1e-6);
+        assert_eq!(pcb.outline_loops().len(), 1);
+        let r1 = pcb.footprint("R1").unwrap();
+        assert_eq!((r1.value.as_str(), r1.rotation_deg), ("10k", 90.));
+        assert_eq!(r1.height_mm, 0.6);
+        assert_eq!(pcb.net_name(r1.pad("1").unwrap().net), "GND");
+        // Pad 1 is 0.9125 mm left of centre. KiCad turns counter-clockwise on
+        // screen, so a quarter turn takes it straight down: y = 110.9125 in
+        // KiCad's downward Y, which is -110.9125 in ours.
+        let one = r1.pad_position(r1.pad("1").unwrap());
+        assert!(
+            (one[0] - 120.).abs() < 1e-6 && (one[1] + 110.9125).abs() < 1e-6,
+            "{one:?}"
+        );
+        assert_eq!(r1.pad("1").unwrap().rotation_deg, 0.);
+        // KiCad 6-style module with fp_text works too.
+        assert_eq!(pcb.mounting_holes(), [([104., -126.], 3.2)]);
+        assert_eq!(pcb.footprint("H1").unwrap().height_mm, 0.);
+        // Tracks on top and bottom only; the inner one and the pour are noted.
+        assert_eq!(pcb.tracks.len(), 1);
+        assert_eq!(pcb.tracks[0].side, Side::Bottom);
+        assert_eq!(pcb.net_name(pcb.tracks[0].net), "GND");
+        assert_eq!(pcb.vias.len(), 1);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[test]
+    fn what_we_write_reads_back_the_same() {
+        let mut pcb = read(BOARD).unwrap().pcb;
+        pcb.footprints
+            .push(part("USB_C_Power", "J1", [110., -105.], 180.).unwrap());
+        let again = read(&write(&pcb)).unwrap();
+        assert!(again.notes.is_empty(), "{:?}", again.notes);
+        let back = again.pcb;
+        assert_eq!(back.outline_loops().len(), 1);
+        assert_eq!(back.thickness_mm, pcb.thickness_mm);
+        assert_eq!(back.footprints.len(), pcb.footprints.len());
+        for (a, b) in pcb.footprints.iter().zip(&back.footprints) {
+            assert_eq!(
+                (&a.reference, &a.lib_id, a.side),
+                (&b.reference, &b.lib_id, b.side)
+            );
+            assert!((a.at[0] - b.at[0]).abs() < 1e-6 && (a.at[1] - b.at[1]).abs() < 1e-6);
+            for (p, q) in a.pads.iter().zip(&b.pads) {
+                let (pp, qq) = (a.pad_position(p), b.pad_position(q));
+                assert!(
+                    (pp[0] - qq[0]).hypot(pp[1] - qq[1]) < 1e-6,
+                    "{} {}",
+                    a.reference,
+                    p.number
+                );
+                assert_eq!(pcb.net_name(p.net), back.net_name(q.net));
+            }
+        }
+        assert_eq!(back.tracks, pcb.tracks);
+        assert_eq!(back.vias, pcb.vias);
+        // Older files are refused with a way forward.
+        assert!(read("(kicad_pcb (version 20171130))")
+            .unwrap_err()
+            .contains("KiCad 5"));
+    }
+
+    /// Every board in KiCad's own demos reads, has an outline, and survives
+    /// a trip through our writer with its parts and pads in place. Needs
+    /// KiCad installed: `cargo test -p cad-pcb kicad_demos -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn kicad_demos() {
+        let root = std::path::Path::new("/Library/Application Support/kicad/demos");
+        let mut boards = Vec::new();
+        let mut walk = vec![root.to_path_buf()];
+        while let Some(dir) = walk.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .expect("KiCad demos installed")
+                .flatten()
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk.push(path);
+                } else if path.extension().is_some_and(|e| e == "kicad_pcb") {
+                    boards.push(path);
+                }
+            }
+        }
+        boards.sort();
+        assert!(!boards.is_empty());
+        for path in boards {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            let Import { pcb, notes } = read(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
+            println!(
+                "{name}: {} parts, {pads} pads, {} nets, {} tracks, {} vias, {} outline loops {:?}",
+                pcb.footprints.len(),
+                pcb.nets.len() - 1,
+                pcb.tracks.len(),
+                pcb.vias.len(),
+                pcb.outline_loops().len(),
+                notes
+            );
+            let back = read(&write(&pcb)).unwrap().pcb;
+            assert_eq!(back.footprints.len(), pcb.footprints.len(), "{name}");
+            assert_eq!(back.tracks.len(), pcb.tracks.len(), "{name}");
+            for (a, b) in pcb.footprints.iter().zip(&back.footprints) {
+                for (p, q) in a.pads.iter().zip(&b.pads) {
+                    let (pp, qq) = (a.pad_position(p), b.pad_position(q));
+                    assert!(
+                        (pp[0] - qq[0]).hypot(pp[1] - qq[1]) < 1e-4,
+                        "{name} {}",
+                        a.reference
+                    );
+                }
+            }
+        }
+    }
+}

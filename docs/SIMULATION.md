@@ -12,6 +12,38 @@ The solver voxelizes the tessellated solids on a uniform Cartesian grid and adva
 
 Automated checks cover uniform free stream, symmetric block deflection and wake speed deficit, analytical periodic and wall-bounded shear diffusion, and CAD voxelization with an open bore. The viewport scenario uses the bundled drilled block at 0.08 m/s, with a one-second recording on Draft.
 
+## Enclosure temperature field
+
+Open **Simulate → Heat Field**. Choose the visible enclosure body, set the ambient air temperature, select PLA or PETG, and enter watts under **Heat sources**. The grid includes visible solids, including separate lids. Hide bodies outside the box and choose a cell size small enough to resolve the walls and vents. **Solve temperature field** runs in the background. The **Top** and **Side** sliders move the slice along Z and Y, respectively. Hover over the slice for the temperature and CAD coordinates, or click to pin the probe. **Jump to hottest** selects the layer containing the peak. **Mean and peak by body** reports both values for each voxel owner and for the air.
+
+The steady solver uses D3Q19 momentum, D3Q7 temperature, two-relaxation-time collisions and a Boussinesq force in +Z. A harmonic link conductivity transfers heat between neighboring materials, with halfway no-slip walls. Air voxels open to the grid boundary exchange with a stationary ambient reservoir. The vent treatment approximates opening resistance. Unpowered solids use the selected wall conductivity of 0.13 W/m·K for PLA or 0.20 W/m·K for PETG. Powered solids use an assumed 10 W/m·K heat spreader. Exposed faces use a combined exterior film of 10 W/m²·K, and enclosed surfaces exchange radiation along the six grid normals using a grey-surface approximation. Air properties are constant. Cell size, assumed conductivity and film coefficients, and the low-Mach approximation limit the preview. The solve reports the maximum temperature change at its last convergence check. Solver steps are iterations, with no physical warm-up timeline.
+
+### Differentially heated square cavity
+
+The same lattice ran on a 40 × 1 × 40 grid with a periodic span, no-slip walls, fixed hot and cold side-wall temperatures, insulated floor and ceiling, and Pr = 0.71. The values below are the mean hot-wall Nusselt number calculated from a one-sided wall temperature gradient. The largest relative error was 1.52%, below the 5% target. [De Vahl Davis, 1983](https://doi.org/10.1002/fld.1650030305)
+
+| Rayleigh number | Reference Nu | Measured Nu | Relative error | Steps |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1.118 | 1.11804 | 0.004% | 6,000 |
+| 10,000 | 2.243 | 2.25203 | 0.403% | 7,000 |
+| 100,000 | 4.519 | 4.58760 | 1.518% | 11,000 |
+
+### Closed PLA enclosure
+
+The enclosure measures 60 × 40 × 30 mm outside, with 2 mm walls, one centered 15 × 15 × 5 mm heater supplying 1 W, 30 °C ambient and no vents or fan. The quick estimate came from the independent Thermal panel's lumped solver at commit `97c696c`, using the same dimensions. On a 2 mm grid the voxelized heater occupies 16 × 16 × 6 mm, so its quick-estimate comparison uses those dimensions. The comparison uses **rise above ambient**, which makes the percentage independent of the choice of Celsius or Kelvin. These are cross-checks against a second model, with no physical calibration.
+
+| Grid | Heater mean | Heater peak | Quick estimate | Difference in peak rise | Exterior heat loss | Steps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 mm | 108.58 °C | 109.00 °C | 96.68 °C | 18.49% | 0.99935 W | 12,600 |
+| 1 mm | 117.19 °C | 117.74 °C | 103.36 °C | 19.61% | 0.99823 W | 35,300 |
+
+At 1 mm, the air samples on the centreline above and below the heater read 110.72 °C and 64.17 °C. The 1 mm solve took 112 s on the Mac, with a last-check change of 0.00193 °C. A second 2 mm run with one 12 × 8 mm opening low and another high on the opposite wall lost 0.02806 W through the vents and 0.97117 W through the walls. Its peak was 108.76 °C. Run the solver checks from the workspace.
+
+```sh
+~/.cargo/bin/cargo test --locked --release -p cad-sim de_vahl_davis_cavity -- --nocapture
+~/.cargo/bin/cargo test --locked --release -p cad-sim closed_pla_enclosure -- --include-ignored --nocapture
+```
+
 ## Viewport inlet preview
 
 Use **Inlet** to set a circular air or water inlet, speed in m/s, and direction in yaw and pitch. Pick a point on a visible surface or the active workplane for the inlet. A second pick sets the target and travel distance. Lines show imposed trajectories up to first contact with visible tessellated solids. Animation is slowed for readability. Pressure and velocity solutions are available in the separate laminar **Pipe** analysis.

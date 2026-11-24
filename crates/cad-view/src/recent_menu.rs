@@ -10,6 +10,8 @@ use winit::event_loop::EventLoopProxy;
 pub enum FileCommand {
     ExportDxf,
     ImportDxf,
+    ImportKicad,
+    ExportKicad,
     Recent(usize),
     ClearRecent,
 }
@@ -52,6 +54,8 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         6 => FileCommand::ExportDxf,
         8 => FileCommand::ClearRecent,
         9 => FileCommand::ImportDxf,
+        10 => FileCommand::ImportKicad,
+        11 => FileCommand::ExportKicad,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         _ => return,
     };
@@ -148,6 +152,11 @@ impl RecentMenu {
                 send!(dxf, c"setTag:" => (), 9_isize => isize);
                 send!(file, c"insertItem:atIndex:" => (), dxf => Object, step + 1 => isize);
                 send!(dxf, c"release" => ());
+                let kicad = item("Import KiCad Board…", Some(c"cascadeChoose:"), "");
+                send!(kicad, c"setTarget:" => (), target => Object);
+                send!(kicad, c"setTag:" => (), 10_isize => isize);
+                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 2 => isize);
+                send!(kicad, c"release" => ());
             }
 
             // Export → Face as DXF….
@@ -158,6 +167,13 @@ impl RecentMenu {
                     "Face as DXF…",
                     "",
                     6,
+                    target,
+                );
+                add(
+                    send!(export, c"submenu" => Object),
+                    "KiCad Board…",
+                    "",
+                    11,
                     target,
                 );
             }

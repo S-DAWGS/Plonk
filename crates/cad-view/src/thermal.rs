@@ -1,0 +1,622 @@
+//! Heat panel: a quick estimate of how hot a printed enclosure gets.
+//!
+//! Each visible body is either part of the box (its walls) or something inside
+//! it that gives off heat. The box's size and wall thickness are measured from
+//! the model; you type the watts, vents, fan and room temperature. The engine is
+//! `cad_sim::thermal`; this file turns the document into its inputs and shows
+//! the answer: temperatures, where the heat goes, warm-up and cool-down curves,
+//! and a warning when the print material would soften.
+use crate::print_profile::Material;
+use crate::simulation::input;
+use cad_model::{BodyId, Document, Point, Tessellator};
+use cad_occt::OcctKernel;
+use cad_sim::thermal::{Curve, Enclosure, Estimate, Source, Vents, Wall};
+use egui::{Color32, Pos2, Sense, Stroke, Vec2};
+use std::collections::HashMap;
+
+/// Electronics soak up roughly this much heat per volume (J/m³·K): between
+/// circuit board and silicon.
+const PART_HEAT_CAPACITY: f64 = 1.7e6;
+const CFM_TO_M3_S: f64 = 0.000_471_947;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// Walls of the box.
+    Box,
+    /// Something inside that gives off heat (0 W is fine: it still takes room).
+    Inside,
+    Ignore,
+}
+
+/// Results for the inputs they were worked out from.
+struct Solved {
+    case: Enclosure,
+    ids: Vec<BodyId>,
+    /// Outside size of the box (mm).
+    size_mm: Point,
+    result: Result<(Estimate, Curve, Curve), String>,
+}
+
+pub struct Panel {
+    roles: HashMap<BodyId, Role>,
+    watts: HashMap<BodyId, f64>,
+    ambient_c: f64,
+    low_vents_mm2: f64,
+    high_vents_mm2: f64,
+    vent_rise_mm: f64,
+    fan_cfm: f64,
+    wind_m_s: f64,
+    solved: Option<Solved>,
+    /// Why the model can't be estimated as it is.
+    problem: Option<String>,
+    /// Centre and temperature of each heat source, for the viewport labels.
+    labels: Vec<(Point, f64)>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            roles: HashMap::new(),
+            watts: HashMap::new(),
+            // A Singapore room without air-con.
+            ambient_c: 30.,
+            low_vents_mm2: 0.,
+            high_vents_mm2: 0.,
+            vent_rise_mm: 0.,
+            fan_cfm: 0.,
+            wind_m_s: 0.,
+            solved: None,
+            problem: None,
+            labels: Vec::new(),
+        }
+    }
+}
+
+/// Bodies that can take part: shown and evaluating cleanly.
+fn candidates(doc: &Document) -> Vec<BodyId> {
+    doc.ids().filter(|&id| doc.is_body_shown(id)).collect()
+}
+
+fn volume_mm3(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Option<f64> {
+    let body = &doc.bodies()[doc.index_of(id)?];
+    let evaluated = kernel.evaluate(body);
+    evaluated.as_ref().as_ref().ok().map(|e| e.facts.volume)
+}
+
+fn surface_mm2(doc: &Document, kernel: &OcctKernel, id: BodyId) -> f64 {
+    let Some(index) = doc.index_of(id) else {
+        return 0.;
+    };
+    let mesh = kernel.shared_mesh(&doc.bodies()[index]);
+    mesh.triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| glam::DVec3::from_array(mesh.vertices[i]));
+            0.5 * (b - a).cross(c - a).length()
+        })
+        .sum()
+}
+
+/// Union of the bodies' bounds.
+fn bounds(doc: &Document, ids: &[BodyId]) -> Option<(Point, Point)> {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for &id in ids {
+        let (l, h) = doc.bodies()[doc.index_of(id)?].bounds();
+        for i in 0..3 {
+            low[i] = low[i].min(l[i]);
+            high[i] = high[i].max(h[i]);
+        }
+    }
+    low[0].is_finite().then_some((low, high))
+}
+
+impl Panel {
+    /// First guess at who is who: the biggest body, and any body about as wide
+    /// (a lid), make the box; everything else sits inside.
+    fn guess_roles(&mut self, doc: &Document) {
+        let ids = candidates(doc);
+        self.roles.retain(|id, _| ids.contains(id));
+        if ids.iter().all(|id| self.roles.contains_key(id)) {
+            return;
+        }
+        let footprint = |id: BodyId| {
+            let s = doc.bodies()[doc.index_of(id).unwrap()].size();
+            s[0] * s[1]
+        };
+        let biggest = ids.iter().map(|&id| footprint(id)).fold(0., f64::max);
+        for &id in &ids {
+            self.roles
+                .entry(id)
+                .or_insert(if footprint(id) >= 0.7 * biggest {
+                    Role::Box
+                } else {
+                    Role::Inside
+                });
+        }
+    }
+
+    /// The engine's inputs, measured from the model.
+    fn case(
+        &self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        material: &Material,
+    ) -> Result<(Enclosure, Vec<BodyId>, Point), String> {
+        let ids = candidates(doc);
+        let walls: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.roles.get(id) == Some(&Role::Box))
+            .collect();
+        let inside: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.roles.get(id) == Some(&Role::Inside))
+            .collect();
+        let (low, high) = bounds(doc, &walls).ok_or("Mark at least one body as the box.")?;
+        let size = [0, 1, 2].map(|i| (high[i] - low[i]) * 1e-3);
+        let area = 2. * (size[0] * size[1] + size[0] * size[2] + size[1] * size[2]);
+        // Walls are thin: their volume over the outside area is the thickness.
+        let solid: f64 = walls
+            .iter()
+            .filter_map(|&id| volume_mm3(doc, kernel, id))
+            .sum::<f64>()
+            * 1e-9;
+        let thickness = (solid / area).clamp(0.0004, 0.5 * size[2]);
+        let inner: f64 = size.iter().map(|s| (s - 2. * thickness).max(0.)).product();
+        let mut sources = Vec::new();
+        let mut taken = 0.;
+        for &id in &inside {
+            let body = &doc.bodies()[doc.index_of(id).unwrap()];
+            let volume = volume_mm3(doc, kernel, id).unwrap_or(0.) * 1e-9;
+            taken += volume;
+            sources.push(Source {
+                name: doc.body_info(id).name,
+                power_w: self.watts.get(&id).copied().unwrap_or(0.),
+                area_m2: surface_mm2(doc, kernel, id) * 1e-6,
+                height_m: body.size()[2] * 1e-3,
+                capacity_j_k: volume * PART_HEAT_CAPACITY,
+            });
+        }
+        let case = Enclosure {
+            ambient_c: self.ambient_c,
+            height_m: size[2],
+            air_m3: (inner - taken).max(inner * 0.1),
+            wall: Wall {
+                area_m2: area,
+                thickness_m: thickness,
+                conductivity_w_mk: material.conductivity_w_mk,
+                density_kg_m3: material.density_kg_m3,
+                heat_capacity_j_kgk: material.heat_capacity_j_kgk,
+                emissivity: 0.9,
+            },
+            sources,
+            vents: Vents {
+                low_m2: self.low_vents_mm2 * 1e-6,
+                high_m2: self.high_vents_mm2 * 1e-6,
+                rise_m: self.vent_rise_mm * 1e-3,
+            },
+            fan_m3_s: self.fan_cfm * CFM_TO_M3_S,
+            wind_m_s: self.wind_m_s,
+        };
+        Ok((case, inside, [0, 1, 2].map(|i| high[i] - low[i])))
+    }
+
+    /// Solve again only when an input changed.
+    fn update(&mut self, doc: &Document, kernel: &OcctKernel, material: &Material) {
+        let (case, ids, size_mm) = match self.case(doc, kernel, material) {
+            Ok(found) => found,
+            Err(problem) => {
+                self.solved = None;
+                self.labels.clear();
+                self.problem = Some(problem);
+                return;
+            }
+        };
+        self.problem = None;
+        if self
+            .solved
+            .as_ref()
+            .is_some_and(|s| s.case == case && s.ids == ids)
+        {
+            return;
+        }
+        let result = case.steady().and_then(|estimate| {
+            let span = case.settling_scale_s();
+            Ok((
+                estimate,
+                case.warm_up(span, 120)?,
+                case.cool_down(span, 120)?,
+            ))
+        });
+        self.labels = match &result {
+            Ok((estimate, ..)) => ids
+                .iter()
+                .zip(&estimate.sources_c)
+                .filter_map(|(&id, &t)| Some((doc.bodies()[doc.index_of(id)?].centre(), t)))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        self.solved = Some(Solved {
+            case,
+            ids,
+            size_mm,
+            result,
+        });
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        kernel: &OcctKernel,
+        material: &Material,
+        airflow_speed: Option<f64>,
+    ) {
+        self.guess_roles(doc);
+        ui.weak("Quick estimate: how hot the box and the parts inside get.");
+        ui.add_space(4.);
+        ui.strong("Bodies");
+        egui::Grid::new("heat-bodies")
+            .num_columns(3)
+            .min_col_width(40.)
+            .show(ui, |ui| {
+                for id in candidates(doc) {
+                    let role = self.roles.entry(id).or_insert(Role::Inside);
+                    ui.add(egui::Label::new(doc.body_info(id).name).truncate(true));
+                    egui::ComboBox::from_id_source(("heat-role", id.number()))
+                        .width(78.)
+                        .selected_text(match role {
+                            Role::Box => "Box",
+                            Role::Inside => "Inside",
+                            Role::Ignore => "Ignore",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(role, Role::Box, "Box");
+                            ui.selectable_value(role, Role::Inside, "Inside");
+                            ui.selectable_value(role, Role::Ignore, "Ignore");
+                        });
+                    if *role == Role::Inside {
+                        let watts = self.watts.entry(id).or_insert(0.);
+                        ui.add(
+                            egui::DragValue::new(watts)
+                                .suffix(" W")
+                                .speed(0.05)
+                                .clamp_range(0. ..=200.)
+                                .max_decimals(2),
+                        );
+                    } else {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.add_space(4.);
+        egui::Grid::new("heat-settings")
+            .num_columns(2)
+            .min_col_width(98.)
+            .show(ui, |ui| {
+                input(ui, "Room", &mut self.ambient_c, " °C", 0.5);
+                input(ui, "Low vents", &mut self.low_vents_mm2, " mm²", 1.);
+                input(ui, "High vents", &mut self.high_vents_mm2, " mm²", 1.);
+                input(ui, "Vent height apart", &mut self.vent_rise_mm, " mm", 0.5);
+                input(ui, "Fan", &mut self.fan_cfm, " CFM", 0.1);
+                input(ui, "Wind outside", &mut self.wind_m_s, " m/s", 0.05);
+            });
+        for value in [
+            &mut self.low_vents_mm2,
+            &mut self.high_vents_mm2,
+            &mut self.vent_rise_mm,
+            &mut self.fan_cfm,
+            &mut self.wind_m_s,
+        ] {
+            *value = value.max(0.);
+        }
+        if let Some(speed) = airflow_speed.filter(|&s| s != self.wind_m_s) {
+            if ui
+                .small_button(format!("Use the airflow run's {speed:.2} m/s"))
+                .clicked()
+            {
+                self.wind_m_s = speed;
+            }
+        }
+        ui.weak(format!(
+            "Walls: {} ({} W/m·K). Vents only draw air with some above others.",
+            material.name, material.conductivity_w_mk
+        ));
+        self.update(doc, kernel, material);
+        ui.separator();
+        if let Some(problem) = &self.problem {
+            ui.colored_label(Color32::LIGHT_RED, problem);
+        }
+        let Some(solved) = &self.solved else {
+            return;
+        };
+        match &solved.result {
+            Err(error) => {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            Ok((estimate, warm, cool)) => results(ui, solved, estimate, warm, cool, material),
+        }
+    }
+
+    /// Temperature labels on the heat sources in the viewport.
+    pub fn draw_labels(&self, ctx: &egui::Context, bounds: egui::Rect, view: crate::camera::View) {
+        let painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(bounds);
+        let ambient = self.ambient_c;
+        for &(centre, t) in &self.labels {
+            let [x, y, _] = view.project(centre);
+            let at = Pos2::new(
+                bounds.center().x + x * bounds.width() * 0.5,
+                bounds.center().y - y * bounds.height() * 0.5,
+            );
+            let colour = heat_colour(t, ambient);
+            painter.circle(at, 6., colour, Stroke::new(1.5, Color32::WHITE));
+            let text = format!("{t:.0} °C");
+            let galley =
+                painter.layout_no_wrap(text, egui::FontId::proportional(13.), Color32::WHITE);
+            let rect =
+                egui::Rect::from_min_size(at + Vec2::new(10., -10.), galley.size()).expand(4.);
+            painter.rect_filled(rect, 4., Color32::from_black_alpha(190));
+            painter.galley(rect.min + Vec2::splat(4.), galley, Color32::WHITE);
+        }
+    }
+}
+
+/// Blue at room temperature, through yellow, to red 40 K above it.
+fn heat_colour(t: f64, ambient: f64) -> Color32 {
+    let x = ((t - ambient) / 40.).clamp(0., 1.) as f32;
+    let mix = |a: [u8; 3], b: [u8; 3], f: f32| {
+        Color32::from_rgb(
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * f) as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * f) as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * f) as u8,
+        )
+    };
+    let (cool, warm, hot) = ([90, 150, 235], [245, 205, 80], [235, 70, 60]);
+    if x < 0.5 {
+        mix(cool, warm, x * 2.)
+    } else {
+        mix(warm, hot, (x - 0.5) * 2.)
+    }
+}
+
+fn results(
+    ui: &mut egui::Ui,
+    solved: &Solved,
+    e: &Estimate,
+    warm: &Curve,
+    cool: &Curve,
+    material: &Material,
+) {
+    let case = &solved.case;
+    let power: f64 = case.sources.iter().map(|s| s.power_w).sum();
+    ui.strong(format!(
+        "Air inside {:.1} °C  ·  walls {:.1} °C inside, {:.1} °C outside",
+        e.air_c, e.wall_inside_c, e.wall_outside_c
+    ));
+    for (source, t) in case.sources.iter().zip(&e.sources_c) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.), Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 5., heat_colour(*t, case.ambient_c));
+            ui.label(format!(
+                "{}  {:.1} °C  ({} W)",
+                source.name, t, source.power_w
+            ));
+        });
+    }
+    ui.weak(format!(
+        "Measured: {:.0} × {:.0} × {:.0} mm box, {:.1} mm walls, {:.0} cm³ of air",
+        solved.size_mm[0],
+        solved.size_mm[1],
+        solved.size_mm[2],
+        case.wall.thickness_m * 1e3,
+        case.air_m3 * 1e6,
+    ));
+    // Electronics are usually rated to about 125 °C.
+    for (source, &t) in case.sources.iter().zip(&e.sources_c) {
+        if t > 125. {
+            ui.colored_label(
+                Color32::from_rgb(240, 90, 80),
+                format!(
+                    "⚠ {} reaches {t:.0} °C: it's too small to lose {} W into the air by itself. Real parts pass most of their heat into the circuit board or a heatsink, so add the board as an Inside body, or a heatsink.",
+                    source.name, source.power_w
+                ),
+            );
+        }
+    }
+    // Softening: the inside of the wall and anything touching it.
+    let touching = e.wall_inside_c.max(e.air_c);
+    if touching >= material.softens_c {
+        ui.colored_label(
+            Color32::from_rgb(240, 90, 80),
+            format!(
+                "⚠ {} softens at about {:.0} °C and the inside reaches {:.0} °C. Use PETG, add vents or a fan, or lower the power.",
+                material.name, material.softens_c, touching
+            ),
+        );
+    } else if touching >= material.softens_c - 10. {
+        ui.colored_label(
+            Color32::from_rgb(240, 190, 80),
+            format!(
+                "Within 10 °C of where {} softens ({:.0} °C). Fine for a while; tight on a hot day.",
+                material.name, material.softens_c
+            ),
+        );
+    } else if power > 0. {
+        ui.colored_label(
+            Color32::from_rgb(120, 200, 130),
+            format!(
+                "{} stays well below its softening point ({:.0} °C).",
+                material.name, material.softens_c
+            ),
+        );
+    }
+    if power > 0. {
+        let p = e.paths;
+        ui.label(format!(
+            "Heat leaves by: air on the walls {:.0}%  ·  infrared {:.0}%  ·  vents and fan {:.0}%",
+            100. * p.convection_w / power,
+            100. * p.radiation_w / power,
+            100. * p.airflow_w / power,
+        ));
+        if e.airflow_m3_s > 0. {
+            ui.weak(format!(
+                "{:.2} L/min of air through the box",
+                e.airflow_m3_s * 60_000.
+            ));
+        }
+        ui.add_space(4.);
+        ui.label("Switched on, then off: how far each has got to its settled temperature");
+        chart(ui, warm, cool, case.ambient_c);
+        let minutes = |s: Option<f64>| {
+            s.map_or("—".into(), |s| {
+                if s < 90. {
+                    format!("{s:.0} s")
+                } else {
+                    format!("{:.0} min", s / 60.)
+                }
+            })
+        };
+        ui.weak(format!(
+            "The box is 90% warm after {}, and holds its heat: 90% cooled {} after switching off.",
+            minutes(warm.air_time_to(0.9)),
+            minutes(cool.air_time_to(0.9)),
+        ));
+    } else {
+        ui.weak("Give a part some watts to see temperatures.");
+    }
+    ui.weak("Estimate for still room air and simple shapes: expect the rise within about ±30%.");
+}
+
+/// The warm-up curve, then the cool-down curve after it, each drawn as how far
+/// it has got (0% at room temperature, 100% settled), so a tiny hot part and
+/// the slow box air share one chart.
+fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
+    let (response, painter) =
+        ui.allocate_painter(Vec2::new(ui.available_width(), 90.), Sense::hover());
+    let rect = response.rect.shrink(4.);
+    let span = warm.times_s.last().copied().unwrap_or(1.);
+    let point = |time: f64, share: f64| {
+        Pos2::new(
+            rect.left() + rect.width() * (time / (2. * span)) as f32,
+            rect.bottom() - rect.height() * share.clamp(0., 1.) as f32,
+        )
+    };
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1., Color32::GRAY),
+    );
+    let middle = rect.left() + rect.width() * 0.5;
+    painter.line_segment(
+        [
+            Pos2::new(middle, rect.top()),
+            Pos2::new(middle, rect.bottom()),
+        ],
+        Stroke::new(1., Color32::from_gray(90)),
+    );
+    let part = Color32::from_rgb(240, 120, 70);
+    let air = Color32::LIGHT_BLUE;
+    for (curve, offset) in [(warm, 0.), (cool, span)] {
+        for (values, colour) in [(&curve.hottest_c, part), (&curve.air_c, air)] {
+            // Settled temperature: the end of the warm-up, the start of the cool-down.
+            let settled = if offset == 0. {
+                values.last()
+            } else {
+                values.first()
+            }
+            .copied()
+            .unwrap_or(ambient);
+            let rise = (settled - ambient).max(1e-9);
+            painter.add(egui::Shape::line(
+                curve
+                    .times_s
+                    .iter()
+                    .zip(values)
+                    .map(|(&s, &t)| point(offset + s, (t - ambient) / rise))
+                    .collect(),
+                Stroke::new(2., colour),
+            ));
+        }
+    }
+    let label = |at: Pos2, text: String, colour: Color32| {
+        painter.text(
+            at,
+            egui::Align2::LEFT_TOP,
+            text,
+            egui::FontId::proportional(11.),
+            colour,
+        );
+    };
+    label(
+        rect.left_top() + Vec2::new(3., 2.),
+        "settled".into(),
+        Color32::GRAY,
+    );
+    label(
+        Pos2::new(rect.left() + 3., rect.bottom() - 14.),
+        format!("{ambient:.0} °C  on"),
+        Color32::GRAY,
+    );
+    label(
+        Pos2::new(middle + 3., rect.top() + 2.),
+        format!("off at {:.0} min", span / 60.),
+        Color32::GRAY,
+    );
+    // Legend low in the warm-up half, where the curves have already risen.
+    label(
+        Pos2::new(middle - 48., rect.bottom() - 30.),
+        "■ part".into(),
+        part,
+    );
+    label(
+        Pos2::new(middle - 48., rect.bottom() - 16.),
+        "■ air".into(),
+        air,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::print_profile::MATERIALS;
+
+    #[test]
+    fn the_switch_box_is_measured_and_warms_its_knob() {
+        let (doc, _) = cad_fit::demo::switch_enclosure();
+        let kernel = OcctKernel::default();
+        let mut panel = Panel::default();
+        panel.guess_roles(&doc);
+        let roles: Vec<_> = doc.ids().map(|id| panel.roles[&id]).collect();
+        // Base and lid are the box; the small knob sits inside.
+        assert_eq!(roles, [Role::Box, Role::Box, Role::Inside]);
+        let knob = doc.id_at(2).unwrap();
+        panel.watts.insert(knob, 0.5);
+        panel.update(&doc, &kernel, &MATERIALS[0]);
+        let solved = panel.solved.as_ref().unwrap();
+        // The demo's walls are 2 mm; bosses and ribs add a little.
+        let wall_mm = solved.case.wall.thickness_m * 1e3;
+        assert!((1.8..3.5).contains(&wall_mm), "{wall_mm} mm");
+        let (estimate, warm, _) = solved.result.as_ref().unwrap();
+        assert!(estimate.sources_c[0] > estimate.air_c && estimate.air_c > 30.);
+        assert!(warm.time_to(0.9).is_some());
+        assert_eq!(panel.labels.len(), 1);
+        let pla = estimate.air_c;
+        // PETG walls conduct a little better: a touch cooler inside.
+        panel.update(&doc, &kernel, &MATERIALS[1]);
+        let petg = panel
+            .solved
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .0
+            .air_c;
+        assert!(petg < pla, "{petg} vs {pla}");
+    }
+}

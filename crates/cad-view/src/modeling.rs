@@ -16,12 +16,14 @@ use egui::{Color32, Pos2, Stroke};
 
 mod curve_edits;
 mod drawing;
+mod gizmo;
 mod input;
 mod panel;
 #[cfg(test)]
 mod tests;
 
 use curve_edits::{curve_near, handle_swaps, handles, round_corner, trim_interval, trim_pieces};
+use gizmo::{Grip, GripDrag};
 
 const AXES: [&str; 3] = ["X", "Y", "Z"];
 const AXIS_COLOURS: [Color32; 3] = [
@@ -29,17 +31,6 @@ const AXIS_COLOURS: [Color32; 3] = [
     Color32::from_rgb(110, 196, 112),
     Color32::from_rgb(98, 150, 236),
 ];
-
-/// An axis arrow of the move tool being dragged.
-#[derive(Clone, Copy)]
-struct AxisDrag {
-    axis: usize,
-    anchor: [f32; 2],
-    /// Clip-space movement of the cursor per millimetre along the axis.
-    per_mm: [f32; 2],
-    /// The offset along the axis when the drag began.
-    start: f64,
-}
 
 /// Snap steps offered in the toolbar, in millimetres.
 pub const SNAP_STEPS: [f64; 5] = [0.1, 0.5, 1., 5., 10.];
@@ -339,11 +330,10 @@ enum Tool {
     TransformPick {
         rotate: bool,
     },
-    /// Moving a body by `offset`; `drag` while an axis arrow is held.
+    /// Moving a body by `offset` (drag the gizmo, or type the numbers).
     Move {
         id: BodyId,
         offset: Point,
-        drag: Option<AxisDrag>,
     },
     /// Translating a body until its support point reaches a picked plane.
     PlaceOnFace {
@@ -500,16 +490,22 @@ pub enum Request {
     OpenCura,
     SlicePrint,
     ExportStep,
+    ExportUsdz,
     /// Write the selected flat face's outline and holes as a 1:1 DXF.
     ExportFaceDxf,
     CommandPalette,
     Simulation,
+    Animate,
     Center,
     Fillet,
     Chamfer,
     ImportStep,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
+    /// Add a KiCad `.kicad_pcb` board in 3D and keep its file with the scene.
+    ImportKicad,
+    /// Write the scene's board back out as a `.kicad_pcb` file.
+    ExportKicad,
     /// Open or close Motion Studio (hinges, sliders, clearance while moving).
     MotionStudio,
     /// Open or close Fit Check (saved gaps between faces, measured sizes).
@@ -561,8 +557,13 @@ pub struct Modeling {
     extrude: Option<(Profile, Option<BodyId>)>,
     /// Radius typed for the circle being drawn.
     sketch_radius: f64,
-    /// The move tool's axis arrow under the cursor.
-    axis_hover: Option<usize>,
+    /// The gizmo handle under the cursor: a move arrow or plane square, a turn
+    /// ring, or the fillet radius handle.
+    grip_hover: Option<Grip>,
+    /// The last tool started, for Space to start it again.
+    pub last_command: Option<crate::commands::Action>,
+    /// The gizmo handle being dragged.
+    grip_drag: Option<GripDrag>,
     /// Point under the cursor for the measure tool, and what it snapped to.
     measure_hover: Option<(Point, Option<SnapKind>)>,
     /// Viewport size in pixels and snap reach from the last hover, for presses.
@@ -627,7 +628,9 @@ impl Default for Modeling {
             markers: Vec::new(),
             extrude_hover: None,
             extrude: None,
-            axis_hover: None,
+            grip_hover: None,
+            last_command: None,
+            grip_drag: None,
             measure_hover: None,
             reach: ([1., 1.], 0.),
             chamfer: false,
@@ -969,31 +972,43 @@ impl Modeling {
         self.fillet();
         self.chamfer = true;
     }
-    pub fn use_selected_edge(
+    /// Start the fillet or chamfer on edges picked in Edge mode. They must all be
+    /// on one body: the first edge's. Edges on other bodies are left out.
+    pub fn use_selected_edges(
         &mut self,
         doc: &Document,
         kernel: &OcctKernel,
-        hit: crate::selection::EdgeHit,
+        hits: &[crate::selection::EdgeHit],
     ) {
-        let Some(index) = doc.index_of(hit.body) else {
+        let Some(first) = hits.first() else {
             return;
         };
-        if !doc.is_body_shown(hit.body) || doc.is_body_locked(hit.body) {
+        let Some(index) = doc.index_of(first.body) else {
+            return;
+        };
+        if !doc.is_body_shown(first.body) || doc.is_body_locked(first.body) {
             return;
         }
         let result = kernel.evaluate(&doc.bodies()[index]);
-        let Some(edge) = result
-            .as_ref()
-            .as_ref()
-            .ok()
-            .and_then(|solid| solid.edges.get(hit.index))
-        else {
+        let Ok(solid) = result.as_ref() else {
             return;
         };
-        self.tool = Tool::Fillet {
-            edge: EdgePick::from_edge(hit.body, edge),
-            hover: None,
+        let mut picks = hits
+            .iter()
+            .filter(|hit| hit.body == first.body)
+            .filter_map(|hit| solid.edges.get(hit.index))
+            .map(|edge| EdgePick::from_edge(first.body, edge));
+        let Some(edge) = picks.next() else {
+            return;
         };
+        self.more_edges = picks.collect();
+        self.tool = Tool::Fillet { edge, hover: None };
+        let skipped = hits.len() - 1 - self.more_edges.len();
+        if skipped > 0 {
+            self.status = Some(format!(
+                "Left out {skipped} edges on other bodies: one body at a time"
+            ));
+        }
     }
 
     /// The body and edges (ends and middle) chosen in the fillet or chamfer tool.
@@ -1350,7 +1365,7 @@ impl Modeling {
         self.snapped = None;
         self.face = None;
         self.markers.clear();
-        self.axis_hover = None;
+        self.grip_hover = None;
         self.measure_hover = None;
         self.reach = (viewport, threshold_px);
         if let Tool::PlaceOnFace { id, .. } = self.tool {
@@ -1371,34 +1386,8 @@ impl Modeling {
             self.measure_hover =
                 measure_point(pos, view, display, doc, kernel, viewport, threshold_px);
         }
-        if let (Tool::Move { drag: None, .. }, Some((centre, length))) =
-            (self.tool, self.arrows(doc))
-        {
-            // Nearest arrow within reach, measured on screen in pixels.
-            let px = |p: Point| {
-                let [x, y, _] = view.project(p);
-                [x * viewport[0] * 0.5, y * viewport[1] * 0.5]
-            };
-            let cursor = [pos[0] * viewport[0] * 0.5, pos[1] * viewport[1] * 0.5];
-            let a = px(centre);
-            self.axis_hover = (0..3)
-                .filter_map(|axis| {
-                    let mut tip = centre;
-                    tip[axis] += length;
-                    let b = px(tip);
-                    let ab = [b[0] - a[0], b[1] - a[1]];
-                    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
-                    if len2 < 16. {
-                        return None;
-                    }
-                    let t = (((cursor[0] - a[0]) * ab[0] + (cursor[1] - a[1]) * ab[1]) / len2)
-                        .clamp(0.15, 1.);
-                    let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
-                    let d = (cursor[0] - q[0]).hypot(cursor[1] - q[1]);
-                    (d <= threshold_px.max(8.)).then_some((axis, d))
-                })
-                .min_by(|x, y| x.1.total_cmp(&y.1))
-                .map(|(axis, _)| axis);
+        if self.grip_drag.is_none() {
+            self.grip_hover = self.grip_at(pos, view, doc, viewport, threshold_px);
         }
         let placing = self.placing();
         if placing {
@@ -1560,6 +1549,8 @@ impl Modeling {
         self.extrude_hover = None;
         self.extrude = None;
         self.measure_hover = None;
+        self.grip_hover = None;
+        self.grip_drag = None;
         self.more_edges.clear();
         self.extrude_holes.clear();
         self.selected_curve = None;
@@ -1592,7 +1583,6 @@ impl Modeling {
             Some(id) => Tool::Move {
                 id,
                 offset: [0.; 3],
-                drag: None,
             },
             None => Tool::TransformPick { rotate: false },
         };
@@ -1713,9 +1703,9 @@ impl Modeling {
     }
 
     /// True when a press here should go to the tool at once rather than orbit:
-    /// the cursor is on one of the move tool's arrows.
+    /// the cursor is on a gizmo handle.
     pub fn grabs(&self) -> bool {
-        matches!(self.tool, Tool::Move { drag: None, .. }) && self.axis_hover.is_some()
+        self.grip_drag.is_none() && self.grip_hover.is_some()
     }
 
     pub fn profile_solid(&mut self, kind: ShapeKind) {
@@ -1985,9 +1975,8 @@ impl Modeling {
             Tool::DragFace { .. }
                 | Tool::PushFace { .. }
                 | Tool::OffsetFace { .. }
-                | Tool::Move { drag: Some(_), .. }
                 | Tool::DragHandle { .. }
-        )
+        ) || self.grip_drag.is_some()
     }
 }
 

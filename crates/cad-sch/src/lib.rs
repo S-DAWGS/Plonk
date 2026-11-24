@@ -1,0 +1,719 @@
+//! Schematic coordinates are integer diagram units, with Y pointing up.
+use cad_pcb::{library, Footprint, NetId, Netlist, PadKind, Pcb};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Point = [i32; 2];
+const LIMIT: i32 = 100_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinKind {
+    Passive,
+    Output,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub number: String,
+    pub name: &'static str,
+    pub offset: Point,
+    pub kind: PinKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub part: String,
+    pub reference: String,
+    pub value: String,
+    pub at: Point,
+}
+
+pub fn rail(part: &str) -> bool {
+    matches!(part, "GND" | "VCC" | "3V3")
+}
+
+pub fn prefix(part: &str) -> &'static str {
+    match part {
+        "R_0805" | "R_0603" => "R",
+        "C_0805" | "C_0603" => "C",
+        "LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA" => "D",
+        "SOT-23" | "2N7002" => "Q",
+        "Button_6mm" => "SW",
+        "MountingHole_M3" => "H",
+        "PinHeader_1x04" | "PinHeader_1x06" | "USB_C_Power" | "BarrelJack" | "JST_PH_2"
+        | "TerminalBlock_2" => "J",
+        "GND" | "VCC" | "3V3" => "PWR",
+        _ => "U",
+    }
+}
+
+impl Symbol {
+    pub fn pins(&self) -> Vec<Pin> {
+        if rail(&self.part) {
+            return vec![Pin {
+                number: String::new(),
+                name: "",
+                offset: [0, 0],
+                kind: PinKind::Passive,
+            }];
+        }
+        let Some(footprint) = library::part(&self.part, "", [0.; 2], 0.) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let pads: Vec<_> = footprint
+            .pads
+            .into_iter()
+            .filter(|p| p.kind != PadKind::Hole && seen.insert(p.number.clone()))
+            .collect();
+        let half = pads.len().div_ceil(2);
+        pads.into_iter()
+            .enumerate()
+            .map(|(i, pad)| {
+                let left = i < half;
+                let row = (i % half) as i32;
+                let (name, kind) = match (self.part.as_str(), pad.number.as_str()) {
+                    ("USB_C_Power", "A9" | "B9") | ("BarrelJack", "1") => ("VBUS", PinKind::Output),
+                    ("USB_C_Power", "A12" | "B12") | ("BarrelJack", "2") => {
+                        ("GND", PinKind::Passive)
+                    }
+                    ("USB_C_Power", "A5") => ("CC1", PinKind::Passive),
+                    ("USB_C_Power", "B5") => ("CC2", PinKind::Passive),
+                    ("USB_C_Power", "S1") => ("Shield", PinKind::Passive),
+                    ("LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA", "1") => {
+                        ("K", PinKind::Passive)
+                    }
+                    ("LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA", "2") => {
+                        ("A", PinKind::Passive)
+                    }
+                    ("2N7002", "1") => ("G", PinKind::Passive),
+                    ("2N7002", "2") => ("S", PinKind::Passive),
+                    ("2N7002", "3") => ("D", PinKind::Passive),
+                    ("AMS1117", "1") | ("TO-220", "2") => ("GND", PinKind::Passive),
+                    ("AMS1117", "2") | ("TO-220", "3") => ("OUT", PinKind::Output),
+                    ("AMS1117", "3") | ("TO-220", "1") => ("IN", PinKind::Passive),
+                    ("JST_PH_2" | "TerminalBlock_2", "1") => ("+", PinKind::Passive),
+                    ("JST_PH_2" | "TerminalBlock_2", "2") => ("−", PinKind::Passive),
+                    ("RPi_Pico", "36") => ("3V3", PinKind::Output),
+                    ("RPi_Pico", "39") => ("VSYS", PinKind::Passive),
+                    ("RPi_Pico", "40") => ("VBUS", PinKind::Passive),
+                    ("RPi_Pico", "3" | "8" | "13" | "18" | "23" | "28" | "33" | "38") => {
+                        ("GND", PinKind::Passive)
+                    }
+                    ("XIAO_ESP32C3", "14") => ("5V", PinKind::Passive),
+                    ("XIAO_ESP32C3", "13") => ("GND", PinKind::Passive),
+                    ("XIAO_ESP32C3", "12") => ("3V3", PinKind::Output),
+                    _ => ("", PinKind::Passive),
+                };
+                Pin {
+                    number: pad.number,
+                    name,
+                    offset: [if left { -4 } else { 4 }, half as i32 - 1 - 2 * row],
+                    kind,
+                }
+            })
+            .collect()
+    }
+
+    pub fn pin_at(&self, pin: &Pin) -> Point {
+        [self.at[0] + pin.offset[0], self.at[1] + pin.offset[1]]
+    }
+
+    fn footprint(&self) -> Option<Footprint> {
+        let mut part = library::part(&self.part, &self.reference, [0.; 2], 0.)?;
+        part.value.clone_from(&self.value);
+        Some(part)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Schematic {
+    pub symbols: Vec<Symbol>,
+    pub wires: Vec<[Point; 2]>,
+    pub junctions: BTreeSet<Point>,
+    pub labels: BTreeMap<Point, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rule {
+    UnconnectedPin,
+    SinglePinNet,
+    ShortedOutputs,
+    ConflictingNetNames,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub rule: Rule,
+    pub at: Point,
+    pub detail: String,
+}
+
+#[derive(Clone)]
+struct Terminal<'a> {
+    symbol: &'a Symbol,
+    pin: Pin,
+    at: Point,
+}
+
+#[derive(Default)]
+struct Group<'a> {
+    names: BTreeSet<&'a str>,
+    pins: Vec<Terminal<'a>>,
+    wired: bool,
+}
+
+impl Group<'_> {
+    fn name(&self) -> String {
+        self.names.first().map_or_else(
+            || {
+                let pin = &self.pins[0];
+                format!("N${}.{}", pin.symbol.reference, pin.pin.number)
+            },
+            |name| (*name).to_owned(),
+        )
+    }
+}
+
+impl Schematic {
+    pub fn place(&mut self, part: &str, at: Point) -> Result<String, String> {
+        let prefix = prefix(part);
+        let name = (1..)
+            .map(|i| format!("{prefix}{i}"))
+            .find(|name| self.symbols.iter().all(|part| part.reference != *name))
+            .unwrap();
+        let value = if rail(part) {
+            part.to_owned()
+        } else {
+            library::part(part, &name, [0.; 2], 0.)
+                .ok_or_else(|| format!("Unknown schematic part {part}"))?
+                .value
+        };
+        check_point(at)?;
+        self.symbols.push(Symbol {
+            part: part.into(),
+            reference: name.clone(),
+            value,
+            at,
+        });
+        Ok(name)
+    }
+
+    /// Adds an orthogonal wire, with the horizontal segment first.
+    pub fn wire(&mut self, a: Point, b: Point) {
+        let elbow = [b[0], a[1]];
+        for (start, end) in [(a, elbow), (elbow, b)] {
+            if start != end
+                && !self.wires.contains(&[start, end])
+                && !self.wires.contains(&[end, start])
+            {
+                self.wires.push([start, end]);
+            }
+        }
+    }
+
+    fn groups(&self) -> Vec<Group<'_>> {
+        let mut terminals = Vec::new();
+        for symbol in &self.symbols {
+            if !rail(&symbol.part) {
+                for pin in symbol.pins() {
+                    let at = symbol.pin_at(&pin);
+                    terminals.push(Terminal { symbol, pin, at });
+                }
+            }
+        }
+        let power: Vec<_> = self
+            .symbols
+            .iter()
+            .filter(|s| rail(&s.part))
+            .map(|s| (s.at, s.part.as_str()))
+            .collect();
+        // Keep both a user label and a power label if they share a point.
+        let named: Vec<_> = self
+            .labels
+            .iter()
+            .filter(|(_, name)| !name.is_empty())
+            .map(|(&at, name)| (at, name.as_str()))
+            .chain(power)
+            .collect();
+        let points: BTreeMap<_, _> = self
+            .wires
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.junctions.iter().copied())
+            .chain(named.iter().map(|&(p, _)| p))
+            .chain(terminals.iter().map(|t| t.at))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (p, i))
+            .collect();
+        let mut sets = route::Components::new(points.len());
+        let mut wired = BTreeSet::new();
+        for &[a, b] in &self.wires {
+            for (&p, &id) in &points {
+                if on_segment(p, a, b) {
+                    sets.join(points[&a], id);
+                    wired.insert(id);
+                }
+            }
+        }
+        let mut first_by_name = BTreeMap::new();
+        for &(p, name) in &named {
+            let id = points[&p];
+            if let Some(first) = first_by_name.insert(name, id) {
+                sets.join(first, id);
+            }
+        }
+        let mut groups = BTreeMap::<usize, Group<'_>>::new();
+        for (p, name) in named {
+            groups
+                .entry(sets.root(points[&p]))
+                .or_default()
+                .names
+                .insert(name);
+        }
+        for id in wired {
+            groups.entry(sets.root(id)).or_default().wired = true;
+        }
+        for terminal in terminals {
+            groups
+                .entry(sets.root(points[&terminal.at]))
+                .or_default()
+                .pins
+                .push(terminal);
+        }
+        groups
+            .into_values()
+            .filter(|g| !g.pins.is_empty())
+            .collect()
+    }
+
+    pub fn netlist(&self) -> Netlist {
+        let mut nets: Vec<_> = self
+            .groups()
+            .into_iter()
+            .filter(|g| g.wired || !g.names.is_empty() || g.pins.len() > 1)
+            .map(|g| {
+                (
+                    g.name(),
+                    g.pins
+                        .into_iter()
+                        .map(|t| (t.symbol.reference.clone(), t.pin.number))
+                        .collect(),
+                )
+            })
+            .collect();
+        nets.sort();
+        Netlist { nets }
+    }
+
+    pub fn erc(&self) -> Vec<Issue> {
+        let mut issues = Vec::new();
+        for group in self.groups() {
+            let first = &group.pins[0];
+            let mut add = |rule, detail| {
+                issues.push(Issue {
+                    rule,
+                    at: first.at,
+                    detail,
+                })
+            };
+            if group.pins.len() == 1 {
+                if !group.wired && group.names.is_empty() {
+                    add(
+                        Rule::UnconnectedPin,
+                        format!(
+                            "{} pin {} is unconnected",
+                            first.symbol.reference, first.pin.number
+                        ),
+                    );
+                } else {
+                    add(
+                        Rule::SinglePinNet,
+                        format!(
+                            "{} connects only {} pin {}",
+                            group.name(),
+                            first.symbol.reference,
+                            first.pin.number
+                        ),
+                    );
+                }
+            }
+            let outputs: BTreeSet<_> = group
+                .pins
+                .iter()
+                .filter(|t| t.pin.kind == PinKind::Output)
+                .map(|t| t.symbol.reference.as_str())
+                .collect();
+            if outputs.len() > 1 {
+                add(
+                    Rule::ShortedOutputs,
+                    format!(
+                        "Outputs {} share {}",
+                        outputs.into_iter().collect::<Vec<_>>().join(", "),
+                        group.name()
+                    ),
+                );
+            }
+            if group.names.len() > 1 {
+                add(
+                    Rule::ConflictingNetNames,
+                    format!(
+                        "Conflicting net names: {}",
+                        group.names.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+        }
+        issues
+    }
+
+    /// Adds/updates library parts and applies the current netlist. Existing copper
+    /// on nets whose pin assignments changed is cleared and reported to the caller.
+    pub fn update_board(&self, pcb: &mut Pcb) -> Result<usize, String> {
+        self.update_board_from(pcb, None)
+    }
+
+    /// Synchronize the previous schematic's managed parts, preserving unrelated
+    /// board-only footprints and their nets.
+    pub fn update_board_from(
+        &self,
+        pcb: &mut Pcb,
+        previous: Option<&Self>,
+    ) -> Result<usize, String> {
+        if self
+            .erc()
+            .iter()
+            .any(|i| matches!(i.rule, Rule::ShortedOutputs | Rule::ConflictingNetNames))
+        {
+            return Err(
+                "Resolve shorted outputs and conflicting net labels before updating the board."
+                    .into(),
+            );
+        }
+        let mut next = pcb.clone();
+        if next.outline.is_empty() {
+            next.outline = Pcb::rectangle(70., 55.).outline;
+        }
+        let (min, max) = next.bounds().ok_or("Give the board an outline first.")?;
+        let current: BTreeSet<_> = self
+            .symbols
+            .iter()
+            .filter(|s| !rail(&s.part))
+            .map(|s| s.reference.as_str())
+            .collect();
+        let managed: BTreeSet<_> = previous
+            .into_iter()
+            .flat_map(|d| &d.symbols)
+            .filter(|s| !rail(&s.part))
+            .map(|s| s.reference.as_str())
+            .collect();
+        let mut changed = BTreeSet::new();
+        next.footprints.retain(|part| {
+            let keep = current.contains(part.reference.as_str())
+                || !managed.contains(part.reference.as_str());
+            if !keep {
+                changed.extend(part.pads.iter().map(|p| p.net));
+            }
+            keep
+        });
+        for symbol in &self.symbols {
+            let Some(mut part) = symbol.footprint() else {
+                continue;
+            };
+            if let Some(existing) = next
+                .footprints
+                .iter_mut()
+                .find(|f| f.reference == part.reference)
+            {
+                if existing.lib_id != part.lib_id {
+                    if !managed.contains(part.reference.as_str()) {
+                        return Err(format!(
+                            "{} already has a different PCB footprint",
+                            part.reference
+                        ));
+                    }
+                    changed.extend(existing.pads.iter().map(|p| p.net));
+                    part.at = existing.at;
+                    part.rotation_deg = existing.rotation_deg;
+                    part.side = existing.side;
+                    *existing = part;
+                } else {
+                    existing.value = part.value;
+                }
+            } else {
+                place_footprint(&next, &mut part, min, max)?;
+                next.footprints.push(part);
+            }
+        }
+        let netlist = self.netlist();
+        let missing = next.apply_netlist(&netlist);
+        if !missing.is_empty() {
+            return Err(format!("Missing PCB pads: {missing:?}"));
+        }
+        // apply_netlist currently visits only the first physical pad per pin.
+        let connections: BTreeMap<_, _> = netlist
+            .nets
+            .iter()
+            .flat_map(|(name, pins)| {
+                let net = next
+                    .nets
+                    .iter()
+                    .position(|net| net.name == *name)
+                    .map_or(NetId(0), NetId);
+                pins.iter()
+                    .map(move |(reference, number)| ((reference.as_str(), number.as_str()), net))
+            })
+            .collect();
+        for part in &mut next.footprints {
+            let original = pcb.footprint(&part.reference);
+            for (i, pad) in part.pads.iter_mut().enumerate() {
+                let old = original
+                    .and_then(|f| f.pads.get(i))
+                    .map_or(NetId(0), |p| p.net);
+                if !current.contains(part.reference.as_str()) {
+                    pad.net = old;
+                    continue;
+                }
+                pad.net = connections
+                    .get(&(part.reference.as_str(), pad.number.as_str()))
+                    .copied()
+                    .unwrap_or_default();
+                if old != pad.net {
+                    changed.insert(old);
+                    changed.insert(pad.net);
+                }
+            }
+        }
+        changed.remove(&NetId(0));
+        let original = next.tracks.len() + next.vias.len();
+        next.tracks.retain(|track| !changed.contains(&track.net));
+        next.vias.retain(|via| !changed.contains(&via.net));
+        let removed = original - next.tracks.len() - next.vias.len();
+        *pcb = next;
+        Ok(removed)
+    }
+
+    /// Used when a board undo may have restored pre-synchronization copper.
+    pub fn matches_board(&self, pcb: &Pcb) -> bool {
+        let netlist = self.netlist();
+        let expected: BTreeMap<_, _> = netlist
+            .nets
+            .iter()
+            .flat_map(|(name, pins)| {
+                pins.iter().map(move |(reference, number)| {
+                    ((reference.as_str(), number.as_str()), name.as_str())
+                })
+            })
+            .collect();
+        self.symbols
+            .iter()
+            .filter_map(Symbol::footprint)
+            .all(|part| {
+                pcb.footprint(&part.reference).is_some_and(|existing| {
+                    existing.lib_id == part.lib_id
+                        && existing.value == part.value
+                        && part.pads.iter().all(|p| {
+                            let name = expected
+                                .get(&(part.reference.as_str(), p.number.as_str()))
+                                .copied()
+                                .unwrap_or("");
+                            existing.pads.iter().any(|pad| pad.number == p.number)
+                                && existing
+                                    .pads
+                                    .iter()
+                                    .filter(|pad| pad.number == p.number)
+                                    .all(|p| pcb.net_name(p.net) == name)
+                        })
+                })
+            })
+    }
+}
+
+fn place_footprint(
+    board: &Pcb,
+    part: &mut Footprint,
+    min: [f64; 2],
+    max: [f64; 2],
+) -> Result<(), String> {
+    let (lo, hi) = part.bounds().ok_or("A part has no placement bounds.")?;
+    let occupied: Vec<_> = board
+        .footprints
+        .iter()
+        .filter_map(Footprint::bounds)
+        .collect();
+    let size = [hi[0] - lo[0], hi[1] - lo[1]];
+    let shapes = board.outline_loops();
+    let fits = |a: [f64; 2], b: [f64; 2]| {
+        let corners = [a, [a[0], b[1]], b, [b[0], a[1]]];
+        corners
+            .into_iter()
+            .all(|point| route::inside_outline(&shapes, point))
+            && occupied
+                .iter()
+                .all(|&(left, right)| (0..2).any(|i| b[i] + 1. <= left[i] || right[i] + 1. <= a[i]))
+    };
+    for y in 1..=((max[1] - min[1] - size[1] - 1.).max(0.) as u32).min(1_000) {
+        for x in 1..=((max[0] - min[0] - size[0] - 1.).max(0.) as u32).min(1_000) {
+            let a = [min[0] + f64::from(x), min[1] + f64::from(y)];
+            let b = [a[0] + size[0], a[1] + size[1]];
+            if fits(a, b) {
+                part.at = [a[0] - lo[0], a[1] - lo[1]];
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "No room for {}. Resize the board or move its existing parts.",
+        part.reference
+    ))
+}
+
+fn on_segment(p: Point, a: Point, b: Point) -> bool {
+    (0..2).all(|i| (a[i].min(b[i])..=a[i].max(b[i])).contains(&p[i]))
+        && (a[0] == b[0] || a[1] == b[1])
+}
+
+fn check_point(p: Point) -> Result<(), String> {
+    p.into_iter()
+        .all(|x| (-LIMIT..=LIMIT).contains(&x))
+        .then_some(())
+        .ok_or_else(|| "Coordinate is outside the diagram".into())
+}
+
+mod format;
+pub mod sim;
+pub use format::{decode, encode};
+
+// cad-pcb's module list belongs to the PCB branch. Keep this registration
+// here until route and fab are registered in that crate during integration.
+#[path = "../../cad-pcb/src/fab.rs"]
+pub mod fab;
+#[path = "../../cad-pcb/src/route.rs"]
+pub mod route;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(s: &Schematic, reference: &str, number: &str) -> Point {
+        let symbol = s.symbols.iter().find(|s| s.reference == reference).unwrap();
+        symbol.pin_at(
+            &symbol
+                .pins()
+                .into_iter()
+                .find(|p| p.number == number)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn usb_resistor_led_netlist_matches_pcb_pads() {
+        let mut s = Schematic::default();
+        s.place("USB_C_Power", [0, 0]).unwrap();
+        s.place("R_0805", [24, 0]).unwrap();
+        s.place("LED_0805", [48, 8]).unwrap();
+        for (reference, number, net) in [
+            ("J1", "A9", "VCC"),
+            ("J1", "B9", "VCC"),
+            ("R1", "1", "VCC"),
+            ("J1", "A12", "GND"),
+            ("J1", "B12", "GND"),
+            ("J1", "S1", "GND"),
+            ("D1", "1", "GND"),
+        ] {
+            s.labels.insert(pin(&s, reference, number), net.into());
+        }
+        s.wire(pin(&s, "R1", "2"), pin(&s, "D1", "2"));
+        s.symbols[1].value = "330 Ω, 5%".into();
+        let expected = [
+            (
+                "GND",
+                vec![("J1", "A12"), ("J1", "B12"), ("J1", "S1"), ("D1", "1")],
+            ),
+            ("N$R1.2", vec![("R1", "2"), ("D1", "2")]),
+            ("VCC", vec![("J1", "A9"), ("J1", "B9"), ("R1", "1")]),
+        ];
+        let expected = Netlist {
+            nets: expected
+                .into_iter()
+                .map(|(name, pins)| {
+                    (
+                        name.into(),
+                        pins.into_iter()
+                            .map(|(r, n)| (r.into(), n.into()))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        };
+        assert_eq!(s.netlist(), expected);
+        assert_eq!(decode(&encode(&s)).unwrap(), s);
+        let mut pcb = Pcb::default();
+        assert_eq!(s.update_board(&mut pcb), Ok(0));
+        assert!(pcb.apply_netlist(&s.netlist()).is_empty());
+        s.update_board(&mut pcb).unwrap();
+        assert_eq!(
+            pcb.footprints[0]
+                .pads
+                .iter()
+                .filter(|p| p.number == "S1" && pcb.net_name(p.net) == "GND")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn erc_reports_unconnected_single_pin_and_output_conflicts() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        s.labels.insert(pin(&s, "R1", "2"), "Solo".into());
+        s.place("BarrelJack", [20, 0]).unwrap();
+        s.place("BarrelJack", [40, 0]).unwrap();
+        s.labels.insert(pin(&s, "J1", "1"), "VCC".into());
+        s.labels.insert(pin(&s, "J2", "1"), "VCC".into());
+        let issues = s.erc();
+        assert!(issues
+            .iter()
+            .any(|i| i.rule == Rule::UnconnectedPin && i.at == pin(&s, "R1", "1")));
+        assert!(issues
+            .iter()
+            .any(|i| i.rule == Rule::SinglePinNet && i.at == pin(&s, "R1", "2")));
+        assert!(issues.iter().any(|i| i.rule == Rule::ShortedOutputs));
+        let mut board = Pcb::default();
+        assert!(s.update_board(&mut board).is_err());
+        assert_eq!(board, Pcb::default());
+    }
+
+    #[test]
+    fn junction_connects_a_crossing_and_rail_symbols_join_by_name() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [-14, 0]).unwrap();
+        s.place("R_0805", [14, 0]).unwrap();
+        s.wire([-10, 0], [10, 0]);
+        s.place("GND", [0, -6]).unwrap();
+        s.place("GND", [0, 6]).unwrap();
+        s.wire([0, -6], [0, 6]);
+        assert_eq!(s.netlist().nets[0].0, "N$R1.2");
+        s.junctions.insert([0, 0]);
+        assert_eq!(s.netlist().nets[0].0, "GND");
+        for name in library::PARTS.iter().map(|p| p.id) {
+            let fp = library::part(name, "U1", [0.; 2], 0.).unwrap();
+            let symbol = Symbol {
+                part: name.into(),
+                reference: "U1".into(),
+                value: fp.value,
+                at: [0, 0],
+            };
+            let model: BTreeSet<_> = symbol.pins().into_iter().map(|p| p.number).collect();
+            let pads: BTreeSet<_> = fp
+                .pads
+                .into_iter()
+                .filter(|p| p.kind != PadKind::Hole)
+                .map(|p| p.number)
+                .collect();
+            assert_eq!(model, pads, "{name}");
+        }
+    }
+}

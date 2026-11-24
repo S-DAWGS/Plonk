@@ -1,0 +1,352 @@
+cadscene 17 mm
+layer 1 0 Parts
+layer 1 0 Sketches
+layer 1 0 Circuit board
+prism 0 0 1 1.6
+seg line -25 15 0 -25 -15 0
+seg line -25 -15 0 25 -15 0
+seg line 25 -15 0 25 15 0
+seg line 25 15 0 -25 15 0
+begin subtract
+prism 0 0 1 1.8
+seg line 18 -5 -0.1 17.985554180016592 -4.705948579011318 -0.1
+seg line 17.985554180016592 -4.705948579011318 -0.1 17.94235584120969 -4.414729033951616 -0.1
+seg line 17.94235584120969 -4.414729033951616 -0.1 17.870821007196625 -4.129145968236614 -0.1
+seg line 17.870821007196625 -4.129145968236614 -0.1 17.771638597533858 -3.851949702904731 -0.1
+seg line 17.771638597533858 -3.851949702904731 -0.1 17.645763793045063 -3.5858097895220062 -0.1
+seg line 17.645763793045063 -3.5858097895220062 -0.1 17.49440883690764 -3.3332893009411926 -0.1
+seg line 17.49440883690764 -3.3332893009411926 -0.1 17.31903136008821 -3.0968201475090638 -0.1
+seg line 17.31903136008821 -3.0968201475090638 -0.1 17.121320343559645 -2.878679656440358 -0.1
+seg line 17.121320343559645 -2.878679656440358 -0.1 16.903179852490936 -2.6809686399117894 -0.1
+seg line 16.903179852490936 -2.6809686399117894 -0.1 16.666710699058804 -2.5055911630923653 -0.1
+seg line 16.666710699058804 -2.5055911630923653 -0.1 16.41419021047799 -2.354236206954935 -0.1
+seg line 16.41419021047799 -2.354236206954935 -0.1 16.148050297095267 -2.22836140246614 -0.1
+seg line 16.148050297095267 -2.22836140246614 -0.1 15.870854031763386 -2.1291789928033733 -0.1
+seg line 15.870854031763386 -2.1291789928033733 -0.1 15.585270966048384 -2.0576441587903087 -0.1
+seg line 15.585270966048384 -2.0576441587903087 -0.1 15.29405142098868 -2.0144458199834094 -0.1
+seg line 15.29405142098868 -2.0144458199834094 -0.1 15 -2 -0.1
+seg line 15 -2 -0.1 14.70594857901132 -2.0144458199834094 -0.1
+seg line 14.70594857901132 -2.0144458199834094 -0.1 14.414729033951616 -2.0576441587903087 -0.1
+seg line 14.414729033951616 -2.0576441587903087 -0.1 14.129145968236614 -2.1291789928033733 -0.1
+seg line 14.129145968236614 -2.1291789928033733 -0.1 13.851949702904733 -2.22836140246614 -0.1
+seg line 13.851949702904733 -2.22836140246614 -0.1 13.58580978952201 -2.354236206954935 -0.1
+seg line 13.58580978952201 -2.354236206954935 -0.1 13.333289300941196 -2.5055911630923635 -0.1
+seg line 13.333289300941196 -2.5055911630923635 -0.1 13.096820147509064 -2.6809686399117894 -0.1
+seg line 13.096820147509064 -2.6809686399117894 -0.1 12.878679656440355 -2.878679656440358 -0.1
+seg line 12.878679656440355 -2.878679656440358 -0.1 12.68096863991179 -3.0968201475090638 -0.1
+seg line 12.68096863991179 -3.0968201475090638 -0.1 12.505591163092362 -3.3332893009411926 -0.1
+seg line 12.505591163092362 -3.3332893009411926 -0.1 12.354236206954937 -3.5858097895220062 -0.1
+seg line 12.354236206954937 -3.5858097895220062 -0.1 12.228361402466142 -3.8519497029047294 -0.1
+seg line 12.228361402466142 -3.8519497029047294 -0.1 12.129178992803375 -4.129145968236612 -0.1
+seg line 12.129178992803375 -4.129145968236612 -0.1 12.05764415879031 -4.414729033951614 -0.1
+seg line 12.05764415879031 -4.414729033951614 -0.1 12.014445819983408 -4.705948579011318 -0.1
+seg line 12.014445819983408 -4.705948579011318 -0.1 12 -5 -0.1
+seg line 12 -5 -0.1 12.014445819983408 -5.294051420988682 -0.1
+seg line 12.014445819983408 -5.294051420988682 -0.1 12.05764415879031 -5.585270966048386 -0.1
+seg line 12.05764415879031 -5.585270966048386 -0.1 12.129178992803375 -5.870854031763386 -0.1
+seg line 12.129178992803375 -5.870854031763386 -0.1 12.228361402466142 -6.148050297095269 -0.1
+seg line 12.228361402466142 -6.148050297095269 -0.1 12.354236206954937 -6.414190210477994 -0.1
+seg line 12.354236206954937 -6.414190210477994 -0.1 12.505591163092362 -6.666710699058806 -0.1
+seg line 12.505591163092362 -6.666710699058806 -0.1 12.68096863991179 -6.903179852490936 -0.1
+seg line 12.68096863991179 -6.903179852490936 -0.1 12.878679656440355 -7.121320343559642 -0.1
+seg line 12.878679656440355 -7.121320343559642 -0.1 13.096820147509064 -7.31903136008821 -0.1
+seg line 13.096820147509064 -7.31903136008821 -0.1 13.333289300941196 -7.494408836907636 -0.1
+seg line 13.333289300941196 -7.494408836907636 -0.1 13.585809789522003 -7.645763793045065 -0.1
+seg line 13.585809789522003 -7.645763793045065 -0.1 13.851949702904726 -7.77163859753386 -0.1
+seg line 13.851949702904726 -7.77163859753386 -0.1 14.129145968236614 -7.870821007196627 -0.1
+seg line 14.129145968236614 -7.870821007196627 -0.1 14.414729033951616 -7.942355841209691 -0.1
+seg line 14.414729033951616 -7.942355841209691 -0.1 14.70594857901132 -7.985554180016591 -0.1
+seg line 14.70594857901132 -7.985554180016591 -0.1 15 -8 -0.1
+seg line 15 -8 -0.1 15.29405142098868 -7.985554180016591 -0.1
+seg line 15.29405142098868 -7.985554180016591 -0.1 15.585270966048384 -7.942355841209691 -0.1
+seg line 15.585270966048384 -7.942355841209691 -0.1 15.870854031763386 -7.870821007196627 -0.1
+seg line 15.870854031763386 -7.870821007196627 -0.1 16.148050297095267 -7.77163859753386 -0.1
+seg line 16.148050297095267 -7.77163859753386 -0.1 16.41419021047799 -7.645763793045065 -0.1
+seg line 16.41419021047799 -7.645763793045065 -0.1 16.666710699058804 -7.4944088369076365 -0.1
+seg line 16.666710699058804 -7.4944088369076365 -0.1 16.903179852490936 -7.319031360088211 -0.1
+seg line 16.903179852490936 -7.319031360088211 -0.1 17.121320343559645 -7.121320343559643 -0.1
+seg line 17.121320343559645 -7.121320343559643 -0.1 17.31903136008821 -6.903179852490938 -0.1
+seg line 17.31903136008821 -6.903179852490938 -0.1 17.49440883690764 -6.666710699058807 -0.1
+seg line 17.49440883690764 -6.666710699058807 -0.1 17.645763793045063 -6.414190210477994 -0.1
+seg line 17.645763793045063 -6.414190210477994 -0.1 17.771638597533858 -6.148050297095271 -0.1
+seg line 17.771638597533858 -6.148050297095271 -0.1 17.870821007196625 -5.870854031763388 -0.1
+seg line 17.870821007196625 -5.870854031763388 -0.1 17.94235584120969 -5.585270966048386 -0.1
+seg line 17.94235584120969 -5.585270966048386 -0.1 17.985554180016592 -5.294051420988682 -0.1
+seg line 17.985554180016592 -5.294051420988682 -0.1 18 -5 -0.1
+end
+hole -21 -11 1.6 0 0 -1 3.2
+hole 21 11 1.6 0 0 -1 3.2
+hole -3.8099999999999987 -10 1.6 0 0 -1 1
+hole -1.2699999999999996 -10 1.6 0 0 -1 1
+hole 1.2699999999999996 -10 1.6 0 0 -1 1
+hole 3.8099999999999987 -10 1.6 0 0 -1 1
+hole -19.32 11 1.6 0 0 -1 0.6
+hole -10.68 11 1.6 0 0 -1 0.6
+meta 2 1 Board
+prism 0 0 1 3.3
+seg line -19.6 5.800000000000001 1.6 -10.4 5.800000000000001 1.6
+seg line -10.4 5.800000000000001 1.6 -10.4 13.600000000000001 1.6
+seg line -10.4 13.600000000000001 1.6 -19.6 13.600000000000001 1.6
+seg line -19.6 13.600000000000001 1.6 -19.6 5.800000000000001 1.6
+meta 2 1 J1 · USB-C
+prism 0 0 1 0.6
+seg line 1 -1.6999999999999993 1.6 1 1.6999999999999993 1.6
+seg line 1 1.6999999999999993 1.6 -1 1.6999999999999993 1.6
+seg line -1 1.6999999999999993 1.6 -1 -1.6999999999999993 1.6
+seg line -1 -1.6999999999999993 1.6 1 -1.6999999999999993 1.6
+meta 2 1 R1 · 10k
+prism 0 0 1 8.5
+seg line -5.579999999999998 -11.8 1.6 5.579999999999998 -11.8 1.6
+seg line 5.579999999999998 -11.8 1.6 5.579999999999998 -8.2 1.6
+seg line 5.579999999999998 -8.2 1.6 -5.579999999999998 -8.2 1.6
+seg line -5.579999999999998 -8.2 1.6 -5.579999999999998 -11.8 1.6
+meta 2 1 J2 · Conn
+prism 0 0 1 -1.75
+seg line -13.7 -2.3000000000000007 0 -6.300000000000001 -2.3000000000000007 0
+seg line -6.300000000000001 -2.3000000000000007 0 -6.300000000000001 -7.7 0
+seg line -6.300000000000001 -7.7 0 -13.7 -7.7 0
+seg line -13.7 -7.7 0 -13.7 -2.3000000000000007 0
+meta 2 1 U1 · SOIC-8
+pcb |(kicad_pcb
+pcb |	(version 20240108)
+pcb |	(generator "casCADe")
+pcb |	(generator_version "0.1")
+pcb |	(general (thickness 1.6) (legacy_teardrops no))
+pcb |	(paper "A4")
+pcb |	(layers (0 "F.Cu" signal) (31 "B.Cu" signal) (32 "B.Adhes" user "B.Adhesive") (33 "F.Adhes" user "F.Adhesive") (34 "B.Paste" user) (35 "F.Paste" user) (36 "B.SilkS" user "B.Silkscreen") (37 "F.SilkS" user "F.Silkscreen") (38 "B.Mask" user) (39 "F.Mask" user) (40 "Dwgs.User" user "User.Drawings") (41 "Cmts.User" user "User.Comments") (44 "Edge.Cuts" user) (45 "Margin" user) (46 "B.CrtYd" user "B.Courtyard") (47 "F.CrtYd" user "F.Courtyard") (48 "B.Fab" user) (49 "F.Fab" user))
+pcb |	(setup (pad_to_mask_clearance 0))
+pcb |	(net 0 "")
+pcb |	(footprint "Connector_USB:USB_C_Receptacle_GCT_USB4125-xx-x_6P_TopMnt_Horizontal"
+pcb |		(layer "F.Cu")
+pcb |		(uuid "ef8d2b8d-c280-43f8-a667-61c662bbd964")
+pcb |		(at 10 -25 0)
+pcb |		(property "Reference" "J1"
+pcb |			(at 0 -5.7 0)
+pcb |			(layer "F.SilkS")
+pcb |			(uuid "d494b89f-b899-4be7-a924-46c585d8eb06")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "USB-C"
+pcb |			(at 0 -5.1 0)
+pcb |			(layer "F.Fab")
+pcb |			(uuid "6cc5c829-ffe3-41ea-a1cb-158432d2c510")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -4.6 4.2)
+pcb |			(end 4.6 -3.6)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "F.CrtYd")
+pcb |			(uuid "68d52f5e-3524-4d71-a893-e0175250d9fe")
+pcb |		)
+pcb |		(pad "A9" smd roundrect (at -1.52 2.6 0) (size 0.7 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "11a337b1-af8f-4d2c-abc6-8c1cfd7e1ae3"))
+pcb |		(pad "A5" smd roundrect (at -0.5 2.6 0) (size 0.7 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "091ca297-f52d-460b-a092-c1781e69e847"))
+pcb |		(pad "B5" smd roundrect (at 0.5 2.6 0) (size 0.7 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "cd3c0935-4e19-463e-a7f4-417ea6edfd33"))
+pcb |		(pad "B9" smd roundrect (at 1.52 2.6 0) (size 0.7 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "7473985d-455e-4c35-a69c-ba3fd1c40f1e"))
+pcb |		(pad "A12" smd roundrect (at -3.2 2.6 0) (size 0.8 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "4d0152c4-ffc9-41a0-a1ce-418d76ea564d"))
+pcb |		(pad "B12" smd roundrect (at 3.2 2.6 0) (size 0.8 1.2) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "748d120e-370c-4a6f-a8d6-e4f491dbde54"))
+pcb |		(pad "S1" thru_hole oval (at -4.32 -1 0) (size 1 2.1) (drill 0.6) (layers "*.Cu" "*.Mask") (uuid "993a96ee-7394-47d2-a045-e1432c6d2ec8"))
+pcb |		(pad "S1" thru_hole oval (at 4.32 -1 0) (size 1 2.1) (drill 0.6) (layers "*.Cu" "*.Mask") (uuid "40590794-bce9-4f39-a9aa-405e57415ce7"))
+pcb |	)
+pcb |	(footprint "Resistor_SMD:R_0805_2012Metric"
+pcb |		(layer "F.Cu")
+pcb |		(uuid "57bab8fb-b27b-4554-a878-1f13f5bd2b0a")
+pcb |		(at 25 -15 90)
+pcb |		(property "Reference" "R1"
+pcb |			(at 0 -2.5 90)
+pcb |			(layer "F.SilkS")
+pcb |			(uuid "1328c297-7068-4d13-a03a-681b1d2f6447")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "10k"
+pcb |			(at 0 -2.5 90)
+pcb |			(layer "F.Fab")
+pcb |			(uuid "76162ff4-57d3-4aa6-a4cd-0eedb188b9eb")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -1.7 1)
+pcb |			(end 1.7 -1)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "F.CrtYd")
+pcb |			(uuid "a7a421d7-5bd5-4a7d-a54d-ccf6cbbef82f")
+pcb |		)
+pcb |		(pad "1" smd roundrect (at -0.95 0 90) (size 1 1.45) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "4ee042db-724b-4c48-a07e-16307696744e"))
+pcb |		(pad "2" smd roundrect (at 0.95 0 90) (size 1 1.45) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (uuid "5ec58142-373c-41f7-a8d0-fb879492cc3d"))
+pcb |	)
+pcb |	(footprint "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical"
+pcb |		(layer "F.Cu")
+pcb |		(uuid "29a29d40-42a3-42ba-a663-1fee3a7e2fbd")
+pcb |		(at 25 -5 0)
+pcb |		(property "Reference" "J2"
+pcb |			(at 0 -3.3 0)
+pcb |			(layer "F.SilkS")
+pcb |			(uuid "ebb06f97-6283-4201-a267-0ff9423c71e7")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "Conn"
+pcb |			(at 0 -3.3 0)
+pcb |			(layer "F.Fab")
+pcb |			(uuid "6ee0e0a6-8471-4a7c-aeb9-50f6f2966001")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -5.58 1.8)
+pcb |			(end 5.58 -1.8)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "F.CrtYd")
+pcb |			(uuid "c5609451-9d71-4d1b-ad99-5a1a07e66e9f")
+pcb |		)
+pcb |		(pad "1" thru_hole rect (at -3.81 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask") (uuid "37fd1c2b-b671-440e-a8f9-5938b9b5df90"))
+pcb |		(pad "2" thru_hole circle (at -1.27 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask") (uuid "be40ea21-9e6e-49c5-adfa-bc81c8826151"))
+pcb |		(pad "3" thru_hole circle (at 1.27 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask") (uuid "c2b15726-4326-43f0-a653-abc7671c56f1"))
+pcb |		(pad "4" thru_hole circle (at 3.81 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask") (uuid "3e5b1318-4343-427f-a65f-0bf698811e76"))
+pcb |	)
+pcb |	(footprint "MountingHole:MountingHole_3.2mm_M3"
+pcb |		(layer "F.Cu")
+pcb |		(uuid "c648e246-47e0-42a2-a6cb-71ed2783605d")
+pcb |		(at 4 -4 0)
+pcb |		(property "Reference" "H1"
+pcb |			(at 0 -4.95 0)
+pcb |			(layer "F.SilkS")
+pcb |			(uuid "ce84a74a-bb2b-45c9-a952-0b00469ae8fc")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "M3"
+pcb |			(at 0 -4.95 0)
+pcb |			(layer "F.Fab")
+pcb |			(uuid "ac6abfa7-575c-4ca4-a4dc-e82deac72be1")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -3.45 3.45)
+pcb |			(end 3.45 -3.45)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "F.CrtYd")
+pcb |			(uuid "03678bb2-c7e5-4623-a6cb-cb7d1f268d63")
+pcb |		)
+pcb |		(pad "" np_thru_hole circle (at 0 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (uuid "ed74fc70-c69d-4276-a6e4-d1f7a2e4e39b"))
+pcb |	)
+pcb |	(footprint "MountingHole:MountingHole_3.2mm_M3"
+pcb |		(layer "F.Cu")
+pcb |		(uuid "a7bf3dda-9bb2-4a0d-ad41-2ef8cbbd9bae")
+pcb |		(at 46 -26 0)
+pcb |		(property "Reference" "H2"
+pcb |			(at 0 -4.95 0)
+pcb |			(layer "F.SilkS")
+pcb |			(uuid "64a494b5-25af-4898-aa82-8caa73deee83")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "M3"
+pcb |			(at 0 -4.95 0)
+pcb |			(layer "F.Fab")
+pcb |			(uuid "6402150a-fc63-4c07-a1bb-083993ca3eb4")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -3.45 3.45)
+pcb |			(end 3.45 -3.45)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "F.CrtYd")
+pcb |			(uuid "28535e60-4b71-478a-a759-4b483a4017d9")
+pcb |		)
+pcb |		(pad "" np_thru_hole circle (at 0 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (uuid "f501a535-bfde-4a91-a9cc-aaeb41ea48b3"))
+pcb |	)
+pcb |	(footprint "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+pcb |		(layer "B.Cu")
+pcb |		(uuid "b8d85211-229b-4bcc-aa64-0ac0e8517657")
+pcb |		(at 15 -10 0)
+pcb |		(property "Reference" "U1"
+pcb |			(at 0 -4.2 0)
+pcb |			(layer "B.SilkS")
+pcb |			(uuid "8e66925b-7cc8-482b-a1ae-7abc0e86ae5e")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(property "Value" "SOIC-8"
+pcb |			(at 0 -4.2 0)
+pcb |			(layer "B.Fab")
+pcb |			(uuid "6ac3dbac-ff98-45de-a1c4-7b02b2120760")
+pcb |			(effects
+pcb |				(font (size 1 1) (thickness 0.15))
+pcb |			)
+pcb |		)
+pcb |		(fp_rect
+pcb |			(start -3.7 2.7)
+pcb |			(end 3.7 -2.7)
+pcb |			(stroke (width 0.05) (type solid))
+pcb |			(fill none)
+pcb |			(layer "B.CrtYd")
+pcb |			(uuid "57d145bc-fa32-4b55-a171-36d3d5b054a2")
+pcb |		)
+pcb |		(pad "1" smd roundrect (at -2.475 -1.905 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "5cfdcbc6-01ef-4a40-ae0a-92f174d5c56d"))
+pcb |		(pad "2" smd roundrect (at -2.475 -0.635 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "bee3949d-9380-4e8f-ac47-7a6888960e86"))
+pcb |		(pad "3" smd roundrect (at -2.475 0.635 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "ae265525-b150-4172-a81d-63972a8eb6b1"))
+pcb |		(pad "4" smd roundrect (at -2.475 1.905 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "1c7bd157-f9dd-4059-a10c-c5b25cc5063f"))
+pcb |		(pad "5" smd roundrect (at 2.475 1.905 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "73047d4d-f581-47f4-a087-5b47f12af3bc"))
+pcb |		(pad "6" smd roundrect (at 2.475 0.635 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "3ff52c21-8afe-4333-af68-a1df18b4d991"))
+pcb |		(pad "7" smd roundrect (at 2.475 -0.635 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "23c4558a-89b5-4e46-af01-da71bb32f6a4"))
+pcb |		(pad "8" smd roundrect (at 2.475 -1.905 0) (size 1.95 0.6) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25) (uuid "285334df-6d00-4d9d-a397-680ada401a8e"))
+pcb |	)
+pcb |	(gr_line
+pcb |		(start 0 0)
+pcb |		(end 50 0)
+pcb |		(stroke (width 0.05) (type solid))
+pcb |		(layer "Edge.Cuts")
+pcb |		(uuid "0306c1ce-6f22-48e8-a3d3-30a47f2aa42c")
+pcb |	)
+pcb |	(gr_line
+pcb |		(start 50 0)
+pcb |		(end 50 -30)
+pcb |		(stroke (width 0.05) (type solid))
+pcb |		(layer "Edge.Cuts")
+pcb |		(uuid "146bc34b-d1a1-4a17-a403-54fb9dc7047c")
+pcb |	)
+pcb |	(gr_line
+pcb |		(start 50 -30)
+pcb |		(end 0 -30)
+pcb |		(stroke (width 0.05) (type solid))
+pcb |		(layer "Edge.Cuts")
+pcb |		(uuid "79faed4e-77cb-405a-a0ce-0bb2307521bc")
+pcb |	)
+pcb |	(gr_line
+pcb |		(start 0 -30)
+pcb |		(end 0 0)
+pcb |		(stroke (width 0.05) (type solid))
+pcb |		(layer "Edge.Cuts")
+pcb |		(uuid "1bef6fdf-bf2e-4721-a9d2-a95d5c3791ee")
+pcb |	)
+pcb |	(gr_circle
+pcb |		(center 40 -10)
+pcb |		(end 43 -10)
+pcb |		(stroke (width 0.05) (type solid))
+pcb |		(layer "Edge.Cuts")
+pcb |		(uuid "5d0270ab-19d3-411c-ad0d-0d9af4ea3200")
+pcb |	)
+pcb |)

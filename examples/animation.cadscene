@@ -1,0 +1,8 @@
+cadscene 16 mm
+# The blue block lifts and turns while the base stays in place.
+box -20 -15 0 40 30 4
+box -9 -7 4 18 14 8
+keyframe 1 0 0 0 0 0 0 0
+keyframe 1 850 0 0 14 0 0 0
+keyframe 1 1650 0 0 14 0 0 90
+keyframe 1 2500 0 0 0 0 0 90

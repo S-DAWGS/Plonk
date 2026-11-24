@@ -31,6 +31,7 @@ struct SceneState {
     workplanes: Vec<Workplane>,
     active_workplane: Option<usize>,
     study: Vec<String>,
+    animation: cad_model::Animation,
 }
 
 impl SceneState {
@@ -44,6 +45,7 @@ impl SceneState {
             workplanes: doc.workplanes().to_vec(),
             active_workplane: doc.active_workplane_index(),
             study: doc.study().to_vec(),
+            animation: doc.animation().clone(),
         }
     }
 
@@ -59,6 +61,7 @@ impl SceneState {
             && self.layers == doc.layers()
             && self.workplanes == doc.workplanes()
             && self.active_workplane == doc.active_workplane_index()
+            && &self.animation == doc.animation()
             && self
                 .body_info
                 .iter()
@@ -257,6 +260,25 @@ impl Files {
         Some(with_extension(path, extensions[0]))
     }
 
+    pub fn export_usdz(
+        &self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        selection: &[cad_model::BodyId],
+    ) -> Option<String> {
+        let path = self.export_path("Export USDZ for iPhone AR", "USDZ model", &["usdz"])?;
+        Some(
+            match crate::ar_export::export(doc, selection, kernel, &path) {
+                Ok(count) => format!(
+                    "Exported {count} {} at actual size to {}",
+                    if count == 1 { "body" } else { "bodies" },
+                    path.display()
+                ),
+                Err(error) => format!("USDZ export failed: {error}"),
+            },
+        )
+    }
+
     pub fn print_path(&self) -> Option<PathBuf> {
         self.export_path("Save sliced G-code", "G-code", &["gcode"])
     }
@@ -310,6 +332,43 @@ impl Files {
                 )
             }
             Err(error) => format!("STEP import failed: {error}"),
+        })
+    }
+
+    /// A KiCad board, in 3D: the board with its holes and a block per part,
+    /// centred on the origin. Its file is kept with the scene.
+    pub fn import_kicad(&self, doc: &mut Document, kernel: &OcctKernel) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import a KiCad board")
+            .set_directory(self.start())
+            .add_filter("KiCad board", &["kicad_pcb"])
+            .pick_file()?;
+        let name = path
+            .file_name()
+            .map_or("board".into(), |n| n.to_string_lossy().to_string());
+        Some(
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| crate::board::import(doc, kernel, &text, &name))
+            {
+                Ok(message) => message,
+                Err(error) => format!("KiCad import failed: {error}"),
+            },
+        )
+    }
+
+    /// The scene's board, as a `.kicad_pcb` file for KiCad.
+    pub fn export_kicad(&self, doc: &Document) -> Option<String> {
+        let Some(text) = crate::board::export_text(doc) else {
+            return Some(
+                "This scene has no circuit board. Import one first (File → Import KiCad Board…)."
+                    .into(),
+            );
+        };
+        let path = self.export_path("Export KiCad board", "KiCad board", &["kicad_pcb"])?;
+        Some(match std::fs::write(&path, text) {
+            Ok(()) => format!("Exported the board to {}", path.display()),
+            Err(error) => format!("KiCad export failed: {error}"),
         })
     }
 

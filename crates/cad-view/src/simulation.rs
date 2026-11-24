@@ -1,6 +1,9 @@
+#[path = "heat_field.rs"]
+mod heat_field;
+
 use crate::{
     camera::{Line, View},
-    flow, stress, wind,
+    flow, stress, thermal, wind,
 };
 use cad_model::{BodyId, Document};
 use cad_occt::OcctKernel;
@@ -13,6 +16,8 @@ enum Analysis {
     Inlet,
     Tension,
     Pipe,
+    Heat,
+    HeatField,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +62,10 @@ pub struct Panel {
     pub wind: wind::Panel,
     analysis: Analysis,
     pub stress: stress::Panel,
+    pub heat: thermal::Panel,
+    /// The print material (index into `print_profile::MATERIALS`), set by the app.
+    pub material: usize,
+    heat_field: heat_field::Panel,
     fluid_choice: FluidChoice,
     fluid: Fluid,
     diameter_mm: f64,
@@ -77,6 +86,9 @@ impl Default for Panel {
             wind: wind::Panel::default(),
             inlet: flow::Preview::default(),
             stress: stress::Panel::default(),
+            heat: thermal::Panel::default(),
+            material: 0,
+            heat_field: heat_field::Panel::default(),
             fluid_choice: FluidChoice::Water,
             fluid: FluidChoice::Water.preset().unwrap(),
             diameter_mm: 10.,
@@ -96,6 +108,7 @@ impl Panel {
         self.open = !self.open;
         if !self.open {
             self.wind.close_release();
+            self.heat_field.hide();
         }
     }
 
@@ -114,27 +127,40 @@ impl Panel {
                     self.open = false;
                     self.inlet.cancel_pick();
                     self.wind.close_release();
+                    self.heat_field.hide();
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.analysis, Analysis::Wind, "Airflow");
             ui.selectable_value(&mut self.analysis, Analysis::Inlet, "Inlet");
             ui.selectable_value(&mut self.analysis, Analysis::Pipe, "Pipe");
             ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
+            ui.selectable_value(&mut self.analysis, Analysis::Heat, "Heat");
+            ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
         });
         ui.separator();
         ui.add_space(4.);
         if self.analysis != Analysis::Wind {
             self.wind.close_release();
         }
+        if self.analysis != Analysis::HeatField {
+            self.heat_field.hide();
+        }
         match self.analysis {
+            Analysis::HeatField => self.heat_field.show(ui, doc, kernel),
             Analysis::Wind => self
                 .wind
                 .show(ui, doc, kernel, self.inlet.angles(), selected),
             Analysis::Inlet => self.inlet.show(ui, doc, selected),
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Tension => self.stress.show(ui, doc, kernel),
+            Analysis::Heat => {
+                let material = &crate::print_profile::MATERIALS
+                    [self.material.min(crate::print_profile::MATERIALS.len() - 1)];
+                let speed = self.wind.recorded_speed();
+                self.heat.show(ui, doc, kernel, material, speed);
+            }
         }
     }
 
@@ -181,6 +207,13 @@ impl Panel {
             (true, Analysis::Wind) => self.wind.fit(view),
             (true, Analysis::Inlet) => self.inlet.fit(view),
             _ => view,
+        }
+    }
+
+    /// Temperature labels on the parts while the Heat tab is open.
+    pub fn heat_overlay(&self, ctx: &egui::Context, bounds: egui::Rect, view: View) {
+        if self.open && self.analysis == Analysis::Heat {
+            self.heat.draw_labels(ctx, bounds, view);
         }
     }
 

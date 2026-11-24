@@ -10,6 +10,8 @@ cad-occt = { path = "../cad-occt" }
 cad-sim = { path = "../cad-sim" }
 cad-motion = { path = "../cad-motion" }
 cad-fit = { path = "../cad-fit" }
+cad-pcb = { path = "../cad-pcb" }
+cad-sch = { path = "../cad-sch" }
 winit = "0.29.15"
 wgpu = "0.19.4"
 pollster = "0.3.0"

@@ -59,6 +59,7 @@ void cascade_install_menu(void) {
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, 5);
     command(export, @"STEP…", @"", 0, 6);
+    command(export, @"USDZ for iPhone AR…", @"", 0, 22);
     [export addItem:NSMenuItem.separatorItem];
     command(export, @"Open in Cura", @"", 0, 16);
     command(export, @"Slice & Export…", @"", 0, 17);
@@ -76,6 +77,7 @@ void cascade_install_menu(void) {
     snap = command(view, @"Snap to Grid", @"", 0, 12);
     command(view, @"Reset View", @"", 0, 13);
     [view addItem:NSMenuItem.separatorItem];
+    command(view, @"Animate", @"", 0, 21);
     command(view, @"Motion Studio", @"", 0, 18);
     command(view, @"Fit Check", @"", 0, 19);
     command(view, @"Enclosure Tools", @"", 0, 20);
@@ -83,6 +85,12 @@ void cascade_install_menu(void) {
     opacity = command(view, @"Reduce Transparency", @"", 0, 14);
     standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")
         .keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;
+
+    NSMenu *electronics = submenu(bar, @"Electronics");
+    command(electronics, @"Schematic", @"", 0, 80);
+    command(electronics, @"Board Editor", @"", 0, 81);
+    [electronics addItem:NSMenuItem.separatorItem];
+    command(electronics, @"3D Design", @"", 0, 82);
 
     NSMenu *window = submenu(bar, @"Window");
     standard(window, @"Minimise", @selector(performMiniaturize:), @"m");

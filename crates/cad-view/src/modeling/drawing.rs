@@ -70,91 +70,6 @@ impl Modeling {
         }
     }
 
-    /// Move arrows on the body being moved, or the ring of the turn axis.
-    pub(super) fn transform_overlay(
-        &self,
-        painter: &egui::Painter,
-        screen: &dyn Fn(Point) -> Pos2,
-        doc: &Document,
-    ) {
-        let Some((centre, length)) = self.arrows(doc) else {
-            return;
-        };
-        let at = screen(centre);
-        match self.tool {
-            Tool::Move { drag, .. } => {
-                let active = drag.map(|d| d.axis).or(self.axis_hover);
-                for axis in 0..3 {
-                    let mut tip = centre;
-                    tip[axis] += length;
-                    let end = screen(tip);
-                    if (end - at).length() < 4. {
-                        continue;
-                    }
-                    let lit = active == Some(axis);
-                    let colour = if lit {
-                        Color32::from_rgb(255, 214, 92)
-                    } else {
-                        AXIS_COLOURS[axis]
-                    };
-                    let width = if lit { 4. } else { 2.5 };
-                    let dir = (end - at).normalized();
-                    let side = egui::vec2(-dir.y, dir.x) * 6.;
-                    painter.line_segment([at, end - dir * 10.], Stroke::new(width, colour));
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![end, end - dir * 14. + side, end - dir * 14. - side],
-                        colour,
-                        Stroke::NONE,
-                    ));
-                    painter.text(
-                        end + dir * 10.,
-                        egui::Align2::CENTER_CENTER,
-                        AXES[axis],
-                        egui::FontId::proportional(12.),
-                        colour,
-                    );
-                }
-                painter.circle_filled(at, 4., Color32::from_gray(230));
-            }
-            Tool::Rotate { axis, .. } => {
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                let points: Vec<Pos2> = (0..=64)
-                    .map(|k| {
-                        let t = k as f64 / 64. * std::f64::consts::TAU;
-                        let mut p = centre;
-                        p[u] += length * t.cos();
-                        p[v] += length * t.sin();
-                        screen(p)
-                    })
-                    .collect();
-                let colour = AXIS_COLOURS[axis];
-                painter.add(egui::Shape::line(points.clone(), Stroke::new(2.5, colour)));
-                // Arrowhead at a quarter turn, pointing the positive (counter-clockwise) way.
-                let (a, b) = (points[14], points[16]);
-                if (b - a).length() > 1. {
-                    let dir = (b - a).normalized();
-                    let side = egui::vec2(-dir.y, dir.x) * 6.;
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![b + dir * 6., b - dir * 8. + side, b - dir * 8. - side],
-                        colour,
-                        Stroke::NONE,
-                    ));
-                }
-                let mut tip = centre;
-                tip[axis] += length;
-                painter.line_segment([at, screen(tip)], Stroke::new(1.5, colour));
-                painter.text(
-                    screen(tip),
-                    egui::Align2::LEFT_BOTTOM,
-                    format!("  {}", AXES[axis]),
-                    egui::FontId::proportional(12.),
-                    colour,
-                );
-            }
-            _ => {}
-        }
-    }
-
     pub fn overlay(
         &mut self,
         ctx: &egui::Context,
@@ -229,7 +144,7 @@ impl Modeling {
             }
         }
         self.extrude_overlay(&painter, &screen);
-        self.transform_overlay(&painter, &screen, doc);
+        self.gizmo_overlay(&painter, &screen, doc);
         self.measure_overlay(&painter, &screen);
         if placing {
             self.draw_markers(&painter, &screen);
@@ -555,11 +470,9 @@ impl Modeling {
             Tool::PlaceOnFace { .. } => {
                 cursor.map(|point| format!("Place at {} mm", format_point(point)))
             }
-            Tool::Move {
-                offset,
-                drag: Some(_),
-                ..
-            } => Some(format!("Move {} mm", format_point(offset))),
+            Tool::Move { offset, .. } if self.grip_drag.is_some() => {
+                Some(format!("Move {} mm", format_point(offset)))
+            }
             Tool::Rotate { axis, angle, .. } if angle != 0. => {
                 Some(format!("{}° about {}", round(angle), AXES[axis]))
             }

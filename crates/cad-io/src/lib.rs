@@ -1,6 +1,6 @@
 use cad_model::{
-    Body, BooleanOp, Curve, Cylinder, Document, Feature, ItemInfo, Layer, Profile, ProfileSolid,
-    Tessellator,
+    AnimationKey, AnimationPose, Body, BooleanOp, Curve, Cylinder, Document, Feature, ItemInfo,
+    Layer, Profile, ProfileSolid, Tessellator,
 };
 use std::io::{self, Write};
 
@@ -17,6 +17,9 @@ pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
 const FACES: &str = "cadscene 14 mm";
 /// Version 15 adds `study` lines: Motion Studio joints and Fit Check entries.
 const STUDY: &str = "cadscene 15 mm";
+const ANIMATION: &str = "cadscene 16 mm";
+/// Version 17 adds `pcb |…` lines: the circuit board's KiCad file, verbatim.
+const PCB: &str = "cadscene 17 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -49,9 +52,11 @@ pub fn decode(text: &str) -> Result<Document, String> {
         Some(SHAPING) => 13,
         Some(FACES) => 14,
         Some(STUDY) => 15,
+        Some(ANIMATION) => 16,
+        Some(PCB) => 17,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES} or {STUDY}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION} or {PCB}"
             ));
         }
     };
@@ -68,8 +73,17 @@ pub fn decode(text: &str) -> Result<Document, String> {
     // An `import` line: its box, placement and line number, and STEP text so far.
     let mut importing: Option<([f64; 18], usize, String)> = None;
     let mut study: Vec<String> = Vec::new();
+    let mut pcb: Vec<String> = Vec::new();
+    let mut keyframes = Vec::new();
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
+        // Board lines keep their own spacing: they are a file inside the file.
+        if version >= 17 && importing.is_none() {
+            if let Some(rest) = line.trim_start().strip_prefix("pcb |") {
+                pcb.push(rest.to_string());
+                continue;
+            }
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -78,6 +92,12 @@ pub fn decode(text: &str) -> Result<Document, String> {
         if version >= 15 && importing.is_none() {
             if let Some(rest) = line.strip_prefix("study ") {
                 study.push(rest.trim().to_string());
+                continue;
+            }
+        }
+        if version >= 16 && importing.is_none() && nested.is_empty() {
+            if let Some(rest) = line.strip_prefix("keyframe ") {
+                keyframes.push((index + 2, rest));
                 continue;
             }
         }
@@ -487,6 +507,43 @@ pub fn decode(text: &str) -> Result<Document, String> {
         .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
         .collect();
     doc.set_study(study);
+    doc.set_pcb(pcb);
+    for (line, record) in keyframes {
+        let error = || format!("line {line}: expected keyframe BODY TIME_MS X Y Z RX RY RZ");
+        let mut fields = record.split_whitespace();
+        let body: usize = fields
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(error)?;
+        let time_ms = fields
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(error)?;
+        let mut numbers = [0.; 6];
+        for number in &mut numbers {
+            *number = fields
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(error)?;
+        }
+        if fields.next().is_some() {
+            return Err(error());
+        }
+        let id = doc
+            .id_at(body)
+            .ok_or_else(|| format!("line {line}: keyframe body does not exist"))?;
+        let [x, y, z, rx, ry, rz] = numbers;
+        let key = AnimationKey {
+            time_ms,
+            pose: AnimationPose {
+                offset: [x, y, z],
+                angles: [rx, ry, rz],
+            },
+        };
+        doc.animation_mut()
+            .set(id, key)
+            .map_err(|err| format!("line {line}: {err}"))?;
+    }
     Ok(doc)
 }
 
@@ -784,7 +841,11 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if !doc.study().is_empty() {
+    let header = if !doc.pcb().is_empty() {
+        PCB
+    } else if doc.ids().any(|id| !doc.animation().keys(id).is_empty()) {
+        ANIMATION
+    } else if !doc.study().is_empty() {
         STUDY
     } else if faces {
         FACES
@@ -893,12 +954,26 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
         }
     }
     // Bodies by position in the file; lines about deleted bodies are left out.
+    for line in doc.pcb() {
+        writeln!(out, "pcb |{line}")?;
+    }
     for line in doc.study() {
         let by_position = map_bodies(line, |n| {
             doc.body_numbered(n).and_then(|id| doc.index_of(id))
         });
         if let Some(line) = by_position {
             writeln!(out, "study {line}")?;
+        }
+    }
+    for (index, id) in doc.ids().enumerate() {
+        for key in doc.animation().keys(id) {
+            let [x, y, z] = key.pose.offset;
+            let [rx, ry, rz] = key.pose.angles;
+            writeln!(
+                out,
+                "keyframe {index} {} {x} {y} {z} {rx} {ry} {rz}",
+                key.time_ms
+            )?;
         }
     }
     Ok(())
@@ -991,7 +1066,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 16 mm").is_err());
+        assert!(decode("cadscene 18 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -1072,6 +1147,43 @@ mod tests {
             decode(stored).unwrap().bodies(),
             decode(&text).unwrap().bodies()
         );
+    }
+
+    #[test]
+    fn animation_round_trip_preserves_keys_and_study() {
+        let text = "cadscene 16 mm\nbox 1 2 3 10 10 10\nstudy slider 0 1 0 0 0 7.5\nkeyframe 0 2000 1 2 3 0 0 90\nkeyframe 0 0 0 0 0 0 0 0\n";
+        let doc = decode(text).unwrap();
+        let id = doc.id_at(0).unwrap();
+        assert_eq!(doc.animation().keys(id)[0].time_ms, 0);
+        let mut saved = Vec::new();
+        encode(&doc, &mut saved).unwrap();
+        let saved = String::from_utf8(saved).unwrap();
+        assert!(saved.starts_with("cadscene 16 mm\n"));
+        let loaded = decode(&saved).unwrap();
+        assert_eq!(loaded.animation(), doc.animation());
+        assert_eq!(loaded.study(), doc.study());
+        assert!(decode(&text.replace("2000 1 2 3", "2000 1 NaN 3")).is_err());
+        assert!(decode(&text.replace("keyframe 0 2000", "keyframe 1 2000")).is_err());
+    }
+
+    #[test]
+    fn a_circuit_board_rides_along_in_version_17() {
+        let mut doc = decode("cadscene 15 mm\nbox 0 0 0 10 10 10\n").unwrap();
+        let board = vec![
+            "(kicad_pcb".to_string(),
+            "\t(net 1 \"GND\")  ".to_string(),
+            ")".to_string(),
+        ];
+        doc.set_pcb(board.clone());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with("cadscene 17 mm\n"), "{text}");
+        assert!(text.contains("\npcb |\t(net 1 \"GND\")  \n"), "{text}");
+        let back = decode(&text).unwrap();
+        // Tabs and trailing spaces survive: the board is kept verbatim.
+        assert_eq!(back.pcb(), board);
+        assert_eq!(back.bodies().len(), 1);
     }
 
     #[test]

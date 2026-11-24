@@ -4,6 +4,9 @@ use super::*;
 
 impl Modeling {
     pub fn motion(&mut self, pos: [f32; 2], view: View) {
+        if self.drag_grip(pos, view) {
+            return;
+        }
         let snap = self.snap;
         match &mut self.tool {
             Tool::DragHandle {
@@ -67,16 +70,6 @@ impl Modeling {
                     / (per_mm[0] * per_mm[0] + per_mm[1] * per_mm[1]);
                 *offset = snap.apply(f64::from(along));
             }
-            Tool::Move {
-                offset,
-                drag: Some(drag),
-                ..
-            } => {
-                let d = [pos[0] - drag.anchor[0], pos[1] - drag.anchor[1]];
-                let p = drag.per_mm;
-                let along = (d[0] * p[0] + d[1] * p[1]) / (p[0] * p[0] + p[1] * p[1]);
-                offset[drag.axis] = drag.start + snap.apply(f64::from(along));
-            }
             _ => {}
         }
     }
@@ -90,6 +83,9 @@ impl Modeling {
         kernel: &OcctKernel,
     ) {
         self.error = None;
+        if self.begin_grip(pos, view, doc, kernel) {
+            return;
+        }
         if let Tool::PlaceOnFace { id, .. } = self.tool {
             let Some((_, _, offset)) = self.placement_target(id, pos, view, display, doc, kernel)
             else {
@@ -101,11 +97,7 @@ impl Modeling {
                 self.status = Some("Already on face".into());
                 return;
             }
-            self.tool = Tool::Move {
-                id,
-                offset,
-                drag: None,
-            };
+            self.tool = Tool::Move { id, offset };
             self.commit_motion(doc, kernel);
             if self.error.is_some() {
                 self.tool = Tool::PlaceOnFace {
@@ -628,30 +620,6 @@ impl Modeling {
                     offset: 0.,
                 };
             }
-            Tool::Move {
-                offset, drag: None, ..
-            } if self.axis_hover.is_some() => {
-                let axis = self.axis_hover.unwrap();
-                let Some((centre, _)) = self.arrows(doc) else {
-                    return;
-                };
-                let mut ahead = centre;
-                ahead[axis] += 1.;
-                let (a, b) = (view.project(centre), view.project(ahead));
-                let per_mm = [b[0] - a[0], b[1] - a[1]];
-                if per_mm[0].hypot(per_mm[1]) < 1e-4 {
-                    self.error = Some("That arrow points straight at you. Orbit a little.".into());
-                    return;
-                }
-                if let Tool::Move { drag, .. } = &mut self.tool {
-                    *drag = Some(AxisDrag {
-                        axis,
-                        anchor: pos,
-                        per_mm,
-                        start: offset[axis],
-                    });
-                }
-            }
             Tool::Trim { .. } => {
                 let (viewport, _) = self.reach;
                 let Some((index, t)) = curve_near(pos, view, doc, viewport) else {
@@ -824,7 +792,6 @@ impl Modeling {
                     _ => Tool::Move {
                         id,
                         offset: [0.; 3],
-                        drag: None,
                     },
                 };
                 self.committed = Some(id);
@@ -834,6 +801,11 @@ impl Modeling {
     }
 
     pub fn commit(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        // Letting go of the fillet size handle only sets the size: Enter applies.
+        if let Some(GripDrag::Size { .. }) = self.grip_drag {
+            self.grip_drag = None;
+            return;
+        }
         if let Tool::Move { .. } | Tool::Rotate { .. } = self.tool {
             return self.commit_motion(doc, kernel);
         }
@@ -1013,9 +985,7 @@ impl Modeling {
     /// for the next one.
     pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
         let candidate = self.candidate(doc);
-        if let Tool::Move { drag, .. } = &mut self.tool {
-            *drag = None;
-        }
+        self.grip_drag = None;
         let Some((id, result)) = candidate else {
             return;
         };

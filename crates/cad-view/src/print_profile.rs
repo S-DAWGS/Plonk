@@ -13,6 +13,13 @@ pub struct Material {
     /// Typical gaps for parts printed in this material on this printer.
     pub allowance: Allowance,
     pub note: &'static str,
+    /// Heat through the printed plastic (W/m·K), for the heat estimate.
+    pub conductivity_w_mk: f64,
+    pub density_kg_m3: f64,
+    pub heat_capacity_j_kgk: f64,
+    /// Roughly where the plastic starts to sag under light load (heat
+    /// deflection temperature, °C).
+    pub softens_c: f64,
 }
 
 pub struct Quality {
@@ -30,6 +37,10 @@ pub const MATERIALS: [Material; 2] = [
             loose_above: 0.40,
         },
         note: "Stiff and accurate.",
+        conductivity_w_mk: 0.13,
+        density_kg_m3: 1240.,
+        heat_capacity_j_kgk: 1800.,
+        softens_c: 55.,
     },
     Material {
         name: "PETG",
@@ -40,6 +51,10 @@ pub const MATERIALS: [Material; 2] = [
             loose_above: 0.50,
         },
         note: "Tougher, but it swells a little: fits need more room.",
+        conductivity_w_mk: 0.20,
+        density_kg_m3: 1270.,
+        heat_capacity_j_kgk: 1200.,
+        softens_c: 70.,
     },
 ];
 

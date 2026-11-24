@@ -1,15 +1,13 @@
 //! Send the current selection to the installed slicer or export a local print file.
 use crate::print_profile::PrintProfile;
+use crate::scratch::Scratch;
 use cad_model::{Body, BodyId, Document};
 use cad_occt::OcctKernel;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -210,41 +208,6 @@ fn open_in_cura(app: &Path, file: &Path) -> Result<(), String> {
             "Could not open Cura: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))
-    }
-}
-
-// A private directory also lets an asynchronous file handoff keep its input
-// alive until the desktop session closes.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(parent: &Path) -> std::io::Result<Self> {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        loop {
-            let id = COUNT.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".cascade-print-{}-{id}", std::process::id()));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

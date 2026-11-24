@@ -55,6 +55,51 @@ pub enum Action {
     Request(Request),
 }
 
+impl Action {
+    /// True for commands that start a modelling tool: Space starts these again.
+    pub fn repeatable(self) -> bool {
+        matches!(
+            self,
+            Line | Circle
+                | Arc
+                | Extrude
+                | Revolve
+                | Loft
+                | Sweep
+                | Pipe
+                | Rectangle
+                | SketchRectangle
+                | Polygon
+                | Pattern
+                | Pull
+                | Hole
+                | Fillet
+                | Chamfer
+                | Shell
+                | Move
+                | Rotate
+                | Combine
+                | Measure
+                | Spline
+                | DeleteFace
+                | OffsetFace
+                | OffsetOutline
+                | Trim
+                | Corner
+                | Split
+                | Draft
+        )
+    }
+
+    /// The name shown in the command palette.
+    pub fn title(self) -> &'static str {
+        COMMANDS
+            .iter()
+            .find(|c| c.action == self)
+            .map_or("command", |c| c.title)
+    }
+}
+
 struct Command {
     action: Action,
     title: &'static str,
@@ -148,6 +193,12 @@ const COMMANDS: &[Command] = &[
     command(ShowAll, "Show all bodies", "⇧G", "unhide visibility"),
     command(Isolate, "Isolate selected", "⇧F", "solo visibility"),
     command(
+        Request(File::Animate),
+        "Animate",
+        "",
+        "keyframe timeline pose playback",
+    ),
+    command(
         Request(File::Simulation),
         "Simulation preview",
         "",
@@ -209,6 +260,12 @@ const COMMANDS: &[Command] = &[
         "print cura gcode",
     ),
     command(Request(File::ExportStl), "Export STL…", "E", "mesh print"),
+    command(
+        Request(File::ExportUsdz),
+        "Export USDZ for iPhone AR…",
+        "",
+        "augmented reality apple quick look 1:1",
+    ),
     command(Request(File::ExportStep), "Export STEP…", "⇧E", "CAD solid"),
     command(Request(File::ImportStep), "Import STEP…", "⇧I", "CAD solid"),
     command(
@@ -234,6 +291,18 @@ const COMMANDS: &[Command] = &[
         "Import DXF as sketch…",
         "",
         "laser drawing 2d outline open",
+    ),
+    command(
+        Request(File::ImportKicad),
+        "Import KiCad board…",
+        "",
+        "pcb circuit electronics kicad_pcb open",
+    ),
+    command(
+        Request(File::ExportKicad),
+        "Export KiCad board…",
+        "",
+        "pcb circuit electronics kicad_pcb save",
     ),
     command(
         Request(File::ExportFaceDxf),

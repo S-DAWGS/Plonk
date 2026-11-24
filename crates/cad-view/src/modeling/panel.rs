@@ -15,8 +15,8 @@ impl Modeling {
             Tool::Hole(_) => "Click to reposition, or enter the centre  ·  Enter to drill",
             Tool::FilletPick { .. } if self.chamfer => "Click a highlighted straight edge to bevel",
             Tool::FilletPick { .. } => "Click a highlighted straight edge",
-            Tool::Fillet { .. } if self.chamfer => "Adjust the distance  ·  Shift-click more edges  ·  Enter to apply",
-            Tool::Fillet { .. } => "Adjust the radius  ·  Shift-click more edges  ·  Enter to apply",
+            Tool::Fillet { .. } if self.chamfer => "Drag the handle or type the distance  ·  Shift-click more edges  ·  Enter to apply",
+            Tool::Fillet { .. } => "Drag the handle or type the radius  ·  Shift-click more edges  ·  Enter to apply",
             Tool::PushFace { .. } => "Release to apply  ·  Hold Shift to move freely",
             Tool::OffsetOutline { picked: false } => "Click inside a closed sketch shape",
             Tool::OffsetOutline { picked: true } => "Set the distance (+ outside, − inside)  ·  Enter to add  ·  Click another shape to change",
@@ -53,9 +53,9 @@ impl Modeling {
             Tool::TransformPick { rotate: false } => "Click the body to move",
             Tool::TransformPick { rotate: true } => "Click the body to turn",
             Tool::PlaceOnFace { .. } => "Point at a flat face on another body  ·  Click to place  ·  Shift toggles snap",
-            Tool::Move { drag: None, .. } => "Drag an arrow, or type offsets and press Enter  ·  Click another body to switch",
-            Tool::Move { .. } => "Release to apply  ·  Hold Shift to move freely",
-            Tool::Rotate { .. } => "Pick an axis, then ±90° or type an angle and press Enter",
+            Tool::Move { .. } | Tool::Rotate { .. } if self.grip_drag.is_some() => "Release to apply  ·  Hold Shift to move freely",
+            Tool::Move { .. } => "Drag an arrow or a square, or type offsets and press Enter  ·  Click another body to switch",
+            Tool::Rotate { .. } => "Drag a ring (15° steps, Shift: free), or type an angle and press Enter",
             Tool::Measure { first: None, .. } => "Click a point: corners, edge middles, centres and faces snap",
             Tool::Measure { second: None, .. } => "Click the second point",
             Tool::Measure { .. } => "Click to start a new measurement  ·  Esc to finish",
@@ -69,6 +69,7 @@ impl Modeling {
         &mut self,
         ctx: &egui::Context,
         simulation: bool,
+        animation: bool,
         sidebars: [bool; 2],
         history: [bool; 2],
     ) -> ToolbarControls {
@@ -127,7 +128,7 @@ impl Modeling {
                         });
                     });
                 });
-                let center = egui::Rect::from_center_size(bar.center(), egui::vec2(176., 34.));
+                let center = egui::Rect::from_center_size(bar.center(), egui::vec2(260., 34.));
                 ui.allocate_ui_at_rect(center, |ui| {
                     ui.with_layout(layout(egui::Direction::LeftToRight), |ui| {
                         egui::Frame::none()
@@ -136,9 +137,16 @@ impl Modeling {
                             .inner_margin(3.)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 2.;
-                                for (label, active) in
-                                    [("Model", !simulation), ("Simulate", simulation)]
-                                {
+                                let current = if animation {
+                                    Request::Animate
+                                } else {
+                                    Request::Simulation
+                                };
+                                for (label, active, action) in [
+                                    ("Model", !simulation && !animation, current),
+                                    ("Simulate", simulation, Request::Simulation),
+                                    ("Animate", animation, Request::Animate),
+                                ] {
                                     let text = egui::RichText::new(label).color(if active {
                                         Color32::WHITE
                                     } else {
@@ -153,7 +161,7 @@ impl Modeling {
                                         .fill(fill)
                                         .min_size(egui::vec2(82., 24.));
                                     if ui.add(button).clicked() && !active {
-                                        self.ask(Request::Simulation);
+                                        self.ask(action);
                                     }
                                 }
                             });
@@ -481,6 +489,10 @@ impl Modeling {
                     Some(20) => self.profile_solid(ShapeKind::Sweep),
                     Some(21) => self.profile_solid(ShapeKind::Pipe),
                     _ => {}
+                }
+                // Space repeats a tool started from the toolbar too.
+                if let Some(action) = chosen.and_then(toolbar_action) {
+                    self.last_command = Some(action);
                 }
             },
         );
@@ -1076,4 +1088,33 @@ impl Modeling {
         }
         error
     }
+}
+
+/// The command behind toolbar button `index`, for Space to repeat.
+fn toolbar_action(index: usize) -> Option<crate::commands::Action> {
+    use crate::commands::Action::*;
+    const ACTIONS: [crate::commands::Action; 21] = [
+        Line,
+        Circle,
+        Arc,
+        Extrude,
+        Rectangle,
+        Pull,
+        Hole,
+        Fillet,
+        Move,
+        Rotate,
+        Combine,
+        Measure,
+        Revolve,
+        Loft,
+        Chamfer,
+        Shell,
+        SketchRectangle,
+        Polygon,
+        Pattern,
+        Sweep,
+        Pipe,
+    ];
+    ACTIONS.get(index.checked_sub(1)?).copied()
 }

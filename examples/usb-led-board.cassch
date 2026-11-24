@@ -1,0 +1,26 @@
+cassch 1
+symbol USB_C_Power J1 -24 0 USB-C
+symbol R_0805 R1 -6 8 5.1k
+symbol R_0805 R2 -6 -8 5.1k
+symbol Button_6mm SW1 8 8 Button
+symbol R_0805 R3 22 8 330
+symbol LED_0805 D1 22 -6 LED%20red
+label -28 -3 VBUS
+label -28 -1 CC2
+label -28 1 CC1
+label -28 3 VBUS
+label -20 -1 GND
+label -20 1 GND
+label -20 3 GND
+label -10 -8 CC2
+label -10 8 CC1
+label -2 -8 GND
+label -2 8 GND
+label 4 9 VBUS
+label 12 9 SW_OUT
+label 18 -6 GND
+label 18 8 SW_OUT
+label 26 -6 LED_A
+label 26 8 LED_A
+label 4 7 VBUS
+label 12 7 SW_OUT

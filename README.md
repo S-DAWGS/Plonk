@@ -62,6 +62,18 @@ Pass the filename to the viewer to reopen it.
 cargo run --locked -p cad-view -- examples/bracket.cadscene
 ```
 
+## Animate a model
+
+Open the **Animate** tab and pick a body. Click **Lift** or **Spin**, then **Play** (or Space). For a custom animation, drag the timeline to a time, drag the body or type its X/Y/Z offsets and rotations, and click **Save pose**. Repeat at another time. Dragging empty space orbits the view. **Start** returns to time zero, **Loop** repeats playback, and **+1 s** extends the timeline. Use the arrows beside the keyframe count to jump between poses.
+
+CADScene 16 saves each body's keyframes with the model. Playback changes the display only, so you can return to **Model** and keep editing the same geometry. Try `examples/animation.cadscene` for a lift-and-turn sequence. The animation uses independent rigid body poses and is edited separately from Motion Studio.
+
+## Preview a model in iPhone AR
+
+On macOS, use **File → Export → USDZ for iPhone AR** or search for **USDZ** in the command palette. The export includes selected visible solids, or all visible solids when nothing is selected. It keeps their dimensions and relative positions, centres the footprint and sets the lowest point on the floor. Sketches and motion previews are excluded.
+
+AirDrop the USDZ to your iPhone, open it in Files, and choose **AR** in Quick Look. Move the iPhone to find a surface. For a size comparison, keep the default scale and avoid pinching the model. The export requires macOS's built-in `usdzip` tool.
+
 ## Printing from macOS
 
 Use **File → Export → Open in Cura** (also in command search) to open the selected visible solids as an STL in the installed UltiMaker Cura. Clear the selection to send all visible solids. Choose your actual printer, material, nozzle, and quality preset in Cura. Touching solids with a non-manifold STL must be sent separately or joined before export.
