@@ -280,6 +280,53 @@ MeshData tessellate(const TopoDS_Shape& shape, double linear, double angular) {
     });
 }
 
+#include "thread.hxx"
+
+std::unique_ptr<TopoDS_Shape> thread_solid(const TopoDS_Shape& stock, rust::Slice<const double> v,
+                                           bool internal, bool left) {
+    return guarded("thread", [&] {
+        if (v.size() != 13) throw std::runtime_error("Invalid thread recipe");
+        const gp_Ax3 frame(gp_Pnt(v[0], v[1], v[2]), gp_Dir(v[3], v[4], v[5]),
+                           gp_Dir(v[6], v[7], v[8]));
+        return std::make_unique<TopoDS_Shape>(
+            cad_thread::apply(stock, frame, v[9], v[10], v[11], v[12], internal, left));
+    });
+}
+
+rust::Vec<double> thread_site(const TopoDS_Shape& shape, size_t index) {
+    return guarded("thread site", [&] {
+        TopExp_Explorer faces(shape, TopAbs_FACE);
+        for (size_t i = 0; i < index && faces.More(); ++i) faces.Next();
+        if (!faces.More()) throw std::runtime_error("The selected face no longer exists");
+        const auto face = TopoDS::Face(faces.Current());
+        BRepAdaptor_Surface surface(face);
+        if (surface.GetType() != GeomAbs_Cylinder ||
+            surface.LastUParameter() - surface.FirstUParameter() < 2. * cad_thread::pi - 1e-6)
+            throw std::runtime_error("Select a full cylindrical face");
+        const auto cylinder = surface.Cylinder();
+        const auto frame = cylinder.Position();
+        const auto axis = frame.Direction();
+        const auto radial = frame.XDirection();
+        const auto base = frame.Location().Translated(surface.FirstVParameter() * gp_Vec(axis));
+        const double length = surface.LastVParameter() - surface.FirstVParameter();
+        gp_Pnt point;
+        gp_Vec du, dv;
+        surface.D1((surface.FirstUParameter() + surface.LastUParameter()) / 2.,
+                   surface.FirstVParameter() + length / 2., point, du, dv);
+        gp_Vec normal = du.Crossed(dv);
+        if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+        // Extrusions can have an indirect cylinder frame. Use the oriented
+        // geometric normal so a reversed face can still be an outside wall.
+        const bool internal = normal.Dot(gp_Vec(base, point)) < 0.;
+        rust::Vec<double> v;
+        for (auto n : {base.X(), base.Y(), base.Z(), axis.X(), axis.Y(), axis.Z(),
+                       radial.X(), radial.Y(), radial.Z(), cylinder.Radius(), length,
+                       internal ? 1. : 0.})
+            v.push_back(n);
+        return v;
+    });
+}
+
 std::unique_ptr<TopoDS_Shape> make_axis_cylinder(double x, double y, double z, double dx, double dy,
                                                  double dz, double radius, double length) {
     return guarded("make_axis_cylinder", [&] {

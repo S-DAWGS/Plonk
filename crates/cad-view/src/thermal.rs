@@ -124,15 +124,20 @@ impl Panel {
             let s = doc.bodies()[doc.index_of(id).unwrap()].size();
             s[0] * s[1]
         };
-        let biggest = ids.iter().map(|&id| footprint(id)).fold(0., f64::max);
+        let biggest = ids
+            .iter()
+            .copied()
+            .filter(|&id| !crate::board::is_board_piece(doc, id))
+            .map(footprint)
+            .fold(0., f64::max);
         for &id in &ids {
-            self.roles
-                .entry(id)
-                .or_insert(if footprint(id) >= 0.7 * biggest {
+            self.roles.entry(id).or_insert(
+                if !crate::board::is_board_piece(doc, id) && footprint(id) >= 0.7 * biggest {
                     Role::Box
                 } else {
                     Role::Inside
-                });
+                },
+            );
         }
     }
 

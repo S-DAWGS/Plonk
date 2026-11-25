@@ -35,7 +35,7 @@ Fixtures are in `examples/fixtures/`:
 | `mounting-plate-rounded.cadscene` | The flat plate with 5 mm rounded corners, to exercise arcs. |
 
 The DXFs here were measured with FreeCAD 1.1.3's own DXF importer (`Import.readDXF`),
-which shares no code with CasCADe (`measure_freecad.py`). The full output is in
+which shares no code with Plonk (`measure_freecad.py`). The full output is in
 `measurements.txt`.
 
 | | Flat | Tilted | Rounded corners |

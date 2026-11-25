@@ -1,4 +1,4 @@
-//! Write boards for KiCad to check: a small board made from CasCADe's own part
+//! Write boards for KiCad to check: a small board made from Plonk's own part
 //! library, and every KiCad demo board after a trip through our reader and
 //! writer. `cargo run -p cad-pcb --example export -- <folder>`
 use cad_pcb::{kicad, library::part, Netlist, Pcb, Track, Via};
@@ -62,7 +62,7 @@ fn main() {
         drill: 0.3,
         net: gnd,
     });
-    std::fs::write(out.join("casCADe-parts.kicad_pcb"), kicad::write(&pcb)).unwrap();
+    std::fs::write(out.join("plonk-parts.kicad_pcb"), kicad::write(&pcb)).unwrap();
     let demos = Path::new("/Library/Application Support/kicad/demos");
     let mut walk = vec![demos.to_path_buf()];
     while let Some(dir) = walk.pop() {

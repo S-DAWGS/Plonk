@@ -1,4 +1,4 @@
-//! Printed circuit boards: the shared model for CasCADe's electronics tools.
+//! Printed circuit boards: the shared model for Plonk's electronics tools.
 //!
 //! One [`Pcb`] holds everything about a board: its outline and thickness, the
 //! parts on it ([`Footprint`]s with their [`Pad`]s), the [`Net`]s that say which

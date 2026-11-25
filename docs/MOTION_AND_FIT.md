@@ -1,8 +1,7 @@
 # Motion Studio and Fit Check
 
-Branch `motion-fit` (from `main` 06a952f). For motion Studio
-and the geometry side of Fit Check. Slicer integration, print profiles, fit
-coupons and export menus stay as they are.
+Motion Studio moves parts through their range and finds collisions. Fit Check
+compares a designed gap with what your printer makes.
 
 ## What ships
 
@@ -50,39 +49,18 @@ result.tightest;        // Option<(value, Clearance)>
 - `cargo run --release -p cad-fit --example switch_enclosure` prints all of it for
   the demo.
 
-## Shared wiring (merge together)
+## Also included
 
-These touch files outside the two dedicated modules (`motion_studio.rs`,
-`fit_check.rs`) and the new crate:
+- **Print profiles** (`print_profile.rs`): the Ender-3 with PLA or PETG, at Fine,
+  Standard or Draft. Each material carries a fit `Allowance`, which Fit Check uses
+  for its verdicts.
+- **Fit coupons** (`cad_fit::coupon`): "Make fit coupon" on a saved check adds a
+  plate of holes (or slots) and a bar of pegs (or tabs). It has five gaps, 0.1 mm
+  apart, around the designed one, and the notch marks the tightest end. Each gap is
+  verified against its label, and the coupon slices in CuraEngine.
+- **Menus**: View → Motion Studio and View → Fit Check.
 
-1. **Scene format version 15** (`cad-io`): new `study …` lines, plus `Document::study()`
-   / `set_study()` in `cad-model`. If another branch also needs a new format version, agree
-   on the number first.
-2. **Posed bodies** (`camera.rs`, `body.wgsl`, `display_mesh.rs`):
-   - `View::posed()` moves a body for drawing and picking without rebuilding it.
-   - `BodyCamera` gained a `model` matrix. Any code that builds a `BodyCamera` or
-     edits `body.wgsl` needs it.
-3. **main.rs**:
-   - study state, re-read when a scene is opened or recovered;
-   - the Motion/Fit side panel branch;
-   - two new `Request`s;
-   - the `model_view` composition (simulation, then placement, then motion);
-   - overlay lines;
-   - redraw while playing.
-4. **commands.rs / modeling.rs**:
-   - `Request::MotionStudio` (⇧M) and `Request::FitCheck`.
-   - `mac_menu.m` has no entries for these yet. Suggest View → Motion Studio
-     and View → Fit Check.
-5. **Done since**:
-   - Cura handoff and direct G-code export (`print.rs`) are merged.
-   - **Print profiles** (`print_profile.rs`): the Ender-3 with PLA or PETG, at Fine,
-     Standard or Draft. Each material carries a fit `Allowance`, which Fit Check now
-     uses for its verdicts.
-   - **Fit coupons** (`cad_fit::coupon`): "Make fit coupon" on a saved check adds a
-     plate of holes (or slots) and a bar of pegs (or tabs). It has five gaps, 0.1 mm
-     apart, around the designed one, and the notch marks the tightest end. Each
-     gap is verified against its label, and the coupon slices in CuraEngine.
-   - **Menus**: View → Motion Studio and View → Fit Check.
-6. **Still open**:
-   - Study edits aren't undo steps and don't mark the file as changed.
-   - The chosen print profile isn't remembered between launches.
+## Still open
+
+- Study edits aren't undo steps and don't mark the file as changed.
+- The chosen print profile isn't remembered between launches.

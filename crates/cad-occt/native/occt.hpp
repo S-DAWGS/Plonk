@@ -44,3 +44,6 @@ std::unique_ptr<TopoDS_Shape> make_profile_loft(rust::Slice<const double> segmen
 
 std::unique_ptr<TopoDS_Shape> make_profile_sweep(rust::Slice<const double> profile,
                                                 rust::Slice<const double> path);
+
+std::unique_ptr<TopoDS_Shape> thread_solid(const TopoDS_Shape& stock, rust::Slice<const double> recipe, bool internal, bool left);
+rust::Vec<double> thread_site(const TopoDS_Shape& shape, size_t face);

@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 target_dir=${CARGO_TARGET_DIR:-target}
-app="$target_dir/release/CasCADe.app"
+app="$target_dir/release/Plonk.app"
 "${CARGO:-$HOME/.cargo/bin/cargo}" build --release --locked --target-dir "$target_dir" -p cad-view
 mkdir -p "$app/Contents/MacOS"
 cp "$target_dir/release/cad-view" "$app/Contents/MacOS/cad-view"
@@ -26,8 +26,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.cascade.modeler</string>
 <key>CFBundleExecutable</key><string>cad-view</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleDisplayName</key><string>CasCADe</string>
-<key>CFBundleName</key><string>CasCADe</string>
+<key>CFBundleDisplayName</key><string>Plonk</string>
+<key>CFBundleName</key><string>Plonk</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>9</string>
 <key>CFBundleShortVersionString</key><string>0.8.0</string>

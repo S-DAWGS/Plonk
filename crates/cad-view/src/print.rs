@@ -26,6 +26,18 @@ pub struct Panel {
     previews: Vec<Scratch>,
     job: Option<mpsc::Receiver<Result<(PathBuf, SliceStats), String>>>,
     message: Option<String>,
+    /// Layer lines and the toolpath preview.
+    pub preview: crate::print_preview::Preview,
+    preview_job: Option<(Vec<BodyId>, mpsc::Receiver<Result<String, String>>)>,
+    preview_message: Option<String>,
+    /// What a 1 kg spool costs (SGD), for the cost estimate.
+    spool_sgd: f64,
+    /// The ways up worked out for one body, best first.
+    orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
+    /// A turn the user chose, for the app to apply to the document.
+    pub turn: Option<(BodyId, cad_model::Motion, String)>,
+    /// "Make printer test kit" was pressed: the app adds it to the document.
+    pub make_kit: bool,
 }
 
 impl Panel {
@@ -42,14 +54,86 @@ impl Panel {
         let app = cura_app()?;
         let (stl, _) = prepared(bodies(doc, selected)?, kernel)?;
         let dir = Scratch::new(&std::env::temp_dir()).map_err(show)?;
-        let path = dir.path().join("CasCADe model.stl");
+        let path = dir.path().join("Plonk model.stl");
         fs::write(&path, stl).map_err(show)?;
         open_in_cura(&app, &path)?;
         self.previews.push(dir);
         Ok("Opened the model in Cura. Choose your printer and preset there.".into())
     }
 
-    pub fn draw(&mut self, ctx: &egui::Context, count: usize) -> bool {
+    /// Slice in the background just to look at the toolpaths.
+    fn start_preview(&mut self, doc: &Document, selected: &[BodyId]) -> Result<(), String> {
+        let ids: Vec<BodyId> = doc
+            .ids()
+            .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
+            .collect();
+        let bodies = bodies(doc, selected)?;
+        let app = cura_app()?;
+        let profile = self.profile;
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("cura-preview".into())
+            .spawn(move || {
+                let _ = send.send(slice_gcode(&app, bodies, profile).map(|(gcode, _)| gcode));
+            })
+            .map_err(show)?;
+        self.preview_job = Some((ids, receive));
+        self.preview_message = None;
+        Ok(())
+    }
+
+    /// Lines for the 3D view: layer lines or toolpaths.
+    pub fn preview_lines(
+        &mut self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        selected: &[BodyId],
+        view: crate::camera::View,
+    ) -> Vec<crate::camera::Line> {
+        if !self.open {
+            return Vec::new();
+        }
+        let ids: Vec<BodyId> = doc
+            .ids()
+            .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
+            .collect();
+        let layer = self.profile.quality().layer_mm;
+        self.preview.lines(doc, kernel, &ids, layer, view)
+    }
+
+    pub fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Document,
+        kernel: &OcctKernel,
+        selected: &[BodyId],
+    ) -> bool {
+        let count = body_count(doc, selected);
+        if let Some((ids, receiver)) = &self.preview_job {
+            match receiver.try_recv() {
+                Ok(Ok(gcode)) => {
+                    let path = crate::print_preview::parse(&gcode);
+                    let ids = ids.clone();
+                    self.preview.set_toolpath(doc, kernel, ids, path);
+                    self.preview_job = None;
+                }
+                Ok(Err(error)) => {
+                    self.preview_message = Some(format!("Couldn't slice: {error}"));
+                    self.preview_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.preview_job = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+            }
+        }
+        if self.preview.playing {
+            self.preview.tick();
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        if !self.open {
+            // Closing the panel clears the preview from the model.
+            self.preview.toolpath = None;
+        }
+        let mut preview_now = false;
         if let Some(receiver) = &self.job {
             match receiver.try_recv() {
                 Ok(Ok((path, stats))) => {
@@ -77,8 +161,9 @@ impl Panel {
         }
         let mut start = false;
         let busy = self.busy();
+        let mut open = self.open;
         egui::Window::new("Slice & Export")
-            .open(&mut self.open)
+            .open(&mut open)
             .default_width(380.)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -118,8 +203,170 @@ impl Panel {
                         }
                     }
                 }
+                ui.separator();
+                if crate::calibration::ui(ui) {
+                    self.make_kit = true;
+                }
+                ui.separator();
+                self.orient_ui(ui, doc, kernel, selected);
+                ui.separator();
+                self.preview_ui(ui, &mut preview_now);
             });
+        self.open = open;
+        if preview_now {
+            if let Err(error) = self.start_preview(doc, selected) {
+                self.preview_message = Some(error);
+            }
+        }
         start
+    }
+
+    /// "Best way up": score the six ways the part can sit on the bed.
+    fn orient_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
+        use cad_model::Tessellator;
+        ui.strong("Best way up");
+        let shown: Vec<BodyId> = doc
+            .ids()
+            .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
+            .collect();
+        let [id] = shown[..] else {
+            ui.weak("Select one part to find its best way up.");
+            return;
+        };
+        if self.orient.as_ref().is_some_and(|(o, _)| *o != id) {
+            self.orient = None;
+        }
+        if ui
+            .button("Find the best way up")
+            .on_hover_text("Tries all six sides on the bed: supports, print height and how much touches the bed")
+            .clicked()
+        {
+            let Some(index) = doc.index_of(id) else { return };
+            let mesh = kernel.shared_mesh(&doc.bodies()[index]);
+            let tris: Vec<crate::orient::Tri> =
+                mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+            if let Some(pivot) = crate::orient::pivot(doc, id) {
+                self.orient = Some((id, crate::orient::choices(&tris, pivot)));
+            }
+        }
+        let Some((_, choices)) = &self.orient else { return };
+        let density = self.profile.material().density_kg_m3;
+        let mut chosen = None;
+        for (rank, c) in choices.iter().take(3).enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                let title = if rank == 0 { format!("★ {}", c.name) } else { c.name.to_owned() };
+                ui.strong(title);
+                let support = crate::orient::support_grams(c.support_mm3, density);
+                let mut notes = c.notes.join(" · ");
+                if support > 0.05 {
+                    notes.push_str(&format!(" · ≈{support:.1} g of support"));
+                }
+                ui.label(egui::RichText::new(notes).weak());
+                if c.degrees != 0. && ui.small_button("Turn it this way").clicked() {
+                    chosen = Some(c.clone());
+                }
+            });
+        }
+        if let (Some(c), Some(pivot)) = (chosen, crate::orient::pivot(doc, id)) {
+            let motion = cad_model::Motion::rotation(c.axis, c.degrees, pivot);
+            self.turn = Some((id, motion, format!("Turned to print {}", c.name.to_lowercase())));
+            self.orient = None;
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui, preview_now: &mut bool) {
+        use crate::print_preview::{duration, grams, Kind};
+        ui.strong("Preview");
+        ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
+            .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, which print without support here.");
+        ui.checkbox(&mut self.preview.supports, "Show where supports would go")
+            .on_hover_text("Orange pillars from each overhang down to the bed");
+        if self.preview.supports {
+            let g = crate::orient::support_grams(self.preview.support_mm3, self.profile.material().density_kg_m3);
+            if g < 0.05 {
+                ui.weak("No supports needed this way up.");
+            } else {
+                ui.weak(format!(
+                    "Supports would add about {g:.1} g (≈ S${:.2}). This preset prints without them: turn the part, or use Open in Cura.",
+                    g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
+                ));
+            }
+        }
+        if self.preview.layer_lines && self.preview.overhang_mm2 > 0.5 {
+            ui.colored_label(
+                egui::Color32::from_rgb(250, 120, 110),
+                format!(
+                    "{:.0} mm² of overhang past 45° (in red). This preset prints without support: turn the part, or use Open in Cura to add support.",
+                    self.preview.overhang_mm2
+                ),
+            );
+        }
+        ui.horizontal(|ui| {
+            if self.preview_job.is_some() {
+                ui.spinner();
+                ui.label("Slicing for the preview…");
+            } else if ui
+                .button(if self.preview.toolpath.is_some() { "Slice again" } else { "Slice preview" })
+                .on_hover_text("Slice with CuraEngine and show the real toolpaths on the model")
+                .clicked()
+            {
+                *preview_now = true;
+            }
+            if self.preview.toolpath.is_some() && ui.button("Hide toolpaths").clicked() {
+                self.preview.toolpath = None;
+            }
+        });
+        if let Some(message) = &self.preview_message {
+            ui.colored_label(egui::Color32::LIGHT_RED, message);
+        }
+        let material = self.profile.material();
+        let Some(path) = &self.preview.toolpath else {
+            return;
+        };
+        let layers = path.layers.len();
+        let weight = grams(path.filament_mm, material.density_kg_m3);
+        if self.spool_sgd <= 0. {
+            self.spool_sgd = 25.;
+        }
+        ui.label(format!(
+            "{} · {:.1} g of {} · {:.2} m of filament",
+            duration(path.seconds),
+            weight,
+            material.name,
+            path.filament_mm / 1000.
+        ));
+        ui.horizontal(|ui| {
+            ui.label(format!("≈ S${:.2}", weight / 1000. * self.spool_sgd));
+            ui.label("at");
+            ui.add(egui::DragValue::new(&mut self.spool_sgd).prefix("S$").suffix(" / kg").speed(0.5).clamp_range(1. ..=500.));
+        });
+        ui.horizontal(|ui| {
+            let play = if self.preview.playing { "Pause" } else { "Play" };
+            if ui.button(play).clicked() {
+                if !self.preview.playing && self.preview.layer >= layers {
+                    self.preview.layer = 1;
+                }
+                self.preview.playing = !self.preview.playing;
+            }
+            ui.add(egui::Slider::new(&mut self.preview.layer, 1..=layers.max(1)).text(format!("of {layers}")))
+                .on_hover_text("Layers shown: drag to see inside the print");
+        });
+        ui.horizontal_wrapped(|ui| {
+            for kind in Kind::SHOWN {
+                let mut on = !self.preview.hidden.contains(&kind);
+                let [r, g, b] = kind.colour().map(|c| (c * 255.) as u8);
+                if ui
+                    .checkbox(&mut on, egui::RichText::new(kind.label()).color(egui::Color32::from_rgb(r, g, b)))
+                    .changed()
+                {
+                    if on {
+                        self.preview.hidden.retain(|k| *k != kind);
+                    } else {
+                        self.preview.hidden.push(kind);
+                    }
+                }
+            }
+        });
     }
 
     pub fn start(
@@ -227,6 +474,24 @@ fn slice(
     path: &Path,
     profile: PrintProfile,
 ) -> Result<SliceStats, String> {
+    let (gcode, stats) = slice_gcode(app, bodies, profile)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = Scratch::new(parent).map_err(show)?;
+    let file = staged.path().join("sliced.gcode");
+    fs::write(&file, gcode).map_err(show)?;
+    fs::rename(file, path).map_err(show)?;
+    Ok(stats)
+}
+
+/// Slice with the installed CuraEngine and return the checked G-code.
+fn slice_gcode(
+    app: &Path,
+    bodies: Vec<Body>,
+    profile: PrintProfile,
+) -> Result<(String, SliceStats), String> {
     let resources = app.join("Contents/Resources");
     let engine = resources.join("CuraEngine");
     let version = Command::new(&engine).arg("help").output().map_err(show)?;
@@ -326,16 +591,7 @@ fn slice(
         ));
     }
     let gcode = fs::read_to_string(raw).map_err(show)?;
-    let (gcode, stats) = check_slice(&gcode, &log)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staged = Scratch::new(parent).map_err(show)?;
-    let file = staged.path().join("sliced.gcode");
-    fs::write(&file, gcode).map_err(show)?;
-    fs::rename(file, path).map_err(show)?;
-    Ok(stats)
+    check_slice(&gcode, &log)
 }
 
 fn engine_supported(output: &Output) -> bool {

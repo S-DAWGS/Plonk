@@ -210,7 +210,7 @@ struct Gerber {
 impl Gerber {
     fn new(function: &str, polarity: &str) -> Self {
         Self {
-            definitions: format!("%TF.GenerationSoftware,CasCADe,CasCADe*%\n%TF.FileFunction,{function}*%\n%TF.FilePolarity,{polarity}*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n"),
+            definitions: format!("%TF.GenerationSoftware,Plonk,Plonk*%\n%TF.FileFunction,{function}*%\n%TF.FilePolarity,{polarity}*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n"),
             body: String::new(),tools:BTreeMap::new(),selected:0,
         }
     }
@@ -281,7 +281,7 @@ fn excellon(holes: &[(Xy, f64)]) -> String {
     for &(point, diameter) in holes {
         by_tool.entry(units(diameter)).or_default().push(point);
     }
-    let mut text = "M48\n; CasCADe drill, absolute mm with explicit decimals\nMETRIC\n".to_owned();
+    let mut text = "M48\n; Plonk drill, absolute mm with explicit decimals\nMETRIC\n".to_owned();
     for (i, d) in by_tool.keys().enumerate() {
         writeln!(text, "T{:02}C{:.6}", i + 1, *d as f64 / 1e6).unwrap();
     }

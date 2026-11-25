@@ -476,6 +476,7 @@ dependencies = [
  "glam",
  "pollster",
  "rfd",
+ "ttf-parser",
  "wgpu",
  "winit",
 ]

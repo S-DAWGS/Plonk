@@ -1,0 +1,9 @@
+{
+  "device": "synthetic fixture",
+  "mode": "object",
+  "origin": "bottom centre",
+  "size_mm": [82, 50, 18],
+  "units": "mm",
+  "up_axis": "Z",
+  "version": 1
+}

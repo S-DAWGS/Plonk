@@ -9,6 +9,8 @@ mod dxf_read;
 pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
 mod stl;
+mod threemf;
+pub use threemf::{write_3mf, ThreeMf};
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
 mod workplane;
 pub use stl::{check_stl, prepare_stl, read_stl, write_stl, StlCheck};
@@ -20,6 +22,9 @@ const STUDY: &str = "cadscene 15 mm";
 const ANIMATION: &str = "cadscene 16 mm";
 /// Version 17 adds `pcb |…` lines: the circuit board's KiCad file, verbatim.
 const PCB: &str = "cadscene 17 mm";
+/// Version 18 adds `thread` steps, and `param` lines: named sizes, what they
+/// drive, and sketch constraints.
+const V18: &str = "cadscene 18 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -54,9 +59,10 @@ pub fn decode(text: &str) -> Result<Document, String> {
         Some(STUDY) => 15,
         Some(ANIMATION) => 16,
         Some(PCB) => 17,
+        Some(V18) => 18,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION} or {PCB}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB} or {V18}"
             ));
         }
     };
@@ -74,6 +80,7 @@ pub fn decode(text: &str) -> Result<Document, String> {
     let mut importing: Option<([f64; 18], usize, String)> = None;
     let mut study: Vec<String> = Vec::new();
     let mut pcb: Vec<String> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
     let mut keyframes = Vec::new();
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
@@ -87,6 +94,12 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if version >= 18 && importing.is_none() {
+            if let Some(rest) = line.strip_prefix("param ") {
+                params.push(rest.trim().to_string());
+                continue;
+            }
         }
         // Motion and fit setup: kept as text for the app to read.
         if version >= 15 && importing.is_none() {
@@ -443,6 +456,44 @@ pub fn decode(text: &str) -> Result<Document, String> {
                 .map_err(|e| format!("line {}: {e}", index + 2))?;
             continue;
         }
+        if kind == Some("thread") && version >= 18 {
+            let bad = || {
+                format!("line {lineno}: expected thread external|internal right|left startXYZ axisXYZ radialXYZ diameter pitch length clearance")
+            };
+            let internal = match fields.next() {
+                Some("external") => false,
+                Some("internal") => true,
+                _ => return Err(bad()),
+            };
+            let left = match fields.next() {
+                Some("right") => false,
+                Some("left") => true,
+                _ => return Err(bad()),
+            };
+            let mut v = [0.; 13];
+            for n in &mut v {
+                *n = fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+            }
+            if fields.next().is_some() {
+                return Err(bad());
+            }
+            let [x, y, z, dx, dy, dz, rx, ry, rz, diameter, pitch, length, clearance] = v;
+            let body = bodies.last_mut().ok_or_else(bad)?;
+            *body = body
+                .with_feature(Feature::Thread(cad_model::Thread {
+                    start: [x, y, z],
+                    axis: [dx, dy, dz],
+                    radial: [rx, ry, rz],
+                    diameter,
+                    pitch,
+                    length,
+                    clearance,
+                    internal,
+                    left,
+                }))
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            continue;
+        }
         let drilled = match kind {
             Some("extrude-rect") if version >= 4 => false,
             Some("box") => false,
@@ -507,6 +558,11 @@ pub fn decode(text: &str) -> Result<Document, String> {
         .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
         .collect();
     doc.set_study(study);
+    let params = params
+        .iter()
+        .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
+        .collect();
+    doc.set_params(params);
     doc.set_pcb(pcb);
     for (line, record) in keyframes {
         let error = || format!("line {line}: expected keyframe BODY TIME_MS X Y Z RX RY RZ");
@@ -705,6 +761,18 @@ fn write_profile(
 fn write_features(out: &mut impl Write, features: &[Feature]) -> io::Result<()> {
     for feature in features {
         match feature {
+            Feature::Thread(t) => {
+                write!(
+                    out,
+                    "thread {} {}",
+                    if t.internal { "internal" } else { "external" },
+                    if t.left { "left" } else { "right" }
+                )?;
+                for value in t.numbers() {
+                    write!(out, " {value}")?;
+                }
+                writeln!(out)?;
+            }
             Feature::Hole {
                 centre: [x, y, z],
                 direction: [dx, dy, dz],
@@ -841,7 +909,9 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if !doc.pcb().is_empty() {
+    let header = if !doc.params().is_empty() || rest.lines().any(|line| line.starts_with("thread ")) {
+        V18
+    } else if !doc.pcb().is_empty() {
         PCB
     } else if doc.ids().any(|id| !doc.animation().keys(id).is_empty()) {
         ANIMATION
@@ -957,6 +1027,14 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
     for line in doc.pcb() {
         writeln!(out, "pcb |{line}")?;
     }
+    for line in doc.params() {
+        let by_position = map_bodies(line, |n| {
+            doc.body_numbered(n).and_then(|id| doc.index_of(id))
+        });
+        if let Some(line) = by_position {
+            writeln!(out, "param {line}")?;
+        }
+    }
     for line in doc.study() {
         let by_position = map_bodies(line, |n| {
             doc.body_numbered(n).and_then(|id| doc.index_of(id))
@@ -1066,7 +1144,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 18 mm").is_err());
+        assert!(decode("cadscene 19 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -1147,6 +1225,27 @@ mod tests {
             decode(stored).unwrap().bodies(),
             decode(&text).unwrap().bodies()
         );
+    }
+
+    #[test]
+    fn params_round_trip_with_their_bodies() {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [5., 5., 5.]).unwrap());
+        doc.add(Body::new([9.; 3], [5., 5., 5.]).unwrap());
+        let second = doc.ids().nth(1).unwrap();
+        let first = doc.ids().next().unwrap();
+        doc.delete(first);
+        let line = format!("link wall #{} step 0", second.number());
+        doc.set_params(vec!["value wall 2.5".into(), line.clone()]);
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with("cadscene 18 mm"), "{text}");
+        assert!(text.contains("param link wall #0 step 0"), "{text}");
+        let loaded = decode(&text).unwrap();
+        let id = loaded.ids().next().unwrap();
+        assert_eq!(loaded.params()[1], format!("link wall #{} step 0", id.number()));
+        assert_eq!(loaded.params()[0], "value wall 2.5");
     }
 
     #[test]

@@ -4,6 +4,9 @@ use super::*;
 
 impl Modeling {
     pub fn motion(&mut self, pos: [f32; 2], view: View) {
+        if self.typing() {
+            return;
+        }
         if self.drag_grip(pos, view) {
             return;
         }
@@ -83,6 +86,9 @@ impl Modeling {
         kernel: &OcctKernel,
     ) {
         self.error = None;
+        if self.click_applies(doc, kernel) {
+            return;
+        }
         if self.begin_grip(pos, view, doc, kernel) {
             return;
         }
@@ -800,7 +806,20 @@ impl Modeling {
         }
     }
 
+    /// Apply the tool. A new undo step is named after the tool's message
+    /// ("Moved by (5, 0, 0) mm"), for the History panel.
     pub fn commit(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        let depth = doc.history_depth();
+        let before = self.status.take();
+        self.commit_step(doc, kernel);
+        match &self.status {
+            Some(message) if doc.history_depth() > depth => doc.name_last_step(step_name(message)),
+            Some(_) => {}
+            None => self.status = before,
+        }
+    }
+
+    fn commit_step(&mut self, doc: &mut Document, kernel: &OcctKernel) {
         // Letting go of the fillet size handle only sets the size: Enter applies.
         if let Some(GripDrag::Size { .. }) = self.grip_drag {
             self.grip_drag = None;
@@ -819,9 +838,13 @@ impl Modeling {
         {
             self.tool = Tool::Select;
             if distance(from, to) > 1e-9 {
-                match doc.replace_curves(handle_swaps(doc, index, which, from, to)) {
-                    Ok(()) => self.status = Some("Moved a sketch point".into()),
-                    Err(e) => self.error = Some(e.into()),
+                // Sketch constraints follow the moved point; it stays where it was put.
+                match crate::constraints::constrained(doc, handle_swaps(doc, index, which, from, to), &[to]) {
+                    Ok(swaps) => match doc.replace_curves(swaps) {
+                        Ok(()) => self.status = Some("Moved a sketch point".into()),
+                        Err(e) => self.error = Some(e.into()),
+                    },
+                    Err(e) => self.error = Some(e),
                 }
             }
             self.selected_curve = Some(index);
@@ -934,6 +957,11 @@ impl Modeling {
             match result {
                 Ok(()) => {
                     self.committed = Some(id);
+                    if matches!(self.tool, Tool::Hole(_)) {
+                        if let Some(status) = self.hole_status() {
+                            self.status = Some(status);
+                        }
+                    }
                     self.cancel();
                 }
                 Err(error) => {

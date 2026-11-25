@@ -18,6 +18,7 @@ pollster = "0.3.0"
 bytemuck = "1.25.0"
 glam = "0.25.0"
 egui = "0.27.2"
+ttf-parser = "0.25"
 egui-wgpu = "0.27.2"
 egui-winit = { version = "0.27.2", default-features = false }
 rfd = "0.14"

@@ -147,7 +147,7 @@ pub fn read(text: &str) -> Result<Import, String> {
     }
     if inner > 0 {
         notes.push(format!(
-            "{inner} track pieces on inner layers were left out: CasCADe handles two-layer boards."
+            "{inner} track pieces on inner layers were left out: Plonk handles two-layer boards."
         ));
     }
     if zones > 0 {
@@ -400,7 +400,7 @@ pub fn write(pcb: &Pcb) -> String {
     let mut ids = Ids(0x5eed);
     let mut items = vec![
         Sexp::node("version", [Sexp::atom(WRITTEN)]),
-        Sexp::node("generator", [Sexp::string("casCADe")]),
+        Sexp::node("generator", [Sexp::string("plonk")]),
         Sexp::node("generator_version", [Sexp::string("0.1")]),
         Sexp::node(
             "general",

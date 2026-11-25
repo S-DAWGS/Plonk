@@ -1,4 +1,4 @@
-"""Measure a face DXF with FreeCAD's own DXF importer (independent of CasCADe).
+"""Measure a face DXF with FreeCAD's own DXF importer (independent of Plonk).
 
 Run:  /Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd -c \
         "DXF='docs/face-dxf/mounting-plate-top.dxf'; exec(open('docs/face-dxf/measure_freecad.py').read())"

@@ -1,10 +1,10 @@
-# Getting started with CasCADe
+# Getting started with Plonk
 
-CasCADe models in millimetres. Start with a block, sketch on a flat face, and build up the details with cuts, bosses and fillets. The bottom bar tells you what to click next and reports save paths or modeling errors.
+Plonk models in millimetres. Start with a block, sketch on a flat face, and build up the details with cuts, bosses and fillets. The bottom bar tells you what to click next and reports save paths or modeling errors.
 
 ## Open a part on your Mac
 
-If you have **CasCADe.app**, open it and press **⌘O** to pick a `.cadscene` file from the included `examples` folder.
+If you have **Plonk.app**, open it and press **⌘O** to pick a `.cadscene` file from the included `examples` folder.
 
 If you are running from source, open Terminal at the checkout root, the folder with `Cargo.toml`, and paste:
 

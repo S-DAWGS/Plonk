@@ -1075,6 +1075,22 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     assert_eq!(doc.bodies()[2].origin()[0], 50.);
     doc.undo();
     assert_eq!(doc.bodies().len(), 1);
+    // A 3 × 2 grid: 5 copies, the last one across and up.
+    model.pattern(&doc, Some(id));
+    model.pattern.kind = PatternKind::Grid;
+    model.pattern.axis = 0;
+    model.pattern.count = 3;
+    model.pattern.spacing = 25.;
+    model.pattern.axis2 = 1;
+    model.pattern.count2 = 2;
+    model.pattern.spacing2 = 15.;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.bodies().len(), 6);
+    let last = doc.bodies()[5].origin();
+    let first = doc.bodies()[0].origin();
+    assert_eq!([last[0] - first[0], last[1] - first[1]], [50., 15.]);
+    doc.undo();
+    assert_eq!(doc.bodies().len(), 1);
     // Mirrored and joined across its own high X side: one body twice as long.
     model.pattern(&doc, Some(id));
     model.pattern.kind = PatternKind::Mirror;
@@ -1246,9 +1262,20 @@ fn perspective_pan_section_and_box_select() {
     let shown = sectioned(
         doc.ids().zip(doc.bodies().iter().cloned()).collect(),
         0,
+        None,
+        false,
         &kernel,
     );
     assert_eq!(shown.len(), 1, "the far body is cut away completely");
+    // Cut 5 mm in, keeping the high side instead: 15 of the left block's 20 mm.
+    let flipped = sectioned(
+        doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+        0,
+        Some(5.),
+        true,
+        &kernel,
+    );
+    assert_eq!(flipped.len(), 2, "the far body stays whole");
     let v = kernel
         .evaluate(&shown[0].1)
         .as_ref()
@@ -1401,4 +1428,94 @@ fn rectangle_on_a_face_makes_a_new_body_on_it() {
     assert!((v - 180.).abs() < 1e-6, "{v}");
     let (low, high) = new.bounds();
     assert!((low[2] - 8.).abs() < 1e-9 && (high[2] - 11.).abs() < 1e-9);
+}
+
+#[test]
+fn a_draft_typed_as_a_distance_moves_the_far_end_that_far() {
+    assert!((draft_shift(draft_angle_for(2., 40.), 40.) - 2.).abs() < 1e-12);
+    assert!((draft_angle_for(-2., 40.) + 2.862405226).abs() < 1e-6);
+    // A 20 × 40 × 8 block: tilt its +X wall about the Y = 0 end so the
+    // far end (Y = 40) moves 2 mm. That cuts or adds a 2 × 40 × 8 wedge.
+    let kernel = OcctKernel::default();
+    let block = Body::extrude_rectangle([0.; 3], 20., 40., 8.).unwrap();
+    let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+    let before = volume(&block);
+    let span = 40.;
+    let drafted = block
+        .drawn()
+        .with_feature(Feature::Draft {
+            point: [20., 20., 4.],
+            normal: [1., 0., 0.],
+            direction: [0., 1., 0.],
+            neutral: [0., 0., 0.],
+            angle: draft_angle_for(2., span),
+        })
+        .unwrap();
+    let wedge = 0.5 * 2. * 40. * 8.;
+    assert!(((volume(&drafted) - before).abs() - wedge).abs() < 1e-3, "{}", volume(&drafted) - before);
+}
+
+#[test]
+fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
+    let mut doc = Document::default();
+    let kernel = OcctKernel::default();
+    doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 12.).unwrap());
+    let camera = Camera::default();
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, view);
+    let mut model = Modeling::default();
+    model.hole();
+    model.press(cursor(view, [15.2, 9.9, 12.]), view, &shown, &mut doc, &kernel);
+    let Tool::Hole(place) = model.tool else {
+        panic!("no hole placement: {:?}", model.error)
+    };
+    model.insert = Some(cad_fit::inserts::DEFAULT);
+    model.insert_hole = 4.;
+    let check = model.insert_wall(&doc, &kernel, place).unwrap();
+    assert!((check.wall - 8.).abs() < 0.1, "{check:?}");
+    assert!(!model.insert_too_thin());
+    assert_eq!(model.readout(&doc).as_deref(), Some("X 15, Y 10 mm · Ø4 mm"));
+    let before = kernel.evaluate(&doc.bodies()[0]).as_ref().as_ref().unwrap().facts.volume;
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(model.status.as_deref(), Some("Heat-set insert hole for M3 × 5.7"));
+    let after = kernel.evaluate(&doc.bodies()[0]).as_ref().as_ref().unwrap().facts.volume;
+    let bore = std::f64::consts::PI * 4. * 6.7;
+    assert!(before - after > bore * 0.98 && before - after < bore * 1.15);
+
+    // Right by the edge, the check warns.
+    model.hole();
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let shown = display(&doc, &kernel, view);
+    model.press(cursor(view, [2.5, 10., 12.]), view, &shown, &mut doc, &kernel);
+    let Tool::Hole(place) = model.tool else {
+        panic!("no hole placement: {:?}", model.error)
+    };
+    model.insert_wall(&doc, &kernel, place).unwrap();
+    assert!(model.insert_too_thin());
+}
+
+#[test]
+fn clicking_the_hole_spot_twice_keeps_it_on_the_top_face() {
+    let mut doc = Document::default();
+    let kernel = OcctKernel::default();
+    doc.add(Body::extrude_rectangle([96., 8., 0.], 12., 12., 12.).unwrap());
+    let camera = Camera::default();
+    let view = View::new(doc.bodies(), &camera, 1.5);
+    let mut model = Modeling::default();
+    model.hole();
+    model.insert = Some(cad_fit::inserts::DEFAULT);
+    for _ in 0..2 {
+        let shown = display(&doc, &kernel, view);
+        let mut shown = shown;
+        // What's on screen while placing is the preview with the hole in it.
+        if let Some((id, body)) = model.preview(&doc, &kernel).into_iter().next() {
+            shown = project_bodies(std::iter::once((id, &body)), &kernel, view, None);
+        }
+        model.press(cursor(view, [101.5, 13.5, 12.]), view, &shown, &mut doc, &kernel);
+        let Tool::Hole(place) = model.tool else {
+            panic!("no hole placement: {:?}", model.error)
+        };
+        assert_eq!(place.plane.normal, [0., 0., 1.], "{:?}", place.centre());
+    }
 }

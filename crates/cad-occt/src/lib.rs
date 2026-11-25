@@ -22,6 +22,16 @@ use std::{
 
 pub use bridge::{CylinderFace, ShapeFacts};
 
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadSite {
+    pub start: Point,
+    pub axis: Point,
+    pub radial: Point,
+    pub radius: f64,
+    pub length: f64,
+    pub internal: bool,
+}
+
 /// An exact Open CASCADE shape. Dropping it releases the C++ handle.
 pub struct Solid(UniquePtr<bridge::TopoDS_Shape>);
 
@@ -50,6 +60,32 @@ impl Solid {
         let ([x, y, z], [dx, dy, dz]) = (base, axis);
         Self::wrap(bridge::make_axis_cylinder(
             x, y, z, dx, dy, dz, radius, length,
+        ))
+    }
+
+    /// Cylindrical frame and axial extent of the selected full cylindrical face.
+    pub fn thread_site(&self, face: FaceId) -> Result<ThreadSite, String> {
+        let v = bridge::thread_site(&self.0, face.0).map_err(|e| e.to_string())?;
+        let &[x, y, z, dx, dy, dz, rx, ry, rz, radius, length, inside] = v.as_slice() else {
+            return Err("The kernel returned an invalid thread site".into());
+        };
+        Ok(ThreadSite {
+            start: [x, y, z],
+            axis: [dx, dy, dz],
+            radial: [rx, ry, rz],
+            radius,
+            length,
+            internal: inside == 1.,
+        })
+    }
+
+    pub fn threaded(&self, thread: cad_model::Thread) -> Result<Self, String> {
+        thread.validate()?;
+        Self::wrap(bridge::thread_solid(
+            &self.0,
+            &thread.numbers(),
+            thread.internal,
+            thread.left,
         ))
     }
 
@@ -527,6 +563,11 @@ fn recipe(body: &Body) -> RecipeKey {
             .features()
             .iter()
             .flat_map(|feature| match feature {
+                Feature::Thread(t) => [
+                    vec![40., f64::from(t.internal), f64::from(t.left)],
+                    t.numbers().to_vec(),
+                ]
+                .concat(),
                 Feature::Hole {
                     centre,
                     direction,
@@ -1073,6 +1114,14 @@ impl OcctKernel {
                     return Err(format!(
                         "Extrude (step {step}) does not touch the body. Sketch on one of its faces."
                     ));
+                }
+                Ok(result)
+            }
+            Feature::Thread(thread) => {
+                self.booleans.set(self.booleans.get() + 1);
+                let result = solid.threaded(thread)?;
+                if result.facts()?.volume >= solid.facts()?.volume - 1e-8 {
+                    return Err(format!("Thread (step {step}) did not cut the body"));
                 }
                 Ok(result)
             }
@@ -2541,5 +2590,43 @@ mod profile_solid_tests {
             degrees: 360.,
         })
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+    #[test]
+    fn metric_range_endpoints_produce_closed_solids() {
+        let presets = cad_model::Thread::METRIC_COARSE;
+        for (diameter, pitch) in [presets[0], presets[presets.len() - 1]] {
+            let thread = cad_model::Thread {
+                start: [0.; 3],
+                axis: [0., 0., 1.],
+                radial: [1., 0., 0.],
+                diameter,
+                pitch,
+                length: pitch * 2.,
+                clearance: 0.2,
+                internal: false,
+                left: false,
+            };
+            let stock = Solid::z_cylinder(thread.start, diameter / 2., thread.length).unwrap();
+            let bolt = stock.threaded(thread).unwrap();
+            let blank =
+                Solid::z_cylinder(thread.start, diameter / 2. + pitch, thread.length).unwrap();
+            let nut = blank
+                .threaded(cad_model::Thread {
+                    internal: true,
+                    ..thread
+                })
+                .unwrap();
+            for item in [&bolt, &nut] {
+                let facts = item.facts().unwrap();
+                assert!(facts.valid && facts.solids == 1 && facts.closed_shells == 1);
+                assert!(item.tessellate(Tolerance::default()).unwrap().manifold);
+            }
+            assert!(bolt.common(&nut).unwrap().facts().unwrap().volume < 1e-6);
+        }
     }
 }

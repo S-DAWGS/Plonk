@@ -1,15 +1,57 @@
 use crate::{
     camera::{self, Line, Projection, View},
+    print_profile::PrintProfile,
     simulation::input,
 };
 use cad_model::{Body, BodyId, Document, FaceId};
 use cad_occt::OcctKernel;
-use cad_sim::elasticity::{Material, Orthotropic, SolidResult, SolidStudy, SurfaceTriangle};
+use cad_sim::elasticity::{
+    Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
+    SurfaceTriangle,
+};
 use egui::Color32;
 use glam::{DVec3, Vec2};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-type Outcome = Result<SolidResult, &'static str>;
+type Outcome = Result<Analysis, &'static str>;
+
+struct Analysis {
+    baseline: SolidResult,
+    turned: Option<Result<PrintFailure, &'static str>>,
+    wire: Vec<[[f64; 3]; 2]>,
+}
+
+impl Analysis {
+    fn run(settings: SolidStudy, triangles: &[SurfaceTriangle]) -> Outcome {
+        let baseline = settings.run(triangles)?;
+        let turned = if let Material::Printed(print) = settings.material {
+            Some(
+                SolidStudy {
+                    material: Material::Printed(print.turned()),
+                    ..settings
+                }
+                .run(triangles)
+                .and_then(|result| result.print_failure.ok_or("Missing orientation results.")),
+            )
+        } else {
+            None
+        };
+        let stride = triangles.len().div_ceil(1600).max(1);
+        let wire = triangles
+            .iter()
+            .step_by(stride)
+            .flat_map(|triangle| {
+                let [a, b, c] = triangle.points;
+                [[a, b], [b, c], [c, a]]
+            })
+            .collect();
+        Ok(Self {
+            baseline,
+            turned,
+            wire,
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -22,6 +64,7 @@ enum Pick {
     Support,
     Load,
     Direction,
+    Bed,
     Probe,
 }
 
@@ -65,6 +108,7 @@ struct Setup {
     poisson: f64,
     directional: Orthotropic,
     resolution: usize,
+    print: PrintSettings,
 }
 
 impl Default for Setup {
@@ -86,6 +130,7 @@ impl Default for Setup {
                 angles_deg: [0.; 3],
             },
             resolution: 24,
+            print: PrintSettings::default(),
         }
     }
 }
@@ -102,13 +147,13 @@ impl Setup {
             load: self.load?.face.0,
             force_n: (self.direction() * self.force).to_array(),
             resolution: self.resolution,
-            material: if self.kind == Kind::Isotropic {
-                Material::Isotropic {
+            material: match self.kind {
+                Kind::Isotropic => Material::Isotropic {
                     young_mpa: self.young,
                     poisson: self.poisson,
-                }
-            } else {
-                Material::Orthotropic(self.directional)
+                },
+                Kind::Print => Material::Printed(self.print),
+                _ => Material::Orthotropic(self.directional),
             },
         })
     }
@@ -130,8 +175,12 @@ impl Study {
         self.probe = None;
     }
 
-    fn result(&self) -> Option<&SolidResult> {
+    fn analysis(&self) -> Option<&Analysis> {
         self.result.as_ref()?.as_ref().ok()
+    }
+
+    fn result(&self) -> Option<&SolidResult> {
+        Some(&self.analysis()?.baseline)
     }
 
     fn update(&mut self) {
@@ -158,6 +207,8 @@ enum Display {
     #[default]
     Tension,
     Compression,
+    VonMises,
+    LayerTension,
     Displacement,
 }
 
@@ -166,6 +217,8 @@ impl Display {
         match self {
             Self::Tension => p.max_principal_mpa.max(0.),
             Self::Compression => (-p.min_principal_mpa).max(0.),
+            Self::VonMises => p.von_mises_mpa,
+            Self::LayerTension => p.split_utilization,
             Self::Displacement => DVec3::from_array(p.displacement_mm).length(),
         }
     }
@@ -173,6 +226,10 @@ impl Display {
         match self {
             Self::Tension => result.peak_tension_mpa,
             Self::Compression => result.peak_compression_mpa,
+            Self::VonMises => result.peak_von_mises_mpa,
+            Self::LayerTension => result
+                .print_failure
+                .map_or(1., |p| p.split_utilization.max(1.)),
             Self::Displacement => result.peak_displacement_mm,
         }
     }
@@ -185,12 +242,34 @@ pub struct Panel {
     active: usize,
     has_duplicate: bool,
     pick: Option<Pick>,
+    bed_face: Option<FaceId>,
     error: Option<&'static str>,
     display: Display,
     results: bool,
+    deform: bool,
+    exaggeration: f64,
 }
 
 impl Panel {
+    pub fn set_print_profile(&mut self, profile: PrintProfile) {
+        let filament = if profile.material().name == "PETG" {
+            Filament::Petg
+        } else {
+            Filament::Pla
+        };
+        let layer_mm = profile.quality().layer_mm;
+        for study in &mut self.studies {
+            let print = &mut study.setup.print;
+            if (print.filament, print.layer_mm) != (filament, layer_mm) {
+                print.filament = filament;
+                print.layer_mm = layer_mm;
+                if study.setup.kind == Kind::Print {
+                    study.invalidate();
+                }
+            }
+        }
+    }
+
     pub fn picking(&self) -> bool {
         self.pick.is_some()
     }
@@ -261,6 +340,7 @@ impl Panel {
                 study.invalidate();
             }
             Pick::Probe => study.probe = Some(point),
+            Pick::Bed => self.bed_face = Some(face),
             Pick::Direction => unreachable!(),
         }
         self.error = None;
@@ -269,6 +349,7 @@ impl Panel {
 
     fn reset_sites(&mut self) {
         self.body = None;
+        self.bed_face = None;
         for study in &mut self.studies {
             study.setup.support = None;
             study.setup.load = None;
@@ -281,6 +362,23 @@ impl Panel {
             self.reset_sites();
             self.pick = None;
             self.error = Some("The study body changed. Pick its faces again.");
+        }
+        if let (Some(face), Some((_, body))) = (self.bed_face.take(), &self.body) {
+            let evaluated = kernel.evaluate(body);
+            let plane = evaluated
+                .as_ref()
+                .as_ref()
+                .ok()
+                .and_then(|value| value.mesh.planes.get(face.0))
+                .copied()
+                .flatten();
+            if let Some(plane) = plane {
+                let study = &mut self.studies[self.active];
+                study.setup.print.bed_angles_deg = bed_angles(plane.normal);
+                study.invalidate();
+            } else {
+                self.error = Some("Pick a planar face to sit on the print bed.");
+            }
         }
         let waiting = self.studies[self.active].pending.is_some();
         for study in &mut self.studies {
@@ -364,6 +462,7 @@ impl Panel {
                 Pick::Support => "Click the face to clamp.",
                 Pick::Load => "Click a face on the supported body to distribute the force.",
                 Pick::Direction => "Click the point the force should aim toward. Empty space keeps the arrow’s depth.",
+                Pick::Bed => "Click the planar face that rests on the print bed.",
                 Pick::Probe => "Click the result surface to probe its nearest solid cell.",
             });
             }
@@ -400,6 +499,18 @@ impl Panel {
                     input(ui, "Young’s modulus", &mut study.setup.young, " MPa", 100.);
                     input(ui, "Poisson ratio", &mut study.setup.poisson, "", 0.005);
                 });
+            } else if study.setup.kind == Kind::Print {
+                print_controls(ui, &mut study.setup.print);
+                if ui
+                    .add_enabled(
+                        study.setup.support.is_some(),
+                        egui::SelectableLabel::new(self.pick == Some(Pick::Bed), "Pick bed face"),
+                    )
+                    .clicked()
+                {
+                    self.pick = Some(Pick::Bed);
+                    self.error = None;
+                }
             } else {
                 ui.weak(study.setup.kind.axes());
                 ui.weak("Viewport axes  1 red · 2 green · 3 blue");
@@ -424,7 +535,7 @@ impl Panel {
             }
             ui.horizontal(|ui| {
                 ui.label("Cells along longest side");
-                ui.add(egui::DragValue::new(&mut study.setup.resolution).clamp_range(8..=96));
+                ui.add(egui::Slider::new(&mut study.setup.resolution, 8..=96));
             });
             let after = study.setup.study();
             if before != after {
@@ -460,7 +571,7 @@ impl Panel {
                         let launch = std::thread::Builder::new()
                             .name("cascade-stress".into())
                             .spawn(move || {
-                                let _ = tx.send(settings.run(&triangles));
+                                let _ = tx.send(Analysis::run(settings, &triangles));
                             });
                         study.invalidate();
                         if launch.is_ok() {
@@ -477,7 +588,7 @@ impl Panel {
                 ui.weak(if study.discard_pending {
                     "Finishing previous solve…"
                 } else {
-                    "Solving displacement…"
+                    "Solving voxel stress…"
                 });
             }
             if let Some(error) = self.error {
@@ -490,7 +601,11 @@ impl Panel {
             return;
         }
         let study = &self.studies[self.active];
-        if let Some(result) = study.result() {
+        if let Some(analysis) = study.analysis() {
+            let result = &analysis.baseline;
+            if result.print_failure.is_none() && self.display == Display::LayerTension {
+                self.display = Display::Tension;
+            }
             ui.strong(format!(
                 "Load-direction deflection {:.6} mm",
                 result.load_displacement_mm
@@ -498,12 +613,16 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.display, Display::Tension, "Tension");
                 ui.selectable_value(&mut self.display, Display::Compression, "Compression");
+                ui.selectable_value(&mut self.display, Display::VonMises, "von Mises");
+                if result.print_failure.is_some() {
+                    ui.selectable_value(&mut self.display, Display::LayerTension, "Layer tension");
+                }
                 ui.selectable_value(&mut self.display, Display::Displacement, "Displacement");
             });
-            let unit = if self.display == Display::Displacement {
-                "mm"
-            } else {
-                "MPa"
+            let unit = match self.display {
+                Display::Displacement => "mm",
+                Display::LayerTension => "× bond limit",
+                _ => "MPa",
             };
             ui.label(format!(
                 "Colour scale 0–{:.5} {unit}",
@@ -520,6 +639,20 @@ impl Panel {
                 let [r, g, b] = ramp(i as f32 / 23.).map(|v| (v * 255.) as u8);
                 painter.rect_filled(rect, 0., Color32::from_rgb(r, g, b));
             }
+            if let Some(failure) = result.print_failure {
+                print_results(ui, failure, analysis.turned);
+            }
+            ui.checkbox(&mut self.deform, "Deformed outline");
+            if self.deform {
+                if self.exaggeration == 0. {
+                    self.exaggeration = 10.;
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.exaggeration, 1.0..=1000.)
+                        .logarithmic(true)
+                        .suffix("×"),
+                );
+            }
             if ui
                 .selectable_label(self.pick == Some(Pick::Probe), "Probe surface")
                 .clicked()
@@ -535,6 +668,12 @@ impl Panel {
                     "Principal stress {:.4} to {:.4} MPa",
                     sample.min_principal_mpa, sample.max_principal_mpa
                 ));
+                if result.print_failure.is_some() {
+                    ui.label(format!(
+                        "Layer tension {:.2}× local bond limit",
+                        sample.split_utilization
+                    ));
+                }
             }
             ui.collapsing("Mesh and balance", |ui| {
                 let [x,y,z] = result.cell_mm;
@@ -563,16 +702,30 @@ impl Panel {
             return;
         };
         let study = &self.studies[self.active];
-        if let Some(result) = study.result() {
+        if let Some(analysis) = study.analysis().filter(|_| self.results) {
+            let result = &analysis.baseline;
             let scale = self.display.scale(result);
             let spacing = result.cell_mm.into_iter().fold(f64::INFINITY, f64::min);
             projection.tint_body(body, view, spacing, |point| {
                 result.probe(point).map(|p| {
                     let t =
                         (self.display.value(p) / scale.max(f64::MIN_POSITIVE)).clamp(0., 1.) as f32;
-                    ramp(t)
+                    if self.display == Display::LayerTension && p.split_utilization >= 1. {
+                        [1., 0.12, 0.45]
+                    } else {
+                        ramp(t)
+                    }
                 })
             });
+            if let Some(failure) = result.print_failure {
+                marker(projection, view, failure.hotspot_mm, [1., 0.72, 0.23]);
+                if failure.split_utilization >= 1. {
+                    marker(projection, view, failure.split_hotspot_mm, [1., 0.22, 0.54]);
+                }
+            }
+            if self.deform {
+                deformed_outline(projection, view, analysis, self.exaggeration);
+            }
         }
         for (site, colour) in [
             (study.setup.support, [0.35, 0.78, 1.]),
@@ -602,7 +755,12 @@ impl Panel {
         {
             let [x, y, _] = view.project(site.point);
             let tail = Vec2::new(x, y);
-            for (axis, color) in study.setup.directional.axes().into_iter().zip([
+            let material = if study.setup.kind == Kind::Print {
+                study.setup.print.elastic()
+            } else {
+                study.setup.directional
+            };
+            for (axis, color) in material.axes().into_iter().zip([
                 [1., 0.41, 0.42],
                 [0.45, 0.94, 0.65],
                 [0.44, 0.69, 1.],
@@ -640,6 +798,147 @@ impl Panel {
                     gold,
                 ));
             }
+        }
+    }
+}
+
+fn bed_angles(outward: [f64; 3]) -> [f64; 2] {
+    // A face down on the bed has outward normal pointing against the build axis.
+    let [x, y, z] = outward.map(|v| -v);
+    let horizontal = x.hypot(y);
+    let yaw = if horizontal < 1e-12 {
+        0.
+    } else {
+        y.atan2(x).to_degrees()
+    };
+    [yaw, horizontal.atan2(z).to_degrees()]
+}
+
+fn print_controls(ui: &mut egui::Ui, print: &mut PrintSettings) {
+    ui.label(format!(
+        "Print profile · {} · {:.2} mm layers",
+        print.filament.label(),
+        print.layer_mm
+    ));
+    let mut percent = print.infill * 100.;
+    if ui
+        .add(
+            egui::Slider::new(&mut percent, 5.0..=100.)
+                .text("Infill")
+                .suffix("%"),
+        )
+        .changed()
+    {
+        print.infill = percent / 100.;
+    }
+    ui.add(egui::Slider::new(&mut print.walls, 0..=10).text("Walls"));
+    ui.add(egui::Slider::new(&mut print.skins, 0..=12).text("Top/bottom layers"));
+    ui.add(egui::Slider::new(&mut print.bond_ratio, 0.05..=1.).text("Bond strength / XY"));
+    ui.label("Build direction in part coordinates · blue axis");
+    ui.horizontal(|ui| {
+        for (label, angles) in [("+Z", [0., 0.]), ("+X", [0., 90.]), ("+Y", [90., 90.])] {
+            if ui
+                .selectable_label(print.bed_angles_deg == angles, label)
+                .clicked()
+            {
+                print.bed_angles_deg = angles;
+            }
+        }
+    });
+    egui::Grid::new("print-bed-angles").show(ui, |ui| {
+        let [yaw, pitch] = &mut print.bed_angles_deg;
+        input(ui, "Bed yaw", yaw, "°", 1.);
+        input(ui, "Bed tilt", pitch, "°", 1.);
+    });
+    ui.weak("Match the orientation on the bed. The second solve tilts it 90° along the chosen yaw, with the load and clamp unchanged.");
+}
+
+fn print_results(
+    ui: &mut egui::Ui,
+    result: PrintFailure,
+    turned: Option<Result<PrintFailure, &'static str>>,
+) {
+    ui.separator();
+    ui.strong(format!("Safety factor {:.2}×", result.safety_factor));
+    ui.label(format!(
+        "First failure estimate {:.2} N · gold marker",
+        result.first_failure_n
+    ));
+    if result.split_utilization >= 1. {
+        ui.colored_label(
+            Color32::from_rgb(255, 90, 145),
+            format!(
+                "Layers split here · {:.2}× bond limit",
+                result.split_utilization
+            ),
+        );
+    } else {
+        ui.label(format!(
+            "Peak through-layer tension {:.2}× bond limit",
+            result.split_utilization
+        ));
+    }
+    match turned {
+        Some(Ok(other)) => {
+            ui.label(format!(
+                "90° orientation · {:.2} N first failure",
+                other.first_failure_n
+            ));
+            if other.first_failure_n > result.first_failure_n * 1.05 {
+                ui.strong("The 90° orientation is stronger in this load case.");
+            } else if other.first_failure_n < result.first_failure_n * 0.95 {
+                ui.label("Keep the current orientation for this load case.");
+            } else {
+                ui.label("Neither orientation has a clear advantage.");
+            }
+        }
+        Some(Err(reason)) => {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                format!("90° comparison failed: {reason}"),
+            );
+        }
+        None => {}
+    }
+    ui.weak(format!("{:.0}% effective solid skin · linear estimate. Check mesh convergence and test the actual print.", 100. * result.shell_volume_fraction));
+}
+
+fn marker(projection: &mut Projection, view: View, point: [f64; 3], color: [f32; 3]) {
+    let [x, y, _] = view.project(point);
+    let p = Vec2::new(x, y);
+    for direction in [Vec2::X, Vec2::Y] {
+        projection
+            .lines
+            .push(line(p - direction * 0.018, p + direction * 0.018, color));
+    }
+}
+
+fn deformed_outline(projection: &mut Projection, view: View, analysis: &Analysis, factor: f64) {
+    let spacing = analysis
+        .baseline
+        .cell_mm
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
+    let project = |p: DVec3| {
+        let shift = analysis
+            .baseline
+            .probe(p.to_array())
+            .map_or(DVec3::ZERO, |probe| {
+                DVec3::from_array(probe.displacement_mm) * factor
+            });
+        let [x, y, _] = view.project((p + shift).to_array());
+        Vec2::new(x, y)
+    };
+    for &[a, b] in &analysis.wire {
+        let [a, b] = [a, b].map(DVec3::from_array);
+        let count = (a.distance(b) / spacing).ceil().clamp(1., 24.) as u32;
+        let mut previous = project(a);
+        for i in 1..=count {
+            let next = project(a.lerp(b, f64::from(i) / f64::from(count)));
+            let mut segment = line(previous, next, [0.48, 0.92, 0.82]);
+            segment.width = 1.;
+            projection.lines.push(segment);
+            previous = next;
         }
     }
 }
@@ -709,7 +1008,7 @@ mod tests {
         let expected = 0.02;
         let coarse = settings.run(&triangles).unwrap();
         let fine = SolidStudy {
-            resolution: 80,
+            resolution: 96,
             ..settings
         }
         .run(&triangles)
@@ -718,9 +1017,75 @@ mod tests {
         println!("Cantilever 100×10×10 mm, 10 N: theory {expected} mm; coarse {:.8} mm (error {:.2}%, {} tets), fine {:.8} mm (error {:.2}%, {} tets), reaction {:?}",
             coarse.load_displacement_mm, 100.*err(&coarse), coarse.tetrahedra,
             fine.load_displacement_mm, 100.*err(&fine), fine.tetrahedra, fine.reaction_n);
-        assert!(err(&fine) < 0.1 && err(&fine) < err(&coarse));
+        assert!(err(&fine) < 0.05 && err(&fine) < err(&coarse));
         assert!(fine.peak_tension_mpa > 0. && fine.peak_compression_mpa > 0.);
         assert!((fine.reaction_n[2] - 10.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn selected_bed_face_points_build_axis_into_the_solid() {
+        for normal in [[0., 0., -1.], [1., 0., 0.], [0., 1., 0.], [0.6, 0., 0.8]] {
+            let print = PrintSettings {
+                bed_angles_deg: bed_angles(normal),
+                ..PrintSettings::default()
+            };
+            let up = DVec3::from_array(print.elastic().axes()[2]);
+            assert!((up + DVec3::from_array(normal)).length() < 1e-12);
+            assert!(
+                up.dot(DVec3::from_array(print.turned().elastic().axes()[2]))
+                    .abs()
+                    < 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn printed_beam_has_orientation_and_shell_effects() {
+        let kernel = OcctKernel::default();
+        let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
+        let triangles = surface(&kernel, &beam).unwrap();
+        let print = PrintSettings::default();
+        let settings = SolidStudy {
+            support: face_on(&triangles, 0, 0.),
+            load: face_on(&triangles, 0, 60.),
+            force_n: [0., 0., -50.],
+            material: Material::Printed(print),
+            resolution: 36,
+        };
+        let analysis = Analysis::run(settings, &triangles).unwrap();
+        let flat = analysis.baseline.print_failure.unwrap();
+        let upright = analysis.turned.unwrap().unwrap();
+        println!(
+            "PLA cantilever at 50 N: Z bed normal {:.3} N onset (split {:.3}×); X bed normal {:.3} N onset (split {:.3}×); skin {:.1}%",
+            flat.first_failure_n, flat.split_utilization, upright.first_failure_n,
+            upright.split_utilization, 100. * flat.shell_volume_fraction
+        );
+        assert!(flat.first_failure_n > upright.first_failure_n * 1.10);
+        assert!(flat.split_utilization < 1. && upright.split_utilization > 1.);
+        assert!((flat.first_failure_n - 50. * flat.safety_factor).abs() < 1e-10);
+        let more_material = |walls, infill| {
+            SolidStudy {
+                material: Material::Printed(PrintSettings {
+                    walls,
+                    infill,
+                    ..print
+                }),
+                ..settings
+            }
+            .run(&triangles)
+            .unwrap()
+        };
+        let thicker = more_material(4, print.infill);
+        let dense = more_material(print.walls, 1.);
+        assert!(thicker.print_failure.unwrap().shell_volume_fraction > flat.shell_volume_fraction);
+        assert!(thicker.load_displacement_mm < analysis.baseline.load_displacement_mm);
+        assert!(dense.load_displacement_mm < analysis.baseline.load_displacement_mm);
+        println!(
+            "20% infill deflection: 2 walls {:.5} mm, 4 walls {:.5} mm. 100% infill {:.5} mm.",
+            analysis.baseline.load_displacement_mm,
+            thicker.load_displacement_mm,
+            dense.load_displacement_mm
+        );
     }
 
     #[test]
@@ -732,10 +1097,11 @@ mod tests {
             support: face_on(&triangles, 2, 0.),
             load: face_on(&triangles, 2, 8.),
             force_n: [0., 0., 30.],
-            material: Material::Isotropic {
-                young_mpa: 200_000.,
-                poisson: 0.3,
-            },
+            material: Material::Printed(PrintSettings {
+                filament: Filament::Petg,
+                layer_mm: 0.28,
+                ..PrintSettings::default()
+            }),
             resolution: 40,
         }
         .run(&triangles)
@@ -744,6 +1110,13 @@ mod tests {
         assert!(result.probe([10., 5., 4.]).is_none());
         assert!(result.probe([10., 2., 4.]).is_some());
         assert!((result.reaction_n[2] + 30.).abs() < 1e-6);
+        let failure = result.print_failure.unwrap();
+        assert!(failure.shell_volume_fraction > 0. && failure.shell_volume_fraction < 1.);
+        assert!(failure.first_failure_n.is_finite() && failure.first_failure_n > 0.);
+        println!(
+            "Drilled PETG block: voxel volume {:.3} mm³; onset {:.2} N.",
+            result.volume_mm3, failure.first_failure_n
+        );
     }
 
     #[test]

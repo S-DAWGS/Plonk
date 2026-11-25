@@ -38,15 +38,15 @@ void cascade_install_menu(void) {
     const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
     const NSEventModifierFlags shift = NSEventModifierFlagShift;
     NSMenu *bar = [NSMenu new];
-    NSMenu *app = submenu(bar, @"CasCADe");
-    standard(app, @"About CasCADe", @selector(orderFrontStandardAboutPanel:), @"");
+    NSMenu *app = submenu(bar, @"Plonk");
+    standard(app, @"About Plonk", @selector(orderFrontStandardAboutPanel:), @"");
     [app addItem:NSMenuItem.separatorItem];
-    standard(app, @"Hide CasCADe", @selector(hide:), @"h");
+    standard(app, @"Hide Plonk", @selector(hide:), @"h");
     standard(app, @"Hide Others", @selector(hideOtherApplications:), @"h").keyEquivalentModifierMask =
         cmd | NSEventModifierFlagOption;
     standard(app, @"Show All", @selector(unhideAllApplications:), @"");
     [app addItem:NSMenuItem.separatorItem];
-    standard(app, @"Quit CasCADe", @selector(terminate:), @"q");
+    standard(app, @"Quit Plonk", @selector(terminate:), @"q");
 
     NSMenu *file = submenu(bar, @"File");
     command(file, @"Open…", @"o", cmd, 1);
@@ -54,10 +54,13 @@ void cascade_install_menu(void) {
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"Save", @"s", cmd, 2);
     command(file, @"Save As…", @"s", cmd | shift, 3);
+    command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, 24);
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"Import STEP…", @"", 0, 4);
+    command(file, @"Import Scan…", @"", 0, 26);
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, 5);
+    command(export, @"3MF…", @"", 0, 27);
     command(export, @"STEP…", @"", 0, 6);
     command(export, @"USDZ for iPhone AR…", @"", 0, 22);
     [export addItem:NSMenuItem.separatorItem];
@@ -68,6 +71,9 @@ void cascade_install_menu(void) {
     edit.autoenablesItems = NO;
     undo = command(edit, @"Undo", @"z", cmd, 7);
     redo = command(edit, @"Redo", @"z", cmd | shift, 8);
+    [edit addItem:NSMenuItem.separatorItem];
+    command(edit, @"Duplicate", @"d", cmd, 23);
+    command(edit, @"Select All", @"a", cmd, 25);
 
     NSMenu *view = submenu(bar, @"View");
     layers = command(view, @"Layers Sidebar", @"", 0, 9);
@@ -76,6 +82,20 @@ void cascade_install_menu(void) {
     grid = command(view, @"Show Grid", @"", 0, 11);
     snap = command(view, @"Snap to Grid", @"", 0, 12);
     command(view, @"Reset View", @"", 0, 13);
+    NSMenu *camera = [[NSMenu alloc] initWithTitle:@"Camera"];
+    NSMenuItem *cameraItem = [[NSMenuItem alloc] initWithTitle:@"Camera" action:nil keyEquivalent:@""];
+    cameraItem.submenu = camera;
+    [view addItem:cameraItem];
+    command(camera, @"Top", @"", 0, 30);
+    command(camera, @"Bottom", @"", 0, 31);
+    command(camera, @"Front", @"", 0, 32);
+    command(camera, @"Back", @"", 0, 33);
+    command(camera, @"Left", @"", 0, 34);
+    command(camera, @"Right", @"", 0, 35);
+    command(camera, @"Isometric", @"", 0, 36);
+    [camera addItem:NSMenuItem.separatorItem];
+    command(camera, @"Flat (Orthographic)", @"", 0, 37);
+    command(camera, @"Perspective", @"", 0, 38);
     [view addItem:NSMenuItem.separatorItem];
     command(view, @"Animate", @"", 0, 21);
     command(view, @"Motion Studio", @"", 0, 18);

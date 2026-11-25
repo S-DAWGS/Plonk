@@ -31,6 +31,7 @@ struct SceneState {
     workplanes: Vec<Workplane>,
     active_workplane: Option<usize>,
     study: Vec<String>,
+    params: Vec<String>,
     animation: cad_model::Animation,
 }
 
@@ -45,6 +46,7 @@ impl SceneState {
             workplanes: doc.workplanes().to_vec(),
             active_workplane: doc.active_workplane_index(),
             study: doc.study().to_vec(),
+            params: doc.params().to_vec(),
             animation: doc.animation().clone(),
         }
     }
@@ -69,6 +71,7 @@ impl SceneState {
                 .eq(doc.ids().map(|id| doc.body_info(id)))
             && self.sketches.iter().cloned().eq(Self::sketches(doc))
             && self.study == doc.study()
+            && self.params == doc.params()
     }
 }
 
@@ -142,6 +145,42 @@ impl Files {
         }
     }
 
+    /// Quitting: keep unsaved work without asking. A scene with a file is
+    /// saved to it (and kept as a version); an untitled one is kept as a
+    /// backup, offered by Recover next launch. Returns what was done.
+    pub fn save_on_quit(&mut self, doc: &Document) -> Option<String> {
+        if !self.unsaved(doc) {
+            return None;
+        }
+        let Some(path) = self.path.clone() else {
+            let backup =
+                Backup::write(&self.root, self.backup.as_ref(), self.path.as_deref(), doc);
+            return Some(match backup {
+                Ok(backup) => {
+                    self.backup = Some(backup);
+                    "Kept the untitled scene for Recover".into()
+                }
+                Err(error) => format!("Couldn't keep the untitled scene: {error}"),
+            });
+        };
+        let mut bytes = Vec::new();
+        let written = cad_io::encode(doc, &mut bytes).and_then(|()| fs::write(&path, &bytes));
+        Some(match written {
+            Ok(()) => {
+                self.saved = SceneState::capture(doc);
+                self.recovered = false;
+                self.discard_backup();
+                let _ = crate::versions::save(&path, doc, "Saved on quit", true);
+                format!("Saved {} on quit", path.display())
+            }
+            Err(error) => {
+                // The file couldn't be written: keep a backup instead.
+                let _ = Backup::write(&self.root, self.backup.as_ref(), Some(&path), doc);
+                format!("Couldn't save on quit ({error}); kept a backup")
+            }
+        })
+    }
+
     fn discard_backup(&mut self) {
         if let Some(backup) = self.backup.take() {
             let _ = backup.discard();
@@ -156,7 +195,7 @@ impl Files {
             .and_then(|p| p.file_name())
             .map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
         let dot = if self.unsaved(doc) { " •" } else { "" };
-        format!("{name}{dot} — CasCADe")
+        format!("{name}{dot} — Plonk")
     }
 
     fn start(&self) -> PathBuf {
@@ -176,9 +215,9 @@ impl Files {
     /// Ask for a scene file and load it into `doc`. `None` when cancelled.
     pub fn open(&mut self, doc: &mut Document) -> Option<String> {
         let path = rfd::FileDialog::new()
-            .set_title("Open a CasCADe scene")
+            .set_title("Open a Plonk scene")
             .set_directory(self.start())
-            .add_filter("CasCADe scene", &["cadscene"])
+            .add_filter("Plonk scene", &["cadscene"])
             .pick_file()?;
         self.open_path(doc, path).1
     }
@@ -228,7 +267,7 @@ impl Files {
                     .set_title("Save the scene")
                     .set_directory(self.start())
                     .set_file_name(format!("{}.cadscene", self.stem()))
-                    .add_filter("CasCADe scene", &["cadscene"])
+                    .add_filter("Plonk scene", &["cadscene"])
                     .save_file()?,
                 "cadscene",
             ),
@@ -311,6 +350,30 @@ impl Files {
             )
             }
             Err(error) => format!("STL export failed: {error}"),
+        })
+    }
+
+    /// Every shown body as its own object in a 3MF file.
+    pub fn export_3mf(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
+        for (index, body) in doc.bodies().iter().enumerate() {
+            if let Err(error) = kernel.evaluate(body).as_ref() {
+                return Some(format!("3MF export failed on body {}: {error}", index + 1));
+            }
+        }
+        let file = match cad_io::write_3mf(doc, kernel) {
+            Ok(file) => file,
+            Err(error) => return Some(error),
+        };
+        let path = self.export_path("Export 3MF for 3D printing", "3MF", &["3mf"])?;
+        Some(match fs::write(&path, &file.bytes) {
+            Ok(()) => format!(
+                "Exported {} ({} part{}, {} triangles, in mm)",
+                path.display(),
+                file.objects,
+                if file.objects == 1 { "" } else { "s" },
+                file.triangles
+            ),
+            Err(error) => format!("3MF export failed: {error}"),
         })
     }
 
@@ -586,6 +649,38 @@ fn import_dxf_text(
 #[cfg(test)]
 mod dxf_import_tests {
     use super::*;
+
+    #[test]
+    fn quitting_saves_to_the_file_or_keeps_a_backup() {
+        let dir = std::env::temp_dir().join(format!("cascade-quit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scene = dir.join("Box.cadscene");
+        let mut doc = Document::default();
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        fs::write(&scene, &bytes).unwrap();
+        // Never touch the real app data: its backups feed the Recover prompt
+        // and its recent list is the File menu's. So no path in `new`.
+        let mut files = Files::new(None, dir.clone(), &doc);
+        files.root = dir.join("app-data");
+        files.path = Some(scene.clone());
+        assert_eq!(files.save_on_quit(&doc), None, "nothing to save");
+        doc.add(cad_model::Body::new([0.; 3], [5.; 3]).unwrap());
+        assert!(files.save_on_quit(&doc).unwrap().contains("on quit"));
+        let saved = cad_io::decode(&fs::read_to_string(&scene).unwrap()).unwrap();
+        assert_eq!(saved.bodies().len(), 1);
+        assert!(!files.unsaved(&doc));
+        let scene = fs::canonicalize(&scene).unwrap();
+        assert_eq!(crate::versions::list(&scene)[0].name, "Saved on quit");
+
+        // Untitled: a backup that Recover will offer.
+        let mut untitled = Files::new(None, dir.clone(), &Document::default());
+        untitled.root = dir.join("app-data");
+        assert!(untitled.save_on_quit(&doc).unwrap().contains("Recover"));
+        assert_eq!(untitled.recovery_candidates().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_plate_dxf_becomes_one_sketch_with_five_shapes() {

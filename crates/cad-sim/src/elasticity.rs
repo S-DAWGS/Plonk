@@ -1,7 +1,9 @@
-//! Three-dimensional, small-strain finite elements on an axis-aligned cuboid.
+//! Three-dimensional, small-strain finite elements on cuboids and voxelized solids.
 //! Inputs use mm, N and MPa. Each hexahedral cell is split into six P1 tetrahedra.
 
+mod printed;
 mod solid;
+pub use printed::{Filament, PrintFailure, PrintSettings};
 pub use solid::{Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
 

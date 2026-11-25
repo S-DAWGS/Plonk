@@ -1,3 +1,4 @@
+mod align;
 mod animation;
 mod ar_export;
 mod board;
@@ -15,15 +16,23 @@ mod inspector;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod modeling;
+mod mold;
+mod constraints;
+mod params;
+mod calibration;
+mod orient;
+mod text;
 mod motion_studio;
 mod outliner;
 mod part_tester;
 mod print;
+mod print_preview;
 mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
 mod recovery;
 mod render;
+mod scan;
 mod schematic;
 mod scratch;
 mod selection;
@@ -33,8 +42,12 @@ mod snapping;
 mod snapshot;
 mod stress;
 mod theme;
+mod touch;
 mod thermal;
+mod threads;
 mod wind;
+mod versions;
+mod window_state;
 mod workplanes;
 use cad_model::{Body, BodyId, Document, Motion};
 use camera::Camera;
@@ -58,9 +71,12 @@ enum AppEvent {
     /// File → Open Recent, Export → Face as DXF and Import DXF as Sketch.
     #[cfg(target_os = "macos")]
     File(recent_menu::FileCommand),
+    #[cfg(target_os = "macos")]
+    Scan(Vec<PathBuf>),
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    recovery::carry_over_old_data();
     let mut args = env::args_os().skip(1).peekable();
     let smoke = args.peek().is_some_and(|arg| arg == "--smoke");
     if smoke {
@@ -116,14 +132,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
-    let window = Arc::new(
-        WindowBuilder::new()
-            .with_title(&title)
-            .with_theme(Some(winit::window::Theme::Dark))
-            .with_inner_size(winit::dpi::LogicalSize::new(1000., 680.))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(740., 480.))
-            .build(&events)?,
-    );
+    // Open where it was last time, or big on the main screen the first time.
+    let screens: Vec<window_state::Screen> = events
+        .primary_monitor()
+        .into_iter()
+        .chain(events.available_monitors())
+        .map(|m| {
+            let scale = m.scale_factor();
+            let at = m.position().to_logical::<f64>(scale);
+            let size = m.size().to_logical::<f64>(scale);
+            window_state::Screen {
+                x: at.x,
+                y: at.y,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect();
+    let placement = (!smoke)
+        .then(|| {
+            window_state::choose(
+                window_state::load(&recovery::application_data()),
+                &screens,
+            )
+        })
+        .flatten();
+    let mut builder = WindowBuilder::new()
+        .with_title(&title)
+        .with_theme(Some(winit::window::Theme::Dark))
+        .with_inner_size(winit::dpi::LogicalSize::new(1000., 680.))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(
+            window_state::MIN_SIZE[0],
+            window_state::MIN_SIZE[1],
+        ));
+    if let Some(p) = placement {
+        builder = builder
+            .with_inner_size(winit::dpi::LogicalSize::new(p.width, p.height))
+            .with_position(winit::dpi::LogicalPosition::new(p.x, p.y))
+            .with_maximized(p.maximised);
+    }
+    let window = Arc::new(builder.build(&events)?);
     let mut renderer = pollster::block_on(render::Renderer::new(window.clone()))?;
     let mut camera = Camera::default();
     let ctx = egui::Context::default();
@@ -136,6 +184,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     );
     let mut inspector = inspector::Inspector::default();
+    let mut constraint_panel = constraints::Panel::default();
+    let mut threads = threads::Panel::default();
+    let mut scans = scan::Scans::default();
     let mut mode = Mode::default();
     let mut palette = commands::Palette::default();
     let mut simulation = simulation::Panel::default();
@@ -143,6 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The material and quality chosen last time.
     print_panel.profile = print_profile::PrintProfile::load();
     let mut outliner = outliner::Outliner::default();
+    let mut touch_bar = touch::Bar::default();
     let mut show_layers = true;
     let mut show_inspector = true;
     let mut modeling = modeling::Modeling::default();
@@ -176,6 +228,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut displayed_view = None;
     window.request_redraw();
     events.run(move |event, target| {
+        // Closing the window, ⌘Q and Quit from the Dock all end here: keep
+        // unsaved work (saved to its file, or a backup when untitled).
+        if let Event::LoopExiting = event {
+            if !smoke {
+                if let Some(message) = files.save_on_quit(&doc) {
+                    eprintln!("{message}");
+                }
+                // Remember where the window was and how big.
+                let scale = window.scale_factor();
+                // The content's corner, which is what the builder's position sets.
+                if let Ok(at) = window.inner_position() {
+                    let at = at.to_logical::<f64>(scale);
+                    let size = window.inner_size().to_logical::<f64>(scale);
+                    let _ = window_state::save(
+                        &recovery::application_data(),
+                        window_state::Placement {
+                            x: at.x,
+                            y: at.y,
+                            width: size.width,
+                            height: size.height,
+                            maximised: window.is_maximized(),
+                        },
+                    );
+                }
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         if matches!(event, Event::NewEvents(StartCause::Init)) {
             mac_menu::install(native_events.clone());
@@ -193,12 +272,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.request_redraw();
                 return;
             }
+            // ⌘A while typing in a text box selects its text, not every body.
+            if tag == 25 && ctx.wants_keyboard_input() {
+                ui.egui_input_mut().events.push(egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+                window.request_redraw();
+                return;
+            }
             let request = match tag {
                 1 => Some(Request::Open),
                 2 => Some(Request::Save),
                 3 => Some(Request::SaveAs),
                 4 => Some(Request::ImportStep),
                 5 => Some(Request::ExportStl),
+                27 => Some(Request::Export3mf),
                 6 => Some(Request::ExportStep),
                 7 => Some(Request::Undo),
                 8 => Some(Request::Redo),
@@ -210,6 +302,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 20 => Some(Request::Enclosure),
                 21 => Some(Request::Animate),
                 22 => Some(Request::ExportUsdz),
+                23 => Some(Request::Duplicate),
+                24 => Some(Request::SaveVersion),
+                25 => Some(Request::SelectAll),
                 _ => None,
             };
             if let Some(request) = request {
@@ -227,9 +322,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 11 => modeling.grid = !modeling.grid,
                 12 => modeling.snap.on = !modeling.snap.on,
                 13 => camera = Camera::default(),
+                30..=36 => {
+                    let (action, ..) = display::VIEWS[(tag - 30) as usize];
+                    if let Some((yaw, pitch)) = display::angles(action) {
+                        set_view(&mut camera, yaw, pitch);
+                    }
+                }
+                37 | 38 => camera.perspective = tag == 38,
                 14 => theme::toggle_transparency(&ctx),
+                #[cfg(target_os = "macos")]
+                26 if recovery.is_empty() => scan::choose(&window, native_events.clone()),
                 _ => {}
             }
+            window.request_redraw();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Event::UserEvent(AppEvent::Scan(paths)) = event {
+            modeling.cancel();
+            modeling.status = Some(scans.import_paths(&paths, &mut doc, &mut camera));
+            show_inspector = true;
             window.request_redraw();
             return;
         }
@@ -357,6 +469,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if palette.is_open() {
                     return;
                 }
+                if state == ElementState::Pressed
+                    && !response.consumed
+                    && !modeling.active()
+                    && cursor.is_some_and(|(x, y)| {
+                        scans.click(
+                            egui::pos2(x as f32 / pixels, y as f32 / pixels),
+                            workspace,
+                            view,
+                            &doc,
+                        )
+                    })
+                {
+                    gesture = None;
+                    window.request_redraw();
+                    return;
+                }
                 if animator.open {
                     if state == ElementState::Released && animator.end_drag() {
                         window.request_redraw();
@@ -421,7 +549,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             window.request_redraw();
                             return;
                         }
-                        if matches!(mode, Mode::Body | Mode::Edge) && held.shift_key() {
+                        if matches!(mode, Mode::Body | Mode::Edge) && (held.shift_key() || touch_bar.shift) {
                             boxing = Some(point);
                             return;
                         }
@@ -666,8 +794,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Key::Named(NamedKey::Escape) => "Esc",
                     Key::Named(NamedKey::Space) => " ",
                     Key::Named(NamedKey::Backspace) => "Backspace",
-                    _ => return,
+                    // Other keys (Tab, Enter, arrows) are egui's: draw a frame
+                    // so it sees them now, not at the next mouse move.
+                    _ => {
+                        window.request_redraw();
+                        return;
+                    }
                 };
+                if key == "Esc" {
+                    scans.cancel_measure();
+                }
                 if key == "Esc" && simulation.showing_stress() && simulation.stress.picking() {
                     simulation.stress.cancel_pick();
                 } else if key == "Esc"
@@ -775,7 +911,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if electronics.tab.is_some() && recovery.is_empty() {
-                    let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                    params::publish(&doc);
+                let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
                         electronics.show(ctx, files.path.as_deref());
                     });
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
@@ -808,7 +945,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if print_panel.open || print_panel.busy() {
                         start_slice =
-                            print_panel.draw(ctx, print::body_count(&doc, &inspector.all(&doc)));
+                            print_panel.draw(ctx, &doc, &kernel, &inspector.all(&doc));
                     }
                     if animator.open && modeling.active() {
                         animator.open = false;
@@ -832,6 +969,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         simulation.inlet.cancel_pick();
                     }
                     modeling.status_bar(ctx, preview_error.as_deref());
+                    // Before the tool panel: Enter in the Tab box applies this frame.
+                    modeling.quick_box(ctx, &mut doc, &kernel, workspace);
                     if animator.open {
                         animator.timeline(ctx, &doc);
                     }
@@ -900,6 +1039,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if simulation.open {
                                         preview_error = None;
                                         simulation.material = print_panel.profile.material;
+                                        simulation.stress.set_print_profile(print_panel.profile);
                                         simulation.show(ui, &doc, inspector.selected(), &kernel);
                                     } else if animator.open {
                                         mode = Mode::Body;
@@ -955,18 +1095,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         preview_error = None;
                                         ui.heading("Inspector");
                                         ui.separator();
+                                        if let Some(curve) = modeling.selected_curve {
+                                            constraint_panel.ui(ui, &mut doc, curve, modeling.paired_curve);
+                                        }
                                         inspector.draw(ui, &mut doc, &kernel);
+                                        if threads.show(
+                                            ui,
+                                            &mut doc,
+                                            &kernel,
+                                            inspector.selected_face(),
+                                        ) {
+                                            inspector.reset(&doc);
+                                        }
+                                        scans.inspector(ui, &mut doc, &kernel);
                                     }
                                 });
                         });
                     }
                     let old_plane = doc.active_workplane().map(|p| (p.axis(), p.offset()));
                     if let Some(id) = show_layers
-                        .then(|| outliner.draw(ctx, &mut doc, inspector.selected()))
+                        .then(|| {
+                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
+                        })
                         .flatten()
                     {
                         modeling.cancel();
                         inspector.select_body(&doc, id);
+                    }
+                    if let Some(message) = outliner.status.take() {
+                        modeling.status = Some(message);
+                    }
+                    if std::mem::take(&mut outliner.jumped) {
+                        // Like Undo: tools and picks may point at what changed.
+                        modeling.cancel();
+                        inspector.reset(&doc);
+                        reload_study = true;
+                    }
+                    if let Some(version) = outliner.restore.take() {
+                        modeling.status = Some(restore_version(&mut doc, files.path.as_deref(), &version));
+                        modeling.cancel();
+                        inspector.select(&doc, None);
+                        reload_study = true;
+                        outliner.refresh_versions = true;
                     }
                     if old_plane != doc.active_workplane().map(|p| (p.axis(), p.offset())) {
                         modeling.workplane_changed();
@@ -1000,13 +1170,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     modeling.overlay(ctx, &doc, workspace, render_view, timeline_visible);
                     simulation.heat_overlay(ctx, workspace, render_view);
+                    scans.draw(ctx, workspace, render_view, &doc);
 
-                    if !palette.is_open() {
+                    let picked_view = if palette.is_open() {
+                        None
+                    } else {
                         display_mode.toolbar(ctx, workspace);
-                    }
+                        if let Some(axis) = modeling.section {
+                            let range = modeling::section_range(&doc, axis);
+                            display::section_bar(
+                                ctx,
+                                workspace,
+                                &mut modeling.section,
+                                &mut modeling.section_at,
+                                &mut modeling.section_flip,
+                                range,
+                            );
+                        }
+                        display::camera_bar(ctx, workspace, &camera)
+                    };
+
+                    let touch_command = match touch_bar.show(ctx, workspace, modeling.active()) {
+                        Some(touch::Key::Values) => {
+                            modeling.open_values();
+                            ctx.request_repaint();
+                            None
+                        }
+                        Some(touch::Key::Apply) => {
+                            modeling.commit(&mut doc, &kernel);
+                            inspector.reset(&doc);
+                            None
+                        }
+                        Some(touch::Key::Cancel) => {
+                            modeling.cancel();
+                            None
+                        }
+                        Some(touch::Key::Command(action)) => Some(action),
+                        None => None,
+                    };
 
                     let palette_was_open = palette.is_open();
-                    selected_command = palette.show(ctx);
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command);
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
@@ -1051,6 +1255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if recovered_or_opened {
                     reload_study = true;
                     new_scene = true;
+                    scans = scan::Scans::default();
                     modeling.cancel();
                     inspector.select(&doc, None);
                     camera = Camera::default();
@@ -1063,6 +1268,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = mode;
                     } else if action == Action::CycleDisplay {
                         display_mode = display_mode.next();
+                    } else if action == Action::Thread {
+                        modeling.cancel();
+                        mode = Mode::Face;
+                        show_inspector = true;
+                        threads.open();
+                        window.request_redraw();
                     } else {
                         execute(
                             action,
@@ -1074,6 +1285,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &snapshot_dir,
                         );
                     }
+                    window.request_redraw();
+                }
+                if std::mem::take(&mut print_panel.make_kit) {
+                    modeling.status = Some(
+                        match calibration::add_kit(&mut doc, &kernel, cad_fit::inserts::DEFAULT) {
+                            Ok(_) => "Added the printer test kit on the Test prints layer".into(),
+                            Err(error) => format!("Couldn't make the test kit: {error}"),
+                        },
+                    );
+                    window.request_redraw();
+                }
+                if let Some((id, motion, name)) = print_panel.turn.take() {
+                    let turned = doc
+                        .index_of(id)
+                        .map(|i| doc.bodies()[i].moved(&motion))
+                        .transpose()
+                        .and_then(|body| body.ok_or("The part is gone"))
+                        .and_then(|body| doc.modify(id, body));
+                    modeling.status = Some(match turned {
+                        Ok(()) => {
+                            doc.name_last_step(name.clone());
+                            name
+                        }
+                        Err(error) => format!("Couldn't turn it: {error}"),
+                    });
                     window.request_redraw();
                 }
                 if start_slice {
@@ -1103,6 +1339,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if message.is_some() {
                                 reload_study = true;
                                 new_scene = true;
+                                scans = scan::Scans::default();
                                 modeling.cancel();
                                 inspector.select(&doc, None);
                                 camera = Camera::default();
@@ -1191,9 +1428,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             palette.toggle();
                             None
                         }
-                        Request::Save => files.save(&doc, false),
-                        Request::SaveAs => files.save(&doc, true),
+                        Request::Save | Request::SaveAs => {
+                            let message = files.save(&doc, request == Request::SaveAs);
+                            // Every save also keeps an automatic version.
+                            if message.as_deref().is_some_and(|m| m.starts_with("Saved")) {
+                                if let Some(scene) = files.path.as_deref() {
+                                    let _ = versions::save(scene, &doc, "Saved", true);
+                                    outliner.refresh_versions = true;
+                                }
+                            }
+                            message
+                        }
+                        Request::SaveVersion => {
+                            show_layers = true;
+                            outliner.start_naming();
+                            None
+                        }
                         Request::ExportStl => files.export_stl(&doc, &kernel),
+                        Request::Export3mf => files.export_3mf(&doc, &kernel),
                         Request::OpenCura => Some(
                             print_panel
                                 .open_in_cura(&doc, &inspector.all(&doc), &kernel)
@@ -1221,6 +1473,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             modeling.pattern(&doc, selected);
                             None
                         }
+                        Request::Duplicate => {
+                            Some(duplicate(&mut doc, &mut inspector, &mut modeling))
+                        }
+                        Request::SelectAll => Some(select_all(&doc, &mut inspector, &mut modeling)),
                     };
                     if message.is_some() {
                         modeling.status = message;
@@ -1285,8 +1541,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
                 shown.retain(|(id, _)| doc.index_of(*id).is_none() || doc.is_body_shown(*id));
+                // The toolpath preview stands in for the bodies it was sliced from.
+                shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 if let Some(axis) = modeling.section.filter(|_| !animator.open) {
-                    shown = modeling::sectioned(shown, axis, &kernel);
+                    shown = modeling::sectioned(
+                        shown,
+                        axis,
+                        modeling.section_at,
+                        modeling.section_flip,
+                        &kernel,
+                    );
                 }
                 let chosen =
                     if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
@@ -1371,6 +1635,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .lines
                     .extend(motion.overlay_lines(render_view, &doc, &study));
                 points.lines.extend(fits.overlay_lines(render_view));
+                points.lines.extend(print_panel.preview_lines(
+                    &doc,
+                    &kernel,
+                    &inspector.all(&doc),
+                    render_view,
+                ));
                 display_meshes.end_frame();
                 // X-ray sorts every triangle back to front, which needs them on the CPU.
                 if display_mode == DisplayMode::Xray {
@@ -1445,6 +1715,79 @@ fn movable(
         .filter(|&id| doc.is_body_shown(id) && !doc.is_body_locked(id))
 }
 
+/// Swap the scene for a saved version, keeping what was there as a version
+/// first so nothing is lost.
+fn restore_version(
+    doc: &mut cad_model::Document,
+    scene: Option<&std::path::Path>,
+    version: &versions::Version,
+) -> String {
+    let loaded = match versions::load(&version.path) {
+        Ok(loaded) => loaded,
+        Err(error) => return format!("Couldn't restore that version: {error}"),
+    };
+    let title = if version.auto { "Saved".to_owned() } else { version.name.clone() };
+    if let Some(scene) = scene {
+        if let Err(error) = versions::save(scene, doc, &format!("Before restoring {title}"), false) {
+            return format!("Didn't restore: couldn't keep the current scene first ({error})");
+        }
+    }
+    *doc = loaded;
+    format!(
+        "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
+        versions::ago(version.saved)
+    )
+}
+
+/// Select every body that is shown and not locked.
+fn select_all(
+    doc: &cad_model::Document,
+    inspector: &mut inspector::Inspector,
+    modeling: &mut modeling::Modeling,
+) -> String {
+    modeling.cancel();
+    let ids: Vec<_> = doc
+        .ids()
+        .filter(|&id| doc.is_body_shown(id) && !doc.is_body_locked(id))
+        .collect();
+    inspector.select(doc, None);
+    inspector.add_bodies(doc, &ids);
+    match ids.len() {
+        0 => "Nothing to select".into(),
+        1 => "Selected 1 body".into(),
+        n => format!("Selected {n} bodies  ·  Align them in the Inspector"),
+    }
+}
+
+/// Copy the selected body in place, select the copy and start moving it, so
+/// it can be dragged away or placed exactly with Tab. Undo removes the copy.
+fn duplicate(
+    doc: &mut cad_model::Document,
+    inspector: &mut inspector::Inspector,
+    modeling: &mut modeling::Modeling,
+) -> String {
+    let Some(id) = inspector.selected().filter(|&id| doc.is_body_shown(id)) else {
+        return "Select a body to duplicate it.".into();
+    };
+    let Some(body) = doc.index_of(id).map(|i| doc.bodies()[i].clone()) else {
+        return "Select a body to duplicate it.".into();
+    };
+    let copy = doc.add_all(vec![body])[0];
+    let mut info = doc.body_info(id);
+    let name = info.name.clone();
+    info.name = format!("{name} copy");
+    info.visible = true;
+    // A copy of a circuit board piece is a plain body: leaving it on the board
+    // layer would make it part of the board the next time the PCB is rebuilt.
+    if board::is_board_piece(doc, id) {
+        info.layer = cad_model::PARTS_LAYER;
+    }
+    doc.set_body_info(copy, info);
+    inspector.select_body(doc, copy);
+    modeling.move_body(Some(copy));
+    format!("Duplicated {name}. Drag it away, or press Tab to type how far.")
+}
+
 fn change_mode(
     mode: &mut Mode,
     new_mode: Mode,
@@ -1459,7 +1802,27 @@ fn change_mode(
     }
 }
 
+/// Run a command. A new undo step it makes is named after its message.
 fn execute(
+    action: Action,
+    modeling: &mut modeling::Modeling,
+    inspector: &mut inspector::Inspector,
+    doc: &mut cad_model::Document,
+    camera: &mut Camera,
+    kernel: &cad_occt::OcctKernel,
+    snapshot_dir: &std::path::Path,
+) {
+    let depth = doc.history_depth();
+    let before = modeling.status.clone();
+    execute_action(action, modeling, inspector, doc, camera, kernel, snapshot_dir);
+    if doc.history_depth() > depth {
+        if let Some(message) = modeling.status.as_deref().filter(|m| Some(*m) != before.as_deref()) {
+            doc.name_last_step(modeling::step_name(message));
+        }
+    }
+}
+
+fn execute_action(
     action: Action,
     modeling: &mut modeling::Modeling,
     inspector: &mut inspector::Inspector,
@@ -1473,7 +1836,7 @@ fn execute(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle
@@ -1537,10 +1900,17 @@ fn execute(
         Action::Rotate => modeling.rotate_body(movable(doc, inspector)),
         Action::Combine => modeling.combine(movable(doc, inspector)),
         Action::Measure => modeling.measure_tool(),
-        Action::ViewTop => set_view(camera, 0., std::f32::consts::FRAC_PI_2),
-        Action::ViewFront => set_view(camera, 0., 0.),
-        Action::ViewRight => set_view(camera, -std::f32::consts::FRAC_PI_2, 0.),
-        Action::ViewIso => set_view(camera, -std::f32::consts::FRAC_PI_4, 0.6155),
+        Action::ViewTop
+        | Action::ViewBottom
+        | Action::ViewFront
+        | Action::ViewBack
+        | Action::ViewLeft
+        | Action::ViewRight
+        | Action::ViewIso => {
+            if let Some((yaw, pitch)) = display::angles(action) {
+                set_view(camera, yaw, pitch);
+            }
+        }
         Action::Perspective => {
             camera.perspective = !camera.perspective;
             modeling.status = Some(
@@ -1576,6 +1946,7 @@ fn execute(
                 Some(2) => None,
                 Some(axis) => Some(axis + 1),
             };
+            modeling.section_at = None;
             modeling.status = Some(match modeling.section {
                 Some(axis) => format!("Section view: cut across {}", ["X", "Y", "Z"][axis]),
                 None => "Section view off".into(),
@@ -1634,10 +2005,17 @@ fn execute(
         }
         Action::Delete => {
             if let Some(index) = modeling.selected_curve.take() {
+                modeling.paired_curve = None;
+                let rules = constraints::read(doc);
                 modeling.status = doc.remove_curves(&[index]).map_or_else(
                     |error| Some(error.into()),
                     |()| Some("Deleted a sketch curve".into()),
                 );
+                // Its constraints go too; the rest follow their curves.
+                if !rules.is_empty() {
+                    let kept = constraints::after_delete(&rules, index);
+                    let _ = doc.change_params(constraints::lines_with(doc, &kept), Vec::new());
+                }
                 return;
             }
             let precise =
@@ -1648,6 +2026,36 @@ fn execute(
             } else {
                 inspector.delete(doc);
             }
+        }
+        Action::TestKit => {
+            modeling.status = Some(match calibration::add_kit(doc, kernel, cad_fit::inserts::DEFAULT) {
+                Ok(_) => "Added the printer test kit on the Test prints layer. Print it, then pick what fitted in Slice & Export → My printer".into(),
+                Err(error) => format!("Couldn't make the test kit: {error}"),
+            });
+        }
+        Action::Text => {
+            inspector.open_text();
+            modeling.status = Some(if inspector.selected().is_some() {
+                "Type your text in the Inspector".into()
+            } else {
+                "Select the part to put text on, then Add text again".into()
+            });
+        }
+        Action::Mold => {
+            inspector.open_mold();
+            modeling.status = Some(if inspector.selected().is_some() {
+                "Set up the mold in the Inspector".into()
+            } else {
+                "Select the part to mold, then Make a mold again".into()
+            });
+        }
+        Action::SelectAll => {
+            let message = select_all(doc, inspector, modeling);
+            modeling.status = Some(message);
+        }
+        Action::Duplicate => {
+            let message = duplicate(doc, inspector, modeling);
+            modeling.status = Some(message);
         }
         Action::Snapshot | Action::Obj => {
             let obj = action == Action::Obj;
@@ -1692,6 +2100,33 @@ fn center_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_copies_in_place_and_starts_moving_the_copy() {
+        let mut doc = Document::from_bodies(vec![Body::new([10., -4., 7.], [12., 6., 8.]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        let mut info = doc.body_info(id);
+        info.name = "Bracket".into();
+        doc.set_body_info(id, info);
+        let mut inspector = inspector::Inspector::default();
+        let mut modeling = modeling::Modeling::default();
+        assert_eq!(
+            duplicate(&mut doc, &mut inspector, &mut modeling),
+            "Select a body to duplicate it."
+        );
+        inspector.select_body(&doc, id);
+        let message = duplicate(&mut doc, &mut inspector, &mut modeling);
+        assert!(message.starts_with("Duplicated Bracket"), "{message}");
+        assert_eq!(doc.bodies().len(), 2);
+        assert_eq!(doc.bodies()[0], doc.bodies()[1]);
+        let copy = doc.id_at(1).unwrap();
+        assert_eq!(doc.body_info(copy).name, "Bracket copy");
+        assert_eq!(inspector.selected(), Some(copy));
+        assert!(modeling.active());
+        // One Undo takes the copy away again.
+        doc.undo();
+        assert_eq!(doc.bodies().len(), 1);
+    }
 
     #[test]
     fn center_preserves_height_and_history_by_id() {

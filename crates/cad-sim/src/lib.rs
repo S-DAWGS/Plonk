@@ -1,4 +1,4 @@
-//! Small, verifiable simulation models for CasCADe previews.
+//! Small, verifiable simulation models for Plonk previews.
 pub mod convection;
 pub mod elasticity;
 pub mod external;

@@ -5,11 +5,10 @@
 //! The board is centred on the origin with its underside on the ground (z = 0),
 //! so it's easy to find and drop into a box. The original KiCad file is kept
 //! with the scene, unchanged, and is what Export KiCad Board writes back.
-use cad_model::{
-    Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Motion, Profile, Tessellator,
-};
+use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Motion, Profile};
 use cad_occt::OcctKernel;
 use cad_pcb::{kicad, Footprint, PadKind, Pcb, Side, Xy};
+use glam::{DMat3, DVec3};
 
 /// Holes drilled in the 3D board: every mounting hole, then up to this many of
 /// the biggest pin holes. Each hole re-cuts the board (about 0.2 s on a curvy
@@ -87,7 +86,7 @@ fn tidy(points: &[Xy]) -> Vec<Xy> {
 }
 
 /// A part's footprint rectangle (its courtyard, or around its pads) on the board.
-fn footprint_corners(fp: &Footprint) -> Option<[Xy; 4]> {
+pub(crate) fn footprint_corners(fp: &Footprint) -> Option<[Xy; 4]> {
     let (lo, hi) = fp.courtyard.or_else(|| {
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
@@ -105,22 +104,30 @@ fn footprint_corners(fp: &Footprint) -> Option<[Xy; 4]> {
     Some([lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]].map(|c| fp.to_board(c)))
 }
 
-/// Build the board and its parts as bodies, centred on the origin.
-pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
-    let mut notes = Vec::new();
-    let mut loops: Vec<Vec<Xy>> = pcb
+fn outlines(pcb: &Pcb) -> Vec<Vec<Xy>> {
+    let mut loops: Vec<_> = pcb
         .outline_loops()
         .iter()
         .map(|l| tidy(l))
         .filter(|l| l.len() >= 3)
         .collect();
+    loops.sort_by(|a, b| area(b).abs().total_cmp(&area(a).abs()));
+    loops
+}
+
+fn centre(pcb: &Pcb) -> Result<Xy, String> {
+    let (lo, hi) = pcb.bounds().ok_or("The board has no size.")?;
+    Ok(std::array::from_fn(|i| (lo[i] + hi[i]) / 2.))
+}
+
+/// Build the board and its parts as bodies, centred on the origin.
+pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
+    let mut notes = Vec::new();
+    let loops = outlines(pcb);
     if loops.is_empty() {
         return Err("The board has no outline (Edge.Cuts) to build from.".into());
     }
-    // The biggest loop is the board; any others are cut-outs.
-    loops.sort_by(|a, b| area(b).abs().total_cmp(&area(a).abs()));
-    let (lo, hi) = pcb.bounds().ok_or("The board has no size.")?;
-    let centre = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+    let centre = centre(pcb)?;
     let shift = |p: Xy| [p[0] - centre[0], p[1] - centre[1]];
     let t = pcb.thickness_mm;
     let outer: Vec<Xy> = loops[0].iter().map(|&p| shift(p)).collect();
@@ -269,28 +276,109 @@ fn board_bodies(doc: &Document) -> Vec<BodyId> {
     ids
 }
 
-/// Swap the old board bodies for new pieces in one undo step, named and on the
-/// board layer.
+/// The centre of the unplaced board is the model-space origin.
+pub(crate) struct Frame {
+    pub motion: Motion,
+    centre: Xy,
+}
+
+impl Frame {
+    pub fn at(&self, p: Xy, z: f64) -> DVec3 {
+        DVec3::from_array(
+            self.motion
+                .point([p[0] - self.centre[0], p[1] - self.centre[1], z]),
+        )
+    }
+
+    pub fn up(&self) -> DVec3 {
+        DVec3::from_array(self.motion.vector([0., 0., 1.]))
+    }
+}
+
+pub(crate) fn substrate(doc: &Document) -> Option<BodyId> {
+    (!doc.pcb().is_empty()).then_some(())?;
+    board_bodies(doc)
+        .into_iter()
+        .find(|&id| doc.body_info(id).name == "Board")
+}
+
+pub(crate) fn is_board_piece(doc: &Document, id: BodyId) -> bool {
+    !doc.pcb().is_empty()
+        && doc
+            .layers()
+            .get(doc.body_info(id).layer)
+            .is_some_and(|layer| layer.name == LAYER)
+}
+
+/// Recover the placement from the unchanged, ordered outline vertices in the
+/// base prism. This keeps rotation even for square boards and after reopening.
+pub(crate) fn frame(doc: &Document, pcb: &Pcb) -> Result<Frame, String> {
+    let centre = centre(pcb)?;
+    let id = substrate(doc).ok_or("The scene's Board body is missing.")?;
+    let shape = &doc.bodies()[doc.index_of(id).ok_or("The Board body is missing.")?];
+    let Body::Extruded { profile, .. } = shape else {
+        return Err("The Board body is no longer an outline prism.".into());
+    };
+    let loops = outlines(pcb);
+    let outer = loops.first().ok_or("The board outline is missing.")?;
+    let local: Vec<_> = outer
+        .iter()
+        .map(|p| DVec3::new(p[0] - centre[0], p[1] - centre[1], 0.))
+        .collect();
+    let world: Vec<_> = profile
+        .curves
+        .iter()
+        .map(|curve| match curve {
+            Curve::Line { a, .. } => Ok(DVec3::from_array(*a)),
+            _ => Err("The Board outline no longer matches the PCB."),
+        })
+        .collect::<Result<_, _>>()?;
+    if local.len() != world.len() || local.len() < 3 {
+        return Err("The Board outline no longer matches the PCB.".into());
+    }
+    let basis = |a: DVec3, b: DVec3, z: DVec3| {
+        let x = (b - a).try_normalize()?;
+        let y = z.cross(x).try_normalize()?;
+        Some(DMat3::from_cols(x, y, x.cross(y)))
+    };
+    let dst = basis(world[0], world[1], DVec3::from_array(profile.normal))
+        .ok_or("Invalid Board placement.")?;
+    let src = basis(local[0], local[1], DVec3::Z).ok_or("Invalid PCB outline.")?;
+    let matrix = dst * src.transpose();
+    let shift = world[0] - matrix * local[0];
+    if local
+        .iter()
+        .zip(world)
+        .any(|(&a, b)| (matrix * a + shift).distance(b) > 1e-5)
+    {
+        return Err("The Board outline was changed in 3D. Restore the original outline before editing the PCB.".into());
+    }
+    let rows = matrix.transpose().to_cols_array();
+    let motion = Motion::from_placement(std::array::from_fn(|i| {
+        if i < 9 {
+            rows[i]
+        } else {
+            shift[i - 9]
+        }
+    }));
+    Ok(Frame { motion, centre })
+}
+
+/// Swap the old board bodies for new pieces in one undo step.
 fn add_pieces(
     doc: &mut Document,
     old: &[BodyId],
     pieces: Vec<Piece>,
-    shift: [f64; 3],
+    motion: &Motion,
     file: Vec<String>,
-) {
-    let layer = board_layer(doc);
-    let motion = Motion::translation(shift);
+) -> Result<(), String> {
     let (names, bodies): (Vec<_>, Vec<_>) = pieces
         .into_iter()
-        .map(|p| {
-            let body = if shift == [0.; 3] {
-                p.body
-            } else {
-                p.body.moved(&motion).unwrap_or(p.body)
-            };
-            (p.name, body)
-        })
+        .map(|p| p.body.moved(motion).map(|body| (p.name, body)))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .unzip();
+    let layer = board_layer(doc);
     let ids = doc.replace_board(old, bodies, file);
     for (id, name) in ids.into_iter().zip(names) {
         doc.set_body_info(
@@ -302,10 +390,12 @@ fn add_pieces(
             },
         );
     }
+    Ok(())
 }
 
-/// The lowest corner of a body's real shape.
+#[cfg(test)]
 fn low_corner(kernel: &OcctKernel, body: &Body) -> Option<[f64; 3]> {
+    use cad_model::Tessellator;
     let mesh = kernel.shared_mesh(body);
     (!mesh.vertices.is_empty()).then(|| {
         [0, 1, 2].map(|i| {
@@ -328,15 +418,13 @@ pub fn scene_board(doc: &Document) -> Option<Pcb> {
 pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<String, String> {
     let Built { pieces, notes } = build(pcb, kernel)?;
     let old = board_bodies(doc);
-    // Line the new board's lowest corner up with the old one's.
-    let shift = old
-        .first()
-        .and_then(|&id| low_corner(kernel, &doc.bodies()[doc.index_of(id)?]))
-        .zip(low_corner(kernel, &pieces[0].body))
-        .map_or([0.; 3], |(was, now)| [0, 1, 2].map(|i| was[i] - now[i]));
+    let motion = match scene_board(doc) {
+        Some(previous) if !old.is_empty() => frame(doc, &previous)?.motion,
+        _ => Motion::translation([0.; 3]),
+    };
     let parts = pieces.len() - 1;
     let file = kicad::write(pcb).lines().map(str::to_string).collect();
-    add_pieces(doc, &old, pieces, shift, file);
+    add_pieces(doc, &old, pieces, &motion, file)?;
     let mut message = format!(
         "Board updated in 3D: {parts} parts, {} tracks, {} vias",
         pcb.tracks.len(),
@@ -364,13 +452,22 @@ pub fn import(
     } = build(&pcb, kernel)?;
     let parts = pieces.len() - 1;
     let replaced = !doc.pcb().is_empty();
+    let old = if replaced {
+        board_bodies(doc)
+    } else {
+        Vec::new()
+    };
+    let motion = match scene_board(doc) {
+        Some(previous) if !old.is_empty() => frame(doc, &previous)?.motion,
+        _ => Motion::translation([0.; 3]),
+    };
     add_pieces(
         doc,
-        &[],
+        &old,
         pieces,
-        [0.; 3],
+        &motion,
         text.lines().map(str::to_string).collect(),
-    );
+    )?;
     let (lo, hi) = pcb.bounds().unwrap_or(([0.; 2], [0.; 2]));
     let mut message = format!(
         "Imported {name}: {:.1} × {:.1} mm board, {:.1} mm thick, {parts} parts, {} nets",
@@ -563,6 +660,51 @@ mod tests {
         assert!(scene_board(&doc).unwrap().footprint("D1").is_none());
         doc.redo();
         assert_eq!(board_bodies(&doc).len(), 6);
+    }
+
+    #[test]
+    fn a_board_keeps_its_rotation_after_reopening_and_editing() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        import(&mut doc, &kernel, &kicad::write(&sample()), "sample").unwrap();
+        let motion = Motion::rotation(2, 133., [0.; 3])
+            .then(&Motion::rotation(0, 24., [3., 6., 9.]))
+            .then(&Motion::translation([33., -17., 22.]));
+        for id in board_bodies(&doc) {
+            let placed = doc.bodies()[doc.index_of(id).unwrap()]
+                .moved(&motion)
+                .unwrap();
+            doc.modify(id, placed).unwrap();
+        }
+        let mut text = Vec::new();
+        cad_io::encode(&doc, &mut text).unwrap();
+        let mut doc = cad_io::decode(std::str::from_utf8(&text).unwrap()).unwrap();
+        let mut pcb = scene_board(&doc).unwrap();
+        pcb.footprints
+            .push(part("LED_0805", "D1", [33., 20.], 28.).unwrap());
+        update(&mut doc, &kernel, &pcb).unwrap();
+        let frame = frame(&doc, &pcb).unwrap();
+        for p in [[0., 0., 0.], [10., 9., 3.], [0., 0., 1.]] {
+            let expected = DVec3::from_array(motion.point(p));
+            let actual = DVec3::from_array(frame.motion.point(p));
+            assert!(actual.distance(expected) < 1e-6, "{actual} vs {expected}");
+        }
+        let expected = build(&pcb, &kernel)
+            .unwrap()
+            .pieces
+            .pop()
+            .unwrap()
+            .body
+            .moved(&motion)
+            .unwrap();
+        let part = board_bodies(&doc)
+            .into_iter()
+            .find(|&id| doc.body_info(id).name.starts_with("D1 ·"))
+            .unwrap();
+        let actual = &doc.bodies()[doc.index_of(part).unwrap()];
+        for (a, b) in actual.bounds().0.into_iter().zip(expected.bounds().0) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 
     /// Regenerate `examples/usb-led-board.cadscene`:

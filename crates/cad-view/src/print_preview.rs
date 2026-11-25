@@ -1,0 +1,499 @@
+//! Seeing a print before printing it:
+//! - layer lines drawn on the model at the chosen layer height (no slicing);
+//! - the real toolpaths from CuraEngine, colour-coded, with a layer slider and
+//!   playback, plus print time, filament and cost;
+//! - a warning for overhangs steeper than 45°, which this preset prints
+//!   without support.
+use crate::camera::{Line, View};
+use cad_model::{BodyId, Document, Tessellator};
+use cad_occt::OcctKernel;
+
+/// What a stretch of extrusion is, from Cura's `;TYPE:` comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    OuterWall,
+    InnerWall,
+    Infill,
+    TopBottom,
+    Support,
+    Skirt,
+    Other,
+}
+
+impl Kind {
+    pub const SHOWN: [Kind; 6] = [
+        Kind::OuterWall,
+        Kind::InnerWall,
+        Kind::Infill,
+        Kind::TopBottom,
+        Kind::Support,
+        Kind::Skirt,
+    ];
+
+    fn from_type(name: &str) -> Self {
+        match name.trim() {
+            "WALL-OUTER" => Kind::OuterWall,
+            "WALL-INNER" => Kind::InnerWall,
+            "FILL" => Kind::Infill,
+            "SKIN" | "TOP-SURFACE" | "BOTTOM-SURFACE" => Kind::TopBottom,
+            "SUPPORT" | "SUPPORT-INTERFACE" => Kind::Support,
+            "SKIRT" => Kind::Skirt,
+            _ => Kind::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::OuterWall => "Outer wall",
+            Kind::InnerWall => "Inner walls",
+            Kind::Infill => "Infill",
+            Kind::TopBottom => "Top and bottom",
+            Kind::Support => "Support",
+            Kind::Skirt => "Skirt",
+            Kind::Other => "Other",
+        }
+    }
+
+    pub fn colour(self) -> [f32; 3] {
+        match self {
+            Kind::OuterWall => [0.96, 0.44, 0.33],
+            Kind::InnerWall => [0.38, 0.80, 0.45],
+            Kind::Infill => [0.95, 0.75, 0.30],
+            Kind::TopBottom => [0.95, 0.90, 0.40],
+            Kind::Support => [0.45, 0.70, 0.98],
+            Kind::Skirt => [0.62, 0.62, 0.66],
+            Kind::Other => [0.75, 0.75, 0.80],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub kind: Kind,
+}
+
+/// A sliced print, in the printer's coordinates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Toolpath {
+    pub layers: Vec<Vec<Segment>>,
+    /// Print time from the slicer (s).
+    pub seconds: u64,
+    /// Filament pushed through the nozzle (mm of 1.75 mm filament).
+    pub filament_mm: f64,
+}
+
+impl Toolpath {
+    /// The printed part's extent on the bed (skirt left out).
+    fn part_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for s in self.layers.iter().flatten().filter(|s| s.kind != Kind::Skirt) {
+            for p in [s.a, s.b] {
+                for i in 0..3 {
+                    low[i] = low[i].min(p[i]);
+                    high[i] = high[i].max(p[i]);
+                }
+            }
+        }
+        low[0].is_finite().then_some((low, high))
+    }
+}
+
+/// Read Cura G-code: every extruding move, by layer and kind.
+pub fn parse(gcode: &str) -> Toolpath {
+    let mut path = Toolpath::default();
+    let (mut x, mut y, mut z, mut e) = (0., 0., 0., 0.);
+    let mut absolute_e = true;
+    let mut kind = Kind::Other;
+    let mut layer: Option<usize> = None;
+    for line in gcode.lines() {
+        if let Some(rest) = line.strip_prefix(";LAYER:") {
+            layer = rest.trim().parse::<i64>().ok().filter(|n| *n >= 0).map(|_| {
+                path.layers.push(Vec::new());
+                path.layers.len() - 1
+            });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(";TYPE:") {
+            kind = Kind::from_type(rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(";TIME:") {
+            if let Ok(t) = rest.trim().parse::<f64>() {
+                path.seconds = t.max(0.) as u64;
+            }
+            continue;
+        }
+        let code = line.split(';').next().unwrap_or("").trim();
+        let mut words = code.split_ascii_whitespace();
+        let Some(command) = words.next() else {
+            continue;
+        };
+        let value = |letter: char| {
+            code.split_ascii_whitespace()
+                .skip(1)
+                .find_map(|w| w.strip_prefix(letter)?.parse::<f64>().ok())
+        };
+        match command {
+            "M82" => absolute_e = true,
+            "M83" => absolute_e = false,
+            "G92" => {
+                if let Some(v) = value('E') {
+                    e = v;
+                }
+            }
+            "G0" | "G1" => {
+                let (nx, ny, nz) = (value('X').unwrap_or(x), value('Y').unwrap_or(y), value('Z').unwrap_or(z));
+                let pushed = match value('E') {
+                    Some(v) if absolute_e => {
+                        let d = v - e;
+                        e = v;
+                        d
+                    }
+                    Some(v) => v,
+                    None => 0.,
+                };
+                if pushed > 0. {
+                    path.filament_mm += pushed;
+                    let moved = (nx - x) != 0. || (ny - y) != 0.;
+                    if let (Some(index), true) = (layer, moved) {
+                        path.layers[index].push(Segment {
+                            a: [x, y, nz],
+                            b: [nx, ny, nz],
+                            kind,
+                        });
+                    }
+                }
+                (x, y, z) = (nx, ny, nz);
+            }
+            _ => {}
+        }
+    }
+    path
+}
+
+/// Grams of 1.75 mm filament for `mm` of it, at `density` kg/m³.
+pub fn grams(mm: f64, density_kg_m3: f64) -> f64 {
+    let area_mm2 = std::f64::consts::PI * 0.875 * 0.875;
+    // mm³ → cm³ is ÷1000; kg/m³ → g/cm³ is ÷1000.
+    mm * area_mm2 / 1000. * density_kg_m3 / 1000.
+}
+
+/// "1 h 23 min" or "17 min".
+pub fn duration(seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60);
+    if minutes >= 60 {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+/// Every triangle of the bodies being printed, in model space.
+fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Vec<[[f64; 3]; 3]> {
+    let mut out = Vec::new();
+    for &id in ids {
+        let Some(index) = doc.index_of(id) else {
+            continue;
+        };
+        let mesh = kernel.shared_mesh(&doc.bodies()[index]);
+        for t in &mesh.triangles {
+            out.push(t.map(|i| mesh.vertices[i as usize]));
+        }
+    }
+    out
+}
+
+fn bounds_of(tris: &[[[f64; 3]; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for p in tris.iter().flatten() {
+        for i in 0..3 {
+            low[i] = low[i].min(p[i]);
+            high[i] = high[i].max(p[i]);
+        }
+    }
+    low[0].is_finite().then_some((low, high))
+}
+
+fn normal(t: &[[f64; 3]; 3]) -> ([f64; 3], f64) {
+    let u = [0, 1, 2].map(|i| t[1][i] - t[0][i]);
+    let v = [0, 1, 2].map(|i| t[2][i] - t[0][i]);
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len == 0. {
+        return ([0.; 3], 0.);
+    }
+    (n.map(|c| c / len), 0.5 * len)
+}
+
+/// Downward faces steeper than 45° that aren't on the bed: they print in mid
+/// air without support. Returns their area (mm²).
+pub fn overhang_area(tris: &[[[f64; 3]; 3]]) -> f64 {
+    let Some((low, _)) = bounds_of(tris) else {
+        return 0.;
+    };
+    tris.iter()
+        .filter(|t| t.iter().any(|p| p[2] > low[2] + 0.3))
+        .map(|t| normal(t))
+        .filter(|(n, _)| n[2] < -std::f64::consts::FRAC_1_SQRT_2)
+        .map(|(_, area)| area)
+        .sum()
+}
+
+/// Where each layer cuts the model: (segment, on an overhang?).
+pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> (Vec<([[f64; 3]; 2], bool)>, usize) {
+    let Some((low, high)) = bounds_of(tris) else {
+        return (Vec::new(), 1);
+    };
+    let count = ((high[2] - low[2]) / layer_mm).floor().max(0.) as usize;
+    let every = count.div_ceil(max_layers.max(1)).max(1);
+    let mut out = Vec::new();
+    for k in (1..=count).step_by(every) {
+        let z = low[2] + k as f64 * layer_mm;
+        for t in tris {
+            let crossing: Vec<[f64; 3]> = (0..3)
+                .filter_map(|i| {
+                    let (p, q) = (t[i], t[(i + 1) % 3]);
+                    ((p[2] - z) * (q[2] - z) < 0.).then(|| {
+                        let s = (z - p[2]) / (q[2] - p[2]);
+                        [p[0] + s * (q[0] - p[0]), p[1] + s * (q[1] - p[1]), z]
+                    })
+                })
+                .collect();
+            if let [a, b] = crossing[..] {
+                let over = normal(t).0[2] < -std::f64::consts::FRAC_1_SQRT_2;
+                out.push(([a, b], over));
+            }
+        }
+    }
+    (out, every)
+}
+
+/// The preview's state, kept by the Slice & Export panel.
+#[derive(Default)]
+pub struct Preview {
+    pub layer_lines: bool,
+    /// Show where supports would go, as pillars under the overhangs.
+    pub supports: bool,
+    /// Rough support plastic for the shown bodies as they sit now (mm³).
+    pub support_mm3: f64,
+    pillars: Vec<[[f64; 3]; 2]>,
+    pub toolpath: Option<Toolpath>,
+    /// Bodies the toolpath was sliced from; hidden while it shows.
+    pub bodies: Vec<BodyId>,
+    /// Shift from the printer's bed to model space.
+    shift: [f64; 3],
+    /// Layers shown: 1 to this many.
+    pub layer: usize,
+    pub playing: bool,
+    /// Kinds switched off in the legend.
+    pub hidden: Vec<Kind>,
+    /// Cached layer-line segments, for the bodies and layer height they're from.
+    cache: Option<(Vec<BodyId>, u64, Vec<([[f64; 3]; 2], bool)>)>,
+    pub overhang_mm2: f64,
+}
+
+impl Preview {
+    /// Show a fresh toolpath for `bodies`, lined up with them in the scene.
+    pub fn set_toolpath(&mut self, doc: &Document, kernel: &OcctKernel, bodies: Vec<BodyId>, path: Toolpath) {
+        let tris = triangles(doc, kernel, &bodies);
+        // Line the printed part up with the model: centre over centre, and
+        // each layer's lines mid-layer (Cura gives the top of the layer).
+        self.shift = match (bounds_of(&tris), path.part_bounds()) {
+            (Some((ml, mh)), Some((pl, ph))) => [
+                0.5 * (ml[0] + mh[0]) - 0.5 * (pl[0] + ph[0]),
+                0.5 * (ml[1] + mh[1]) - 0.5 * (pl[1] + ph[1]),
+                ml[2] - 0.1,
+            ],
+            _ => [0.; 3],
+        };
+        self.layer = path.layers.len();
+        self.bodies = bodies;
+        self.toolpath = Some(path);
+        self.playing = false;
+    }
+
+    /// Hide a body while its toolpath is on show.
+    pub fn hides(&self, id: BodyId) -> bool {
+        self.toolpath.is_some() && self.bodies.contains(&id)
+    }
+
+    /// The lines to draw this frame.
+    pub fn lines(&mut self, doc: &Document, kernel: &OcctKernel, ids: &[BodyId], layer_mm: f64, view: View) -> Vec<Line> {
+        if let Some(path) = &self.toolpath {
+            return self.toolpath_lines(path, view);
+        }
+        if !(self.layer_lines || self.supports) || ids.is_empty() {
+            return Vec::new();
+        }
+        let key = (layer_mm * 1e6) as u64;
+        let fresh = self.cache.as_ref().is_some_and(|(cached, k, _)| cached == ids && *k == key);
+        if !fresh {
+            let tris = triangles(doc, kernel, ids);
+            self.overhang_mm2 = overhang_area(&tris);
+            self.support_mm3 = crate::orient::measure(&tris).1;
+            self.pillars = crate::orient::pillars(&tris, 400);
+            let (segments, _) = layer_lines(&tris, layer_mm, 600);
+            self.cache = Some((ids.to_vec(), key, segments));
+        }
+        let (_, _, segments) = self.cache.as_ref().unwrap();
+        let mut lines: Vec<Line> = if self.layer_lines {
+            segments
+                .iter()
+                .map(|(s, over)| Line {
+                    a: view.project(s[0]),
+                    b: view.project(s[1]),
+                    color: if *over { [0.98, 0.35, 0.35] } else { [0.16, 0.19, 0.24] },
+                    width: if *over { 1.6 } else { 1.0 },
+                    bias: 0.0012,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.supports {
+            lines.extend(self.pillars.iter().map(|p| Line {
+                a: view.project(p[0]),
+                b: view.project(p[1]),
+                color: [0.98, 0.72, 0.30],
+                width: 1.3,
+                bias: 0.,
+            }));
+        }
+        lines
+    }
+
+    fn toolpath_lines(&self, path: &Toolpath, view: View) -> Vec<Line> {
+        let shown = self.layer.min(path.layers.len());
+        // Keep it quick: far below the current layer, draw only some layers.
+        let total: usize = path.layers[..shown].iter().map(Vec::len).sum();
+        let every = (total / 150_000).max(1);
+        let mut lines = Vec::new();
+        for (index, layer) in path.layers[..shown].iter().enumerate() {
+            let top = index + 1 == shown;
+            if !top && index + 8 < shown && index % every != 0 {
+                continue;
+            }
+            for s in layer.iter().filter(|s| !self.hidden.contains(&s.kind)) {
+                let at = |p: [f64; 3]| view.project([p[0] + self.shift[0], p[1] + self.shift[1], p[2] + self.shift[2]]);
+                let [r, g, b] = s.kind.colour();
+                let dim = if top { 1. } else { 0.72 };
+                lines.push(Line {
+                    a: at(s.a),
+                    b: at(s.b),
+                    color: [r * dim, g * dim, b * dim],
+                    width: if top { 2.2 } else { 1.5 },
+                    bias: 0.,
+                });
+            }
+        }
+        lines
+    }
+
+    /// Step playback on: one layer per tick.
+    pub fn tick(&mut self) {
+        let Some(path) = &self.toolpath else {
+            self.playing = false;
+            return;
+        };
+        if self.playing {
+            if self.layer >= path.layers.len() {
+                self.playing = false;
+            } else {
+                self.layer += 1;
+            }
+        }
+    }
+}
+
+/// The triangles of a whole body.
+#[cfg(test)]
+pub fn body_triangles(kernel: &OcctKernel, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
+    let mesh = kernel.shared_mesh(body);
+    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i as usize])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_model::Body;
+
+    const SAMPLE: &str = ";FLAVOR:Marlin
+;TIME:754
+M82
+G92 E0
+;LAYER:0
+;TYPE:SKIRT
+G0 X0 Y0 Z0.2
+G1 X10 Y0 E1
+;TYPE:WALL-OUTER
+G0 X100 Y100
+G1 X120 Y100 E2
+G1 X120 Y110 E3
+;LAYER:1
+;TYPE:FILL
+G0 X101 Y101 Z0.4
+G1 X119 Y109 E4.5
+G1 E2.5 ; retract
+G0 X100 Y100
+G1 E4.5 ; prime
+;TYPE:WALL-INNER
+G1 X110 Y105 E5
+;End of Gcode
+";
+
+    #[test]
+    fn reads_layers_kinds_time_and_filament() {
+        let path = parse(SAMPLE);
+        assert_eq!(path.layers.len(), 2);
+        assert_eq!(path.seconds, 754);
+        assert_eq!(path.layers[0].len(), 3);
+        assert_eq!(path.layers[0][0].kind, Kind::Skirt);
+        assert_eq!(path.layers[0][2].kind, Kind::OuterWall);
+        assert_eq!(path.layers[1][0].kind, Kind::Infill);
+        assert_eq!(path.layers[1][0].a[2], 0.4);
+        // A retract and prime in place draws nothing.
+        assert_eq!(path.layers[1].len(), 2);
+        assert_eq!(path.layers[1][1].kind, Kind::InnerWall);
+        // Filament: 1 + 1 + 1 + 1.5 + (prime 2) + 0.5 = 7 mm.
+        assert!((path.filament_mm - 7.).abs() < 1e-9, "{}", path.filament_mm);
+        // The part sits in X 100–120, skirt left out.
+        let (low, high) = path.part_bounds().unwrap();
+        assert_eq!((low[0], high[0]), (100., 120.));
+    }
+
+    #[test]
+    fn filament_weight_and_time_read_right() {
+        // One metre of 1.75 mm PLA (1240 kg/m³) weighs about 2.98 g.
+        assert!((grams(1000., 1240.) - 2.982).abs() < 0.01);
+        assert_eq!(duration(754), "13 min");
+        assert_eq!(duration(4980), "1 h 23 min");
+    }
+
+    #[test]
+    fn layer_lines_ring_a_block_and_overhangs_are_found() {
+        let kernel = OcctKernel::default();
+        let block = Body::new([0.; 3], [10., 10., 2.]).unwrap();
+        let tris = body_triangles(&kernel, &block);
+        let (lines, every) = layer_lines(&tris, 0.2, 600);
+        assert_eq!(every, 1);
+        // 9 inner layers (0.2 … 1.8), each a loop round the 4 sides.
+        let heights: std::collections::BTreeSet<i64> =
+            lines.iter().map(|(s, _)| (s[0][2] * 1000.).round() as i64).collect();
+        assert_eq!(heights.len(), 9);
+        let perimeter: f64 = lines
+            .iter()
+            .filter(|(s, _)| (s[0][2] - 1.).abs() < 1e-9)
+            .map(|(s, _)| ((s[1][0] - s[0][0]).powi(2) + (s[1][1] - s[0][1]).powi(2)).sqrt())
+            .sum();
+        assert!((perimeter - 40.).abs() < 1e-6, "{perimeter}");
+        // A box sitting on the bed has no overhang; one lifted off it does.
+        assert_eq!(overhang_area(&tris), 0.);
+        let mut lifted = tris.clone();
+        lifted.extend(body_triangles(&kernel, &Body::new([20., 0., 5.], [4., 4., 1.]).unwrap()));
+        assert!((overhang_area(&lifted) - 16.).abs() < 1e-6);
+    }
+}

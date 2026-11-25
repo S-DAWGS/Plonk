@@ -3,6 +3,9 @@
 //!
 //! The geometry lives in `cad_fit::enclosure`; this module picks the face, fills
 //! in sensible sizes and applies the result.
+#[path = "box_links.rs"]
+mod box_links;
+
 use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
@@ -45,6 +48,7 @@ pub struct EnclosurePanel {
     /// How deep cuts go; `None` means the wall's thickness.
     depth: Option<f64>,
     message: Option<Result<String, String>>,
+    board_links: box_links::Panel,
 }
 
 impl Default for EnclosurePanel {
@@ -67,6 +71,7 @@ impl Default for EnclosurePanel {
             offset: [0., 0.],
             depth: None,
             message: None,
+            board_links: box_links::Panel::default(),
         }
     }
 }
@@ -377,6 +382,21 @@ impl EnclosurePanel {
                 result = apply_features(doc, kernel, lid, holes, "the lid holes")
                     .map(|_| format!("{done}, and drilled the lid to match"));
             }
+            self.message = Some(result);
+        }
+        if let Some(result) = self.board_links.ui(
+            ui,
+            doc,
+            kernel,
+            target.as_ref(),
+            Boss {
+                screw: self.screw,
+                fastening: self.fastening,
+                height: 0.,
+            },
+            allowance,
+            self.depth,
+        ) {
             self.message = Some(result);
         }
         match &self.message {

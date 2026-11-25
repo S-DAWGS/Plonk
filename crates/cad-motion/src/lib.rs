@@ -2,13 +2,13 @@
 //!
 //! # Units and axes (the contract with the force recorder)
 //!
-//! * World axes are CasCADe's: right-handed, **Z up**. The ground (the track) is the
+//! * World axes are Plonk's: right-handed, **Z up**. The ground (the track) is the
 //!   XY plane, so a rolling direction is horizontal: a direction in XY.
 //! * Time is in **seconds** of simulation time.
 //! * Force is a world-space vector `[Fx, Fy, Fz]` in **newtons**.
 //! * Mass is entered in **grams** (as the user types it).
 //! * Speed is reported in **metres per second**; travel and the viewport offset in
-//!   **millimetres**, because CasCADe geometry is in millimetres.
+//!   **millimetres**, because Plonk geometry is in millimetres.
 //!
 //! # Model (first version)
 //!

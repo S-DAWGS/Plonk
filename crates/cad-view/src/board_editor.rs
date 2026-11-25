@@ -395,9 +395,9 @@ impl Editor {
         };
         for suffix in 1..=1000 {
             let folder = parent.join(if suffix == 1 {
-                "CasCADe-JLCPCB".into()
+                "Plonk-JLCPCB".into()
             } else {
-                format!("CasCADe-JLCPCB-{suffix}")
+                format!("Plonk-JLCPCB-{suffix}")
             });
             match files.write(&folder) {
                 Ok(()) => {

@@ -17,6 +17,12 @@ pub fn apply(ctx: &Context) {
             .insert(0, "macOS system".into());
         ctx.set_fonts(fonts);
     }
+    restyle(ctx);
+}
+
+/// Build the app's look; Touch mode makes every control finger-sized.
+pub fn restyle(ctx: &Context) {
+    let touch = touch_mode(ctx);
     let mut style = (*ctx.style()).clone();
     let mut dark = Visuals::dark();
     dark.panel_fill = Color32::from_rgb(32, 33, 36);
@@ -49,43 +55,125 @@ pub fn apply(ctx: &Context) {
         widget.bg_stroke = Stroke::NONE;
     }
     style.visuals = dark;
-    style.spacing.button_padding = egui::vec2(8., 4.);
-    style.spacing.item_spacing = egui::vec2(6., 6.);
+    // About 44 points is the smallest comfortable finger target.
+    let (padding, spacing, interact, text) = if touch {
+        (egui::vec2(14., 10.), egui::vec2(10., 10.), egui::vec2(44., 40.), 17.)
+    } else {
+        (egui::vec2(8., 4.), egui::vec2(6., 6.), egui::vec2(40., 18.), 13.)
+    };
+    style.spacing.button_padding = padding;
+    style.spacing.item_spacing = spacing;
+    style.spacing.interact_size = interact;
+    style.spacing.icon_width = if touch { 22. } else { 14. };
+    style.spacing.combo_height = if touch { 400. } else { 200. };
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(17.));
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(text + 4.));
     style
         .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.));
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(text));
     style
         .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.));
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(text));
     ctx.set_style(style);
 }
 
-const OPAQUE_CONTROLS: &str = "opaque-controls";
+const TOUCH_MODE: &str = "touch-mode";
 
-pub fn opaque_controls(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(egui::Id::new(OPAQUE_CONTROLS)))
-        .unwrap_or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                crate::mac_menu::reduce_transparency()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                false
-            }
-        })
+fn touch_file() -> std::path::PathBuf {
+    crate::recovery::application_data().join("touch-mode.txt")
 }
 
+/// Big controls and the on-screen key bar, for fingers and Apple Pencil.
+/// Saved between launches.
+pub fn touch_mode(ctx: &Context) -> bool {
+    if let Some(on) = ctx.data(|data| data.get_temp::<bool>(egui::Id::new(TOUCH_MODE))) {
+        return on;
+    }
+    let on = std::fs::read_to_string(touch_file()).is_ok_and(|t| t.trim() == "on");
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(TOUCH_MODE), on));
+    on
+}
+
+pub fn set_touch_mode(ctx: &Context, on: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(TOUCH_MODE), on));
+    let _ = std::fs::create_dir_all(crate::recovery::application_data());
+    let _ = std::fs::write(touch_file(), if on { "on\n" } else { "off\n" });
+    restyle(ctx);
+}
+
+const PANEL_OPACITY: &str = "panel-opacity";
+const SEE_THROUGH: &str = "panel-opacity-see-through";
+/// Panels are a little see-through unless the user (or macOS) says otherwise.
+const DEFAULT_OPACITY: f32 = 0.8;
+pub const MIN_OPACITY: f32 = 0.3;
+
+fn opacity_file() -> std::path::PathBuf {
+    crate::recovery::application_data().join("panel-opacity.txt")
+}
+
+/// How solid the panels are, from 0.3 (very see-through) to 1 (solid). Saved
+/// between launches; the first time it follows macOS's Reduce Transparency.
+pub fn panel_opacity(ctx: &Context) -> f32 {
+    if let Some(v) = ctx.data(|data| data.get_temp::<f32>(egui::Id::new(PANEL_OPACITY))) {
+        return v;
+    }
+    let saved = std::fs::read_to_string(opacity_file())
+        .ok()
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite());
+    let system_solid = {
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac_menu::reduce_transparency()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+    let v = saved
+        .unwrap_or(if system_solid { 1. } else { DEFAULT_OPACITY })
+        .clamp(MIN_OPACITY, 1.);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_OPACITY), v));
+    v
+}
+
+pub fn set_panel_opacity(ctx: &Context, v: f32) {
+    let v = v.clamp(MIN_OPACITY, 1.);
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(PANEL_OPACITY), v);
+        if v < 0.999 {
+            data.insert_temp(egui::Id::new(SEE_THROUGH), v);
+        }
+    });
+    let _ = std::fs::create_dir_all(crate::recovery::application_data());
+    let _ = std::fs::write(opacity_file(), format!("{v:.2}\n"));
+}
+
+pub fn opaque_controls(ctx: &Context) -> bool {
+    panel_opacity(ctx) >= 0.999
+}
+
+/// The View menu's Reduce Transparency: solid, or back to the last
+/// see-through setting.
 pub fn toggle_transparency(ctx: &Context) {
-    let opaque = opaque_controls(ctx);
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(OPAQUE_CONTROLS), !opaque));
+    if opaque_controls(ctx) {
+        let before = ctx
+            .data(|data| data.get_temp::<f32>(egui::Id::new(SEE_THROUGH)))
+            .unwrap_or(DEFAULT_OPACITY);
+        set_panel_opacity(ctx, before);
+    } else {
+        set_panel_opacity(ctx, 1.);
+    }
+}
+
+fn alpha(opacity: f32) -> u8 {
+    (opacity.clamp(0., 1.) * 255.).round() as u8
 }
 
 fn panel_glass(ctx: &Context) -> egui::Frame {
-    let alpha = if opaque_controls(ctx) { 255 } else { 204 };
+    let alpha = alpha(panel_opacity(ctx));
     // Docked panels share the same backdrop and meet without outlines.
     egui::Frame::none().fill(Color32::from_rgba_unmultiplied(37, 38, 43, alpha))
 }
@@ -110,8 +198,10 @@ pub fn glass(
     width: f32,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    let opaque = opaque_controls(ctx);
-    let alpha = if opaque { 255 } else { 226 };
+    // Floating glass stays a bit more solid than docked panels, so it reads
+    // over the model: 80% panels give 89% glass.
+    let opacity = panel_opacity(ctx);
+    let alpha = alpha(opacity + (1. - opacity) * 0.45);
     egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Middle)
         .fixed_pos(position)

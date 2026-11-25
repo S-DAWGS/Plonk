@@ -189,6 +189,13 @@ impl Profile {
 impl Feature {
     pub fn moved(&self, m: &Motion) -> Result<Self, &'static str> {
         Ok(match self {
+            Self::Thread(t) => Self::Thread(crate::Thread {
+                start: m.point(t.start),
+                axis: m.vector(t.axis),
+                radial: m.vector(t.radial),
+                left: t.left ^ m.reflects(),
+                ..*t
+            }),
             Self::Hole {
                 centre,
                 direction,

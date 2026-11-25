@@ -21,6 +21,7 @@ mod bvh;
 pub mod coupon;
 pub mod demo;
 pub mod enclosure;
+pub mod inserts;
 mod fit;
 mod geometry;
 mod joint;

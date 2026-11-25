@@ -17,6 +17,7 @@ pub enum Action {
     Pattern,
     Pull,
     Hole,
+    Thread,
     Fillet,
     Chamfer,
     Shell,
@@ -26,7 +27,10 @@ pub enum Action {
     Combine,
     Measure,
     ViewTop,
+    ViewBottom,
     ViewFront,
+    ViewBack,
+    ViewLeft,
     ViewRight,
     ViewIso,
     Perspective,
@@ -50,6 +54,11 @@ pub enum Action {
     CycleDisplay,
     AddBlock,
     Delete,
+    Duplicate,
+    SelectAll,
+    Mold,
+    Text,
+    TestKit,
     Snapshot,
     Obj,
     Request(Request),
@@ -131,6 +140,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(Pull, "Pull face", "P", "resize press"),
     command(Hole, "Hole", "H", "drill bore"),
+    command(Thread, "Thread", "", "screw bolt nut helix tap"),
     command(Fillet, "Fillet", "L", "round edge"),
     command(Chamfer, "Chamfer", "K", "bevel edge"),
     command(Shell, "Shell", "W", "hollow thickness"),
@@ -173,7 +183,10 @@ const COMMANDS: &[Command] = &[
     command(Split, "Split body by plane", "⇧K", "cut knife slice"),
     command(Draft, "Draft face", "⇧D", "tilt angle mould slope"),
     command(ViewTop, "Top view", "5", "camera plan"),
+    command(ViewBottom, "Bottom view", "⇧5", "camera underside below flat"),
     command(ViewFront, "Front view", "6", "camera elevation"),
+    command(ViewBack, "Back view", "⇧6", "camera rear elevation"),
+    command(ViewLeft, "Left view", "⇧7", "camera side"),
     command(ViewRight, "Right view", "7", "camera side"),
     command(ViewIso, "Isometric view", "8", "camera 3d"),
     command(
@@ -240,11 +253,22 @@ const COMMANDS: &[Command] = &[
     command(ResetView, "Reset view", "F", "fit camera"),
     command(AddBlock, "Add test block", "B", "cube"),
     command(Delete, "Delete selected bodies", "Backspace", "remove"),
+    command(Duplicate, "Duplicate", "⌘D", "copy clone paste repeat"),
+    command(SelectAll, "Select all", "⌘A", "every body pick everything"),
+    command(Mold, "Make a mold", "", "cast casting resin silicone negative cavity two part"),
+    command(Text, "Add text", "", "emboss engrave letters label words logo name font"),
+    command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
     command(Request(File::Open), "Open scene…", "⌘O", "load file"),
     command(Request(File::Save), "Save scene", "⌘S", "file"),
     command(Request(File::SaveAs), "Save scene as…", "⇧⌘S", "file"),
+    command(
+        Request(File::SaveVersion),
+        "Save version…",
+        "⌥⌘S",
+        "history snapshot checkpoint backup restore",
+    ),
     command(Snapshot, "Save scene snapshot", "S", "file"),
     command(Obj, "Export OBJ", "O", "file mesh"),
     command(
@@ -260,6 +284,7 @@ const COMMANDS: &[Command] = &[
         "print cura gcode",
     ),
     command(Request(File::ExportStl), "Export STL…", "E", "mesh print"),
+    command(Request(File::Export3mf), "Export 3MF…", "", "mesh print 3mf slicer cura prusa bambu"),
     command(
         Request(File::ExportUsdz),
         "Export USDZ for iPhone AR…",
@@ -332,7 +357,11 @@ pub fn shortcut_label(keys: &str) -> String {
 }
 
 pub fn shortcut(key: &str, command: bool, shift: bool) -> Option<Action> {
-    let key = key.to_ascii_uppercase();
+    // Shift turns the number keys into symbols: read them as the digit.
+    let digit = shift
+        .then(|| "!@#$%^&*()".find(key).map(|i| ((i + 1) % 10).to_string()))
+        .flatten();
+    let key = digit.unwrap_or_else(|| key.to_ascii_uppercase());
     match (key.as_str(), command, shift) {
         ("Q", false, false) => return Some(Polygon),
         ("Z", true, false) => return Some(Request(File::Undo)),

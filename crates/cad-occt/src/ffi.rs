@@ -206,6 +206,13 @@ pub(crate) mod bridge {
             segments: &[f64],
             lengths: &[usize],
         ) -> Result<UniquePtr<TopoDS_Shape>>;
+        fn thread_site(shape: &TopoDS_Shape, face: usize) -> Result<Vec<f64>>;
+        fn thread_solid(
+            stock: &TopoDS_Shape,
+            recipe: &[f64],
+            internal: bool,
+            left: bool,
+        ) -> Result<UniquePtr<TopoDS_Shape>>;
         fn inspect(shape: &TopoDS_Shape) -> Result<ShapeFacts>;
         /// Cylinder whose base centre is (x, y, z) and axis is (dx, dy, dz).
         #[allow(clippy::too_many_arguments)]

@@ -1,7 +1,7 @@
 //! A starter library of common hobby parts with real sizes, and part heights
 //! for footprints read from KiCad files (which don't say how tall a part is).
 //!
-//! Names follow KiCad's standard libraries, so a board exported from CasCADe
+//! Names follow KiCad's standard libraries, so a board exported from Plonk
 //! finds the matching footprints in KiCad.
 use crate::{Footprint, NetId, Pad, PadKind, PadShape, Side, Xy};
 

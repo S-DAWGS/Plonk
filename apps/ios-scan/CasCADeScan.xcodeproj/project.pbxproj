@@ -1,0 +1,58 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+  000000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CasCADeScan.swift; sourceTree = "<group>"; };
+  00000000000000000000001E = {isa = PBXBuildFile; fileRef = 000000000000000000000014; };
+  000000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObjectScan.swift; sourceTree = "<group>"; };
+  00000000000000000000001F = {isa = PBXBuildFile; fileRef = 000000000000000000000015; };
+  000000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomScan.swift; sourceTree = "<group>"; };
+  000000000000000000000020 = {isa = PBXBuildFile; fileRef = 000000000000000000000016; };
+  000000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExport.swift; sourceTree = "<group>"; };
+  000000000000000000000021 = {isa = PBXBuildFile; fileRef = 000000000000000000000017; };
+  000000000000000000000001 = {isa = PBXProject; buildConfigurationList = 000000000000000000000006; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = 000000000000000000000002; productRefGroup = 000000000000000000000004; projectDirPath = ""; targets = (000000000000000000000005); };
+  000000000000000000000002 = {isa = PBXGroup; children = (000000000000000000000003, 000000000000000000000004); sourceTree = "<group>"; };
+  000000000000000000000003 = {isa = PBXGroup; path = Sources; children = (000000000000000000000014, 000000000000000000000015, 000000000000000000000016, 000000000000000000000017); sourceTree = "<group>"; };
+  000000000000000000000004 = {isa = PBXGroup; name = Products; children = (000000000000000000000008); sourceTree = "<group>"; };
+  000000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000007; buildPhases = (000000000000000000000009); buildRules = (); dependencies = (); name = CasCADeScan; productName = CasCADeScan; productReference = 000000000000000000000008; productType = "com.apple.product-type.application"; };
+  000000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (00000000000000000000000A, 00000000000000000000000B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+  000000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (00000000000000000000000C, 00000000000000000000000D); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+  000000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = CasCADeScan.app; sourceTree = BUILT_PRODUCTS_DIR; };
+  000000000000000000000009 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000001E, 00000000000000000000001F, 000000000000000000000020, 000000000000000000000021); runOnlyForDeploymentPostprocessing = 0; };
+  00000000000000000000000A = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+  00000000000000000000000B = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; name = Release; };
+  00000000000000000000000C = {isa = XCBuildConfiguration; buildSettings = {
+   ALWAYS_SEARCH_USER_PATHS = NO;
+   CODE_SIGN_STYLE = Automatic;
+   CURRENT_PROJECT_VERSION = 1;
+   GENERATE_INFOPLIST_FILE = YES;
+   INFOPLIST_KEY_CFBundleDisplayName = "CasCADe Scan";
+   INFOPLIST_KEY_NSCameraUsageDescription = "CasCADe Scan uses the camera and LiDAR to measure and capture 3D surfaces.";
+   INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+   INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+   MARKETING_VERSION = 1.0;
+   PRODUCT_BUNDLE_IDENTIFIER = local.cascade.scan;
+   PRODUCT_NAME = "$(TARGET_NAME)";
+   SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+   TARGETED_DEVICE_FAMILY = "1,2";
+  }; name = Debug; };
+  00000000000000000000000D = {isa = XCBuildConfiguration; buildSettings = {
+   ALWAYS_SEARCH_USER_PATHS = NO;
+   CODE_SIGN_STYLE = Automatic;
+   CURRENT_PROJECT_VERSION = 1;
+   GENERATE_INFOPLIST_FILE = YES;
+   INFOPLIST_KEY_CFBundleDisplayName = "CasCADe Scan";
+   INFOPLIST_KEY_NSCameraUsageDescription = "CasCADe Scan uses the camera and LiDAR to measure and capture 3D surfaces.";
+   INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+   INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+   MARKETING_VERSION = 1.0;
+   PRODUCT_BUNDLE_IDENTIFIER = local.cascade.scan;
+   PRODUCT_NAME = "$(TARGET_NAME)";
+   SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+   TARGETED_DEVICE_FAMILY = "1,2";
+  }; name = Release; };
+ };
+ rootObject = 000000000000000000000001;
+}

@@ -1,4 +1,4 @@
-# CasCADe 0.8.4
+# Plonk 0.8.4
 
 **Model** opens the floating tool shelf. Fillet and Chamfer sit together with different edge profiles. Hover for shortcuts. At narrower widths the shelf uses icons and moves secondary tools into **More**. Choose **View → Reduce transparency** for opaque floating controls during the session.
 

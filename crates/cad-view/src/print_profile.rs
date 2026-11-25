@@ -1,4 +1,4 @@
-//! Print profiles for direct slicing. The printer is fixed: CasCADe has verified
+//! Print profiles for direct slicing. The printer is fixed: Plonk has verified
 //! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13.0. A profile picks a
 //! material and a quality. Each material also says how much gap a fit needs,
 //! and Fit Check judges its verdicts by that.
@@ -102,7 +102,7 @@ impl PrintProfile {
     }
 
     pub fn allowance(&self) -> Allowance {
-        self.material().allowance
+        crate::calibration::adjust(self.material().allowance)
     }
 
     /// One line for the panel, e.g. "PLA 205 / 60 °C · 0.20 mm layers · 20% infill".

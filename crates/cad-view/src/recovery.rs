@@ -7,17 +7,47 @@ use std::{
 };
 
 pub const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
-const SOURCE_PREFIX: &str = "# CasCADe autosave source ";
+const SOURCE_PREFIX: &str = "# Plonk autosave source ";
+/// What autosaves from before the app was renamed start with.
+const OLD_SOURCE_PREFIX: &str = "# CasCADe autosave source ";
 const MAX_RECENT: usize = 10;
 
 pub fn application_data() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
     #[cfg(target_os = "macos")]
-    return home.join("Library/Application Support/CasCADe");
+    return home.join("Library/Application Support/Plonk");
     #[cfg(not(target_os = "macos"))]
     std::env::var_os("XDG_DATA_HOME")
         .map_or_else(|| home.join(".local/share"), PathBuf::from)
-        .join("CasCADe")
+        .join("Plonk")
+}
+
+/// The app used to be called CasCADe. The first time Plonk runs, copy the old
+/// data folder (autosaves, recent files, window size, printer calibration)
+/// so nothing is lost. The old folder is left as it was.
+pub fn carry_over_old_data() {
+    let new = application_data();
+    let old = new.with_file_name("CasCADe");
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    if let Err(error) = copy_folder(&old, &new) {
+        eprintln!("Couldn't copy settings from {}: {error}", old.display());
+    }
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn unique_name() -> String {
@@ -197,7 +227,11 @@ impl Backup {
                 let source = lines
                     .next()
                     .and_then(Result::ok)
-                    .and_then(|line| line.strip_prefix(SOURCE_PREFIX).map(decode_path));
+                    .and_then(|line| {
+                        line.strip_prefix(SOURCE_PREFIX)
+                            .or_else(|| line.strip_prefix(OLD_SOURCE_PREFIX))
+                            .map(decode_path)
+                    });
                 if let Some(saved) = source
                     .as_ref()
                     .and_then(|path| fs::metadata(path).ok())
@@ -243,7 +277,7 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
         .show(ctx, |ui| {
             ui.set_min_width(300.);
             ui.label(candidate.title());
-            ui.weak("CasCADe found an autosave from a previous session.");
+            ui.weak("Plonk found an autosave from a previous session.");
             if let Some(error) = error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
@@ -261,6 +295,20 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_are_copied_folders_and_all() {
+        let root = std::env::temp_dir().join(format!("plonk-carry-{}", std::process::id()));
+        let (old, new) = (root.join("CasCADe"), root.join("Plonk"));
+        fs::create_dir_all(old.join("autosave")).unwrap();
+        fs::write(old.join("window.txt"), "1 2 3 4 0\n").unwrap();
+        fs::write(old.join("autosave/a.cadscene"), "cadscene 18 mm\n").unwrap();
+        copy_folder(&old, &new).unwrap();
+        assert_eq!(fs::read_to_string(new.join("window.txt")).unwrap(), "1 2 3 4 0\n");
+        assert!(new.join("autosave/a.cadscene").is_file());
+        assert!(old.join("window.txt").is_file(), "the old folder stays");
+        let _ = fs::remove_dir_all(root);
+    }
+
     use super::*;
 
     #[test]

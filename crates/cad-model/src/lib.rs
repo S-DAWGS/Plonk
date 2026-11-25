@@ -4,12 +4,14 @@ mod bore;
 mod motion;
 mod profile_solid;
 mod sketch;
+mod thread;
 mod workplane;
 pub use animation::{Animation, AnimationKey, AnimationPose, MAX_TIME_MS};
 pub use bore::{Cylinder, ThroughHole};
 pub use motion::Motion;
 pub use profile_solid::{sweep_start, ProfileSolid};
 pub use sketch::{closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
+pub use thread::Thread;
 pub use workplane::{PlaneAxis, Workplane};
 
 pub type Point = [f64; 3];
@@ -57,6 +59,7 @@ pub enum Body {
 /// A modelling step applied to an extruded body. Positions are absolute, in mm.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Feature {
+    Thread(Thread),
     /// Through-all cylindrical cut. `centre` lies on the picked face and `direction`
     /// is a unit vector into the material (the picked face's inward normal).
     Hole {
@@ -175,6 +178,10 @@ impl Feature {
             q
         };
         match self {
+            Self::Thread(t) => Self::Thread(Thread {
+                start: follow(t.start),
+                ..*t
+            }),
             Self::Hole {
                 centre,
                 direction,
@@ -253,6 +260,7 @@ impl Feature {
     pub fn validate(&self) -> Result<(), &'static str> {
         let finite = |p: &Point| p.iter().all(|v| v.is_finite());
         match self {
+            Self::Thread(thread) => thread.validate()?,
             Self::Hole {
                 centre,
                 direction,
@@ -646,10 +654,21 @@ enum Edit {
         before: Vec<String>,
         after: Vec<String>,
     },
+    /// Parameters, their links or sketch constraints changed (see
+    /// `Document::change_params`).
+    Params {
+        before: Vec<String>,
+        after: Vec<String>,
+    },
     /// The circuit board's file changed (see `Document::replace_board`).
     Pcb {
         before: Vec<String>,
         after: Vec<String>,
+    },
+    /// Bodies and sketches moved between layers: (item, from, to).
+    Layer {
+        bodies: Vec<(BodyId, usize, usize)>,
+        sketches: Vec<(SketchId, usize, usize)>,
     },
 }
 
@@ -711,9 +730,16 @@ pub struct Document {
     /// The circuit board, as the lines of a KiCad `.kicad_pcb` file (see
     /// `cad_pcb::kicad`). Saved with the scene; empty without a board.
     pcb: Vec<String>,
+    /// Named sizes, what they drive, and sketch constraints, as the app writes
+    /// them (bodies as `#n`). Saved with the scene; part of undo.
+    params: Vec<String>,
     animation: Animation,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
+    /// What each undo and redo step was, for the History panel (same order
+    /// as `undo` and `redo`).
+    undo_names: Vec<String>,
+    redo_names: Vec<String>,
 }
 
 impl Default for Document {
@@ -732,9 +758,12 @@ impl Default for Document {
             sketch_info: Default::default(),
             study: Vec::new(),
             pcb: Vec::new(),
+            params: Vec::new(),
             animation: Animation::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_names: Vec::new(),
+            redo_names: Vec::new(),
         }
     }
 }
@@ -744,6 +773,67 @@ impl Document {
     /// `#n`, with `n` a [`BodyId::number`].
     pub fn study(&self) -> &[String] {
         &self.study
+    }
+
+    /// Parameter, link and constraint lines, saved with the scene. Bodies are
+    /// written as `#n`, with `n` a [`BodyId::number`].
+    pub fn params(&self) -> &[String] {
+        &self.params
+    }
+
+    /// Replace them without an undo step (loading a scene).
+    pub fn set_params(&mut self, lines: Vec<String>) {
+        self.params = lines;
+    }
+
+    /// Change them, and any bodies they drive, as one undo step.
+    pub fn change_params(&mut self, lines: Vec<String>, bodies: Vec<(BodyId, Body)>) -> Result<(), &'static str> {
+        let mut edits = Vec::new();
+        if lines != self.params {
+            edits.push(Edit::Params { before: self.params.clone(), after: lines });
+        }
+        for (id, after) in bodies {
+            let index = self.index_of(id).ok_or("body no longer exists")?;
+            if self.bodies[index] != after {
+                edits.push(Edit::Resize(id, self.bodies[index].clone(), after));
+            }
+        }
+        match edits.len() {
+            0 => {}
+            1 => self.commit(edits.pop().unwrap()),
+            _ => self.commit(Edit::Group(edits)),
+        }
+        Ok(())
+    }
+
+    /// Change the parameter lines and swap sketch curves one for one, as one
+    /// undo step (adding a sketch constraint and solving it).
+    pub fn change_params_and_curves(&mut self, lines: Vec<String>, curves: Vec<(usize, Curve)>) -> Result<(), &'static str> {
+        let mut edits = Vec::new();
+        if lines != self.params {
+            edits.push(Edit::Params { before: self.params.clone(), after: lines });
+        }
+        let mut curves = curves;
+        // From the back, so earlier indices stay valid while undoing.
+        curves.sort_by(|a, b| b.0.cmp(&a.0));
+        for (index, after) in curves {
+            if index >= self.curves.len() {
+                return Err("No such sketch curve");
+            }
+            after.validate()?;
+            edits.push(Edit::ReplaceCurve {
+                index,
+                before: self.curves[index],
+                after: vec![after],
+                sketch: self.curve_sketch[index],
+            });
+        }
+        match edits.len() {
+            0 => {}
+            1 => self.commit(edits.pop().unwrap()),
+            _ => self.commit(Edit::Group(edits)),
+        }
+        Ok(())
     }
 
     /// Replace the study without an undo step (loading a scene).
@@ -979,6 +1069,23 @@ impl Document {
     }
 
     /// Replace a body with an edited version as one undoable step.
+    /// Change several bodies as one undo step (e.g. aligning them).
+    pub fn modify_all(&mut self, changes: Vec<(BodyId, Body)>) -> Result<(), &'static str> {
+        let mut edits = Vec::new();
+        for (id, after) in changes {
+            let index = self.index_of(id).ok_or("body no longer exists")?;
+            if self.bodies[index] != after {
+                edits.push(Edit::Resize(id, self.bodies[index].clone(), after));
+            }
+        }
+        match edits.len() {
+            0 => {}
+            1 => self.commit(edits.pop().unwrap()),
+            _ => self.commit(Edit::Group(edits)),
+        }
+        Ok(())
+    }
+
     pub fn modify(&mut self, id: BodyId, after: Body) -> Result<(), &'static str> {
         let index = self.index_of(id).ok_or("body no longer exists")?;
         let before = &self.bodies[index];
@@ -1094,6 +1201,47 @@ impl Document {
         self.undo.len()
     }
 
+    /// Move bodies and sketches to `layer` as one undoable step. Returns false
+    /// when there's no such layer or nothing changes.
+    pub fn move_to_layer(&mut self, bodies: &[BodyId], sketches: &[SketchId], layer: usize) -> bool {
+        if layer >= self.layers.len() {
+            return false;
+        }
+        let bodies: Vec<_> = bodies
+            .iter()
+            .map(|&id| (id, self.body_info(id).layer, layer))
+            .filter(|&(_, from, to)| from != to)
+            .collect();
+        let sketches: Vec<_> = sketches
+            .iter()
+            .map(|&id| (id, self.sketch_info(id).layer, layer))
+            .filter(|&(_, from, to)| from != to)
+            .collect();
+        if bodies.is_empty() && sketches.is_empty() {
+            return false;
+        }
+        self.commit(Edit::Layer { bodies, sketches });
+        true
+    }
+
+    fn put_on_layers(
+        &mut self,
+        bodies: &[(BodyId, usize, usize)],
+        sketches: &[(SketchId, usize, usize)],
+        pick: fn((usize, usize)) -> usize,
+    ) {
+        for &(id, from, to) in bodies {
+            let mut info = self.body_info(id);
+            info.layer = pick((from, to));
+            self.body_info.insert(id, info);
+        }
+        for &(id, from, to) in sketches {
+            let mut info = self.sketch_info(id);
+            info.layer = pick((from, to));
+            self.sketch_info.insert(id, info);
+        }
+    }
+
     /// Rebuild the circuit board as one undoable step: remove its old bodies,
     /// add the new ones, and swap its file. Returns the new bodies' ids.
     pub fn replace_board(
@@ -1132,7 +1280,9 @@ impl Document {
             edits.push(edit);
         }
         self.undo.push(Edit::Group(edits));
+        self.undo_names.push("Circuit board".into());
         self.redo.clear();
+        self.redo_names.clear();
         ids
     }
 
@@ -1164,9 +1314,77 @@ impl Document {
     }
 
     fn commit(&mut self, edit: Edit) {
+        let name = self.describe(&edit);
         self.apply(&edit);
         self.undo.push(edit);
+        self.undo_names.push(name);
         self.redo.clear();
+        self.redo_names.clear();
+    }
+
+    /// A plain name for a step, from what it changed.
+    fn describe(&self, edit: &Edit) -> String {
+        let name = |id: BodyId| self.body_info(id).name;
+        match edit {
+            Edit::Add(id, _) => format!("Add {}", name(*id)),
+            Edit::Resize(id, ..) => format!("Change {}", name(*id)),
+            Edit::Delete { id, .. } => format!("Delete {}", name(*id)),
+            Edit::Sketch(_, curves) if curves.len() == 1 => "Sketch curve".into(),
+            Edit::Sketch(_, curves) => format!("Sketch, {} curves", curves.len()),
+            Edit::Group(edits) => {
+                let added = edits.iter().filter(|e| matches!(e, Edit::Add(..))).count();
+                if added == edits.len() {
+                    format!("Add {added} bodies")
+                } else {
+                    format!("{} changes", edits.len())
+                }
+            }
+            Edit::RemoveCurves(removed) if removed.len() == 1 => "Delete sketch curve".into(),
+            Edit::RemoveCurves(removed) => format!("Delete {} sketch curves", removed.len()),
+            Edit::ReplaceCurve { .. } => "Edit sketch".into(),
+            Edit::Study { .. } => "Motion and fit setup".into(),
+            Edit::Params { .. } => "Parameters".into(),
+            Edit::Pcb { .. } => "Circuit board".into(),
+            Edit::Layer { bodies, sketches } => {
+                let to = bodies
+                    .first()
+                    .map(|b| b.2)
+                    .or_else(|| sketches.first().map(|s| s.2))
+                    .and_then(|layer| self.layers.get(layer))
+                    .map_or("layer".into(), |l| l.name.clone());
+                format!("Move to {to}")
+            }
+        }
+    }
+
+    /// The step names: done steps oldest first, then undone steps in the order
+    /// Redo would bring them back.
+    pub fn steps(&self) -> (Vec<&str>, Vec<&str>) {
+        (
+            self.undo_names.iter().map(String::as_str).collect(),
+            self.redo_names.iter().rev().map(String::as_str).collect(),
+        )
+    }
+
+    /// Give the newest step a clearer name, e.g. the tool's own message.
+    pub fn name_last_step(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if let (Some(last), false) = (self.undo_names.last_mut(), name.trim().is_empty()) {
+            *last = name.trim().to_string();
+        }
+    }
+
+    /// Undo or redo until `depth` steps are done (0 is the start). Returns
+    /// whether anything changed.
+    pub fn jump_to(&mut self, depth: usize) -> bool {
+        let mut moved = false;
+        while self.undo.len() > depth && self.undo() {
+            moved = true;
+        }
+        while self.undo.len() < depth && self.redo() {
+            moved = true;
+        }
+        moved
     }
 
     fn apply(&mut self, edit: &Edit) {
@@ -1193,7 +1411,9 @@ impl Document {
                 }
             }
             Edit::Study { after, .. } => self.study = after.clone(),
+            Edit::Params { after, .. } => self.params = after.clone(),
             Edit::Pcb { after, .. } => self.pcb = after.clone(),
+            Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(_, to)| to),
             Edit::ReplaceCurve {
                 index,
                 after,
@@ -1224,6 +1444,8 @@ impl Document {
         };
         self.revert(&edit);
         self.redo.push(edit);
+        let name = self.undo_names.pop().unwrap_or_default();
+        self.redo_names.push(name);
         true
     }
 
@@ -1239,7 +1461,9 @@ impl Document {
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
             Edit::Study { before, .. } => self.study = before.clone(),
+            Edit::Params { before, .. } => self.params = before.clone(),
             Edit::Pcb { before, .. } => self.pcb = before.clone(),
+            Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(from, _)| from),
             // Curves are only ever appended, so the last ones are this edit's.
             Edit::Sketch(_, curves) => {
                 let keep = self.curves.len() - curves.len();
@@ -1279,6 +1503,8 @@ impl Document {
         };
         self.apply(&edit);
         self.undo.push(edit);
+        let name = self.redo_names.pop().unwrap_or_default();
+        self.undo_names.push(name);
         true
     }
 }
@@ -1383,6 +1609,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn steps_have_names_and_jumping_walks_the_history() {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        let id = doc.id_at(0).unwrap();
+        doc.modify(id, Body::new([0.; 3], [2.; 3]).unwrap()).unwrap();
+        doc.name_last_step("Extrude 2 mm");
+        doc.add(Body::new([5., 0., 0.], [1.; 3]).unwrap());
+        assert_eq!(doc.steps().0, ["Add Body 1", "Extrude 2 mm", "Add Body 2"]);
+        assert!(doc.jump_to(1));
+        assert_eq!(doc.bodies().len(), 1);
+        assert_eq!(doc.bodies()[0].size(), [1.; 3]);
+        assert_eq!(doc.steps(), (vec!["Add Body 1"], vec!["Extrude 2 mm", "Add Body 2"]));
+        assert!(doc.jump_to(3));
+        assert_eq!(doc.bodies().len(), 2);
+        assert!(!doc.jump_to(3));
+        doc.jump_to(0);
+        assert!(doc.bodies().is_empty());
+        // Something new after jumping back drops the undone steps.
+        doc.add(Body::new([0.; 3], [3.; 3]).unwrap());
+        assert_eq!(doc.steps(), (vec!["Add Body 3"], vec![]));
+    }
+
+    #[test]
+    fn moving_to_a_layer_is_one_undo_step() {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        doc.add(Body::new([5., 0., 0.], [1.; 3]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        let layer = doc.add_layer("Hardware");
+        assert!(doc.move_to_layer(&ids, &[], layer));
+        assert!(ids.iter().all(|&id| doc.body_info(id).layer == layer));
+        assert!(!doc.move_to_layer(&ids, &[], layer), "already there");
+        assert!(!doc.move_to_layer(&ids, &[], 99), "no such layer");
+        doc.undo();
+        assert!(ids.iter().all(|&id| doc.body_info(id).layer == PARTS_LAYER));
+        doc.redo();
+        assert!(ids.iter().all(|&id| doc.body_info(id).layer == layer));
+    }
     #[test]
     fn invalid_extents_are_rejected() {
         for v in [0., -2., f64::NAN, f64::INFINITY] {

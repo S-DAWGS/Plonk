@@ -3,21 +3,24 @@ use super::*;
 
 impl Modeling {
     pub(super) fn hint_text(&self) -> &'static str {
+        if self.typing() {
+            return "Type exact values  ·  Tab next value  ·  Enter or click to apply  ·  Esc cancels";
+        }
         match self.tool {
             Tool::ProfileSolid => self.shape_tool.as_ref().unwrap().hint(),
             Tool::Select => "Click to select  ·  Drag to orbit  ·  Scroll to zoom  ·  G grid  ·  Hold Shift to place freely",
             Tool::Rectangle => "Click the first corner, on a body's face or the ground  ·  Hold Shift to place freely",
             Tool::Corner { .. } | Tool::FaceCorner { .. } => "Click the opposite corner  ·  Esc to cancel",
-            Tool::Extrude { .. } => "Move vertically and click to extrude, or enter dimensions",
+            Tool::Extrude { .. } => "Move vertically and click to extrude  ·  Tab to type dimensions",
             Tool::PickFace => "Drag any flat face to push or pull it",
-            Tool::DragFace { .. } => "Release to apply  ·  Esc to cancel",
+            Tool::DragFace { .. } => "Release to apply  ·  Tab to type the distance  ·  Esc to cancel",
             Tool::HolePick => "Click a planar face to place a through-hole",
             Tool::Hole(_) => "Click to reposition, or enter the centre  ·  Enter to drill",
             Tool::FilletPick { .. } if self.chamfer => "Click a highlighted straight edge to bevel",
             Tool::FilletPick { .. } => "Click a highlighted straight edge",
-            Tool::Fillet { .. } if self.chamfer => "Drag the handle or type the distance  ·  Shift-click more edges  ·  Enter to apply",
-            Tool::Fillet { .. } => "Drag the handle or type the radius  ·  Shift-click more edges  ·  Enter to apply",
-            Tool::PushFace { .. } => "Release to apply  ·  Hold Shift to move freely",
+            Tool::Fillet { .. } if self.chamfer => "Drag the handle or press Tab to type the distance  ·  Shift-click more edges  ·  Enter to apply",
+            Tool::Fillet { .. } => "Drag the handle or press Tab to type the radius  ·  Shift-click more edges  ·  Enter to apply",
+            Tool::PushFace { .. } => "Release to apply  ·  Hold Shift to move freely  ·  Tab to type",
             Tool::OffsetOutline { picked: false } => "Click inside a closed sketch shape",
             Tool::OffsetOutline { picked: true } => "Set the distance (+ outside, − inside)  ·  Enter to add  ·  Click another shape to change",
             Tool::FacePointPick { offset: false } => "Click the face to delete (fillets, holes, bosses…)",
@@ -54,8 +57,8 @@ impl Modeling {
             Tool::TransformPick { rotate: true } => "Click the body to turn",
             Tool::PlaceOnFace { .. } => "Point at a flat face on another body  ·  Click to place  ·  Shift toggles snap",
             Tool::Move { .. } | Tool::Rotate { .. } if self.grip_drag.is_some() => "Release to apply  ·  Hold Shift to move freely",
-            Tool::Move { .. } => "Drag an arrow or a square, or type offsets and press Enter  ·  Click another body to switch",
-            Tool::Rotate { .. } => "Drag a ring (15° steps, Shift: free), or type an angle and press Enter",
+            Tool::Move { .. } => "Drag an arrow or a square, or press Tab to type offsets  ·  Click another body to switch",
+            Tool::Rotate { .. } => "Drag a ring (15° steps, Shift: free), or press Tab to type an angle",
             Tool::Measure { first: None, .. } => "Click a point: corners, edge middles, centres and faces snap",
             Tool::Measure { second: None, .. } => "Click the second point",
             Tool::Measure { .. } => "Click to start a new measurement  ·  Esc to finish",
@@ -118,6 +121,7 @@ impl Modeling {
                                 ("Save As…", Request::SaveAs),
                                 ("Import STEP…", Request::ImportStep),
                                 ("Export STL…", Request::ExportStl),
+                                ("Export 3MF…", Request::Export3mf),
                                 ("Export STEP…", Request::ExportStep),
                             ] {
                                 if ui.button(label).clicked() {
@@ -208,15 +212,30 @@ impl Modeling {
                                 .response
                                 .on_hover_text("Snap step");
                             ui.separator();
+                            let mut touch = crate::theme::touch_mode(ctx);
                             if ui
-                                .selectable_label(
-                                    crate::theme::opaque_controls(ctx),
-                                    "Reduce transparency",
-                                )
-                                .clicked()
+                                .checkbox(&mut touch, "Touch mode")
+                                .on_hover_text("Bigger buttons, an on-screen key bar and a number pad, for fingers and Apple Pencil")
+                                .changed()
                             {
-                                crate::theme::toggle_transparency(ctx);
-                                ui.close_menu();
+                                crate::theme::set_touch_mode(ctx, touch);
+                            }
+                            ui.separator();
+                            ui.label("Panel opacity");
+                            let mut percent = crate::theme::panel_opacity(ctx) * 100.;
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut percent,
+                                        crate::theme::MIN_OPACITY * 100. ..=100.,
+                                    )
+                                    .step_by(1.)
+                                    .suffix("%"),
+                                )
+                                .on_hover_text("100% is solid. Lower lets the model show through the panels.")
+                                .changed()
+                            {
+                                crate::theme::set_panel_opacity(ctx, percent / 100.);
                             }
                         });
                     });
@@ -546,6 +565,7 @@ impl Modeling {
                 ui.label(name);
                 // Up to 9 decimals, so a size like 4.999999180 isn't shown as 5.000.
                 let mut field = egui::DragValue::new(value)
+                    .custom_parser(crate::params::parse)
                     .speed(0.1)
                     .custom_formatter(|v, _| exact_mm(v))
                     .suffix(" mm");
@@ -597,7 +617,8 @@ impl Modeling {
                         }
                     }
                 }
-                numeric(ui, "Diameter", &mut self.diameter, true);
+                let place = *p;
+                self.hole_kind_ui(ui, doc, kernel, place);
             }
             Tool::Fillet { edge, .. } => {
                 let (name, size) = if self.chamfer {
@@ -709,7 +730,8 @@ impl Modeling {
             Tool::DraftPick => {
                 ui.label("Click a flat side face");
             }
-            Tool::Draft { normal, .. } => {
+            Tool::Draft { id, normal, .. } => {
+                let id = *id;
                 ui.label(format!("Face   {}", facing(*normal)));
                 ui.horizontal(|ui| {
                     ui.label("Angle");
@@ -720,6 +742,26 @@ impl Modeling {
                             .suffix("°"),
                     );
                 });
+                // The same tilt as a distance: how far the face moves at the
+                // far end, over the body's length along the pull axis.
+                if let Some(span) = draft_span(doc, id, self.draft_axis) {
+                    let mut shift = draft_shift(self.draft_angle, span);
+                    ui.horizontal(|ui| {
+                        ui.label("Far end moves");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut shift)
+                                    .speed(0.05)
+                                    .custom_formatter(|v, _| exact_mm(v))
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text(format!("Over the body's {} mm length", round(span)))
+                            .changed()
+                        {
+                            self.draft_angle = draft_angle_for(shift, span);
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.label("Pull");
                     for (k, name) in AXES.iter().enumerate() {
@@ -736,6 +778,7 @@ impl Modeling {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut p.kind, PatternKind::Mirror, "Mirror");
                     ui.selectable_value(&mut p.kind, PatternKind::Row, "Row");
+                    ui.selectable_value(&mut p.kind, PatternKind::Grid, "Grid");
                     ui.selectable_value(&mut p.kind, PatternKind::Circle, "Circle");
                 });
                 let before = p.axis;
@@ -772,6 +815,30 @@ impl Modeling {
                                 }
                             });
                         }
+                    }
+                    PatternKind::Grid => {
+                        if p.axis2 == p.axis {
+                            p.axis2 = (p.axis + 1) % 3;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Count");
+                            ui.add(egui::DragValue::new(&mut p.count).clamp_range(1..=50));
+                        });
+                        numeric(ui, "Spacing", &mut p.spacing, false);
+                        ui.horizontal(|ui| {
+                            ui.label("And along");
+                            for (k, name) in AXES.iter().enumerate() {
+                                if k != p.axis {
+                                    ui.selectable_value(&mut p.axis2, k, *name);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Count");
+                            ui.add(egui::DragValue::new(&mut p.count2).clamp_range(1..=50));
+                        });
+                        numeric(ui, "Spacing ", &mut p.spacing2, false);
+                        ui.weak(format!("{} in all", p.count * p.count2));
                     }
                     PatternKind::Row => {
                         ui.horizontal(|ui| {

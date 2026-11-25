@@ -46,6 +46,8 @@ pub(super) struct Panel {
     watts: HashMap<BodyId, f64>,
     ambient: f64,
     conductivity: f64,
+    pcb: Option<BodyId>,
+    pcb_conductivity: f64,
     resolution: usize,
     slice: Slice,
     layer: Option<usize>,
@@ -62,6 +64,8 @@ impl Default for Panel {
             watts: HashMap::new(),
             ambient: 30.,
             conductivity: convection::PLA_W_M_K,
+            pcb: None,
+            pcb_conductivity: convection::FR4_W_M_K,
             resolution: 30,
             slice: Slice::Top,
             layer: None,
@@ -84,12 +88,30 @@ impl Panel {
                 .zip(doc.bodies())
                 .filter(|(id, _)| doc.is_body_shown(*id))
         };
-        if !visible().eq(self.scene.iter().map(|(id, body)| (*id, body))) {
+        let pcb = crate::board::substrate(doc);
+        if pcb != self.pcb || !visible().eq(self.scene.iter().map(|(id, body)| (*id, body))) {
+            self.pcb = pcb;
             self.scene = visible().map(|(id, body)| (id, body.clone())).collect();
             let contains = |id| self.scene.iter().any(|(body, _)| *body == id);
             self.watts.retain(|&id, _| contains(id));
-            if !self.enclosure.is_some_and(contains) {
-                self.enclosure = self.scene.first().map(|(id, _)| *id);
+            if !self.enclosure.is_some_and(contains)
+                || self
+                    .enclosure
+                    .is_some_and(|id| crate::board::is_board_piece(doc, id))
+            {
+                let candidates = self
+                    .scene
+                    .iter()
+                    .filter(|(id, _)| !crate::board::is_board_piece(doc, *id));
+                self.enclosure = candidates
+                    .max_by(|(_, a), (_, b)| {
+                        let area = |body: &Body| {
+                            let [x, y, _] = body.size();
+                            x * y
+                        };
+                        area(a).total_cmp(&area(b))
+                    })
+                    .map(|(id, _)| *id);
             }
             self.invalidate();
         }
@@ -106,7 +128,12 @@ impl Panel {
                         .unwrap_or_else(|| "No visible solid".into()),
                 )
                 .show_ui(ui, |ui| {
-                    for &(id, _) in &self.scene {
+                    for (id, _) in self
+                        .scene
+                        .iter()
+                        .filter(|(id, _)| !crate::board::is_board_piece(doc, *id))
+                    {
+                        let id = *id;
                         changed |= ui
                             .selectable_value(&mut self.enclosure, Some(id), doc.body_info(id).name)
                             .changed();
@@ -140,13 +167,34 @@ impl Panel {
                     }
                 });
             ui.end_row();
+            if self
+                .pcb
+                .is_some_and(|board| self.scene.iter().any(|(id, _)| *id == board))
+            {
+                ui.label("PCB conductivity");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.pcb_conductivity)
+                            .suffix(" W/m·K")
+                            .speed(0.05)
+                            .clamp_range(0.01..=100.),
+                    )
+                    .changed();
+                ui.end_row();
+            }
             ui.label("Cells along longest side");
             changed |= ui
-                .add(egui::DragValue::new(&mut self.resolution).clamp_range(12..=46))
+                .add(egui::DragValue::new(&mut self.resolution).clamp_range(12..=96))
                 .changed();
             ui.end_row();
         });
 
+        if self
+            .pcb
+            .is_some_and(|board| self.scene.iter().any(|(id, _)| *id == board))
+        {
+            ui.weak("PCB heat uses the selected bulk conductivity. Touching voxels share heat. Copper traces and solder interfaces aren’t resolved.");
+        }
         ui.collapsing("Heat sources", |ui| {
             egui::Grid::new("heat-field-power").show(ui, |ui| {
                 for &(id, _) in &self.scene {
@@ -240,6 +288,7 @@ impl Panel {
         // OCCT and its mesh cache stay on the UI thread, as in Airflow.
         let mut meshes = Vec::with_capacity(self.scene.len());
         let mut watts = vec![0.];
+        let mut materials = vec![None];
         for (id, body) in &self.scene {
             let evaluated = kernel.evaluate(body);
             let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
@@ -250,6 +299,7 @@ impl Panel {
                 );
             }
             meshes.push(TriangleMesh::new(&solid.mesh.mesh)?);
+            materials.push((Some(*id) == self.pcb).then_some(self.pcb_conductivity));
             watts.push(if *id == enclosure {
                 0.
             } else {
@@ -274,7 +324,13 @@ impl Panel {
             .spawn(move || {
                 let result = grid.voxelize(&meshes, &worker_stop).and_then(|owners| {
                     settings
-                        .run(&owners, &watts, &worker_stop, &worker_progress)
+                        .run_with_materials(
+                            &owners,
+                            &watts,
+                            &materials,
+                            &worker_stop,
+                            &worker_progress,
+                        )
                         .map(|field| ResultField { field, grid })
                         .map_err(|error| error.to_string())
                 });
@@ -360,6 +416,9 @@ impl Grid {
         let shape = (size / spacing_mm)
             .to_array()
             .map(|span| span.round() as usize);
+        if shape.iter().product::<usize>() > 100_000 {
+            return Err("This grid has more than 100,000 cells. Lower the resolution.".into());
+        }
         if shape.iter().any(|&axis| axis < 3) {
             return Err("This enclosure is too thin at the current grid resolution.".into());
         }

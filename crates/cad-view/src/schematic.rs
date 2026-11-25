@@ -193,7 +193,7 @@ impl Editor {
     }
 
     pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) {
-        let mut dialog = rfd::FileDialog::new().add_filter("CasCADe schematic", &["cassch"]);
+        let mut dialog = rfd::FileDialog::new().add_filter("Plonk schematic", &["cassch"]);
         if let Some(suggested) = self
             .path
             .clone()
@@ -241,7 +241,7 @@ impl Editor {
         if !self.can_open() {
             return;
         }
-        let mut dialog = rfd::FileDialog::new().add_filter("CasCADe schematic", &["cassch"]);
+        let mut dialog = rfd::FileDialog::new().add_filter("Plonk schematic", &["cassch"]);
         if let Some(parent) = scene.and_then(Path::parent) {
             dialog = dialog.set_directory(parent);
         }

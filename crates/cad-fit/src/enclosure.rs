@@ -87,16 +87,20 @@ pub enum Screw {
     M2,
     M2_5,
     M3,
+    M4,
+    M5,
 }
 
 impl Screw {
-    pub const ALL: [Screw; 3] = [Screw::M2, Screw::M2_5, Screw::M3];
+    pub const ALL: [Screw; 5] = [Screw::M2, Screw::M2_5, Screw::M3, Screw::M4, Screw::M5];
 
     pub fn diameter(self) -> f64 {
         match self {
             Screw::M2 => 2.,
             Screw::M2_5 => 2.5,
             Screw::M3 => 3.,
+            Screw::M4 => 4.,
+            Screw::M5 => 5.,
         }
     }
 
@@ -105,6 +109,8 @@ impl Screw {
             Screw::M2 => "M2",
             Screw::M2_5 => "M2.5",
             Screw::M3 => "M3",
+            Screw::M4 => "M4",
+            Screw::M5 => "M5",
         }
     }
 
@@ -160,6 +166,8 @@ impl Boss {
                     Screw::M2 => 1.6,
                     Screw::M2_5 => 2.0,
                     Screw::M3 => 2.5,
+                    Screw::M4 => 3.3,
+                    Screw::M5 => 4.2,
                 },
                 (3. * d).min(self.height),
             ),
@@ -169,6 +177,8 @@ impl Boss {
                     Screw::M2 => (3.2, 4.0),
                     Screw::M2_5 => (3.6, 4.6),
                     Screw::M3 => (4.0, 5.7),
+                    Screw::M4 => (5.6, 8.1),
+                    Screw::M5 => (6.4, 9.5),
                 };
                 (hole, (length + 1.).min(self.height))
             }

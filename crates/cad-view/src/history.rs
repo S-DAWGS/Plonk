@@ -15,6 +15,15 @@ pub struct History {
 /// A step's name and its main size, with the size's label and unit.
 pub fn describe(feature: &Feature) -> (String, Option<(&'static str, f64, &'static str)>) {
     match feature {
+        Feature::Thread(t) => (
+            format!(
+                "{} thread Ø{} × {}",
+                if t.internal { "Internal" } else { "External" },
+                t.diameter,
+                t.pitch
+            ),
+            Some(("length", t.length, "mm")),
+        ),
         Feature::Hole { diameter, .. } => ("Hole".into(), Some(("Ø", *diameter, "mm"))),
         Feature::Fillet { radius, .. } => ("Fillet".into(), Some(("R", *radius, "mm"))),
         Feature::Chamfer { distance, .. } => ("Chamfer".into(), Some(("", *distance, "mm"))),
@@ -44,6 +53,7 @@ pub fn describe(feature: &Feature) -> (String, Option<(&'static str, f64, &'stat
 pub fn resized(feature: &Feature, value: f64) -> Feature {
     let mut f = feature.clone();
     match &mut f {
+        Feature::Thread(thread) => thread.length = value,
         Feature::Hole { diameter, .. } => *diameter = value,
         Feature::Fillet { radius, .. } => *radius = value,
         Feature::Chamfer { distance, .. }
@@ -118,6 +128,7 @@ impl History {
                         ui.label(label);
                     }
                     let field = egui::DragValue::new(&mut shown)
+                        .custom_parser(crate::params::parse)
                         .speed(0.1)
                         .custom_formatter(|v, _| {
                             let t = format!("{v:.6}");
@@ -129,8 +140,13 @@ impl History {
                         self.error = None;
                     }
                 }
+                if size.is_some() {
+                    if let Some(e) = crate::params::link_menu(ui, doc, kernel, id, k) {
+                        self.error = Some(e);
+                    }
+                }
                 if ui
-                    .small_button("✕")
+                    .small_button("×")
                     .on_hover_text("Remove this step and rebuild the later ones")
                     .clicked()
                 {

@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 pub const PLA_W_M_K: f64 = 0.13;
 pub const PETG_W_M_K: f64 = 0.20;
+/// Isotropic bare FR-4 estimate. Use a measured effective value for a populated stack-up.
+pub const FR4_W_M_K: f64 = 0.35;
 pub const MAX_STEPS: u32 = 50_000;
 const AIR_K: f64 = 0.026;
 const AIR_NU: f64 = 1.57e-5;
@@ -141,6 +143,19 @@ impl Settings {
         cancel: &AtomicBool,
         progress: &AtomicU32,
     ) -> Result<Field, Failure> {
+        self.run_with_materials(owners, watts, &[], cancel, progress)
+    }
+
+    /// Optional solid conductivity by owner. Air (owner zero) always keeps its
+    /// own properties and default solid-to-solid links assume perfect contact.
+    pub fn run_with_materials(
+        &self,
+        owners: &[usize],
+        watts: &[f64],
+        conductivity_w_m_k: &[Option<f64>],
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
+    ) -> Result<Field, Failure> {
         progress.store(0, Relaxed);
         if self.shape.iter().any(|&size| !(3..=128).contains(&size))
             || self.shape.iter().product::<usize>() != owners.len()
@@ -151,6 +166,10 @@ impl Settings {
             || !(-100. ..=150.).contains(&self.ambient_c)
             || !(0.001..=5.).contains(&self.wall_conductivity_w_m_k)
             || watts.iter().any(|p| !p.is_finite() || *p < 0.)
+            || conductivity_w_m_k
+                .iter()
+                .flatten()
+                .any(|k| !(0.001..=100.).contains(k))
             || watts.first().is_some_and(|&p| p != 0.)
             || owners.iter().any(|&owner| owner > owners.len())
         {
@@ -203,6 +222,8 @@ impl Settings {
             .map(|id| {
                 if id == 0 {
                     air_k
+                } else if let Some(Some(k)) = conductivity_w_m_k.get(id) {
+                    *k as f32
                 } else if watts.get(id).is_some_and(|&power| power > 0.) {
                     SOURCE_K
                 } else {
@@ -794,6 +815,57 @@ mod tests {
             assert!((boundary_loss - 1.).abs() < 0.02);
         }
         field
+    }
+
+    #[test]
+    fn a_conductive_pcb_spreads_heat_from_a_touching_component() {
+        let shape = [22, 16, 14];
+        let mut owners = vec![0; shape.iter().product()];
+        for (i, owner) in owners.iter_mut().enumerate() {
+            let [x, y, z] = coordinates(shape, i);
+            if [x, y, z]
+                .into_iter()
+                .zip(shape)
+                .any(|(p, n)| p == 0 || p == n - 1)
+            {
+                *owner = 1;
+            } else if z == 6 && (4..18).contains(&x) && (4..12).contains(&y) {
+                *owner = 2;
+            } else if (7..9).contains(&z) && (10..13).contains(&x) && (7..10).contains(&y) {
+                *owner = 3;
+            }
+        }
+        let settings = Settings {
+            shape,
+            ambient_c: 30.,
+            spacing_m: 0.002,
+            wall_conductivity_w_m_k: PLA_W_M_K,
+            steps: MAX_STEPS,
+        };
+        let solve = |k| {
+            settings
+                .run_with_materials(
+                    &owners,
+                    &[0., 0., 0., 0.12],
+                    &[None, None, Some(k)],
+                    &AtomicBool::new(false),
+                    &AtomicU32::new(0),
+                )
+                .unwrap()
+        };
+        let insulating = solve(0.01);
+        let fr4 = solve(FR4_W_M_K);
+        assert!(insulating.converged && fr4.converged);
+        let remote = index(shape, 7, 8, 6);
+        eprintln!(
+            "PCB 8 mm from source: {:.2} °C vs {:.2} °C, chip peak {:.2} °C vs {:.2} °C",
+            fr4.temperature_c[remote],
+            insulating.temperature_c[remote],
+            fr4.owners[3].max_c,
+            insulating.owners[3].max_c
+        );
+        assert!(fr4.temperature_c[remote] > insulating.temperature_c[remote] + 0.5);
+        assert!(fr4.owners[3].max_c + 0.5 < insulating.owners[3].max_c);
     }
 
     #[test]

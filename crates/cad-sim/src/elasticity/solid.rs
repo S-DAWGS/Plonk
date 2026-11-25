@@ -1,11 +1,13 @@
 //! Small-strain elasticity on a Cartesian approximation of a closed CAD surface.
-use super::{cross, dot, multiply, rule, solve, stress, Row, Strain, Vec3, PERMUTATIONS};
+use super::printed::{utilization, PrintFailure, PrintSettings};
+use super::{cross, dot, mises, multiply, rule, solve, stress, Row, Strain, Vec3, PERMUTATIONS};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Material {
     Isotropic { young_mpa: f64, poisson: f64 },
     Orthotropic(Orthotropic),
+    Printed(PrintSettings),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +48,10 @@ impl Material {
                 let mu = e / (2. * (1. + n));
                 let lambda = n * e / ((1. + n) * (1. - 2. * n));
                 Ok(std::array::from_fn(|i| stress(unit(i), lambda, mu)))
+            }
+            Self::Printed(settings) => {
+                settings.validate()?;
+                Self::Orthotropic(settings.elastic()).matrix()
             }
             Self::Orthotropic(p) => {
                 if !p
@@ -112,6 +118,8 @@ pub struct Probe {
     pub displacement_mm: Vec3,
     pub min_principal_mpa: f64,
     pub max_principal_mpa: f64,
+    pub von_mises_mpa: f64,
+    pub split_utilization: f64,
 }
 
 pub struct SolidResult {
@@ -124,11 +132,17 @@ pub struct SolidResult {
     pub peak_tension_mpa: f64,
     pub peak_compression_mpa: f64,
     pub peak_displacement_mm: f64,
+    pub peak_von_mises_mpa: f64,
+    pub print_failure: Option<PrintFailure>,
     pub volume_mm3: f64,
     pub cell_mm: Vec3,
 }
 
-type Hit = (f64, usize);
+struct Hit {
+    at: f64,
+    face: usize,
+    normal: Vec3,
+}
 
 struct Grid {
     origin: Vec3,
@@ -179,7 +193,7 @@ fn rays(
     let u = (axis + 1) % 3;
     let v = (axis + 2) % 3;
     let origin: Vec3 = std::array::from_fn(|i| origin[i] + step[i] * 0.5);
-    let mut rows = vec![Vec::new(); shape[u] * shape[v]];
+    let mut rows: Vec<Vec<Hit>> = (0..shape[u] * shape[v]).map(|_| Vec::new()).collect();
     for tri in tris {
         let [a, b, c] = tri.points;
         let b: Vec3 = std::array::from_fn(|i| b[i] - a[i]);
@@ -188,6 +202,9 @@ fn rays(
         if det.abs() < 1e-12 * step[u] * step[v] {
             continue;
         }
+        let normal = cross(b, c);
+        let length = dot(normal, normal).sqrt();
+        let normal = normal.map(|x| x / length);
         let range = |i: usize| {
             let lo = (a[i] + b[i].min(c[i]).min(0.) - origin[i]) / step[i];
             let hi = (a[i] + b[i].max(c[i]).max(0.) - origin[i]) / step[i];
@@ -201,14 +218,18 @@ fn rays(
                 let s = (du * c[v] - dv * c[u]) / det;
                 let t = (b[u] * dv - b[v] * du) / det;
                 if s >= -1e-9 && t >= -1e-9 && s + t <= 1. + 1e-9 {
-                    rows[j * shape[u] + i].push((a[axis] + s * b[axis] + t * c[axis], tri.face));
+                    rows[j * shape[u] + i].push(Hit {
+                        at: a[axis] + s * b[axis] + t * c[axis],
+                        face: tri.face,
+                        normal,
+                    });
                 }
             }
         }
     }
     for row in &mut rows {
-        row.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        row.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-8 * step[axis]);
+        row.sort_unstable_by(|a, b| a.at.total_cmp(&b.at).then(a.face.cmp(&b.face)));
+        row.dedup_by(|a, b| (a.at - b.at).abs() < 1e-8 * step[axis]);
     }
     rows
 }
@@ -265,15 +286,19 @@ impl SolidStudy {
         let rows = [0, 1, 2].map(|axis| rays(tris, axis, origin, step, shape));
         let mut occupied = vec![false; count];
         for (index, cell) in occupied.iter_mut().enumerate() {
-            let [x, y, z] = coords(index, shape);
-            let coord = origin[0] + (x as f64 + 0.5) * step[0];
-            let hits = &rows[0][z * shape[1] + y];
-            if hits.len() % 2 != 0 {
-                return Err(
-                    "The grid met a tangent or an open CAD seam. Try a different grid size.",
-                );
-            }
-            *cell = hits.partition_point(|hit| hit.0 <= coord) % 2 == 1;
+            let p = coords(index, shape);
+            // A ray along an axis can graze an edge. Use a second axis when
+            // the crossing count on the first is odd.
+            *cell = rows
+                .iter()
+                .enumerate()
+                .find_map(|(axis, slices)| {
+                    let hits =
+                        &slices[p[(axis + 2) % 3] * shape[(axis + 1) % 3] + p[(axis + 1) % 3]];
+                    let at = origin[axis] + (p[axis] as f64 + 0.5) * step[axis];
+                    (hits.len() % 2 == 0).then(|| hits.partition_point(|hit| hit.at <= at) % 2 == 1)
+                })
+                .ok_or("The grid met an open CAD seam. Try a different grid size.")?;
         }
         if occupied.iter().filter(|&&cell| cell).count() > 55_000 {
             return Err("Too many solid cells. Reduce cells on the longest side.");
@@ -306,6 +331,50 @@ impl SolidStudy {
 }
 
 impl Grid {
+    fn centre(&self, p: [usize; 3]) -> Vec3 {
+        std::array::from_fn(|i| self.origin[i] + (p[i] as f64 + 0.5) * self.step[i])
+    }
+
+    fn shell_fraction(
+        &self,
+        p: [usize; 3],
+        rows: &[Vec<Vec<Hit>>; 3],
+        print: PrintSettings,
+        build: Vec3,
+    ) -> f64 {
+        let centre = self.centre(p);
+        let mut core_fraction = 1.;
+        for (axis, slices) in rows.iter().enumerate() {
+            let u = (axis + 1) % 3;
+            let v = (axis + 2) % 3;
+            let hits = &slices[p[v] * self.shape[u] + p[u]];
+            let before = hits.partition_point(|hit| hit.at <= centre[axis]);
+            if hits.len() % 2 != 0 || before % 2 == 0 {
+                continue;
+            }
+            let mut skin_along_axis: f64 = 0.;
+            for hit in [&hits[before - 1], &hits[before]] {
+                let normal = hit.normal.map(f64::abs);
+                let largest = normal.into_iter().fold(0., f64::max);
+                // Count the same surface once, along its dominant normal axis.
+                if normal.iter().position(|&x| x >= largest - 1e-9) != Some(axis) {
+                    continue;
+                }
+                let projected = normal[axis];
+                let distance = (hit.at - centre[axis]).abs() * projected;
+                let half_width = dot(self.step, normal) / 2.;
+                let depth = print.thickness(dot(build, hit.normal).abs());
+                // Integrate a linear slab approximation across the inside of
+                // the voxel. Even a sub-voxel perimeter contributes stiffness.
+                let low = (distance - half_width).max(0.);
+                let high = distance + half_width;
+                skin_along_axis += ((depth - low) / (high - low)).clamp(0., 1.);
+            }
+            core_fraction *= 1. - skin_along_axis.min(1.);
+        }
+        1. - core_fraction
+    }
+
     fn solve(
         self,
         study: SolidStudy,
@@ -344,12 +413,25 @@ impl Grid {
         let mut matrix = vec![BTreeMap::new(); 3 * count];
         let mut fixed = vec![false; 3 * count];
         let mut weights = vec![0.; count];
-        for (_, p) in cells() {
+        let print = match study.material {
+            Material::Printed(settings) => Some((settings, settings.elastic().axes())),
+            _ => None,
+        };
+        let mut shell_volume = 0.;
+        let mut factors = vec![(1., 1.); self.occupied.len()];
+        for (index, p) in cells() {
+            if let Some((settings, axes)) = print {
+                let shell = self.shell_fraction(p, rows, settings, axes[2]);
+                shell_volume += shell;
+                factors[index] = settings.factors(shell);
+            }
+            let stiffness_scale = factors[index].0;
             for r in &rules {
                 let indices = dofs(p, r.corners);
                 for (i, row) in indices.into_iter().enumerate() {
                     for (j, col) in indices.into_iter().enumerate() {
-                        *matrix[row].entry(col).or_insert(0.) += r.stiffness[i][j];
+                        *matrix[row].entry(col).or_insert(0.) +=
+                            stiffness_scale * r.stiffness[i][j];
                     }
                 }
             }
@@ -361,17 +443,17 @@ impl Grid {
                 let at = self.origin[axis] + (p[axis] as f64 + 0.5) * self.step[axis];
                 let row = &rows[axis][p[v] * shape[u] + p[u]];
                 let hit = if positive {
-                    row.iter().find(|h| h.0 >= at)
+                    row.iter().find(|h| h.at >= at)
                 } else {
-                    row.iter().rev().find(|h| h.0 <= at)
+                    row.iter().rev().find(|h| h.at <= at)
                 };
-                let Some(&(x, face)) = hit else {
+                let Some(Hit { at: x, face, .. }) = hit else {
                     continue;
                 };
                 if (x - at).abs() > self.step[axis] * (1. + 1e-8) {
                     continue;
                 }
-                if face != study.support && face != study.load {
+                if *face != study.support && *face != study.load {
                     continue;
                 }
                 for (a, b, multiplicity) in [(0, 0, 2.), (1, 0, 1.), (0, 1, 1.), (1, 1, 2.)] {
@@ -380,10 +462,10 @@ impl Grid {
                     offset[u] = a;
                     offset[v] = b;
                     let n = nodes[corner(p, offset)];
-                    if face == study.support {
+                    if *face == study.support {
                         fixed[3 * n..3 * n + 3].fill(true);
                     }
-                    if face == study.load {
+                    if *face == study.load {
                         weights[n] += self.step[u] * self.step[v] * multiplicity / 6.;
                     }
                 }
@@ -427,6 +509,9 @@ impl Grid {
         let mut peak_tension_mpa: f64 = 0.;
         let mut peak_compression_mpa: f64 = 0.;
         let mut active = 0;
+        let mut peak_von_mises_mpa: f64 = 0.;
+        let mut maximum = (0., self.origin);
+        let mut split = (0., self.origin);
         for (index, p) in cells() {
             active += 1;
             let mut sample = Probe::default();
@@ -440,8 +525,20 @@ impl Grid {
                         .map(|(&d, b)| u[d] * b[i])
                         .sum()
                 });
-                for (sum, value) in mean_stress.iter_mut().zip(constitutive(strain)) {
+                let stress = constitutive(strain).map(|value| value * factors[index].0);
+                for (sum, value) in mean_stress.iter_mut().zip(stress) {
                     *sum += value / 6.;
+                }
+                if let Some((settings, axes)) = print {
+                    let limits = settings.tensile_limits_mpa().map(|v| v * factors[index].1);
+                    let (failure, layer) = utilization(stress, axes, limits);
+                    if failure > maximum.0 {
+                        maximum = (failure, self.centre(p));
+                    }
+                    if layer > split.0 {
+                        split = (layer, self.centre(p));
+                    }
+                    sample.split_utilization = sample.split_utilization.max(layer);
                 }
             }
             (sample.min_principal_mpa, sample.max_principal_mpa) = principal(mean_stress);
@@ -451,6 +548,8 @@ impl Grid {
                     sample.displacement_mm[i] += u[3 * n + i] / 8.;
                 }
             }
+            sample.von_mises_mpa = mises(mean_stress);
+            peak_von_mises_mpa = peak_von_mises_mpa.max(sample.von_mises_mpa);
             peak_tension_mpa = peak_tension_mpa.max(sample.max_principal_mpa);
             peak_compression_mpa = peak_compression_mpa.max(-sample.min_principal_mpa);
             samples[index] = Some(sample);
@@ -471,6 +570,15 @@ impl Grid {
             peak_tension_mpa,
             peak_compression_mpa,
             peak_displacement_mm,
+            peak_von_mises_mpa,
+            print_failure: print.map(|_| PrintFailure {
+                safety_factor: maximum.0.recip(),
+                first_failure_n: force / maximum.0,
+                hotspot_mm: maximum.1,
+                split_utilization: split.0,
+                split_hotspot_mm: split.1,
+                shell_volume_fraction: shell_volume / active as f64,
+            }),
             volume_mm3: active as f64 * cell_mm.into_iter().product::<f64>(),
             cell_mm,
         })

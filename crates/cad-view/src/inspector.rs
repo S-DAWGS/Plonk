@@ -7,6 +7,9 @@ pub struct Inspector {
     selected: Option<BodyId>,
     /// More bodies selected with Shift-click or a box, after `selected`.
     extra: Vec<BodyId>,
+    align: crate::align::Panel,
+    mold: crate::mold::Panel,
+    text: crate::text::Panel,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
     /// More edges picked with Shift-click or a box in Edge mode, after `edge`.
@@ -136,6 +139,16 @@ impl Inspector {
         Some(format!("Face {} · {description}", id.0 + 1))
     }
 
+    /// Unfold the Make a mold section (the ⌘K command).
+    pub fn open_mold(&mut self) {
+        self.mold.unfold = true;
+    }
+
+    /// Unfold the Text section (the ⌘K command).
+    pub fn open_text(&mut self) {
+        self.text.unfold = true;
+    }
+
     pub fn reset(&mut self, doc: &Document) {
         self.face = None;
         self.edge = None;
@@ -180,8 +193,19 @@ impl Inspector {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+        let all = self.all(doc);
+        if all.len() >= 2 {
+            self.align.ui(ui, doc, kernel, &all);
+            ui.separator();
+        }
         self.draw_body(ui, doc, kernel);
         if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
+            if all.len() == 1 {
+                ui.separator();
+                self.mold.ui(ui, doc, kernel, id);
+                ui.separator();
+                self.text.ui(ui, doc, kernel, id);
+            }
             ui.separator();
             if self.history.ui(ui, doc, kernel, id) {
                 self.reset(doc);

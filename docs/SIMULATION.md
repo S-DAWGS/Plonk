@@ -1,4 +1,4 @@
-# CasCADe simulation preview
+# Plonk simulation preview
 
 ## External airflow preview
 
@@ -15,6 +15,10 @@ Automated checks cover uniform free stream, symmetric block deflection and wake 
 ## Enclosure temperature field
 
 Open **Simulate → Heat Field**. Choose the visible enclosure body, set the ambient air temperature, select PLA or PETG, and enter watts under **Heat sources**. The grid includes visible solids, including separate lids. Hide bodies outside the box and choose a cell size small enough to resolve the walls and vents. **Solve temperature field** runs in the background. The **Top** and **Side** sliders move the slice along Z and Y, respectively. Hover over the slice for the temperature and CAD coordinates, or click to pin the probe. **Jump to hottest** selects the layer containing the peak. **Mean and peak by body** reports both values for each voxel owner and for the air.
+
+For a scene with an attached PCB, **Enclosure Tools → PCB box links** builds an open-top enclosure around the board and component envelopes. Set the clearance, wall thickness and minimum standoff. Select the inside floor to add posts under the PCB mounting holes. Select the mating wall and a connector to cut its opening. Connector dimensions come from the modeled courtyard and height, so allow room for the plug. These tools use the PCB’s current position and orientation in the scene.
+
+In **Heat Field**, the scene’s PCB substrate gets a separate **PCB conductivity** input. The default is 0.35 W/m·K, a bulk isotropic estimate for bare FR-4. Adjacent solid cells exchange heat, so a component touching the board can heat the substrate. The grid must resolve the thin parts and their contact. Copper traces, stack-up anisotropy and thermal contact resistance are outside this preview. [Isola FR406 data sheet](https://wellerpcb.com/wp-content/uploads/2024/06/high-performance-PCB-base-laminate-data-sheet-ISOLA-FR406.pdf)
 
 The steady solver uses D3Q19 momentum, D3Q7 temperature, two-relaxation-time collisions and a Boussinesq force in +Z. A harmonic link conductivity transfers heat between neighboring materials, with halfway no-slip walls. Air voxels open to the grid boundary exchange with a stationary ambient reservoir. The vent treatment approximates opening resistance. Unpowered solids use the selected wall conductivity of 0.13 W/m·K for PLA or 0.20 W/m·K for PETG. Powered solids use an assumed 10 W/m·K heat spreader. Exposed faces use a combined exterior film of 10 W/m²·K, and enclosed surfaces exchange radiation along the six grid normals using a grey-surface approximation. Air properties are constant. Cell size, assumed conductivity and film coefficients, and the low-Mach approximation limit the preview. The solve reports the maximum temperature change at its last convergence check. Solver steps are iterations, with no physical warm-up timeline.
 
@@ -52,11 +56,11 @@ Open **Simulation** from the toolbar or search for it with **⌘K**. It opens on
 
 ## Tension preview
 
-Choose the reference bar or select a plain, axis-aligned block and choose **Selected block**. CasCADe applies a uniform tensile traction on the +X face. Enter force in newtons, Young’s modulus in MPa and Poisson’s ratio. **Roller planes** restrain normal displacement on the three minimum-coordinate faces while permitting lateral contraction. **Clamp** restrains all displacement components at the −X face.
+Choose the reference bar or select a plain, axis-aligned block and choose **Selected block**. Plonk applies a uniform tensile traction on the +X face. Enter force in newtons, Young’s modulus in MPa and Poisson’s ratio. **Roller planes** restrain normal displacement on the three minimum-coordinate faces while permitting lateral contraction. **Clamp** restrains all displacement components at the −X face.
 
 The 3D linear-elastic solver splits each cell into six linear tetrahedra. It assembles the stiffness and consistent triangular face loads, solves the free displacement components by preconditioned conjugate gradients, checks force balance, and compares loaded-face displacement on two mesh sizes. The viewport can show peak element von Mises stress in bands along the selected block. Clamp-edge peaks can move as the mesh is refined. The material model assumes small strains and homogeneous isotropic elasticity. Yield, contact, buckling, anisotropy and fracture require different models.
 
-The benchmark uses a **100 × 10 × 2 mm** bar at **1,000 N**, **E = 200,000 MPa**, and **ν = 0.3**. For roller supports, `F/A = 50 MPa` and `FL/(EA) = 0.025 mm`. Tests verify these values across 6, 48 and 384 tetrahedra and check that the −X reaction balances the load. Benjamin Müller’s doctoral dissertation, sections 2.2 and 6.2.1, uses the same normal-displacement constraints for a 3D tension example. The CasCADe benchmark exercises the linear-elastic case with its own dimensions and loads. [Doctoral dissertation, University of Duisburg-Essen](https://duepublico2.uni-due.de/servlets/MCRFileNodeServlet/duepublico_derivate_00039230/dissertation_bmueller.pdf)
+The benchmark uses a **100 × 10 × 2 mm** bar at **1,000 N**, **E = 200,000 MPa**, and **ν = 0.3**. For roller supports, `F/A = 50 MPa` and `FL/(EA) = 0.025 mm`. Tests verify these values across 6, 48 and 384 tetrahedra and check that the −X reaction balances the load. Benjamin Müller’s doctoral dissertation, sections 2.2 and 6.2.1, uses the same normal-displacement constraints for a 3D tension example. The Plonk benchmark exercises the linear-elastic case with its own dimensions and loads. [Doctoral dissertation, University of Duisburg-Essen](https://duepublico2.uni-due.de/servlets/MCRFileNodeServlet/duepublico_derivate_00039230/dissertation_bmueller.pdf)
 
 ## Pipe-flow preview
 

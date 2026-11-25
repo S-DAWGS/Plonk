@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw the CasCADe app icon: a drilled block in the app's face colours on a dark
+"""Draw the Plonk app icon: a drilled block in the app's face colours on a dark
 rounded square. Writes assets/icon.png (2048 px; the package script scales it).
 
 Plain Python only (zlib for PNG). Shapes are filled one scanline at a time, and

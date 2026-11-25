@@ -15,10 +15,13 @@ use cad_occt::{EdgeKind, OcctKernel, Plane};
 use egui::{Color32, Pos2, Stroke};
 
 mod curve_edits;
+mod dimensions;
 mod drawing;
 mod gizmo;
 mod input;
+mod insert_ui;
 mod panel;
+mod quick;
 #[cfg(test)]
 mod tests;
 
@@ -183,6 +186,12 @@ impl HolePlacement {
         p[b] = self.uv[1];
         p[c] = o[c] - (n[a] * (p[a] - o[a]) + n[b] * (p[b] - o[b])) / n[c];
         p
+    }
+
+    /// Into the material: the face's inward normal.
+    fn inward(&self) -> Point {
+        // `0. - v` rather than `-v` so a zero component is stored as 0, not -0.
+        self.plane.normal.map(|v| 0. - v)
     }
 
     fn feature(&self, diameter: f64) -> Feature {
@@ -461,6 +470,8 @@ enum Tool {
 enum PatternKind {
     Mirror,
     Row,
+    /// Rows of rows: `count` along `axis`, `count2` along `axis2`.
+    Grid,
     Circle,
 }
 
@@ -474,6 +485,10 @@ struct PatternSettings {
     /// Bodies in a row or circle, the original included.
     count: usize,
     spacing: f64,
+    /// A grid's second direction, how many along it, and how far apart.
+    axis2: usize,
+    count2: usize,
+    spacing2: f64,
     /// A circle turns about the axis through this point.
     centre: Point,
     /// Union the copies into the original instead of making new bodies.
@@ -483,10 +498,17 @@ struct PatternSettings {
 /// Something the toolbar asks the app to do with the document or files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
+    /// Copy the selected body and start moving the copy (⌘D).
+    Duplicate,
+    /// Select every visible, unlocked body (⌘A).
+    SelectAll,
+    /// Keep the scene as a named version (⌥⌘S).
+    SaveVersion,
     Open,
     Save,
     SaveAs,
     ExportStl,
+    Export3mf,
     OpenCura,
     SlicePrint,
     ExportStep,
@@ -530,6 +552,13 @@ pub struct Modeling {
     error: Option<String>,
     /// Last diameter and radius entered, reused by the next hole or fillet.
     diameter: f64,
+    /// The Hole tool makes a heat-set insert hole of this size (an index into
+    /// `cad_fit::inserts::INSERTS`) instead of a plain through-hole.
+    insert: Option<usize>,
+    /// The insert hole's diameter, starting at the chart size and typeable.
+    insert_hole: f64,
+    /// The last wall check: where it was measured, and what it found.
+    insert_check: Option<(BodyId, [u64; 5], cad_fit::inserts::Check)>,
     radius: f64,
     /// Largest working radius found after a fillet failed: (failed radius, result).
     hint: Option<(u64, Option<f64>)>,
@@ -584,8 +613,14 @@ pub struct Modeling {
     pattern: PatternSettings,
     /// The sketch curve selected with the Select tool (Backspace deletes it).
     pub selected_curve: Option<usize>,
+    /// A second sketch curve, Shift-clicked, for two-curve constraints.
+    pub paired_curve: Option<usize>,
     /// Section view: the axis the model is cut across, through its middle.
     pub section: Option<usize>,
+    /// Where the section cuts, in mm along its axis (None: through the middle).
+    pub section_at: Option<f64>,
+    /// Keep the high side instead of the low side.
+    pub section_flip: bool,
     /// Selection box being dragged, in clip coordinates.
     pub box_rect: Option<([f32; 2], [f32; 2])>,
     corner_radius: f64,
@@ -604,6 +639,12 @@ pub struct Modeling {
     draft_axis: usize,
     /// Draft pivots at the top of the body instead of the bottom.
     draft_top: bool,
+    /// The Tab box for typing exact values, when open.
+    quick: Option<quick::Quick>,
+    /// A text field had the keyboard last frame (Tab then belongs to it).
+    keyboard_busy: bool,
+    /// Touch mode's Values key asked for the Tab box.
+    want_values: bool,
 }
 
 impl Default for Modeling {
@@ -613,6 +654,9 @@ impl Default for Modeling {
             tool: Tool::default(),
             error: None,
             diameter: 4.,
+            insert: None,
+            insert_hole: cad_fit::inserts::INSERTS[cad_fit::inserts::DEFAULT].hole,
+            insert_check: None,
             radius: 1.,
             hint: None,
             status: None,
@@ -646,11 +690,17 @@ impl Default for Modeling {
                 at: 0.,
                 count: 4,
                 spacing: 20.,
+                axis2: 1,
+                count2: 3,
+                spacing2: 20.,
                 centre: [0.; 3],
                 join: false,
             },
             selected_curve: None,
+            paired_curve: None,
             section: None,
+            section_at: None,
+            section_flip: false,
             box_rect: None,
             corner_radius: 2.,
             dxf_problems: Vec::new(),
@@ -663,6 +713,9 @@ impl Default for Modeling {
             draft_angle: 5.,
             draft_axis: 2,
             draft_top: false,
+            quick: None,
+            keyboard_busy: false,
+            want_values: false,
         }
     }
 }
@@ -892,6 +945,16 @@ impl Modeling {
                     Motion::translation(shift)
                 })
                 .collect(),
+            PatternKind::Grid => (0..p.count.max(1))
+                .flat_map(|i| (0..p.count2.max(1)).map(move |j| (i, j)))
+                .filter(|&(i, j)| (i, j) != (0, 0))
+                .map(|(i, j)| {
+                    let mut shift = [0.; 3];
+                    shift[p.axis] += p.spacing * i as f64;
+                    shift[p.axis2] += p.spacing2 * j as f64;
+                    Motion::translation(shift)
+                })
+                .collect(),
             PatternKind::Circle => (1..p.count.max(1))
                 .map(|k| Motion::rotation(p.axis, 360. * k as f64 / p.count as f64, p.centre))
                 .collect(),
@@ -964,7 +1027,14 @@ impl Modeling {
                 }
             }
         }
-        self.selected_curve = best.map(|(_, index)| index);
+        let picked = best.map(|(_, index)| index);
+        if self.snap.shift && self.selected_curve.is_some() && picked.is_some() && picked != self.selected_curve {
+            // Shift-click: a second curve, for Parallel and the like.
+            self.paired_curve = picked;
+            return true;
+        }
+        self.selected_curve = picked;
+        self.paired_curve = None;
         self.selected_curve.is_some()
     }
     /// Bevel an edge: the fillet tool's edge picking with a flat cut.
@@ -1227,7 +1297,21 @@ impl Modeling {
                 };
                 (host, Feature::Extrude { profile, distance })
             }
-            Tool::Hole(place) => (place.id, place.feature(self.diameter)),
+            Tool::Hole(place) => match self.insert {
+                Some(i) => {
+                    let insert = cad_fit::inserts::INSERTS[i];
+                    match cad_fit::inserts::feature(
+                        place.centre(),
+                        place.inward(),
+                        self.insert_hole,
+                        insert.depth(),
+                    ) {
+                        Ok(feature) => (place.id, feature),
+                        Err(error) => return Some((place.id, Err(error.into()))),
+                    }
+                }
+                None => (place.id, place.feature(self.diameter)),
+            },
             Tool::Fillet { edge, .. } if !self.more_edges.is_empty() || edge.curved => (
                 edge.id,
                 Feature::Round {
@@ -1970,14 +2054,43 @@ impl Modeling {
         !matches!(self.tool, Tool::Select)
     }
     pub fn dragging(&self) -> bool {
-        matches!(
+        (matches!(
             self.tool,
             Tool::DragFace { .. }
                 | Tool::PushFace { .. }
                 | Tool::OffsetFace { .. }
                 | Tool::DragHandle { .. }
-        ) || self.grip_drag.is_some()
+        ) || self.grip_drag.is_some())
+            && !self.typing()
     }
+}
+
+/// A status message cut down to a History step name: its first sentence,
+/// without any detail after a colon. "Duplicated Board. Drag it away…" →
+/// "Duplicated Board".
+pub fn step_name(message: &str) -> String {
+    let line = message.lines().next().unwrap_or("");
+    let line = line.split(". ").next().unwrap_or(line);
+    let line = line.split(": ").next().unwrap_or(line);
+    line.trim().trim_end_matches('.').to_owned()
+}
+
+/// How long body `id` is along `axis`: the distance a draft's tilt acts over.
+pub(super) fn draft_span(doc: &Document, id: BodyId, axis: usize) -> Option<f64> {
+    let (low, high) = doc.bodies()[doc.index_of(id)?].bounds();
+    let span = high[axis] - low[axis];
+    (span > 1e-9).then_some(span)
+}
+
+/// How far a face tilted `angle` degrees moves over `span` mm.
+pub(super) fn draft_shift(angle: f64, span: f64) -> f64 {
+    span * angle.to_radians().tan()
+}
+
+/// The tilt, in degrees, that moves a face `shift` mm over `span` mm (capped
+/// at the Draft tool's ±44.9°).
+pub(super) fn draft_angle_for(shift: f64, span: f64) -> f64 {
+    (shift / span).atan().to_degrees().clamp(-44.9, 44.9)
 }
 
 /// A measured length to the micrometre, without trailing zeros.
@@ -2396,11 +2509,27 @@ pub fn half_space(bounds: (Point, Point), axis: usize, at: f64, remove_high: boo
     Body::new(origin, size).ok()
 }
 
-/// Section view: every body cut across `axis` through the middle of them all, the
-/// far (high) side removed so the inside shows.
+/// How far the shown bodies reach along `axis`, for the section slider.
+pub fn section_range(doc: &Document, axis: usize) -> Option<(f64, f64)> {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        if doc.is_body_shown(id) {
+            let (l, h) = body.bounds();
+            low = low.min(l[axis]);
+            high = high.max(h[axis]);
+        }
+    }
+    (high > low).then_some((low, high))
+}
+
+/// Section view: every body cut across `axis` at `at` mm (through the middle of
+/// them all when `None`), one side removed so the inside shows: the high side,
+/// or the low side when `flip`.
 pub fn sectioned(
     bodies: Vec<(BodyId, Body)>,
     axis: usize,
+    at: Option<f64>,
+    flip: bool,
     kernel: &OcctKernel,
 ) -> Vec<(BodyId, Body)> {
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -2411,15 +2540,20 @@ pub fn sectioned(
             high[i] = high[i].max(h[i]);
         }
     }
-    let at = 0.5 * (low[axis] + high[axis]);
+    let at = at.unwrap_or(0.5 * (low[axis] + high[axis]));
     bodies
         .into_iter()
         .filter_map(|(id, body)| {
             let bounds = body.bounds();
-            if bounds.0[axis] >= at {
+            let gone = if flip {
+                bounds.1[axis] <= at
+            } else {
+                bounds.0[axis] >= at
+            };
+            if gone {
                 return None;
             }
-            let Some(cut) = half_space(bounds, axis, at, true) else {
+            let Some(cut) = half_space(bounds, axis, at, !flip) else {
                 return Some((id, body));
             };
             let cut = body

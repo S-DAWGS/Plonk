@@ -3,3 +3,6 @@
 /workbench-*.obj
 /bracket.obj
 /probes/kernel-probe/target/
+
+# Plonk scene versions (History panel)
+.*.cadscene.versions/

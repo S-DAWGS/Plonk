@@ -95,11 +95,16 @@ impl Modeling {
         }
         self.gizmo(&painter, gizmo_bounds, view);
         self.edit_overlay(&painter, &screen, doc, bounds);
+        super::dimensions::paint(&painter, &screen, &self.dimensions(doc));
         if let Some(tool) = &self.shape_tool {
             tool.overlay(doc, &painter, &screen);
         }
         let placing = self.placing();
         self.sketch_preview(&painter, &screen);
+        if let Some(curve) = self.paired_curve.and_then(|i| doc.curves().get(i)) {
+            let points: Vec<Pos2> = curve.samples().into_iter().map(&screen).collect();
+            painter.add(egui::Shape::line(points, Stroke::new(4., Color32::from_rgb(120, 190, 255))));
+        }
         if let Some(curve) = self.selected_curve.and_then(|i| doc.curves().get(i)) {
             let points: Vec<Pos2> = curve.samples().into_iter().map(&screen).collect();
             painter.add(egui::Shape::line(
@@ -296,7 +301,12 @@ impl Modeling {
         let accent = Stroke::new(2.5, Color32::from_rgb(255, 176, 64));
         match &self.tool {
             Tool::Hole(place) => {
-                painter.add(egui::Shape::line(hole_ring(place, self.diameter), accent));
+                let ring = if self.insert_too_thin() {
+                    Stroke::new(2.5, Color32::from_rgb(240, 90, 80))
+                } else {
+                    accent
+                };
+                painter.add(egui::Shape::line(hole_ring(place, self.hole_size()), ring));
                 let c = screen(place.centre());
                 painter.line_segment([c - egui::vec2(6., 0.), c + egui::vec2(6., 0.)], accent);
                 painter.line_segment([c - egui::vec2(0., 6.), c + egui::vec2(0., 6.)], accent);
@@ -444,7 +454,7 @@ impl Modeling {
                 round(p.uv[0]),
                 AXES[p.axes[1]],
                 round(p.uv[1]),
-                round(self.diameter)
+                round(self.hole_size())
             )
         };
         match self.tool {

@@ -59,7 +59,12 @@ fn main() {
     for lib in OCCT_LIBS.iter().rev() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
-    for file in ["src/ffi.rs", "native/occt.hpp", "native/occt.cpp"] {
+    for file in [
+        "src/ffi.rs",
+        "native/occt.hpp",
+        "native/occt.cpp",
+        "native/thread.hxx",
+    ] {
         println!("cargo:rerun-if-changed={file}");
     }
 }

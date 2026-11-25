@@ -6,7 +6,7 @@ The solver uses linear elastic, small-strain 3D tetrahedra on a Cartesian approx
 
 ## Materials and comparison
 
-For an isotropic material, enter Young’s modulus and Poisson’s ratio. For **Wood**, **3D print**, or **Carbon laminate**, enter effective engineering constants from the specimen or laminate’s measurements or datasheet. Directional cases use one homogeneous orthotropic material. Print settings and constituent fibre properties alone do not determine these constants. The laminate uses effective stiffness through the full thickness. This preview models elastic deformation, with no strength, ply-by-ply, delamination, or failure calculation. [Engineering constants and Poisson reciprocity](https://abaqus.uclouvain.be/English/SIMACAEMATRefMap/simamat-c-linearelastic.htm)
+For an isotropic material, enter Young’s modulus and Poisson’s ratio. For **Wood** or **Carbon laminate**, enter effective engineering constants from measurements or a datasheet. These modes use one homogeneous orthotropic material. The laminate uses effective stiffness through the full thickness. These modes report elastic deformation and stress. **3D print** adds a strength estimate based on layers, walls, and infill. See [Print strength](PRINT_STRENGTH.md). [Engineering constants and Poisson reciprocity](https://abaqus.uclouvain.be/English/SIMACAEMATRefMap/simamat-c-linearelastic.htm)
 
 The material axes are red (1), green (2), and blue (3). Wood uses grain, radial, and tangential axes. Printed parts use two in-layer axes and a through-layer axis. Laminates use two in-plane references and the thickness direction. To compare orientation, solve Study A, choose **Duplicate study**, change only the material yaw, pitch, or roll in Study B, and solve again. Both deflections appear below the result. Studies are held in the current app session.
 
@@ -14,7 +14,7 @@ The material axes are red (1), green (2), and blue (3). Wood uses grain, radial,
 
 | Fixture | Setup | Result |
 |---|---|---|
-| 100 × 10 × 10 mm cantilever | Clamp X−, 10 N toward −Z on X+, E = 200,000 MPa, ν = 0.30 | Beam formula 0.020000 mm. At 40 cells along X, 0.015865 mm (−20.67%). At 80 cells, 0.018737 mm (−6.32%). |
+| 100 × 10 × 10 mm cantilever | Clamp X−, 10 N toward −Z on X+, E = 200,000 MPa, ν = 0.30 | Beam formula 0.020000 mm. At 40 cells along X, 0.015865 mm (−20.67%). At 96 cells, 0.019151 mm (−4.25%). |
 | Filleted L-bracket | Clamp the base underside, load the upright top toward +X with 20 N and use 72 cells along X | The gridded volume was 6474.000 mm³ against 6472.583 mm³ from CAD. The support reaction balanced the 20 N load in both orientations. |
 | Filleted L-bracket orientation study | Same geometry and load. Synthetic orthotropic constants for the numerical check | Material pitch 0° gave 0.168341 mm deflection. Material pitch 90° gave 0.025945 mm. |
 | Drilled block on the Mac | Clamp a side, load the top toward −Z with 20 N, isotropic defaults, 24 cells along X | The viewport displayed a spatial stress map. One surface probe read 0.000066 mm displacement and principal stresses from −0.1102 to +0.8219 MPa. |
