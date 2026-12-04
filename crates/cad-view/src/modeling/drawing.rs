@@ -94,6 +94,20 @@ impl Modeling {
             gizmo_bounds.max.y -= 49.;
         }
         self.gizmo(&painter, gizmo_bounds, view);
+        // Closed sketch shapes get a light fill: they can become solids.
+        crate::sketch_solid::paint_fills(&painter, &screen, &doc.visible_curves());
+        // A picked shape that isn't closed shows its gap in red.
+        if let Some((p, q, _)) = self
+            .selected_curve
+            .and_then(|i| crate::sketch_solid::open_gap(doc.curves(), i))
+        {
+            let red = Color32::from_rgb(240, 90, 80);
+            let (p, q) = (screen(p), screen(q));
+            painter.line_segment([p, q], Stroke::new(2., red));
+            for end in [p, q] {
+                painter.circle_stroke(end, 6., Stroke::new(2., red));
+            }
+        }
         self.edit_overlay(&painter, &screen, doc, bounds);
         super::dimensions::paint(&painter, &screen, &self.dimensions(doc));
         if let Some(tool) = &self.shape_tool {
@@ -449,12 +463,13 @@ impl Modeling {
         }
         let hole = |p: HolePlacement| {
             format!(
-                "{} {}, {} {} mm · Ø{} mm",
+                "{} {}, {} {} mm · Ø{} · R{} mm",
                 AXES[p.axes[0]],
                 round(p.uv[0]),
                 AXES[p.axes[1]],
                 round(p.uv[1]),
-                round(self.hole_size())
+                round(self.hole_size()),
+                round(self.hole_size() / 2.)
             )
         };
         match self.tool {

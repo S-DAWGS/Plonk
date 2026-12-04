@@ -4,6 +4,7 @@
 //! Y, or upside down) is scored from its triangles: overhangs past 45° that
 //! need support, how tall it stands (print time), and how much of it touches
 //! the bed (so it doesn't tip or lift).
+use crate::print_profile::Supports;
 use cad_model::{BodyId, Document, Motion, Point};
 use glam::DVec3;
 
@@ -76,14 +77,73 @@ pub fn measure(tris: &[Tri]) -> (f64, f64, f64, f64) {
     (overhang, support, contact, (high - low).max(0.))
 }
 
+/// Sample vertical columns through the mesh. Normal supports can start on a
+/// lower face; for plate-only trees estimate only the directly reachable spans.
+/// Actual branches may reach around the part, so the slicer gives the final weight.
+fn support_volume(tris: &[Tri], mode: Supports) -> f64 {
+    if mode == Supports::Off || tris.is_empty() {
+        return 0.;
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in tris.iter().flatten() {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    const N: usize = 48;
+    let step = [(hi[0] - lo[0]) / N as f64, (hi[1] - lo[1]) / N as f64];
+    if step.contains(&0.) {
+        return 0.;
+    }
+    let mut columns = vec![Vec::new(); N * N];
+    for tri in tris {
+        let [a, b, c] = *tri;
+        let (n, _) = area_normal(tri);
+        if n.z.abs() < 1e-8 {
+            continue;
+        }
+        let span = |i: usize| {
+            let to_cell = |p: f64| (((p - lo[i]) / step[i]).floor() as usize).min(N - 1);
+            to_cell(a[i].min(b[i]).min(c[i]))..=to_cell(a[i].max(b[i]).max(c[i]))
+        };
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        for y in span(1) {
+            for x in span(0) {
+                let dx = lo[0] + (x as f64 + 0.5) * step[0] - a[0];
+                let dy = lo[1] + (y as f64 + 0.5) * step[1] - a[1];
+                let u = (dx * (c[1] - a[1]) - dy * (c[0] - a[0])) / det;
+                let v = ((b[0] - a[0]) * dy - (b[1] - a[1]) * dx) / det;
+                if u >= 0. && v >= 0. && u + v <= 1. {
+                    columns[y * N + x].push((a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]), n.z));
+                }
+            }
+        }
+    }
+    let mut length = 0.;
+    let limit = -50_f64.to_radians().cos();
+    for hits in &mut columns {
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut floor = lo[2];
+        for (i, &(z, n)) in hits.iter().enumerate() {
+            if n < limit && (mode == Supports::Everywhere || i == 0) && z - floor > 0.01 {
+                length += z - floor;
+            }
+            floor = z;
+        }
+    }
+    length * step[0] * step[1] * SUPPORT_FILL
+}
+
 /// The six ways up, best first.
-pub fn choices(tris: &[Tri], pivot: Point) -> Vec<Choice> {
+pub fn choices(tris: &[Tri], pivot: Point, mode: Supports) -> Vec<Choice> {
     let mut out: Vec<Choice> = WAYS
         .iter()
         .map(|&(name, axis, degrees)| {
             let m = Motion::rotation(axis, degrees, pivot);
             let turned: Vec<Tri> = tris.iter().map(|t| t.map(|p| m.point(p))).collect();
-            let (overhang_mm2, support_mm3, contact_mm2, height) = measure(&turned);
+            let (overhang_mm2, _, contact_mm2, height) = measure(&turned);
+            let support_mm3 = support_volume(&turned, mode);
             let mut notes = Vec::new();
             let mut score = support_mm3 * 0.05 + height * 0.3;
             if overhang_mm2 < 1. {
@@ -124,7 +184,11 @@ pub fn choices(tris: &[Tri], pivot: Point) -> Vec<Choice> {
             }
         })
         .collect();
-    out.sort_by(|a, b| a.score.total_cmp(&b.score));
+    out.sort_by(|a, b| {
+        a.support_mm3
+            .total_cmp(&b.support_mm3)
+            .then_with(|| a.score.total_cmp(&b.score))
+    });
     out
 }
 
@@ -136,7 +200,11 @@ pub fn support_grams(support_mm3: f64, density_kg_m3: f64) -> f64 {
 /// Pillars from each overhang down to the bed, for the 3D view: at most
 /// `limit` of them, spread over the overhangs.
 pub fn pillars(tris: &[Tri], limit: usize) -> Vec<[[f64; 3]; 2]> {
-    let low = tris.iter().flatten().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+    let low = tris
+        .iter()
+        .flatten()
+        .map(|p| p[2])
+        .fold(f64::INFINITY, f64::min);
     let mut out = Vec::new();
     for t in tris {
         let (n, area) = area_normal(t);
@@ -178,20 +246,35 @@ mod tests {
         // A T: a wide bar on top of a thin stem. Standing up, the bar's
         // underside overhangs; upside down it doesn't.
         let kernel = OcctKernel::default();
-        let pts = [[0., 0.], [40., 0.], [40., 8.], [24., 8.], [24., 30.], [16., 30.], [16., 8.], [0., 8.]];
+        let pts = [
+            [0., 0.],
+            [40., 0.],
+            [40., 8.],
+            [24., 8.],
+            [24., 30.],
+            [16., 30.],
+            [16., 8.],
+            [0., 8.],
+        ];
         // Draw it in XZ so the T stands up (stem pointing down, bar on top).
         let p3 = |p: [f64; 2]| [p[0], 0., 30. - p[1]];
         let profile = Profile {
             curves: (0..8)
-                .map(|i| Curve::Line { a: p3(pts[i]), b: p3(pts[(i + 1) % 8]) })
+                .map(|i| Curve::Line {
+                    a: p3(pts[i]),
+                    b: p3(pts[(i + 1) % 8]),
+                })
                 .collect(),
             normal: [0., 1., 0.],
         };
         let t = Body::extrude_profile(profile, 10.).unwrap();
         let tris = body_triangles(&kernel, &t);
-        let best = choices(&tris, [20., 5., 15.]);
+        let best = choices(&tris, [20., 5., 15.], Supports::Smart);
         // Flat on its face is best: no overhangs and only 10 mm tall.
-        assert!(matches!(best[0].name, "On its front" | "On its back"), "{best:#?}");
+        assert!(
+            matches!(best[0].name, "On its front" | "On its back"),
+            "{best:#?}"
+        );
         assert!(best[0].overhang_mm2 < 1. && (best[0].height - 10.).abs() < 0.01);
         // Upside down needs no support either, but stands 30 mm tall.
         let flipped = best.iter().find(|c| c.name == "Upside down").unwrap();
@@ -206,8 +289,11 @@ mod tests {
     #[test]
     fn a_plain_block_needs_no_support_any_way() {
         let kernel = OcctKernel::default();
-        let tris = body_triangles(&kernel, &Body::extrude_rectangle([0.; 3], 30., 20., 5.).unwrap());
-        let best = choices(&tris, [15., 10., 2.5]);
+        let tris = body_triangles(
+            &kernel,
+            &Body::extrude_rectangle([0.; 3], 30., 20., 5.).unwrap(),
+        );
+        let best = choices(&tris, [15., 10., 2.5], Supports::Everywhere);
         assert!(best.iter().all(|c| c.support_mm3 == 0.));
         // Flat is best: shortest, most on the bed.
         assert!(best[0].height < 5.01, "{best:#?}");

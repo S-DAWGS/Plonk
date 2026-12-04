@@ -6,19 +6,23 @@ app="$target_dir/release/Plonk.app"
 "${CARGO:-$HOME/.cargo/bin/cargo}" build --release --locked --target-dir "$target_dir" -p cad-view
 mkdir -p "$app/Contents/MacOS"
 cp "$target_dir/release/cad-view" "$app/Contents/MacOS/cad-view"
-# App icon from assets/icon.png (regenerate it with scripts/make-icon.py).
+# Package the reviewed native render. See docs/macos-icon.md to regenerate.
+icon=assets/plonk-app-icon.png
 icon_dir=$(mktemp -d)
 trap 'rm -rf "$icon_dir"' EXIT
 iconset="$icon_dir/AppIcon.iconset"
 mkdir -p "$iconset" "$app/Contents/Resources"
 for size in 16 32 128 256 512; do
-  sips -z $size $size assets/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z $size $size "$icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))
-  sips -z $double $double assets/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  retina="$iconset/icon_${size}x${size}@2x.png"
+  if [ "$double" -eq 1024 ]; then
+    cp "$icon" "$retina"
+  else
+    sips -z "$double" "$double" "$icon" --out "$retina" >/dev/null
+  fi
 done
-if ! iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"; then
-  sips -s format icns "$iconset/icon_512x512.png" --out "$app/Contents/Resources/AppIcon.icns" >/dev/null
-fi
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

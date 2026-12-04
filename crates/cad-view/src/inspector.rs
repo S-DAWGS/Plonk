@@ -49,6 +49,11 @@ impl Inspector {
         Some((self.selected?, self.face?.0))
     }
 
+    /// The picked face's surface (flat, cylinder…), if a face is picked.
+    pub fn selected_surface(&self) -> Option<Surface> {
+        self.face.map(|(_, surface)| surface)
+    }
+
     pub fn selected_edge(&self) -> Option<EdgeHit> {
         self.edge
     }
@@ -133,7 +138,7 @@ impl Inspector {
         let (id, surface) = self.face?;
         let description = match surface {
             Surface::Plane => "plane".to_string(),
-            Surface::Cylinder { radius } => format!("cylinder, radius {radius} mm"),
+            Surface::Cylinder { radius } => format!("cylinder, Ø{} · R{radius} mm", 2. * radius),
             Surface::Other => "other surface".to_string(),
         };
         Some(format!("Face {} · {description}", id.0 + 1))

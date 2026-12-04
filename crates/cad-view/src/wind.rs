@@ -575,8 +575,12 @@ impl Panel {
         } else if ui
             .add_enabled(
                 visible().next().is_some(),
-                egui::Button::new(RichText::new("Run airflow").color(Color32::WHITE).strong())
-                    .fill(crate::theme::ACCENT),
+                egui::Button::new(
+                    RichText::new("Run airflow")
+                        .color(ui.visuals().selection.stroke.color)
+                        .strong(),
+                )
+                .fill(ui.visuals().selection.bg_fill),
             )
             .clicked()
         {

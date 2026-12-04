@@ -2,8 +2,7 @@
 //! - layer lines drawn on the model at the chosen layer height (no slicing);
 //! - the real toolpaths from CuraEngine, colour-coded, with a layer slider and
 //!   playback, plus print time, filament and cost;
-//! - a warning for overhangs steeper than 45°, which this preset prints
-//!   without support.
+//! - a quick warning for overhangs steeper than 45°.
 use crate::camera::{Line, View};
 use cad_model::{BodyId, Document, Tessellator};
 use cad_occt::OcctKernel;
@@ -60,7 +59,7 @@ impl Kind {
             Kind::InnerWall => [0.38, 0.80, 0.45],
             Kind::Infill => [0.95, 0.75, 0.30],
             Kind::TopBottom => [0.95, 0.90, 0.40],
-            Kind::Support => [0.45, 0.70, 0.98],
+            Kind::Support => [1.0, 0.42, 0.05],
             Kind::Skirt => [0.62, 0.62, 0.66],
             Kind::Other => [0.75, 0.75, 0.80],
         }
@@ -82,6 +81,8 @@ pub struct Toolpath {
     pub seconds: u64,
     /// Filament pushed through the nozzle (mm of 1.75 mm filament).
     pub filament_mm: f64,
+    pub support_mm: f64,
+    pub part_mm: f64,
 }
 
 impl Toolpath {
@@ -89,7 +90,12 @@ impl Toolpath {
     fn part_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];
-        for s in self.layers.iter().flatten().filter(|s| s.kind != Kind::Skirt) {
+        for s in self
+            .layers
+            .iter()
+            .flatten()
+            .filter(|s| !matches!(s.kind, Kind::Skirt | Kind::Support))
+        {
             for p in [s.a, s.b] {
                 for i in 0..3 {
                     low[i] = low[i].min(p[i]);
@@ -103,6 +109,18 @@ impl Toolpath {
 
 /// Read Cura G-code: every extruding move, by layer and kind.
 pub fn parse(gcode: &str) -> Toolpath {
+    read(gcode, true)
+}
+
+pub fn weights(gcode: &str, density: f64) -> (f64, f64) {
+    let path = read(gcode, false);
+    (
+        grams(path.part_mm, density),
+        grams(path.support_mm, density),
+    )
+}
+
+fn read(gcode: &str, keep_moves: bool) -> Toolpath {
     let mut path = Toolpath::default();
     let (mut x, mut y, mut z, mut e) = (0., 0., 0., 0.);
     let mut absolute_e = true;
@@ -152,18 +170,28 @@ pub fn parse(gcode: &str) -> Toolpath {
                         e = v;
                         d
                     }
-                    Some(v) => v,
+                    Some(v) => {
+                        e += v;
+                        v
+                    }
                     None => 0.,
                 };
                 if pushed > 0. {
-                    path.filament_mm += pushed;
                     let moved = (nx - x) != 0. || (ny - y) != 0.;
                     if let (Some(index), true) = (layer, moved) {
-                        path.layers[index].push(Segment {
-                            a: [x, y, nz],
-                            b: [nx, ny, nz],
-                            kind,
-                        });
+                        path.filament_mm += pushed;
+                        match kind {
+                            Kind::Support => path.support_mm += pushed,
+                            Kind::Skirt => (),
+                            _ => path.part_mm += pushed,
+                        }
+                        if keep_moves {
+                            path.layers[index].push(Segment {
+                                a: [x, y, nz],
+                                b: [nx, ny, nz],
+                                kind,
+                            });
+                        }
                     }
                 }
                 (x, y, z) = (nx, ny, nz);
@@ -458,11 +486,21 @@ G1 X110 Y105 E5
         // A retract and prime in place draws nothing.
         assert_eq!(path.layers[1].len(), 2);
         assert_eq!(path.layers[1][1].kind, Kind::InnerWall);
-        // Filament: 1 + 1 + 1 + 1.5 + (prime 2) + 0.5 = 7 mm.
-        assert!((path.filament_mm - 7.).abs() < 1e-9, "{}", path.filament_mm);
+        // Filament: 1 + 1 + 1 + 1.5 + 0.5 = 5 mm.
+        assert!((path.filament_mm - 5.).abs() < 1e-9, "{}", path.filament_mm);
         // The part sits in X 100–120, skirt left out.
         let (low, high) = path.part_bounds().unwrap();
         assert_eq!((low[0], high[0]), (100., 120.));
+    }
+
+    #[test]
+    fn support_and_interface_count_only_deposited_filament() {
+        let path = parse(";LAYER:0\nM83\n;TYPE:SUPPORT\nG1 X5 E2\nG1 E-3\nG1 E3\n;TYPE:SUPPORT-INTERFACE\nG1 X8 E1\nM82\nG92 E0\n;TYPE:SKIN\nG1 X12 E4\n");
+        assert_eq!(
+            (path.part_mm, path.support_mm, path.filament_mm),
+            (4., 3., 7.)
+        );
+        assert_eq!(path.layers[0][1].kind, Kind::Support);
     }
 
     #[test]

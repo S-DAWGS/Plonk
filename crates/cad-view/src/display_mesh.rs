@@ -46,6 +46,7 @@ pub struct DisplayMesh {
     /// Pairs of point indices where two different B-rep faces meet.
     model_edges: Vec<[usize; 2]>,
     shared_edges: Vec<SharedEdge>,
+    face_boundaries: Vec<Vec<[usize; 2]>>,
     low: DVec3,
     high: DVec3,
 }
@@ -100,21 +101,36 @@ impl DisplayMesh {
 
         // Walk every triangle side. A side seen before is shared with that earlier
         // triangle; if the two lie on different B-rep faces it is a model edge.
-        let mut last_seen: HashMap<[usize; 2], usize> = HashMap::new();
+        let mut last_seen: HashMap<[usize; 2], (usize, bool)> = HashMap::new();
         let mut model_edges = Vec::new();
         let mut shared_edges = Vec::new();
+        let mut face_boundaries = vec![Vec::new(); mesh.faces.len()];
         for (index, &[a, b, c]) in mesh.triangles.iter().enumerate() {
             for (x, y) in [(a, b), (b, c), (c, a)] {
                 let ends = [x.min(y), x.max(y)];
-                if let Some(other) = last_seen.insert(ends, index) {
-                    if mesh.triangle_faces[other] != mesh.triangle_faces[index] {
+                if let Some((previous, has_neighbor)) = last_seen.get_mut(&ends) {
+                    let other = *previous;
+                    *previous = index;
+                    *has_neighbor = true;
+                    let [first, second] = [mesh.triangle_faces[other], mesh.triangle_faces[index]];
+                    if first != second {
                         model_edges.push([x, y]);
+                        face_boundaries[first.0].push([x, y]);
+                        face_boundaries[second.0].push([x, y]);
                     }
                     shared_edges.push(SharedEdge {
                         ends: [x, y],
                         triangles: [other, index],
                     });
+                } else {
+                    last_seen.insert(ends, (index, false));
                 }
+            }
+        }
+
+        for (ends, (triangle, has_neighbor)) in last_seen {
+            if !has_neighbor {
+                face_boundaries[mesh.triangle_faces[triangle].0].push(ends);
             }
         }
 
@@ -128,6 +144,7 @@ impl DisplayMesh {
             triangle_faces: mesh.triangle_faces.clone(),
             model_edges,
             shared_edges,
+            face_boundaries,
             low,
             high,
         }
@@ -146,6 +163,17 @@ impl DisplayMesh {
             width: 1.2,
             bias: 0.0004,
         }));
+    }
+
+    /// The B-rep boundary, excluding triangle edges inside the face.
+    pub fn face_outline(&self, view: View, face: FaceId, out: &mut Vec<[[f32; 3]; 2]>) {
+        if let Some(edges) = self.face_boundaries.get(face.0) {
+            out.extend(
+                edges
+                    .iter()
+                    .map(|ends| ends.map(|i| view.project(self.points[i].to_array()))),
+            );
+        }
     }
 
     /// The selection outline: shared edges where one triangle faces the camera and
@@ -176,6 +204,7 @@ impl DisplayMesh {
         hovered: Option<FaceId>,
         clay: bool,
     ) -> impl Iterator<Item = (FaceId, [[f32; 6]; 3])> + '_ {
+        let palette = [2, 3, 4, 5].map(|i| Vec3::from(crate::theme::colours::active().linear(i)));
         let corners = self.corners.chunks_exact(3).zip(&self.triangles);
         corners
             .zip(&self.triangle_faces)
@@ -192,6 +221,7 @@ impl DisplayMesh {
                         view.posed_direction(Vec3::from(corner.normal)),
                         view.rotation(),
                         clay,
+                        &palette,
                     );
                     if hovered == Some(face) {
                         color = color * 1.12 + Vec3::splat(0.035);

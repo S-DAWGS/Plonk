@@ -183,7 +183,7 @@ fn mounting_block_hole_fillet_history_and_stl() {
     assert_eq!((place.axes, place.uv), ([0, 1], [10., 5.]));
     assert_eq!(place.plane.normal, [0., 0., 1.]);
     assert_eq!(place.centre(), [10., 5., 8.]);
-    assert_eq!(model.readout(&doc).as_deref(), Some("X 10, Y 5 mm · Ø4 mm"));
+    assert_eq!(model.readout(&doc).as_deref(), Some("X 10, Y 5 mm · Ø4 · R2 mm"));
     assert_eq!(model.diameter, 4.);
     // The preview evaluates the cut without adding history.
     let preview = model.preview(&doc, &kernel);
@@ -1474,7 +1474,7 @@ fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
     let check = model.insert_wall(&doc, &kernel, place).unwrap();
     assert!((check.wall - 8.).abs() < 0.1, "{check:?}");
     assert!(!model.insert_too_thin());
-    assert_eq!(model.readout(&doc).as_deref(), Some("X 15, Y 10 mm · Ø4 mm"));
+    assert_eq!(model.readout(&doc).as_deref(), Some("X 15, Y 10 mm · Ø4 · R2 mm"));
     let before = kernel.evaluate(&doc.bodies()[0]).as_ref().as_ref().unwrap().facts.volume;
     model.commit(&mut doc, &kernel);
     assert!(model.error.is_none(), "{:?}", model.error);

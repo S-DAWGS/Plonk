@@ -18,6 +18,10 @@ pub(super) struct Quick {
     active: usize,
     entry: Option<String>,
     pending: Option<f64>,
+    /// A number typed before the box opened: it goes into the first value.
+    seed: Option<String>,
+    /// The value boxes, in order, as last drawn.
+    ids: Vec<egui::Id>,
 }
 
 impl Quick {
@@ -29,6 +33,8 @@ impl Quick {
             active: 0,
             entry: None,
             pending: None,
+            seed: None,
+            ids: Vec::new(),
         }
     }
 }
@@ -39,20 +45,137 @@ impl Modeling {
         self.quick.is_some()
     }
 
-    /// Tools whose values the Tab box can type.
-    fn has_quick_values(&self) -> bool {
-        matches!(
-            self.tool,
+    /// Tools whose values the Tab box can type: every tool with a number.
+    pub fn has_quick_values(&self) -> bool {
+        match self.tool {
             Tool::Extrude { .. }
-                | Tool::DragFace { .. }
-                | Tool::SketchExtrude { .. }
-                | Tool::Move { .. }
-                | Tool::Rotate { .. }
-                | Tool::Fillet { .. }
-                | Tool::Hole(_)
-                | Tool::Shell { .. }
-                | Tool::Draft { .. }
-        )
+            | Tool::DragFace { .. }
+            | Tool::SketchExtrude { .. }
+            | Tool::Move { .. }
+            | Tool::Rotate { .. }
+            | Tool::Fillet { .. }
+            | Tool::Hole(_)
+            | Tool::Shell { .. }
+            | Tool::ShellPick
+            | Tool::Draft { .. }
+            | Tool::Corner { .. }
+            | Tool::OffsetFace { .. }
+            | Tool::PushFace { .. }
+            | Tool::OffsetOutline { .. }
+            | Tool::RoundCorner
+            | Tool::Pattern { .. }
+            | Tool::Split { .. }
+            | Tool::SketchCircle { centre: Some(_), .. }
+            | Tool::SketchRect { start: Some(_), .. }
+            | Tool::SketchPolygon { centre: Some(_), .. } => true,
+            Tool::SketchLine { plane: Some(_) } => !self.sketch_points.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// A number key pressed while a tool runs: open the Tab box with that
+    /// number already in the first value. False if this tool has no values
+    /// (the key is then a shortcut as usual).
+    pub fn start_typing(&mut self, typed: &str) -> bool {
+        let number = |c: char| c.is_ascii_digit() || c == '.' || c == '-';
+        // Keys typed before the box has opened add on to the number.
+        if let Some(seed) = &mut self.typed_seed {
+            if typed.chars().all(number) {
+                seed.push_str(typed);
+                return true;
+            }
+        }
+        if let Some(quick) = &mut self.quick {
+            if let Some(seed) = &mut quick.seed {
+                if typed.chars().all(number) {
+                    seed.push_str(typed);
+                    return true;
+                }
+            }
+            return false;
+        }
+        let starts_number = typed.chars().next().is_some_and(number);
+        if !starts_number || !self.has_quick_values() {
+            return false;
+        }
+        self.prepare_typed();
+        self.grip_drag = None;
+        self.want_values = true;
+        self.typed_seed = Some(typed.to_owned());
+        true
+    }
+
+    /// Fill the typed sizes from what's being drawn, as the box opens.
+    fn prepare_typed(&mut self) {
+        if let Tool::Corner { start, end } = self.tool {
+            let size = [(end[0] - start[0]).abs(), (end[1] - start[1]).abs()];
+            if size[0] > 1e-9 && size[1] > 1e-9 {
+                self.typed_size = size;
+            }
+        }
+    }
+
+    /// Enter in the Tab box. Tools that draw by clicking finish the shape
+    /// from the typed sizes; the rest apply as usual.
+    fn apply_typed(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        let [w, d] = self.typed_size;
+        match self.tool {
+            Tool::Corner { start, end } => {
+                if !(w > 1e-9 && d > 1e-9) {
+                    self.error = Some("Type a width and depth bigger than 0.".into());
+                    return;
+                }
+                // Keep the direction the mouse was dragging in.
+                let sx = if end[0] < start[0] { -1. } else { 1. };
+                let sy = if end[1] < start[1] { -1. } else { 1. };
+                let profile = Rectangle::between(start, [start[0] + sx * w, start[1] + sy * d]);
+                self.tool = Tool::Extrude { profile, anchor: 0., height: 0. };
+                // Straight on to the height, still typing.
+                self.want_values = true;
+            }
+            Tool::SketchCircle { centre: Some(centre), plane: Some(plane) } => {
+                let curve = Curve::Circle { centre, normal: plane.normal, radius: self.sketch_radius };
+                self.add_curve(doc, curve, "a circle");
+            }
+            Tool::SketchRect { start: Some(start), plane: Some(plane) } => {
+                let [first, _] = snapping::plane_axes(plane.normal);
+                let u = in_plane(plane.normal, first);
+                let v = cross(plane.normal, u);
+                let far = [0, 1, 2].map(|i| start[i] + u[i] * w + v[i] * d);
+                match rect_corners(start, far, plane.normal) {
+                    Some(corners) => self.add_shape(doc, corners.to_vec(), "a rectangle"),
+                    None => self.error = Some("Type a width and height bigger than 0.".into()),
+                }
+            }
+            Tool::SketchPolygon { centre: Some(centre), plane: Some(plane) } => {
+                let [first, _] = snapping::plane_axes(plane.normal);
+                let u = in_plane(plane.normal, first);
+                let corner = [0, 1, 2].map(|i| centre[i] + u[i] * self.sketch_radius);
+                match polygon_corners(centre, corner, plane.normal, self.polygon_sides) {
+                    Some(corners) => {
+                        let label = format!("a {}-sided polygon", self.polygon_sides);
+                        self.add_shape(doc, corners, &label);
+                    }
+                    None => self.error = Some("Type a size bigger than 0.".into()),
+                }
+            }
+            Tool::SketchLine { plane: Some(plane) } => {
+                let Some(&last) = self.sketch_points.last() else { return };
+                let [first, _] = snapping::plane_axes(plane.normal);
+                let u = in_plane(plane.normal, first);
+                let v = cross(plane.normal, u);
+                let (s, c) = self.line_angle.to_radians().sin_cos();
+                let next = [0, 1, 2].map(|i| last[i] + self.line_length * (c * u[i] + s * v[i]));
+                if self.line_length > 1e-9 {
+                    self.sketch_points.push(next);
+                }
+                // Keep typing the next piece; Esc then Enter finishes the line.
+                self.want_values = true;
+            }
+            // Typing only sets the radius; clicking a corner rounds it.
+            Tool::RoundCorner => {}
+            _ => self.commit(doc, kernel),
+        }
     }
 
     /// Open, draw and close the Tab box. Call it before the tool panel so a
@@ -69,6 +192,12 @@ impl Modeling {
             return;
         }
         let tab = ctx.input(|i| i.key_pressed(egui::Key::Tab) && i.modifiers.is_none());
+        // Tab moves the keyboard to the next value. Draw again straight away,
+        // so that value has its text selected before the next key arrives;
+        // otherwise typing fast adds to the old number instead of replacing it.
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+            ctx.request_repaint();
+        }
         // egui moves focus on Tab before this runs, so ask whether a text field
         // had the keyboard *last* frame: then Tab belongs to that field.
         let busy_before = std::mem::replace(&mut self.keyboard_busy, ctx.wants_keyboard_input());
@@ -80,13 +209,21 @@ impl Modeling {
                     .unwrap_or(workspace.center());
                 // Stop following the mouse; the values stay where the drag left them.
                 self.grip_drag = None;
+                self.prepare_typed();
                 self.quick = Some(Quick::new(at));
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
             }
             None if std::mem::take(&mut self.want_values) => {
                 self.grip_drag = None;
-                // Top right, clear of the key bar along the bottom.
-                self.quick = Some(Quick::new(egui::pos2(workspace.right() - 300., workspace.top())));
+                // Next to the cursor when there is one (typing a number), else top
+                // right, clear of the key bar along the bottom.
+                let at = ctx
+                    .pointer_hover_pos()
+                    .filter(|p| workspace.contains(*p))
+                    .unwrap_or(egui::pos2(workspace.right() - 300., workspace.top()));
+                let mut quick = Quick::new(at);
+                quick.seed = self.typed_seed.take();
+                self.quick = Some(quick);
             }
             None => return,
             // Tab with nothing focused (after Esc left a field): back to the first value.
@@ -98,7 +235,26 @@ impl Modeling {
         let Some(quick) = &mut self.quick else {
             return;
         };
+        // Tab or Shift+Tab: select the text of the value the keyboard is about
+        // to move to, now, so whatever is typed next replaces it, however fast.
+        let (tab_on, back) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
+        if tab_on && !quick.ids.is_empty() {
+            let now = ctx.memory(|m| m.focused());
+            if let Some(k) = now.and_then(|id| quick.ids.iter().position(|x| *x == id)) {
+                let n = quick.ids.len();
+                let next = quick.ids[if back { (k + n - 1) % n } else { (k + 1) % n }];
+                let mut state = egui::text_edit::TextEditState::load(ctx, next).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(64),
+                )));
+                state.store(ctx, next);
+            }
+        }
         let focus_first = std::mem::take(&mut quick.focus_first);
+        let mut seed = quick.seed.clone();
+        let had_seed = seed.is_some();
+        let mut ids = Vec::new();
         let at = quick.at;
         let mut focused = quick.focused;
         let touch = crate::theme::touch_mode(ctx);
@@ -141,11 +297,13 @@ impl Modeling {
                 drag = drag.clamp_range(0.000_001..=f64::MAX);
             }
             let response = ui.add_sized([110., 20.], drag);
+            ids.push(response.id);
             if first && focus_first {
                 response.request_focus();
             }
             // Arriving in a value (Tab or click) selects its text, so typing
-            // replaces it instead of adding to it.
+            // replaces it instead of adding to it. A number typed before the
+            // box opened goes in instead, with the cursor after it.
             if response.has_focus() && focused != Some(response.id) {
                 focused = Some(response.id);
                 let ctx = ui.ctx();
@@ -159,6 +317,21 @@ impl Modeling {
                     egui::text::CCursor::new(text.chars().count()),
                 )));
                 state.store(ctx, response.id);
+            }
+            // egui clears a number box's text on the frame it gains focus, so
+            // the number typed before the box opened goes in on that frame,
+            // after the clearing, with the cursor after it.
+            if first && response.gained_focus() {
+                if let Some(text) = seed.take() {
+                    let ctx = ui.ctx();
+                    ctx.data_mut(|d| d.insert_temp(response.id, text.clone()));
+                    let end = egui::text::CCursor::new(text.chars().count());
+                    let mut state =
+                        egui::text_edit::TextEditState::load(ctx, response.id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(end, end)));
+                    state.store(ctx, response.id);
+                    ctx.request_repaint();
+                }
             }
             first = false;
             ui.end_row();
@@ -214,14 +387,73 @@ impl Modeling {
                                 for k in 0..2 {
                                     field(ui, AXES[p.axes[k]], &mut p.uv[k], " mm", false);
                                 }
-                                if self.insert.is_some() {
-                                    field(ui, "Hole Ø", &mut self.insert_hole, " mm", true);
-                                } else {
-                                    field(ui, "Diameter", &mut self.diameter, " mm", true);
+                                let d = if self.insert.is_some() { &mut self.insert_hole } else { &mut self.diameter };
+                                field(ui, "Ø", d, " mm", true);
+                                let mut r = *d / 2.;
+                                field(ui, "R", &mut r, " mm", true);
+                                if (r - *d / 2.).abs() > 1e-12 {
+                                    *d = 2. * r;
                                 }
                             }
-                            Tool::Shell { .. } => {
+                            Tool::Shell { .. } | Tool::ShellPick => {
                                 field(ui, "Wall", &mut self.thickness, " mm", true)
+                            }
+                            Tool::Corner { .. } => {
+                                field(ui, "Width", &mut self.typed_size[0], " mm", true);
+                                field(ui, "Depth", &mut self.typed_size[1], " mm", true);
+                            }
+                            Tool::SketchRect { .. } => {
+                                field(ui, "Width", &mut self.typed_size[0], " mm", false);
+                                field(ui, "Height", &mut self.typed_size[1], " mm", false);
+                            }
+                            Tool::SketchCircle { .. } | Tool::SketchPolygon { .. } => {
+                                let mut d = 2. * self.sketch_radius;
+                                field(ui, "Ø", &mut d, " mm", true);
+                                if (d / 2. - self.sketch_radius).abs() > 1e-12 {
+                                    self.sketch_radius = d / 2.;
+                                }
+                                field(ui, "R", &mut self.sketch_radius, " mm", true);
+                                if matches!(self.tool, Tool::SketchPolygon { .. }) {
+                                    let mut sides = self.polygon_sides as f64;
+                                    field(ui, "Sides", &mut sides, "", true);
+                                    self.polygon_sides = (sides.round() as usize).clamp(3, 64);
+                                }
+                            }
+                            Tool::SketchLine { .. } => {
+                                field(ui, "Length", &mut self.line_length, " mm", true);
+                                field(ui, "Angle", &mut self.line_angle, "°", false);
+                            }
+                            Tool::RoundCorner => {
+                                field(ui, "Radius", &mut self.corner_radius, " mm", true)
+                            }
+                            Tool::OffsetFace { offset, .. } | Tool::PushFace { offset, .. } => {
+                                field(ui, "Distance", offset, " mm", false)
+                            }
+                            Tool::OffsetOutline { .. } => {
+                                field(ui, "Distance", &mut self.outline_distance, " mm", false)
+                            }
+                            Tool::Split { .. } => {
+                                field(ui, &format!("Plane {} =", AXES[self.split_axis]), &mut self.split_at, " mm", false)
+                            }
+                            Tool::Pattern { .. } => {
+                                let p = &mut self.pattern;
+                                match p.kind {
+                                    PatternKind::Mirror => field(ui, &format!("Plane {} =", AXES[p.axis]), &mut p.at, " mm", false),
+                                    _ => {
+                                        let mut count = p.count as f64;
+                                        field(ui, "Count", &mut count, "", true);
+                                        p.count = (count.round() as usize).clamp(1, 100);
+                                        if p.kind != PatternKind::Circle {
+                                            field(ui, "Spacing", &mut p.spacing, " mm", false);
+                                        }
+                                        if p.kind == PatternKind::Grid {
+                                            let mut count2 = p.count2 as f64;
+                                            field(ui, "Count", &mut count2, "", true);
+                                            p.count2 = (count2.round() as usize).clamp(1, 50);
+                                            field(ui, "Spacing", &mut p.spacing2, " mm", false);
+                                        }
+                                    }
+                                }
                             }
                             Tool::Draft { id, .. } => {
                                 field(ui, "Angle", &mut self.draft_angle, "°", false);
@@ -256,6 +488,10 @@ impl Modeling {
         });
         if let Some(quick) = &mut self.quick {
             quick.focused = focused;
+            quick.ids = ids;
+            if had_seed && seed.is_none() {
+                quick.seed = None;
+            }
             if let Some(k) = tapped {
                 quick.active = k;
                 quick.entry = None;
@@ -279,7 +515,7 @@ impl Modeling {
         if enter {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             self.quick = None;
-            self.commit(doc, kernel);
+            self.apply_typed(doc, kernel);
         } else if escape {
             self.quick = None;
         }
@@ -449,6 +685,120 @@ mod tests {
             "Duplicated Board"
         );
         assert_eq!(step_name("Imported box: 50 × 30 mm board"), "Imported box");
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        model: &mut Modeling,
+        doc: &mut Document,
+        kernel: &OcctKernel,
+        events: Vec<egui::Event>,
+    ) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.));
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ctx| model.quick_box(ctx, doc, kernel, screen),
+        );
+    }
+
+    #[test]
+    fn typing_a_number_opens_the_box_with_it_in_the_first_value() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
+        let mut model = Modeling::default();
+        model.move_body(doc.id_at(0));
+        let ctx = egui::Context::default();
+        assert!(!model.start_typing("x"), "letters stay shortcuts");
+        // Fast typing: the rest of the number arrives before the box opens.
+        assert!(model.start_typing("2"));
+        assert!(model.start_typing("7"));
+        assert!(model.start_typing("."));
+        for _ in 0..3 {
+            run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        }
+        assert!(model.typing());
+        run(&ctx, &mut model, &mut doc, &kernel, vec![egui::Event::Text("5".into())]);
+        run(&ctx, &mut model, &mut doc, &kernel, vec![key(egui::Key::Enter)]);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        let centre = doc.bodies()[0].centre();
+        assert!((centre[0] - 37.5).abs() < 1e-9, "27.5 mm along X: {centre:?}");
+        // With no tool running, numbers are shortcuts again.
+        model.cancel();
+        assert!(!model.start_typing("3"));
+    }
+
+    #[test]
+    fn typing_then_tab_replaces_the_next_value() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        let mut model = Modeling::default();
+        let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
+        model.tool = Tool::SketchRect { plane: Some(plane), start: Some([0.; 3]) };
+        let ctx = egui::Context::default();
+        assert!(model.start_typing("3"));
+        assert!(model.start_typing("0"));
+        for _ in 0..3 {
+            run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))),
+                events: vec![key(egui::Key::Tab)],
+                ..Default::default()
+            },
+            |ctx| model.quick_box(ctx, &mut doc, &kernel, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))),
+        );
+        // The app draws again at once, without waiting for the next key.
+        let repaint = output.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        assert!(repaint, "Tab asks for a redraw straight away");
+        // Typed straight after Tab, with no frame in between: still replaces.
+        run(&ctx, &mut model, &mut doc, &kernel, vec![egui::Event::Text("20".into())]);
+        run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        assert_eq!(model.typed_size, [30., 20.]);
+    }
+
+    #[test]
+    fn a_rectangle_typed_goes_straight_on_to_its_height() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        let mut model = Modeling::default();
+        model.tool = Tool::Corner { start: [1., 2.], end: [5., -3.] };
+        model.prepare_typed();
+        assert_eq!(model.typed_size, [4., 5.]);
+        model.typed_size = [27.2, 10.];
+        model.apply_typed(&mut doc, &kernel);
+        let Tool::Extrude { profile, .. } = model.tool else { panic!("not extruding") };
+        // Dragged towards -Y, so the 10 mm goes that way.
+        assert_eq!((profile.base[0], profile.base[1], profile.width, profile.depth), (1., -8., 27.2, 10.));
+        assert!(model.want_values, "the box comes back for the height");
+    }
+
+    #[test]
+    fn sketch_shapes_come_from_typed_sizes() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        let mut model = Modeling::default();
+        let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
+        // A circle typed as Ø 27.2 has radius 13.6.
+        model.tool = Tool::SketchCircle { plane: Some(plane), centre: Some([0.; 3]) };
+        model.sketch_radius = 27.2 / 2.;
+        model.apply_typed(&mut doc, &kernel);
+        assert!(matches!(doc.curves()[0], Curve::Circle { radius, .. } if (radius - 13.6).abs() < 1e-12));
+        // A 30 × 12 rectangle from its corner.
+        model.tool = Tool::SketchRect { plane: Some(plane), start: Some([5., 5., 0.]) };
+        model.typed_size = [30., 12.];
+        model.apply_typed(&mut doc, &kernel);
+        assert_eq!(doc.curves().len(), 5);
+        assert!(doc.curves()[1..].iter().any(|c| matches!(c, Curve::Line { b, .. } if *b == [35., 17., 0.])));
+        // A line: 10 mm at 90° from the last point goes straight up Y.
+        model.tool = Tool::SketchLine { plane: Some(plane) };
+        model.sketch_points = vec![[0.; 3]];
+        model.line_length = 10.;
+        model.line_angle = 90.;
+        model.apply_typed(&mut doc, &kernel);
+        let p = model.sketch_points[1];
+        assert!(p[0].abs() < 1e-9 && (p[1] - 10.).abs() < 1e-9, "{p:?}");
     }
 
     #[test]

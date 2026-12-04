@@ -1,0 +1,603 @@
+//! The tool shelf: your pinned tools, a smart row that changes with what you
+//! picked, and an "All tools" menu that holds every tool, grouped, so nothing
+//! is ever out of reach. What's pinned, the order, how many fit before the rest
+//! move into the menu, the button size and where the shelf sits are yours to
+//! set in Customise toolbar, and saved in the app's data folder as
+//! `toolbar.txt`.
+use crate::commands::Action;
+use crate::modeling::Request as File;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Sketch,
+    Solid,
+    Edit,
+    Arrange,
+    Make,
+    Check,
+    Print,
+}
+
+impl Group {
+    pub const ALL: [Group; 7] = [
+        Group::Sketch,
+        Group::Solid,
+        Group::Edit,
+        Group::Arrange,
+        Group::Make,
+        Group::Check,
+        Group::Print,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Sketch => "Sketch",
+            Group::Solid => "Solid",
+            Group::Edit => "Edit",
+            Group::Arrange => "Move & copy",
+            Group::Make => "Make",
+            Group::Check => "Check",
+            Group::Print => "Print & export",
+        }
+    }
+}
+
+/// One tool on the shelf.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    /// Saved in `toolbar.txt`; never change one.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub tip: &'static str,
+    pub group: Group,
+    pub action: Action,
+}
+
+const fn entry(
+    id: &'static str,
+    name: &'static str,
+    group: Group,
+    action: Action,
+    tip: &'static str,
+) -> Entry {
+    Entry { id, name, tip, group, action }
+}
+
+use Group::*;
+
+/// Every tool, in menu order.
+pub const ENTRIES: &[Entry] = &[
+    entry("select", "Select", Check, Action::Select, "Click to select, drag to orbit, scroll to zoom"),
+    entry("line", "Line", Sketch, Action::Line, "Draw lines; click the first point to close"),
+    entry("sketch-rect", "Rectangle", Sketch, Action::SketchRectangle, "Sketch a rectangle from two corners"),
+    entry("polygon", "Polygon", Sketch, Action::Polygon, "Sketch a regular polygon from its centre"),
+    entry("circle", "Circle", Sketch, Action::Circle, "Click a centre, then a point on the circle"),
+    entry("arc", "Arc", Sketch, Action::Arc, "Centre, start, then end (counter-clockwise)"),
+    entry("spline", "Spline", Sketch, Action::Spline, "A smooth curve through the points you click"),
+    entry("trim", "Trim", Sketch, Action::Trim, "Cut away a piece of a curve between crossings"),
+    entry("round-corner", "Round corner", Sketch, Action::Corner, "Round the corner where two lines meet"),
+    entry("offset-outline", "Offset outline", Sketch, Action::OffsetOutline, "A copy of an outline, bigger or smaller"),
+    entry("block", "Block", Solid, Action::Rectangle, "Draw a rectangle on the ground, then pull it up"),
+    entry("extrude", "Extrude", Solid, Action::Extrude, "Turn a closed sketch into a solid, boss or pocket"),
+    entry("revolve", "Revolve", Solid, Action::Revolve, "Spin a closed profile around an axis"),
+    entry("loft", "Loft", Solid, Action::Loft, "Join two or more closed profiles into a solid"),
+    entry("sweep", "Sweep", Solid, Action::Sweep, "Carry a closed section along a path"),
+    entry("pipe", "Pipe", Solid, Action::Pipe, "A round tube along a path, with optional wall"),
+    entry("pull", "Pull", Edit, Action::Pull, "Drag any flat face out or in"),
+    entry("hole", "Hole", Edit, Action::Hole, "Drill a hole, or a heat-set insert hole"),
+    entry("fillet", "Fillet", Edit, Action::Fillet, "Round edges"),
+    entry("chamfer", "Chamfer", Edit, Action::Chamfer, "Bevel edges with a flat cut"),
+    entry("shell", "Shell", Edit, Action::Shell, "Hollow a body, leaving one face open"),
+    entry("draft", "Draft", Edit, Action::Draft, "Tilt a side face so a part comes out of a mold"),
+    entry("offset-face", "Offset face", Edit, Action::OffsetFace, "Move a face; its neighbours stretch to follow"),
+    entry("delete-face", "Delete face", Edit, Action::DeleteFace, "Remove a face and heal the solid"),
+    entry("split", "Split", Edit, Action::Split, "Cut a body in two along a plane"),
+    entry("combine", "Combine", Edit, Action::Combine, "Union, subtract or intersect two bodies"),
+    entry("move", "Move", Arrange, Action::Move, "Slide a body along X, Y or Z"),
+    entry("rotate", "Rotate", Arrange, Action::Rotate, "Turn a body about X, Y or Z"),
+    entry("pattern", "Pattern", Arrange, Action::Pattern, "Mirror, or repeat in a row, grid or circle"),
+    entry("duplicate", "Duplicate", Arrange, Action::Duplicate, "Copy the selection and move the copy"),
+    entry("center", "Centre on origin", Arrange, Action::Center, "Put the body's middle on the XY origin"),
+    entry("thread", "Thread", Make, Action::Thread, "Screw threads on a round face"),
+    entry("text", "Text", Make, Action::Text, "Raise or cut letters into a side"),
+    entry("mold", "Mold", Make, Action::Mold, "A mold around the part, with pour hole and pins"),
+    entry("enclosure", "Enclosure", Make, Action::Request(File::Enclosure), "Screw posts, lid lips, vents and cable holes"),
+    entry("measure", "Measure", Check, Action::Measure, "Distance between two points"),
+    entry("section", "Section", Check, Action::Section, "Cut the view open to see inside"),
+    entry("fit-check", "Fit Check", Check, Action::Request(File::FitCheck), "The gap between two parts, and if they'll fit"),
+    entry("motion", "Motion Studio", Check, Action::Request(File::MotionStudio), "Move hinges and sliders, find collisions"),
+    entry("simulate", "Simulate", Check, Action::Request(File::Simulation), "Stress, airflow and heat"),
+    entry("slice", "Slice & Export", Print, Action::Request(File::SlicePrint), "Preview the print: layers, time, grams, cost"),
+    entry("test-kit", "Printer test kit", Print, Action::TestKit, "Learn your printer's real gaps"),
+    entry("export-3mf", "Export 3MF", Print, Action::Request(File::Export3mf), "For Cura, PrusaSlicer or Bambu Studio"),
+    entry("export-stl", "Export STL", Print, Action::Request(File::ExportStl), "A mesh for any slicer"),
+    entry("export-step", "Export STEP", Print, Action::Request(File::ExportStep), "Exact solids for other CAD apps"),
+    entry("cura", "Open in Cura", Print, Action::Request(File::OpenCura), "Send the part to Cura"),
+];
+
+/// The drawn icon for the tools that have one.
+fn icon(id: &str) -> Option<crate::theme::Icon> {
+    use crate::theme::Icon;
+    Some(match id {
+        "select" => Icon::Select,
+        "extrude" => Icon::Extrude,
+        "pull" => Icon::Pull,
+        "hole" => Icon::Hole,
+        "fillet" => Icon::Fillet,
+        "chamfer" => Icon::Chamfer,
+        "measure" => Icon::Measure,
+        _ => return None,
+    })
+}
+
+pub fn find(id: &str) -> Option<&'static Entry> {
+    ENTRIES.iter().find(|e| e.id == id)
+}
+
+#[cfg(test)]
+pub fn for_action(action: Action) -> Option<&'static Entry> {
+    ENTRIES.iter().find(|e| e.action == action)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Small,
+    Medium,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Top,
+    Left,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Pinned tools, in order.
+    pub pinned: Vec<&'static str>,
+    pub size: Size,
+    pub place: Place,
+    /// How many pinned tools show before the rest move into the menu.
+    pub length: usize,
+    /// Show tools that fit what's picked.
+    pub smart: bool,
+}
+
+pub const DEFAULT_PINNED: [&str; 9] =
+    ["select", "block", "extrude", "pull", "hole", "fillet", "chamfer", "move", "measure"];
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pinned: DEFAULT_PINNED.to_vec(),
+            size: Size::Medium,
+            place: Place::Top,
+            length: 9,
+            smart: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn parse(text: &str) -> Self {
+        let mut s = Settings::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.trim().split_once(' ') else { continue };
+            let value = value.trim();
+            match key {
+                "pinned" => {
+                    s.pinned = value.split(',').filter_map(|id| find(id.trim()).map(|e| e.id)).collect();
+                }
+                "size" => {
+                    s.size = match value {
+                        "small" => Size::Small,
+                        "large" => Size::Large,
+                        _ => Size::Medium,
+                    }
+                }
+                "place" => {
+                    s.place = match value {
+                        "left" => Place::Left,
+                        "bottom" => Place::Bottom,
+                        _ => Place::Top,
+                    }
+                }
+                "length" => {
+                    if let Ok(n) = value.parse::<usize>() {
+                        s.length = n.clamp(1, ENTRIES.len());
+                    }
+                }
+                "smart" => s.smart = value != "off",
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn format(&self) -> String {
+        format!(
+            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\n",
+            self.pinned.join(","),
+            match self.size {
+                Size::Small => "small",
+                Size::Medium => "medium",
+                Size::Large => "large",
+            },
+            match self.place {
+                Place::Top => "top",
+                Place::Left => "left",
+                Place::Bottom => "bottom",
+            },
+            self.length,
+            if self.smart { "on" } else { "off" }
+        )
+    }
+
+    fn file() -> std::path::PathBuf {
+        crate::recovery::application_data().join("toolbar.txt")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::file()).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, self.format());
+    }
+
+    fn button_height(&self) -> f32 {
+        match self.size {
+            Size::Small => 24.,
+            Size::Medium => 30.,
+            Size::Large => 40.,
+        }
+    }
+}
+
+/// What's picked right now, for the smart row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    pub body: bool,
+    pub face: bool,
+    pub edge: bool,
+    pub curve: bool,
+    pub round_face: bool,
+}
+
+/// Tools that fit what's picked, most useful first.
+pub fn suggestions(picked: Picked) -> Vec<&'static str> {
+    if picked.curve {
+        vec!["extrude", "revolve", "offset-outline", "trim", "round-corner"]
+    } else if picked.edge {
+        vec!["fillet", "chamfer"]
+    } else if picked.face {
+        let mut out = vec!["pull", "hole", "text", "offset-face", "draft"];
+        if picked.round_face {
+            out.insert(1, "thread");
+        }
+        out
+    } else if picked.body {
+        vec!["move", "rotate", "pattern", "duplicate", "shell", "combine"]
+    } else {
+        vec!["block", "line", "circle", "sketch-rect"]
+    }
+}
+
+/// The shelf and its Customise window.
+pub struct Shelf {
+    pub settings: Settings,
+    pub customising: bool,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self { settings: Settings::load(), customising: false }
+    }
+}
+
+impl Shelf {
+    /// Draw the shelf in `viewport`. `active` is the tool running now.
+    /// Returns the tool clicked.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        viewport: egui::Rect,
+        active: Option<Action>,
+        picked: Picked,
+    ) -> Option<Action> {
+        let s = &self.settings;
+        let mut chosen = None;
+        let vertical = s.place == Place::Left;
+        let height = s.button_height();
+        // Room along the shelf, and roughly how many buttons fit in it.
+        let room = if vertical { viewport.height() - 120. } else { viewport.width() - 40. };
+        let slot = if vertical { height + 6. } else { height * 2.6 };
+        let fits = ((room / slot).floor() as usize).saturating_sub(3).max(2);
+        let shown = s.length.min(fits);
+        let pinned: Vec<&Entry> = s.pinned.iter().filter_map(|id| find(id)).collect();
+        let (on_shelf, overflow) = pinned.split_at(shown.min(pinned.len()));
+        let smart: Vec<&Entry> = if s.smart {
+            suggestions(picked)
+                .into_iter()
+                .filter(|id| !on_shelf.iter().any(|e| e.id == *id))
+                .filter_map(find)
+                .take(4)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (anchor, at) = match s.place {
+            Place::Top => (egui::Align2::CENTER_TOP, egui::pos2(viewport.center().x, viewport.top() + 12.)),
+            Place::Bottom => (egui::Align2::CENTER_BOTTOM, egui::pos2(viewport.center().x, viewport.bottom() - 64.)),
+            Place::Left => (egui::Align2::LEFT_TOP, egui::pos2(viewport.left() + 12., viewport.top() + 60.)),
+        };
+        let text = match s.size {
+            Size::Small => 12.,
+            Size::Medium => 13.5,
+            Size::Large => 16.,
+        };
+        let (small, large) = (s.size == Size::Small, s.size == Size::Large);
+        let mut customise = false;
+        egui::Area::new(egui::Id::new("tool-shelf"))
+            .order(egui::Order::Middle)
+            .pivot(anchor)
+            .fixed_pos(at)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(5.).rounding(12.).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+                    let button = |ui: &mut egui::Ui, e: &Entry, highlight: bool| -> bool {
+                        let keys = e.action.keys();
+                        let tip = if keys.is_empty() {
+                            format!("{}\n{}", e.name, e.tip)
+                        } else {
+                            format!("{} · {}\n{}", e.name, crate::commands::shortcut_label(keys), e.tip)
+                        };
+                        let selected = active == Some(e.action);
+                        // Medium and large buttons use the drawn icon when there is one.
+                        if let (Some(icon), false) = (icon(e.id), small) {
+                            return icon.button(ui, e.name, selected, large).on_hover_text(tip).clicked();
+                        }
+                        let label = egui::RichText::new(e.name).size(text);
+                        let label = if highlight { label.color(ui.visuals().selection.bg_fill) } else { label };
+                        ui.add(
+                            egui::Button::new(label)
+                                .selected(selected)
+                                .min_size(egui::vec2(0., height)),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                    };
+                    let mut body = |ui: &mut egui::Ui| {
+                        for e in on_shelf {
+                            if button(ui, e, false) {
+                                chosen = Some(e.action);
+                            }
+                        }
+                        if !smart.is_empty() {
+                            if vertical {
+                                ui.separator();
+                            } else {
+                                ui.separator();
+                            }
+                            for e in &smart {
+                                if button(ui, e, true) {
+                                    chosen = Some(e.action);
+                                }
+                            }
+                        }
+                        ui.separator();
+                        let menu = ui.menu_button(egui::RichText::new("All tools ▾").size(text), |ui| {
+                            ui.set_min_width(200.);
+                            if !overflow.is_empty() {
+                                ui.label(egui::RichText::new("Pinned").small().weak());
+                                for e in overflow {
+                                    if menu_item(ui, e, active) {
+                                        chosen = Some(e.action);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                            }
+                            for group in Group::ALL {
+                                ui.menu_button(group.label(), |ui| {
+                                    ui.set_min_width(190.);
+                                    for e in ENTRIES.iter().filter(|e| e.group == group) {
+                                        if menu_item(ui, e, active) {
+                                            chosen = Some(e.action);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            if ui.button("Customise toolbar…").clicked() {
+                                customise = true;
+                                ui.close_menu();
+                            }
+                        });
+                        menu.response.on_hover_text("Every tool, by group");
+                    };
+                    if vertical {
+                        ui.vertical(|ui| body(ui));
+                    } else {
+                        ui.horizontal(|ui| body(ui));
+                    }
+                });
+            });
+        if customise {
+            self.customising = true;
+        }
+        self.customise_window(ctx);
+        chosen
+    }
+
+    fn customise_window(&mut self, ctx: &egui::Context) {
+        if !self.customising {
+            return;
+        }
+        let mut open = true;
+        let before = self.settings.clone();
+        egui::Window::new("Customise toolbar")
+            .open(&mut open)
+            .default_width(380.)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let s = &mut self.settings;
+                ui.horizontal(|ui| {
+                    ui.label("Where");
+                    ui.selectable_value(&mut s.place, Place::Top, "Top");
+                    ui.selectable_value(&mut s.place, Place::Left, "Left");
+                    ui.selectable_value(&mut s.place, Place::Bottom, "Bottom");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Button size");
+                    ui.selectable_value(&mut s.size, Size::Small, "Small");
+                    ui.selectable_value(&mut s.size, Size::Medium, "Medium");
+                    ui.selectable_value(&mut s.size, Size::Large, "Large");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Length");
+                    ui.add(egui::Slider::new(&mut s.length, 1..=20).suffix(" tools"))
+                        .on_hover_text("How many pinned tools show; the rest go into All tools");
+                });
+                ui.checkbox(&mut s.smart, "Smart tools: show what fits what I picked");
+                ui.separator();
+                ui.strong("On the toolbar (in order)");
+                let mut swap = None;
+                let mut drop = None;
+                let count = s.pinned.len();
+                for (k, id) in s.pinned.iter().enumerate() {
+                    let Some(e) = find(id) else { continue };
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(k > 0, |ui| {
+                            if ui.small_button("▲").on_hover_text("Move left / up").clicked() {
+                                swap = Some((k, k - 1));
+                            }
+                        });
+                        ui.add_enabled_ui(k + 1 < count, |ui| {
+                            if ui.small_button("▼").on_hover_text("Move right / down").clicked() {
+                                swap = Some((k, k + 1));
+                            }
+                        });
+                        ui.label(e.name);
+                        if k >= s.length {
+                            ui.weak("(in All tools)");
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            drop = Some(k);
+                        }
+                    });
+                }
+                if let Some((a, b)) = swap {
+                    s.pinned.swap(a, b);
+                }
+                if let Some(k) = drop {
+                    s.pinned.remove(k);
+                }
+                ui.separator();
+                ui.strong("Add a tool");
+                egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    for group in Group::ALL {
+                        let free: Vec<&Entry> = ENTRIES
+                            .iter()
+                            .filter(|e| e.group == group && !s.pinned.contains(&e.id))
+                            .collect();
+                        if free.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(group.label()).small().weak());
+                        ui.horizontal_wrapped(|ui| {
+                            for e in free {
+                                if ui.small_button(format!("+ {}", e.name)).on_hover_text(e.tip).clicked() {
+                                    s.pinned.push(e.id);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.separator();
+                if ui.button("Reset to default").clicked() {
+                    *s = Settings::default();
+                }
+            });
+        if self.settings != before {
+            self.settings.save();
+        }
+        self.customising = open;
+    }
+}
+
+fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>) -> bool {
+    ui.add(
+        egui::Button::new(e.name)
+            .selected(active == Some(e.action))
+            .shortcut_text(crate::commands::shortcut_label(e.action.keys())),
+    )
+    .on_hover_text(e.tip)
+    .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_is_reachable_and_ids_are_unique() {
+        let mut ids: Vec<&str> = ENTRIES.iter().map(|e| e.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), ENTRIES.len());
+        // Every modelling tool in the command list has a place on the shelf.
+        for action in [
+            Action::Line, Action::Circle, Action::Arc, Action::Extrude, Action::Revolve,
+            Action::Loft, Action::Sweep, Action::Pipe, Action::Rectangle, Action::SketchRectangle,
+            Action::Polygon, Action::Pattern, Action::Pull, Action::Hole, Action::Thread,
+            Action::Fillet, Action::Chamfer, Action::Shell, Action::Move, Action::Rotate,
+            Action::Combine, Action::Measure, Action::Spline, Action::DeleteFace,
+            Action::OffsetFace, Action::OffsetOutline, Action::Trim, Action::Corner,
+            Action::Split, Action::Draft, Action::Text, Action::Mold,
+        ] {
+            assert!(for_action(action).is_some(), "{action:?} isn't on the shelf");
+        }
+        for id in DEFAULT_PINNED {
+            assert!(find(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_skip_unknown_tools() {
+        let s = Settings {
+            pinned: vec!["hole", "text", "select"],
+            size: Size::Large,
+            place: Place::Left,
+            length: 5,
+            smart: false,
+        };
+        assert_eq!(Settings::parse(&s.format()), s);
+        let odd = Settings::parse("pinned hole,laser-cannon,move\nlength 999\nsize huge\n");
+        assert_eq!(odd.pinned, vec!["hole", "move"]);
+        assert_eq!(odd.length, ENTRIES.len());
+        assert_eq!(odd.size, Size::Medium);
+    }
+
+    #[test]
+    fn the_smart_row_fits_what_is_picked() {
+        assert_eq!(suggestions(Picked { edge: true, ..Default::default() }), vec!["fillet", "chamfer"]);
+        let round = suggestions(Picked { face: true, round_face: true, ..Default::default() });
+        assert_eq!(&round[..2], &["pull", "thread"]);
+        assert_eq!(suggestions(Picked { curve: true, ..Default::default() })[0], "extrude");
+        assert!(suggestions(Picked::default()).contains(&"block"));
+        for list in [
+            suggestions(Picked { body: true, ..Default::default() }),
+            suggestions(Picked { face: true, ..Default::default() }),
+        ] {
+            assert!(list.iter().all(|id| find(id).is_some()));
+        }
+    }
+}

@@ -139,6 +139,9 @@ impl History {
                         self.editing = Some((id, k, shown));
                         self.error = None;
                     }
+                    if label == "Ø" {
+                        ui.weak(format!("R {}", (shown / 2. * 1e6).round() / 1e6));
+                    }
                 }
                 if size.is_some() {
                     if let Some(e) = crate::params::link_menu(ui, doc, kernel, id, k) {

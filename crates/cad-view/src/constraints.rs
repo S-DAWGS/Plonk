@@ -470,12 +470,73 @@ pub fn remove(doc: &mut Document, rule: Rule) -> Result<(), String> {
 pub struct Panel {
     length: Option<(usize, f64)>,
     error: Option<String>,
+    /// How thick "Make solid" makes it, mm (negative: the other way).
+    thickness: f64,
+    made: Option<String>,
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, first: usize, second: Option<usize>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        kernel: &cad_occt::OcctKernel,
+        first: usize,
+        second: Option<usize>,
+    ) {
         let Some(curve) = doc.curves().get(first).copied() else { return };
         ui.heading("Sketch curve");
+        // Sketch into solid, in one click.
+        if self.thickness == 0. {
+            self.thickness = 5.;
+        }
+        match crate::sketch_solid::shape_of(doc.curves(), first) {
+            Some((_, holes)) => {
+                ui.horizontal(|ui| {
+                    ui.label("Thickness");
+                    ui.add(
+                        egui::DragValue::new(&mut self.thickness)
+                            .speed(0.1)
+                            .suffix(" mm")
+                            .custom_parser(crate::params::parse),
+                    )
+                    .on_hover_text("Negative goes the other way");
+                    if ui.button("Make solid").clicked() {
+                        match crate::sketch_solid::make(doc, kernel, first, self.thickness) {
+                            Ok(_) => {
+                                self.made = Some("Made a solid. ⌘Z undoes it.".into());
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                });
+                if !holes.is_empty() {
+                    ui.weak(format!(
+                        "{} shape{} inside become{} hole{}",
+                        holes.len(),
+                        if holes.len() == 1 { "" } else { "s" },
+                        if holes.len() == 1 { "s a" } else { "" },
+                        if holes.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                if let Some(m) = &self.made {
+                    ui.weak(m);
+                }
+            }
+            None => match crate::sketch_solid::open_gap(doc.curves(), first) {
+                Some((_, _, gap)) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 130, 110),
+                        format!("Not closed yet: a {gap:.2} mm gap (marked in red). Join the ends to make it a solid."),
+                    );
+                }
+                None => {
+                    ui.weak("A single open curve: close the shape to make it a solid.");
+                }
+            },
+        }
+        ui.separator();
         let kind = match curve {
             Curve::Line { a, b } => format!("Line, {}", trimmed(DVec3::from_array(a).distance(DVec3::from_array(b)))),
             Curve::Circle { radius, .. } => format!("Circle, radius {}", trimmed(radius)),

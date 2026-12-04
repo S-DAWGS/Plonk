@@ -1,4 +1,4 @@
-use crate::camera::{self, Line, Projection, View};
+use crate::camera::{self, Projection, View};
 use cad_model::{BodyId, Document};
 use cad_occt::{EdgeKind, OcctKernel};
 use glam::Vec2;
@@ -43,7 +43,7 @@ impl EdgeHit {
         Some(format!("Edge {} · {kind}", self.index + 1))
     }
 
-    pub fn highlight(self, doc: &Document, kernel: &OcctKernel, view: View) -> Vec<Line> {
+    pub fn outline(self, doc: &Document, kernel: &OcctKernel, view: View) -> Vec<[[f32; 3]; 2]> {
         let Some(index) = doc.index_of(self.body) else {
             return Vec::new();
         };
@@ -61,13 +61,7 @@ impl EdgeHit {
         };
         edge.points
             .windows(2)
-            .map(|points| Line {
-                a: view.project(points[0]),
-                b: view.project(points[1]),
-                color: [1., 0.74, 0.28],
-                width: 3.,
-                bias: 0.001,
-            })
+            .map(|points| [view.project(points[0]), view.project(points[1])])
             .collect()
     }
 }
@@ -89,6 +83,11 @@ pub fn edge_at(
         if !doc.is_body_shown(body) || doc.is_body_locked(body) {
             continue;
         }
+        let view = scene
+            .bodies
+            .iter()
+            .find(|shown| shown.id == body)
+            .map_or(view, |shown| shown.view);
         let evaluated = kernel.evaluate(recipe);
         let Ok(solid) = evaluated.as_ref() else {
             continue;

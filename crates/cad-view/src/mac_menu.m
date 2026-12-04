@@ -61,6 +61,7 @@ void cascade_install_menu(void) {
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, 5);
     command(export, @"3MF…", @"", 0, 27);
+    command(export, @"Render PNG…", @"", 0, 29);
     command(export, @"STEP…", @"", 0, 6);
     command(export, @"USDZ for iPhone AR…", @"", 0, 22);
     [export addItem:NSMenuItem.separatorItem];
@@ -82,6 +83,7 @@ void cascade_install_menu(void) {
     grid = command(view, @"Show Grid", @"", 0, 11);
     snap = command(view, @"Snap to Grid", @"", 0, 12);
     command(view, @"Reset View", @"", 0, 13);
+    command(view, @"Customise Toolbar…", @"", 0, 28);
     NSMenu *camera = [[NSMenu alloc] initWithTitle:@"Camera"];
     NSMenuItem *cameraItem = [[NSMenuItem alloc] initWithTitle:@"Camera" action:nil keyEquivalent:@""];
     cameraItem.submenu = camera;
@@ -102,6 +104,9 @@ void cascade_install_menu(void) {
     command(view, @"Fit Check", @"", 0, 19);
     command(view, @"Enclosure Tools", @"", 0, 20);
     [view addItem:NSMenuItem.separatorItem];
+    NSMenu *theme = submenu(view, @"Theme");
+    NSArray *themes = @[@"Dark", @"Light", @"Midnight blue", @"Sakura", @"Matcha", @"High contrast", @"Custom…"];
+    for (NSUInteger i = 0; i < themes.count; ++i) command(theme, themes[i], @"", 0, 40 + (int)i);
     opacity = command(view, @"Reduce Transparency", @"", 0, 14);
     standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")
         .keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;

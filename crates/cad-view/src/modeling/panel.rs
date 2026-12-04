@@ -244,277 +244,44 @@ impl Modeling {
         controls
     }
 
-    pub fn tool_shelf(
-        &mut self,
-        ctx: &egui::Context,
-        viewport: egui::Rect,
-        selected: Option<BodyId>,
-    ) {
-        use crate::theme::{glass, Icon};
-        let width = (viewport.width() - 28.).clamp(140., 489.);
-        glass(
-            ctx,
-            "model-shelf",
-            egui::Align2::CENTER_TOP,
-            egui::pos2(viewport.center().x, viewport.top() + 12.),
-            width,
-            |ui| {
-                let active = match self.tool {
-                    Tool::Select => 0,
-                    Tool::SketchLine { .. } => 1,
-                    Tool::SketchCircle { .. } => 2,
-                    Tool::SketchArc { .. } => 3,
-                    Tool::ExtrudePick | Tool::SketchExtrude { .. } => 4,
-                    Tool::Rectangle
-                    | Tool::Corner { .. }
-                    | Tool::FaceCorner { .. }
-                    | Tool::Extrude { .. } => 5,
-                    Tool::PickFace | Tool::DragFace { .. } | Tool::PushFace { .. } => 6,
-                    Tool::HolePick | Tool::Hole(_) => 7,
-                    Tool::FilletPick { .. } | Tool::Fillet { .. } if self.chamfer => 15,
-                    Tool::FilletPick { .. } | Tool::Fillet { .. } => 8,
-                    Tool::ShellPick | Tool::Shell { .. } => 16,
-                    Tool::SketchRect { .. } => 17,
-                    Tool::SketchPolygon { .. } => 18,
-                    Tool::PatternPick | Tool::Pattern { .. } => 19,
-                    // Tools only on the keyboard and the command search.
-                    Tool::SketchSpline { .. }
-                    | Tool::Trim { .. }
-                    | Tool::RoundCorner
-                    | Tool::DragHandle { .. }
-                    | Tool::SplitPick
-                    | Tool::Split { .. }
-                    | Tool::DraftPick
-                    | Tool::Draft { .. }
-                    | Tool::FacePointPick { .. }
-                    | Tool::OffsetOutline { .. }
-                    | Tool::RemoveFace { .. }
-                    | Tool::OffsetFace { .. } => usize::MAX,
-                    Tool::TransformPick { rotate: false }
-                    | Tool::Move { .. }
-                    | Tool::PlaceOnFace { .. } => 9,
-                    Tool::TransformPick { rotate: true } | Tool::Rotate { .. } => 10,
-                    Tool::CombinePick { .. } | Tool::Combine { .. } => 11,
-                    Tool::Measure { .. } => 12,
-                    Tool::ProfileSolid => match self.shape_tool.as_ref().unwrap().kind() {
-                        ShapeKind::Revolve => 13,
-                        ShapeKind::Loft => 14,
-                        ShapeKind::Sweep => 20,
-                        ShapeKind::Pipe => 21,
-                    },
-                };
-                let tools = [
-                    (
-                        "Select",
-                        "Esc",
-                        "Click to select, drag to orbit, scroll to zoom",
-                    ),
-                    (
-                        "Line",
-                        "I",
-                        "Draw lines on a flat face or the ground; click the first point to close",
-                    ),
-                    ("Circle", "C", "Click a centre, then a point on the circle"),
-                    (
-                        "Arc",
-                        "A",
-                        "Click a centre, a start and an end (counter-clockwise)",
-                    ),
-                    (
-                        "Extrude",
-                        "X",
-                        "Turn a closed sketch shape into a solid: new body, boss or pocket",
-                    ),
-                    (
-                        "Rectangle",
-                        "R",
-                        "Draw a rectangle on the ground grid, then extrude it",
-                    ),
-                    (
-                        "Pull",
-                        "P",
-                        "Drag any flat face to push it out or pull it in",
-                    ),
-                    ("Hole", "H", "Drill a through-all hole into a flat face"),
-                    ("Fillet", "L", "Round a straight edge"),
-                    (
-                        "Move",
-                        "M",
-                        "Slide a body along X, Y or Z: drag an arrow or type offsets",
-                    ),
-                    (
-                        "Rotate",
-                        "T",
-                        "Turn a body about X, Y or Z through its centre",
-                    ),
-                    ("Combine", "U", "Union, subtract or intersect two bodies"),
-                    (
-                        "Measure",
-                        "D",
-                        "Distance between two points, with X, Y and Z parts",
-                    ),
-                    ("Revolve", "V", "Spin a closed profile around an axis"),
-                    ("Loft", "J", "Join two or more closed profiles into a solid"),
-                    ("Chamfer", "K", "Bevel a straight edge with a flat cut"),
-                    (
-                        "Shell",
-                        "W",
-                        "Hollow a body with even walls, leaving one face open",
-                    ),
-                    ("Rect", "⇧R", "Sketch a rectangle on a face or the ground"),
-                    (
-                        "Polygon",
-                        "⇧P",
-                        "Sketch a regular polygon from its centre and a corner",
-                    ),
-                    (
-                        "Pattern",
-                        "N",
-                        "Mirror a body, or repeat it in a row or a circle",
-                    ),
-                    (
-                        "Sweep",
-                        "",
-                        "Carry a closed section along a tangent sketch path",
-                    ),
-                    ("Pipe", "", "Sweep a circular section with an optional wall"),
-                ];
-                let mut chosen = None;
-                let core = [
-                    (0, Icon::Select),
-                    (4, Icon::Extrude),
-                    (6, Icon::Pull),
-                    (8, Icon::Fillet),
-                    (15, Icon::Chamfer),
-                    (7, Icon::Hole),
-                    (12, Icon::Measure),
-                ];
-                let count = if width < 280. { 5 } else { core.len() };
-                ui.spacing_mut().item_spacing.x = 4.;
-                ui.horizontal_wrapped(|ui| {
-                    let labels = width >= 470.;
-                    for &(index, icon) in core.iter().take(1) {
-                        let (name, key, tip) = tools[index];
-                        if icon
-                            .button(ui, name, active == index, labels)
-                            .on_hover_text(format!("{name} · {key}\n{tip}"))
-                            .clicked()
-                        {
-                            chosen = Some(index);
-                        }
-                    }
-                    let sketch =
-                        ui.menu_button(if labels { "     Sketch" } else { "      " }, |ui| {
-                            for index in [1, 17, 18, 2, 3] {
-                                let (name, key, tip) = tools[index];
-                                if ui
-                                    .add(
-                                        egui::Button::new(name)
-                                            .selected(active == index)
-                                            .shortcut_text(crate::commands::shortcut_label(key)),
-                                    )
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    chosen = Some(index);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    crate::theme::sketch_icon(ui, sketch.response.rect);
-                    sketch
-                        .response
-                        .on_hover_text("Sketch · Line, rectangle, polygon, circle and arc");
-                    for &(index, icon) in core.iter().take(count).skip(1) {
-                        let (name, key, tip) = tools[index];
-                        if icon
-                            .button(ui, name, active == index, labels)
-                            .on_hover_text(format!("{name} · {key}\n{tip}"))
-                            .clicked()
-                        {
-                            chosen = Some(index);
-                        }
-                    }
-                    ui.menu_button("More", |ui| {
-                        ui.set_min_width(177.);
-                        for (label, indices) in [
-                            ("Create", &[5, 13, 14, 20, 21][..]),
-                            ("Modify", &[16, 11][..]),
-                            ("Transform", &[9, 10, 19][..]),
-                            ("Tools", &[7, 12][..]),
-                        ] {
-                            let mut indices = indices
-                                .iter()
-                                .copied()
-                                .filter(|index| {
-                                    !core.iter().take(count).any(|&(shown, _)| shown == *index)
-                                })
-                                .peekable();
-                            if indices.peek().is_none() {
-                                continue;
-                            }
-                            ui.label(egui::RichText::new(label).small().weak());
-                            for index in indices {
-                                let (name, key, tip) = tools[index];
-                                if ui
-                                    .add(
-                                        egui::Button::new(name)
-                                            .selected(active == index)
-                                            .shortcut_text(crate::commands::shortcut_label(key)),
-                                    )
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    chosen = Some(index);
-                                    ui.close_menu();
-                                }
-                            }
-                            ui.separator();
-                        }
-                        if ui
-                            .add_enabled(
-                                selected.is_some(),
-                                egui::Button::new("Center on XY origin").shortcut_text("Shift+C"),
-                            )
-                            .clicked()
-                        {
-                            self.ask(Request::Center);
-                            ui.close_menu();
-                        }
-                    });
-                });
-
-                match chosen {
-                    Some(0) => self.cancel(),
-                    Some(1) => self.line(),
-                    Some(2) => self.circle(),
-                    Some(3) => self.arc(),
-                    Some(4) => self.extrude_sketch(),
-                    Some(5) => self.rectangle(),
-                    Some(6) => self.pull(),
-                    Some(7) => self.hole(),
-                    Some(8) => self.ask(Request::Fillet),
-                    Some(9) => self.move_body(selected),
-                    Some(10) => self.rotate_body(selected),
-                    Some(11) => self.combine(selected),
-                    Some(12) => self.measure_tool(),
-                    Some(13) => self.profile_solid(ShapeKind::Revolve),
-                    Some(14) => self.profile_solid(ShapeKind::Loft),
-                    Some(15) => self.ask(Request::Chamfer),
-                    Some(16) => self.shell(),
-                    Some(17) => self.rect_sketch(),
-                    Some(18) => self.polygon(),
-                    Some(19) => self.ask(Request::Pattern(selected)),
-                    Some(20) => self.profile_solid(ShapeKind::Sweep),
-                    Some(21) => self.profile_solid(ShapeKind::Pipe),
-                    _ => {}
-                }
-                // Space repeats a tool started from the toolbar too.
-                if let Some(action) = chosen.and_then(toolbar_action) {
-                    self.last_command = Some(action);
-                }
+    /// The tool running now, as the command that starts it (for the shelf).
+    pub fn active_action(&self) -> Option<crate::commands::Action> {
+        use crate::commands::Action as A;
+        Some(match self.tool {
+            Tool::Select => A::Select,
+            Tool::SketchLine { .. } => A::Line,
+            Tool::SketchCircle { .. } => A::Circle,
+            Tool::SketchArc { .. } => A::Arc,
+            Tool::SketchRect { .. } => A::SketchRectangle,
+            Tool::SketchPolygon { .. } => A::Polygon,
+            Tool::SketchSpline { .. } => A::Spline,
+            Tool::Trim { .. } => A::Trim,
+            Tool::RoundCorner => A::Corner,
+            Tool::OffsetOutline { .. } => A::OffsetOutline,
+            Tool::ExtrudePick | Tool::SketchExtrude { .. } => A::Extrude,
+            Tool::Rectangle | Tool::Corner { .. } | Tool::FaceCorner { .. } | Tool::Extrude { .. } => A::Rectangle,
+            Tool::PickFace | Tool::DragFace { .. } | Tool::PushFace { .. } => A::Pull,
+            Tool::HolePick | Tool::Hole(_) => A::Hole,
+            Tool::FilletPick { .. } | Tool::Fillet { .. } if self.chamfer => A::Chamfer,
+            Tool::FilletPick { .. } | Tool::Fillet { .. } => A::Fillet,
+            Tool::ShellPick | Tool::Shell { .. } => A::Shell,
+            Tool::PatternPick | Tool::Pattern { .. } => A::Pattern,
+            Tool::SplitPick | Tool::Split { .. } => A::Split,
+            Tool::DraftPick | Tool::Draft { .. } => A::Draft,
+            Tool::FacePointPick { offset: true } | Tool::OffsetFace { .. } => A::OffsetFace,
+            Tool::FacePointPick { offset: false } | Tool::RemoveFace { .. } => A::DeleteFace,
+            Tool::TransformPick { rotate: false } | Tool::Move { .. } | Tool::PlaceOnFace { .. } => A::Move,
+            Tool::TransformPick { rotate: true } | Tool::Rotate { .. } => A::Rotate,
+            Tool::CombinePick { .. } | Tool::Combine { .. } => A::Combine,
+            Tool::Measure { .. } => A::Measure,
+            Tool::ProfileSolid => match self.shape_tool.as_ref()?.kind() {
+                ShapeKind::Revolve => A::Revolve,
+                ShapeKind::Loft => A::Loft,
+                ShapeKind::Sweep => A::Sweep,
+                ShapeKind::Pipe => A::Pipe,
             },
-        );
+            Tool::DragHandle { .. } => return None,
+        })
     }
 
     pub fn status_bar(&self, ctx: &egui::Context, preview_error: Option<&str>) {
@@ -963,15 +730,9 @@ impl Modeling {
             Tool::SketchCircle { plane, centre } => {
                 ui.label(format!("Plane   {}", plane_label(*plane)));
                 if let (Some(c), Some(pl)) = (*centre, *plane) {
-                    ui.horizontal(|ui| {
-                        ui.label("Radius");
-                        ui.add(
-                            egui::DragValue::new(&mut self.sketch_radius)
-                                .speed(0.1)
-                                .clamp_range(0.001..=f64::MAX)
-                                .suffix(" mm"),
-                        );
-                    });
+                    let mut d = 2. * self.sketch_radius;
+                    super::insert_ui::round_fields(ui, &mut d);
+                    self.sketch_radius = d / 2.;
                     if ui.button("Add circle").clicked() || enter {
                         let curve = Curve::Circle {
                             centre: c,
@@ -1157,31 +918,3 @@ impl Modeling {
     }
 }
 
-/// The command behind toolbar button `index`, for Space to repeat.
-fn toolbar_action(index: usize) -> Option<crate::commands::Action> {
-    use crate::commands::Action::*;
-    const ACTIONS: [crate::commands::Action; 21] = [
-        Line,
-        Circle,
-        Arc,
-        Extrude,
-        Rectangle,
-        Pull,
-        Hole,
-        Fillet,
-        Move,
-        Rotate,
-        Combine,
-        Measure,
-        Revolve,
-        Loft,
-        Chamfer,
-        Shell,
-        SketchRectangle,
-        Polygon,
-        Pattern,
-        Sweep,
-        Pipe,
-    ];
-    ACTIONS.get(index.checked_sub(1)?).copied()
-}

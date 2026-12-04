@@ -153,8 +153,12 @@ impl Preview {
             } else {
                 "Show preview"
             };
-            let button = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-                .fill(crate::theme::ACCENT);
+            let button = egui::Button::new(
+                RichText::new(label)
+                    .strong()
+                    .color(ui.visuals().selection.stroke.color),
+            )
+            .fill(ui.visuals().selection.bg_fill);
             if ui.add_enabled(inlet.valid(), button).clicked() {
                 self.visible = !self.visible;
                 self.pick = None;

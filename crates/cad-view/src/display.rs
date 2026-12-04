@@ -59,57 +59,155 @@ impl DisplayMode {
 }
 
 /// The camera controls beside the axis widget, bottom left: which side to
-/// look from, and flat or perspective. Returns a camera command picked.
+/// look from, and flat or perspective. Returns the chosen command or plane change.
 pub fn camera_bar(
     ctx: &egui::Context,
     viewport: egui::Rect,
     camera: &crate::camera::Camera,
-) -> Option<Action> {
+    plane: &mut PlaneView,
+) -> (Option<Action>, Option<PlaneChoice>) {
+    plane.reconcile(camera);
     let mut picked = None;
+    let mut plane_choice = None;
     egui::Area::new(egui::Id::new("camera-toolbar"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(egui::pos2(viewport.left() + 96., viewport.bottom() - 14.))
         .show(ctx, |ui| {
-            egui::Frame::popup(&ctx.style()).inner_margin(4.).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_source("viewport-camera")
-                        .width(86.)
-                        .selected_text(view_name(camera))
-                        .show_ui(ui, |ui| {
-                            for (action, name, key) in VIEWS {
-                                if ui
-                                    .selectable_label(view_name(camera) == name, name)
-                                    .on_hover_text(crate::commands::shortcut_label(key))
-                                    .clicked()
-                                {
-                                    picked = Some(action);
+            egui::Frame::popup(&ctx.style())
+                .inner_margin(4.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_source("viewport-plane-view")
+                            .width(104.)
+                            .selected_text(plane.label(camera))
+                            .show_ui(ui, |ui| {
+                                for (action, name) in PLANE_VIEWS {
+                                    if ui
+                                        .selectable_label(plane.active == Some(action), name)
+                                        .clicked()
+                                    {
+                                        plane_choice = Some(PlaneChoice::Select(action));
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Look from a side · 5–8, Shift+5–7");
-                    for (perspective, name) in [(false, "Flat"), (true, "Perspective")] {
-                        if ui
-                            .selectable_label(camera.perspective == perspective, name)
-                            .on_hover_text(if perspective {
-                                "Far things look smaller, like a photo · 9"
-                            } else {
-                                "Orthographic: true sizes, parallel lines stay parallel · 9"
+                                if plane.active.is_some() && ui.button("Return to orbit").clicked()
+                                {
+                                    plane_choice = Some(PlaneChoice::Orbit);
+                                    ui.close_menu();
+                                }
                             })
-                            .clicked()
-                            && camera.perspective != perspective
-                        {
-                            picked = Some(Action::Perspective);
+                            .response
+                            .on_hover_text("Look straight at a plane, without perspective");
+                        egui::ComboBox::from_id_source("viewport-camera")
+                            .width(86.)
+                            .selected_text(view_name(camera))
+                            .show_ui(ui, |ui| {
+                                for (action, name, key) in VIEWS {
+                                    if ui
+                                        .selectable_label(view_name(camera) == name, name)
+                                        .on_hover_text(crate::commands::shortcut_label(key))
+                                        .clicked()
+                                    {
+                                        picked = Some(action);
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Look from a side · 5–8, Shift+5–7");
+                        for (perspective, name) in [(false, "Flat"), (true, "Perspective")] {
+                            if ui
+                                .selectable_label(camera.perspective == perspective, name)
+                                .on_hover_text(if perspective {
+                                    "Far things look smaller, like a photo · 9"
+                                } else {
+                                    "Orthographic: true sizes, parallel lines stay parallel · 9"
+                                })
+                                .clicked()
+                                && camera.perspective != perspective
+                            {
+                                picked = Some(Action::Perspective);
+                            }
                         }
-                    }
+                    });
                 });
-            });
         });
-    picked
+    (picked, plane_choice)
 }
 
 use crate::commands::Action;
+
+/// Signed directions name the side of the model that the eye is on. Selecting
+/// one is camera-only: it never changes a workplane or the model.
+pub const PLANE_VIEWS: [(Action, &str); 6] = [
+    (Action::ViewRight, "+X · Right"),
+    (Action::ViewLeft, "−X · Left"),
+    (Action::ViewBack, "+Y · Back"),
+    (Action::ViewFront, "−Y · Front"),
+    (Action::ViewTop, "+Z · Top"),
+    (Action::ViewBottom, "−Z · Bottom"),
+];
+
+pub enum PlaneChoice {
+    Select(Action),
+    Orbit,
+}
+
+#[derive(Default)]
+pub struct PlaneView {
+    active: Option<Action>,
+    previous_perspective: Option<bool>,
+}
+
+impl PlaneView {
+    pub fn apply(&mut self, camera: &mut crate::camera::Camera, choice: PlaneChoice) {
+        match choice {
+            PlaneChoice::Select(action) => self.select(camera, action),
+            PlaneChoice::Orbit => self.leave(camera),
+        }
+    }
+
+    fn select(&mut self, camera: &mut crate::camera::Camera, action: Action) {
+        if !PLANE_VIEWS.iter().any(|(a, _)| *a == action) {
+            return;
+        }
+        if self.active.is_none() {
+            self.previous_perspective = Some(camera.perspective);
+        }
+        if let Some((yaw, pitch)) = angles(action) {
+            camera.yaw = yaw;
+            camera.pitch = pitch;
+            camera.perspective = false;
+            self.active = Some(action);
+        }
+    }
+
+    /// Restore only projection when orbiting: the user keeps their current view.
+    pub fn leave(&mut self, camera: &mut crate::camera::Camera) {
+        if let Some(previous) = self.previous_perspective.take() {
+            camera.perspective = previous;
+        }
+        self.active = None;
+    }
+
+    fn reconcile(&mut self, camera: &crate::camera::Camera) {
+        if let Some(action) = self.active {
+            if camera.perspective
+                || view_name(camera) != VIEWS.iter().find(|(a, _, _)| *a == action).unwrap().1
+            {
+                self.active = None;
+                self.previous_perspective = None;
+            }
+        }
+    }
+
+    fn label(&self, camera: &crate::camera::Camera) -> &'static str {
+        self.active
+            .filter(|_| !camera.perspective)
+            .and_then(|a| PLANE_VIEWS.iter().find(|(b, _)| *b == a).map(|(_, n)| *n))
+            .unwrap_or("View plane")
+    }
+}
 
 /// The standard views: command, name, shortcut.
 pub const VIEWS: [(Action, &str, &str); 7] = [
@@ -158,6 +256,72 @@ mod tests {
     use super::*;
     use crate::camera::Camera;
     use crate::commands::shortcut;
+
+    #[test]
+    fn signed_plane_views_are_flat_and_preserve_framing() {
+        use glam::{Quat, Vec3};
+        let expected = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        let mut camera = Camera {
+            perspective: true,
+            zoom: 2.25,
+            pan: [0.3, -0.4],
+            focus: Some(([4., 5., 6.], 9.)),
+            ..Camera::default()
+        };
+        let mut plane = PlaneView::default();
+        for ((action, label), direction) in PLANE_VIEWS.into_iter().zip(expected) {
+            plane.select(&mut camera, action);
+            assert!(!camera.perspective);
+            assert_eq!(plane.label(&camera), label);
+            assert_eq!(camera.zoom, 2.25);
+            assert_eq!(camera.pan, [0.3, -0.4]);
+            assert_eq!(camera.focus, Some(([4., 5., 6.], 9.)));
+            let rotation = Quat::from_rotation_x(camera.pitch - std::f32::consts::FRAC_PI_2)
+                * Quat::from_rotation_z(camera.yaw);
+            let eye = rotation.conjugate() * Vec3::Z;
+            assert!((eye - direction).length() < 1e-5, "{label}: {eye:?}");
+            let view = crate::camera::View::new(&[], &camera, 1.0);
+            let p = view.project([4., 5., 6.]);
+            let q = view.project([4. + direction.x as f64 * 3., 5. + direction.y as f64 * 3., 6. + direction.z as f64 * 3.]);
+            assert!((p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5, "{label}: depth must not change apparent size");
+            assert!(!view.is_perspective());
+        }
+        plane.leave(&mut camera);
+        assert!(camera.perspective);
+        assert_eq!(plane.label(&camera), "View plane");
+        assert_eq!(camera.zoom, 2.25);
+    }
+
+    #[test]
+    fn toolbar_choices_change_the_next_view_in_both_directions() {
+        use crate::camera::View;
+
+        let mut camera = Camera { perspective: true, ..Camera::default() };
+        let mut plane = PlaneView::default();
+        let first = View::new(&[], &camera, 1.);
+        plane.apply(&mut camera, PlaneChoice::Select(Action::ViewRight));
+        let flat = View::new(&[], &camera, 1.);
+        assert!(first.is_perspective());
+        assert!(!flat.is_perspective());
+        assert_ne!(first.project([0., 10., 0.]), flat.project([0., 10., 0.]));
+
+        plane.apply(&mut camera, PlaneChoice::Orbit);
+        let orbit = View::new(&[], &camera, 1.);
+        assert!(!flat.is_perspective());
+        assert!(orbit.is_perspective());
+    }
+
+    #[test]
+    fn changing_projection_explicitly_does_not_restore_a_stale_choice() {
+        let mut camera = Camera::default();
+        let mut plane = PlaneView::default();
+        plane.select(&mut camera, Action::ViewTop);
+        camera.perspective = true;
+        plane.reconcile(&camera);
+        plane.leave(&mut camera);
+        assert!(camera.perspective);
+        assert_eq!(plane.label(&camera), "View plane");
+    }
 
     #[test]
     fn every_side_has_a_view_and_a_key() {

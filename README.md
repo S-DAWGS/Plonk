@@ -68,6 +68,13 @@ To make a proper Mac app (`Plonk.app`):
 sh scripts/package-macos.sh
 ```
 
+To install it in Applications and keep it in the Dock (quit Plonk first; run it
+again after each update):
+
+```sh
+sh scripts/install-macos.sh
+```
+
 New to Plonk? The [user guide](docs/USER_GUIDE.md) walks you through your first part. Try the example files in [`examples/`](examples) too.
 
 ## Handy shortcuts

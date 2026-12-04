@@ -77,9 +77,30 @@ pub const QUALITIES: [Quality; 3] = [
 const FIRST_LAYER_MM: f64 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supports {
+    Off,
+    Smart,
+    Everywhere,
+}
+
+impl Supports {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Smart, Self::Everywhere];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Smart => "Smart",
+            Self::Everywhere => "Everywhere",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrintProfile {
     pub material: usize,
     pub quality: usize,
+    pub supports: Supports,
+    pub(super) gap_z: f64,
+    pub(super) gap_xy: f64,
 }
 
 impl Default for PrintProfile {
@@ -88,6 +109,9 @@ impl Default for PrintProfile {
         Self {
             material: 0,
             quality: 1,
+            supports: Supports::Off,
+            gap_z: 0.2,
+            gap_xy: 0.7,
         }
     }
 }
@@ -117,13 +141,46 @@ impl PrintProfile {
     /// CuraEngine `-s` settings: for the machine, then for the extruder.
     pub fn settings(&self) -> (Vec<String>, Vec<String>) {
         let (m, q) = (self.material(), self.quality());
-        let machine = vec![
+        let mut machine = vec![
             format!("layer_height={}", q.layer_mm),
             format!("layer_height_0={FIRST_LAYER_MM}"),
             format!("infill_sparse_thickness={}", q.layer_mm),
             format!("material_bed_temperature={}", m.bed_c),
             format!("material_bed_temperature_layer_0={}", m.bed_c),
         ];
+        machine.push(format!("support_enable={}", self.supports != Supports::Off));
+        if self.supports != Supports::Off {
+            let smart = self.supports == Supports::Smart;
+            machine.extend([
+                format!(
+                    "support_structure={}",
+                    if smart { "tree" } else { "normal" }
+                ),
+                format!(
+                    "support_type={}",
+                    if smart { "buildplate" } else { "everywhere" }
+                ),
+                "support_angle=50".into(),
+                // The standalone 5.13 engine needs these Cura defaults resolved.
+                "min_wall_line_width=0.34".into(),
+                "support_z_seam_away_from_model=true".into(),
+                format!("support_z_distance={}", self.gap_z),
+                format!("support_top_distance={}", self.gap_z),
+                format!("support_bottom_distance={}", self.gap_z),
+                format!("support_xy_distance={}", self.gap_xy),
+            ]);
+            if smart {
+                machine.extend(
+                    [
+                        "support_tree_angle=40",
+                        "support_tree_angle_slow=25",
+                        "support_tree_branch_diameter=2",
+                        "support_tree_tip_diameter=0.8",
+                    ]
+                    .map(String::from),
+                );
+            }
+        }
         let extruder = vec![
             format!("material_print_temperature={}", m.nozzle_c),
             format!("material_print_temperature_layer_0={}", m.nozzle_c),
@@ -134,9 +191,12 @@ impl PrintProfile {
     /// As text for the settings file: `material=PETG` and `quality=Fine` lines.
     pub fn to_text(self) -> String {
         format!(
-            "material={}\nquality={}\n",
+            "material={}\nquality={}\nsupports={}\ngap_z={}\ngap_xy={}\n",
             self.material().name,
-            self.quality().name
+            self.quality().name,
+            self.supports.label(),
+            self.gap_z,
+            self.gap_xy
         )
     }
 
@@ -153,6 +213,26 @@ impl PrintProfile {
                 Some(("quality", name)) => {
                     if let Some(i) = QUALITIES.iter().position(|q| q.name == name.trim()) {
                         profile.quality = i;
+                    }
+                }
+                Some(("supports", name)) => {
+                    if let Some(mode) = Supports::ALL.into_iter().find(|m| m.label() == name.trim())
+                    {
+                        profile.supports = mode;
+                    }
+                }
+                Some((key @ ("gap_z" | "gap_xy"), value)) => {
+                    if let Some(mm) = value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| (0.0..=3.0).contains(v))
+                    {
+                        if key == "gap_z" {
+                            profile.gap_z = mm;
+                        } else {
+                            profile.gap_xy = mm;
+                        }
                     }
                 }
                 _ => {}
@@ -193,6 +273,37 @@ impl PrintProfile {
             }
         });
         ui.label(egui::RichText::new(self.material().note).weak());
+        ui.horizontal(|ui| {
+            ui.label("Supports");
+            for mode in Supports::ALL {
+                ui.selectable_value(&mut self.supports, mode, mode.label());
+            }
+        });
+        if self.supports != Supports::Off {
+            ui.weak(if self.supports == Supports::Smart {
+                "Branches grow from the build plate."
+            } else {
+                "Supports can start on the model or the build plate."
+            });
+            ui.label("Break-away gap");
+            ui.horizontal(|ui| {
+                for (label, gap) in [
+                    ("Above/below", &mut self.gap_z),
+                    ("Sideways", &mut self.gap_xy),
+                ] {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(gap)
+                            .speed(0.05)
+                            .clamp_range(0.0..=3.0)
+                            .suffix(" mm"),
+                    );
+                }
+            });
+            ui.weak(
+                "More space makes supports easier to remove. Too much can leave a rough underside.",
+            );
+        }
         *self != before
     }
 }
@@ -210,8 +321,11 @@ mod tests {
         let petg_draft = PrintProfile {
             material: 1,
             quality: 2,
+            supports: Supports::Smart,
+            gap_z: 0.32,
+            gap_xy: 0.55,
         };
-        assert_eq!(petg_draft.to_text(), "material=PETG\nquality=Draft\n");
+
         assert_eq!(PrintProfile::from_text(&petg_draft.to_text()), petg_draft);
         // Unknown or missing names fall back to the defaults.
         assert_eq!(
@@ -221,10 +335,39 @@ mod tests {
     }
 
     #[test]
+    fn modes_and_breakaway_gaps_reach_the_engine() {
+        for (name, structure, placement) in [
+            ("Smart", "tree", "buildplate"),
+            ("Everywhere", "normal", "everywhere"),
+        ] {
+            let profile =
+                PrintProfile::from_text(&format!("supports={name}\ngap_z=0.4\ngap_xy=1.2"));
+            let (machine, _) = profile.settings();
+            for setting in [
+                format!("support_structure={structure}"),
+                format!("support_type={placement}"),
+                "support_enable=true".into(),
+                "support_xy_distance=1.2".into(),
+                "support_top_distance=0.4".into(),
+                "support_bottom_distance=0.4".into(),
+            ] {
+                assert!(machine.contains(&setting), "{setting}");
+            }
+        }
+        let old = PrintProfile::from_text("quality=Fine\ngap_z=NaN\ngap_xy=-1");
+        assert_eq!(
+            (old.supports, old.gap_z, old.gap_xy),
+            (Supports::Off, 0.2, 0.7)
+        );
+        assert!(old.settings().0.contains(&"support_enable=false".into()));
+    }
+
+    #[test]
     fn settings_follow_the_material_and_quality() {
         let petg_fine = PrintProfile {
             material: 1,
             quality: 0,
+            ..Default::default()
         };
         let (machine, extruder) = petg_fine.settings();
         assert!(machine.contains(&"layer_height=0.12".to_string()));

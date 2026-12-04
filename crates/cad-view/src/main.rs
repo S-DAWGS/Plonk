@@ -17,6 +17,10 @@ mod inspector;
 mod mac_menu;
 mod modeling;
 mod mold;
+mod render_studio;
+mod line_pass;
+mod sketch_solid;
+mod toolbox;
 mod constraints;
 mod params;
 mod calibration;
@@ -32,6 +36,7 @@ mod print_profile;
 mod recent_menu;
 mod recovery;
 mod render;
+mod offscreen;
 mod scan;
 mod schematic;
 mod scratch;
@@ -76,6 +81,9 @@ enum AppEvent {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args_os().nth(1).is_some_and(|a| a == "--render") {
+        return offscreen::run_cli().map_err(Into::into);
+    }
     recovery::carry_over_old_data();
     let mut args = env::args_os().skip(1).peekable();
     let smoke = args.peek().is_some_and(|arg| arg == "--smoke");
@@ -174,6 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window = Arc::new(builder.build(&events)?);
     let mut renderer = pollster::block_on(render::Renderer::new(window.clone()))?;
     let mut camera = Camera::default();
+    let mut plane_view = display::PlaneView::default();
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut ui = egui_winit::State::new(
@@ -185,6 +194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut inspector = inspector::Inspector::default();
     let mut constraint_panel = constraints::Panel::default();
+    let mut shelf = toolbox::Shelf::default();
+    let mut render_panel = render_studio::Panel::default();
     let mut threads = threads::Panel::default();
     let mut scans = scan::Scans::default();
     let mut mode = Mode::default();
@@ -213,8 +224,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut displayed = camera::Projection::default();
     let mut workspace = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
     let mut preview_error = None;
-    // Face under the pointer, lit slightly brighter.
+    // The pick under the pointer in the current selection mode.
     let mut hovered = None;
+    let mut hovered_edge = None;
+    let mut hover_mode = mode;
     // Motion Studio joints and Fit Check entries, saved in the scene file. Read
     // from the document when a scene is opened, written back every frame.
     let mut study = cad_fit::Study::default();
@@ -260,6 +273,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mac_menu::install(native_events.clone());
         }
         if let Event::UserEvent(AppEvent::Menu(tag)) = event {
+            if (40..=46).contains(&tag) {
+                theme::colours::menu(&ctx, tag);
+                window.request_redraw();
+                return;
+            }
             match tag {
                 80 => electronics.tab = Some(board_editor::Tab::Schematic),
                 81 => electronics.tab = Some(board_editor::Tab::Board),
@@ -330,6 +348,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 37 | 38 => camera.perspective = tag == 38,
                 14 => theme::toggle_transparency(&ctx),
+                28 => shelf.customising = true,
+                29 => render_panel.open = true,
                 #[cfg(target_os = "macos")]
                 26 if recovery.is_empty() => scan::choose(&window, native_events.clone()),
                 _ => {}
@@ -444,6 +464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 gesture = None;
                 cursor = None;
                 hovered = None;
+                hovered_edge = None;
                 modeling.clear_placement_hover();
                 animator.end_drag();
                 window.request_redraw();
@@ -707,16 +728,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let orbiting = gesture.is_some_and(|(_, dragged)| dragged);
                 let inside =
                     workspace.contains(egui::pos2(new.0 as f32 / pixels, new.1 as f32 / pixels));
-                let under = (!simulation.moving_preview()
-                    && mode == Mode::Face
+                let can_hover = !simulation.moving_preview()
                     && inside
                     && !response.consumed
                     && !orbiting
-                    && !modeling.dragging())
-                .then(|| camera::pick(&displayed, clip(new)))
-                .flatten();
-                if under != hovered {
+                    && !modeling.dragging();
+                let under = (can_hover && matches!(mode, Mode::Face | Mode::Body))
+                    .then(|| camera::pick(&displayed, clip(new)))
+                    .flatten();
+                let edge = (can_hover && mode == Mode::Edge && !modeling.active() && !animator.open)
+                    .then(|| {
+                        selection::edge_at(
+                            clip(new),
+                            view,
+                            &displayed,
+                            &doc,
+                            &kernel,
+                            [workspace.width(), workspace.height()],
+                        )
+                    })
+                    .flatten();
+                if under != hovered || edge != hovered_edge || mode != hover_mode {
                     hovered = under;
+                    hovered_edge = edge;
+                    hover_mode = mode;
                     window.request_redraw();
                 }
                 if modeling.active() && inside && !response.consumed {
@@ -743,6 +778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if *dragged || distance >= 4.0 {
                             let from = if *dragged { previous } else { *start };
                             *dragged = true;
+                            plane_view.leave(&mut camera);
                             camera.yaw += ((new.0 - from.0) / scale) as f32 * 0.01;
                             camera.pitch = (camera.pitch
                                 + ((new.1 - from.1) / scale) as f32 * 0.01)
@@ -789,11 +825,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     window.request_redraw();
                     return;
                 }
-                let key = match event.logical_key.as_ref() {
-                    Key::Character(key) => key,
-                    Key::Named(NamedKey::Escape) => "Esc",
-                    Key::Named(NamedKey::Space) => " ",
-                    Key::Named(NamedKey::Backspace) => "Backspace",
+                // ⌥1–9 are always the number shortcuts (modes and views), even
+                // while a tool is running and plain numbers type its values.
+                let alt_digit = if held.alt_key() && !held.super_key() {
+                    use winit::keyboard::{KeyCode, PhysicalKey};
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Digit1) => Some("1"),
+                        PhysicalKey::Code(KeyCode::Digit2) => Some("2"),
+                        PhysicalKey::Code(KeyCode::Digit3) => Some("3"),
+                        PhysicalKey::Code(KeyCode::Digit4) => Some("4"),
+                        PhysicalKey::Code(KeyCode::Digit5) => Some("5"),
+                        PhysicalKey::Code(KeyCode::Digit6) => Some("6"),
+                        PhysicalKey::Code(KeyCode::Digit7) => Some("7"),
+                        PhysicalKey::Code(KeyCode::Digit8) => Some("8"),
+                        PhysicalKey::Code(KeyCode::Digit9) => Some("9"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let key = match (alt_digit, event.logical_key.as_ref()) {
+                    (Some(digit), _) => digit,
+                    (None, Key::Character(key)) => key,
+                    (None, Key::Named(NamedKey::Escape)) => "Esc",
+                    (None, Key::Named(NamedKey::Space)) => " ",
+                    (None, Key::Named(NamedKey::Backspace)) => "Backspace",
                     // Other keys (Tab, Enter, arrows) are egui's: draw a frame
                     // so it sees them now, not at the next mouse move.
                     _ => {
@@ -848,6 +904,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Some("Space repeats the last tool: none used yet".into())
                             }
                         }
+                        window.request_redraw();
+                        return;
+                    }
+                    // A number while a tool runs types its first value.
+                    if alt_digit.is_none()
+                        && !held.super_key()
+                        && !held.control_key()
+                        && modeling.start_typing(key)
+                    {
                         window.request_redraw();
                         return;
                     }
@@ -913,6 +978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if electronics.tab.is_some() && recovery.is_empty() {
                     params::publish(&doc);
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                        theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
                     });
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
@@ -934,14 +1000,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kernel.forget_unused();
                 let mut render_view = view;
                 let mut selected_command = None;
+                let mut plane_choice = None;
+                let mut shelf_pick = None;
                 let mut recovery_choice = None;
                 let mut start_slice = false;
+                // Sizes (wall, gap…) are understood in every number box.
+                params::publish(&doc);
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
                     if let Some(candidate) = recovery.first() {
                         workspace = ctx.screen_rect();
                         recovery_choice =
                             recovery::prompt(ctx, candidate, recovery_error.as_deref());
                         return;
+                    }
+                    theme::colours::editor(ctx);
+                    render_panel.ui(ctx, &doc, &camera, true);
+                    // Preview or Save asked for a picture: draw it with Plonk's
+                    // own offscreen renderer.
+                    if let Some(job) = render_panel.take_job() {
+                        let result = render_studio::render(&job, &kernel);
+                        render_panel.finish(ctx, result);
                     }
                     if print_panel.open || print_panel.busy() {
                         start_slice =
@@ -1096,7 +1174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ui.heading("Inspector");
                                         ui.separator();
                                         if let Some(curve) = modeling.selected_curve {
-                                            constraint_panel.ui(ui, &mut doc, curve, modeling.paired_curve);
+                                            constraint_panel.ui(ui, &mut doc, &kernel, curve, modeling.paired_curve);
                                         }
                                         inspector.draw(ui, &mut doc, &kernel);
                                         if threads.show(
@@ -1148,7 +1226,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     workspace = ctx.available_rect();
                     if !simulation.open && !animator.open {
-                        modeling.tool_shelf(ctx, workspace, movable(&doc, &inspector));
+                        let picked = toolbox::Picked {
+                            body: inspector.selected().is_some(),
+                            face: inspector.selected_face().is_some(),
+                            edge: inspector.selected_edge().is_some(),
+                            curve: modeling.selected_curve.is_some(),
+                            round_face: matches!(
+                                inspector.selected_surface(),
+                                Some(cad_model::Surface::Cylinder { .. })
+                            ),
+                        };
+                        shelf_pick = shelf.show(ctx, workspace, modeling.active_action(), picked);
                     }
                     let timeline_visible = simulation.timeline(ctx, workspace);
 
@@ -1172,8 +1260,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     simulation.heat_overlay(ctx, workspace, render_view);
                     scans.draw(ctx, workspace, render_view, &doc);
 
-                    let picked_view = if palette.is_open() {
-                        None
+                    let (picked_view, picked_plane) = if palette.is_open() {
+                        (None, None)
                     } else {
                         display_mode.toolbar(ctx, workspace);
                         if let Some(axis) = modeling.section {
@@ -1187,8 +1275,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 range,
                             );
                         }
-                        display::camera_bar(ctx, workspace, &camera)
+                        display::camera_bar(ctx, workspace, &camera, &mut plane_view)
                     };
+                    plane_choice = picked_plane;
 
                     let touch_command = match touch_bar.show(ctx, workspace, modeling.active()) {
                         Some(touch::Key::Values) => {
@@ -1210,12 +1299,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let palette_was_open = palette.is_open();
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command);
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick);
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
                 });
                 ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
+                if let Some(choice) = plane_choice {
+                    plane_view.apply(&mut camera, choice);
+                    // This frame already projected with the old camera.
+                    window.request_redraw();
+                }
                 let recovered_or_opened = if let Some(restore) = recovery_choice {
                     let backup = recovery
                         .first()
@@ -1268,6 +1362,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = mode;
                     } else if action == Action::CycleDisplay {
                         display_mode = display_mode.next();
+                    } else if action == Action::CustomiseToolbar {
+                        shelf.customising = true;
+                    } else if action == Action::ExportRender {
+                        render_panel.open = true;
                     } else if action == Action::Thread {
                         modeling.cancel();
                         mode = Mode::Face;
@@ -1349,35 +1447,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 simulation.stress = stress::Panel::default();
                             }
                             message
-                        }
-                        Request::Fillet | Request::Chamfer => {
-                            let action = if request == Request::Fillet {
-                                Action::Fillet
-                            } else {
-                                Action::Chamfer
-                            };
-                            execute(
-                                action,
-                                &mut modeling,
-                                &mut inspector,
-                                &mut doc,
-                                &mut camera,
-                                &kernel,
-                                &snapshot_dir,
-                            );
-                            None
-                        }
-                        Request::Center => {
-                            execute(
-                                Action::Center,
-                                &mut modeling,
-                                &mut inspector,
-                                &mut doc,
-                                &mut camera,
-                                &kernel,
-                                &snapshot_dir,
-                            );
-                            None
                         }
                         Request::Animate => {
                             animator.open = !animator.open;
@@ -1469,10 +1538,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ImportDxf => files.import_dxf(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),
-                        Request::Pattern(selected) => {
-                            modeling.pattern(&doc, selected);
-                            None
-                        }
                         Request::Duplicate => {
                             Some(duplicate(&mut doc, &mut inspector, &mut modeling))
                         }
@@ -1558,6 +1623,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Vec::new()
                     };
+                let hovered = hovered.filter(|_| mode == hover_mode);
+                let hovered_edge = hovered_edge.filter(|_| mode == hover_mode);
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),
                     &kernel,
@@ -1604,10 +1671,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             points.highlight_face((id, face));
                         }
                     }
-                    for edge in inspector.selected_edges() {
+                    let edge_view = |id| {
                         points
-                            .lines
-                            .extend(edge.highlight(&doc, &kernel, render_view));
+                            .bodies
+                            .iter()
+                            .find(|b| b.id == id)
+                            .map_or(render_view, |b| b.view)
+                    };
+                    let selected_edges = inspector.selected_edges();
+                    for edge in &selected_edges {
+                        points.selected_outline.extend(edge.outline(
+                            &doc, &kernel, edge_view(edge.body),
+                        ));
+                    }
+                    if let Some(edge) = hovered_edge
+                        .filter(|edge| mode == Mode::Edge && !selected_edges.contains(edge))
+                    {
+                        points.hover_outline.extend(edge.outline(
+                            &doc, &kernel, edge_view(edge.body),
+                        ));
+                    }
+                    for body in &points.bodies {
+                        if points.locked.contains(&body.id) {
+                            continue;
+                        }
+                        if let Some(face) = body.selected_face {
+                            body.mesh
+                                .face_outline(body.view, face, &mut points.selected_outline);
+                        }
+                        if let Some((_, face)) = hovered.filter(|(id, _)| *id == body.id) {
+                            match mode {
+                                Mode::Face
+                                    if body.hovered == Some(face) && body.selected_face != Some(face) =>
+                                {
+                                    body.mesh
+                                        .face_outline(body.view, face, &mut points.hover_outline);
+                                }
+                                Mode::Body if !chosen.contains(&body.id) => {
+                                    body.mesh.silhouette(body.view, &mut points.hover_outline);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 points
@@ -1836,7 +1941,7 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

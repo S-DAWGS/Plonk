@@ -137,13 +137,18 @@ impl Panel {
         if let Some(receiver) = &self.job {
             match receiver.try_recv() {
                 Ok(Ok((path, stats))) => {
+                    let per_gram = (if self.spool_sgd > 0. {
+                        self.spool_sgd
+                    } else {
+                        25.
+                    }) / 1000.;
                     self.message = Some(format!(
-                        "Saved {} · {} layers · about {} min",
+                        "Saved {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
                         path.file_name()
                             .unwrap_or_else(|| path.as_os_str())
                             .to_string_lossy(),
                         stats.layers,
-                        stats.seconds.div_ceil(60)
+                        stats.seconds.div_ceil(60), stats.part_g, stats.part_g * per_gram, stats.support_g, stats.support_g * per_gram
                     ));
                     self.last = Some(path);
                     self.job = None;
@@ -165,6 +170,7 @@ impl Panel {
         egui::Window::new("Slice & Export")
             .open(&mut open)
             .default_width(380.)
+            .vscroll(true)
             .collapsible(false)
             .show(ctx, |ui| {
                 let units = if count == 1 { "body" } else { "bodies" };
@@ -173,11 +179,15 @@ impl Panel {
                 ));
                 ui.heading(PROFILE);
                 if self.profile.ui(ui) {
+                    self.preview_job = None;
+                    self.preview_message = None;
+                    self.preview.toolpath = None;
+                    self.orient = None;
                     self.confirmed = false;
                     self.profile.save();
                 }
                 ui.label(self.profile.summary());
-                ui.label("Skirt · no supports. For other printers or presets, use Open in Cura.");
+                ui.label("Skirt around the first layer. For other printers or presets, use Open in Cura.");
                 let preset = format!("Use this Ender-3 / {} preset", self.profile.material().name);
                 ui.checkbox(&mut self.confirmed, preset);
                 if busy {
@@ -246,11 +256,20 @@ impl Panel {
             let tris: Vec<crate::orient::Tri> =
                 mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
             if let Some(pivot) = crate::orient::pivot(doc, id) {
-                self.orient = Some((id, crate::orient::choices(&tris, pivot)));
+                self.orient = Some((id, crate::orient::choices(&tris, pivot, self.profile.supports)));
             }
         }
         let Some((_, choices)) = &self.orient else { return };
         let density = self.profile.material().density_kg_m3;
+        if self.profile.supports == crate::print_profile::Supports::Off {
+            ui.weak("Supports are off in every orientation.");
+        } else if let Some(best) = choices.first() {
+            ui.label(format!(
+                "Least estimated support ({}): {}",
+                self.profile.supports.label(),
+                best.name
+            ));
+        }
         let mut chosen = None;
         for (rank, c) in choices.iter().take(3).enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -278,7 +297,7 @@ impl Panel {
         use crate::print_preview::{duration, grams, Kind};
         ui.strong("Preview");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
-            .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, which print without support here.");
+            .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, before slicing.");
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
             .on_hover_text("Orange pillars from each overhang down to the bed");
         if self.preview.supports {
@@ -287,7 +306,7 @@ impl Panel {
                 ui.weak("No supports needed this way up.");
             } else {
                 ui.weak(format!(
-                    "Supports would add about {g:.1} g (≈ S${:.2}). This preset prints without them: turn the part, or use Open in Cura.",
+                    "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
                     g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
                 ));
             }
@@ -296,7 +315,7 @@ impl Panel {
             ui.colored_label(
                 egui::Color32::from_rgb(250, 120, 110),
                 format!(
-                    "{:.0} mm² of overhang past 45° (in red). This preset prints without support: turn the part, or use Open in Cura to add support.",
+                    "{:.0} mm² of overhang past 45° (in red). Try turning the part or adding supports.",
                     self.preview.overhang_mm2
                 ),
             );
@@ -335,6 +354,20 @@ impl Panel {
             material.name,
             path.filament_mm / 1000.
         ));
+        for (label, mm) in [
+            ("Part", path.part_mm),
+            ("Support", path.support_mm),
+            (
+                "Skirt",
+                (path.filament_mm - path.part_mm - path.support_mm).max(0.),
+            ),
+        ] {
+            let g = grams(mm, material.density_kg_m3);
+            ui.label(format!(
+                "{label} · {g:.2} g · S${:.2}",
+                g * self.spool_sgd / 1000.
+            ));
+        }
         ui.horizontal(|ui| {
             ui.label(format!("≈ S${:.2}", weight / 1000. * self.spool_sgd));
             ui.label("at");
@@ -466,6 +499,8 @@ fn show(error: impl std::fmt::Display) -> String {
 struct SliceStats {
     layers: usize,
     seconds: u64,
+    part_g: f64,
+    support_g: f64,
 }
 
 fn slice(
@@ -474,7 +509,9 @@ fn slice(
     path: &Path,
     profile: PrintProfile,
 ) -> Result<SliceStats, String> {
-    let (gcode, stats) = slice_gcode(app, bodies, profile)?;
+    let (gcode, mut stats) = slice_gcode(app, bodies, profile)?;
+    (stats.part_g, stats.support_g) =
+        crate::print_preview::weights(&gcode, profile.material().density_kg_m3);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -534,7 +571,6 @@ fn slice_gcode(
     let fixed = [
         "infill_sparse_density=20",
         "infill_line_distance=2",
-        "support_enable=false",
         "adhesion_type=skirt",
         "roofing_layer_count=0",
         "flooring_layer_count=0",
@@ -646,7 +682,12 @@ fn check_slice(gcode: &str, log: &str) -> Result<(String, SliceStats), String> {
     }
     Ok((
         format!(";FLAVOR:Marlin\n{header}\n\n{toolpath}"),
-        SliceStats { layers, seconds },
+        SliceStats {
+            layers,
+            seconds,
+            part_g: 0.,
+            support_g: 0.,
+        },
     ))
 }
 
@@ -666,6 +707,63 @@ mod tests {
         assert!(check_slice(&sample.replace("X1", "X{value}"), log).is_err());
         assert!(check_slice(&sample.replace("COUNT:1", "COUNT:2"), log).is_err());
         assert!(check_slice(&sample.replace(" E1", ""), log).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an installed CuraEngine 5.13.0 on macOS"]
+    fn slice_t_supports_with_installed_cura() {
+        use crate::print_profile::Supports;
+        use cad_model::{Curve, Profile};
+        let pts = [
+            [0., 30.],
+            [40., 30.],
+            [40., 22.],
+            [24., 22.],
+            [24., 0.],
+            [16., 0.],
+            [16., 22.],
+            [0., 22.],
+        ];
+        let point = |i: usize| [pts[i % 8][0], 0., pts[i % 8][1]];
+        let body = Body::extrude_profile(
+            Profile {
+                curves: (0..8)
+                    .map(|i| Curve::Line {
+                        a: point(i),
+                        b: point(i + 1),
+                    })
+                    .collect(),
+                normal: [0., 1., 0.],
+            },
+            10.,
+        )
+        .unwrap();
+        let app = cura_app().unwrap();
+        for supports in Supports::ALL {
+            let (code, _) = slice_gcode(
+                &app,
+                vec![body.clone()],
+                PrintProfile {
+                    supports,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let toolpath = crate::print_preview::parse(&code);
+            let paths = toolpath
+                .layers
+                .iter()
+                .flatten()
+                .filter(|s| s.kind == crate::print_preview::Kind::Support)
+                .count();
+            eprintln!(
+                "{supports:?}: {paths} support moves, {:.2} mm support filament",
+                toolpath.support_mm
+            );
+            assert_eq!(paths > 0, supports != Supports::Off);
+            assert_eq!(toolpath.support_mm > 0., supports != Supports::Off);
+            assert!(toolpath.part_mm > 0.);
+        }
     }
 
     #[test]
@@ -740,6 +838,7 @@ mod tests {
         let petg = PrintProfile {
             material: 1,
             quality: 0,
+            ..Default::default()
         };
         let fine = slice(&app, doc.bodies().to_vec(), &path, petg).unwrap();
         let fine_gcode = fs::read_to_string(&path).unwrap();

@@ -8,6 +8,7 @@ struct Camera {
     pan_scale: vec4<f32>,  // pan x, pan y, horizontal scale, vertical scale
     style: vec4<f32>,      // perspective (0/1), clay (0/1), hovered face, selected face (-1: none)
     model: mat4x4<f32>,    // the body's pose (Motion Studio), identity when not moved
+    colours: array<vec4<f32>, 5>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 
@@ -29,17 +30,17 @@ fn shade(normal: vec3<f32>, curved: bool) -> vec3<f32> {
         return vec3<f32>(0.58, 0.56, 0.52) * (0.37 + 0.63 * pow(max(diffuse, 0.0), 1.5));
     }
     let n = abs(normal);
-    var base = vec3<f32>(0.72, 0.34, 0.22);
+    var base = camera.colours[3].xyz;
     var sign = 0.0;
     if !curved {
         if n.z >= n.x && n.z >= n.y {
-            base = vec3<f32>(0.27, 0.46, 0.68);
+            base = camera.colours[0].xyz;
             sign = normal.z;
         } else if n.y >= n.x {
-            base = vec3<f32>(0.18, 0.51, 0.48);
+            base = camera.colours[1].xyz;
             sign = normal.y;
         } else {
-            base = vec3<f32>(0.64, 0.49, 0.32);
+            base = camera.colours[2].xyz;
             sign = normal.x;
         }
     }
@@ -69,7 +70,7 @@ fn shade(normal: vec3<f32>, curved: bool) -> vec3<f32> {
         color = color * 1.12 + vec3<f32>(0.035);
     }
     if which == camera.style.w {
-        color = 0.65 * color + vec3<f32>(0.35, 0.25, 0.07);
+        color = 0.65 * color + 0.35 * camera.colours[4].xyz;
     }
     return Corner(vec4<f32>(xy, 0.5 - q.z * 0.25, 1.0), color);
 }

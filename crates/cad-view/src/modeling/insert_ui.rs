@@ -32,7 +32,7 @@ impl Modeling {
             }
         });
         let Some(chosen) = self.insert else {
-            size_field(ui, "Diameter", &mut self.diameter);
+            round_fields(ui, &mut self.diameter);
             return;
         };
         ui.horizontal_wrapped(|ui| {
@@ -44,7 +44,7 @@ impl Modeling {
             }
         });
         let insert = INSERTS[self.insert.unwrap_or(chosen)];
-        size_field(ui, "Hole Ø", &mut self.insert_hole);
+        round_fields(ui, &mut self.insert_hole);
         ui.label(
             RichText::new(format!(
                 "{} mm deep: the {} mm insert, {} mm for melted plastic, and a 45° lead-in",
@@ -136,16 +136,35 @@ impl Modeling {
     }
 }
 
-fn size_field(ui: &mut egui::Ui, name: &str, value: &mut f64) {
+/// A round size as both Ø (across) and R (centre to edge): type in either.
+pub(crate) fn round_fields(ui: &mut egui::Ui, diameter: &mut f64) {
     ui.horizontal(|ui| {
-        ui.label(name);
+        ui.label("Ø");
         ui.add(
-            egui::DragValue::new(value)
+            egui::DragValue::new(diameter)
                 .custom_parser(crate::params::parse)
                 .speed(0.05)
                 .custom_formatter(|v, _| exact_mm(v))
                 .suffix(" mm")
-                .clamp_range(0.1..=f64::MAX),
-        );
+                .clamp_range(0.001..=f64::MAX),
+        )
+        .on_hover_text("Diameter: the whole width across");
+        let mut r = *diameter / 2.;
+        ui.label("R");
+        let changed = ui
+            .add(
+                egui::DragValue::new(&mut r)
+                    .custom_parser(crate::params::parse)
+                    .speed(0.025)
+                    .custom_formatter(|v, _| exact_mm(v))
+                    .suffix(" mm")
+                    .clamp_range(0.0005..=f64::MAX),
+            )
+            .on_hover_text("Radius: from the centre to the edge, half of Ø")
+            .changed();
+        if changed {
+            *diameter = 2. * r;
+        }
     });
 }
+

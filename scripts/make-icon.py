@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Draw the Plonk app icon: a drilled block in the app's face colours on a dark
-rounded square. Writes assets/icon.png (2048 px; the package script scales it).
+"""Draw the legacy Plonk icon: a drilled block in the app's face colours on a dark
+rounded square. Writes assets/icon.png (2048 px). The Mac package uses a
+separate native-rendered asset. See docs/macos-icon.md.
 
 Plain Python only (zlib for PNG). Shapes are filled one scanline at a time, and
 the large canvas is downsampled by sips, which smooths the edges.

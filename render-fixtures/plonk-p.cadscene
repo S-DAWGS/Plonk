@@ -1,0 +1,13 @@
+cadscene 7 mm
+prism 0 0 1 8
+seg line 25 0 0 44 0 0
+seg line 44 0 0 44 13 0
+seg line 44 13 0 50 13 0
+seg arc 50 37.5 0 0 0 1 50 13 0 50 62 0
+seg line 50 62 0 25 62 0
+seg line 25 62 0 25 0 0
+extrude 0 0 1 -9
+seg line 44 27 8 50 27 8
+seg arc 50 37.5 8 0 0 1 50 27 8 50 48 8
+seg line 50 48 8 44 48 8
+seg line 44 48 8 44 27 8

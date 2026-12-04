@@ -5,6 +5,67 @@ use std::{borrow::Cow, collections::HashMap, rc::Rc, sync::Arc};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+// Opaque linear-light colours. MSAA resolves partial coverage against the
+// surface below; widths are in logical points and scale with the viewport.
+const EDGE_INK: [f32; 3] = [0.012; 3];
+const EDGE_RIM: [f32; 3] = [0.68; 3];
+const EDGE_WIDTH: f32 = 1.25;
+const EDGE_RIM_WIDTH: f32 = 2.15;
+const HOVER_WIDTH: f32 = 1.9;
+const HOVER_RIM_WIDTH: f32 = 3.1;
+const SELECTED_WIDTH: f32 = 3.1;
+const SELECTED_RIM_WIDTH: f32 = 4.9;
+const GRADIENT: [f32; 2] = [1.45, 0.55];
+
+fn luminance([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn selection_ink(accent: [f32; 3]) -> [f32; 3] {
+    // Lift dark custom accents towards white while retaining their hue.
+    let light = luminance(accent);
+    let lift = ((0.48 - light) / (1. - light).max(0.01)).max(0.);
+    accent.map(|channel| channel + (1. - channel) * lift)
+}
+
+fn edge_needs_rim(palette: crate::theme::colours::Palette, clay: bool) -> bool {
+    // The lowest lit directional face is half its linear palette value.
+    let dark_face = !clay && (2..=5).any(|i| 0.5 * luminance(palette.linear(i)) < 0.136);
+    GRADIENT[1] * luminance(palette.linear(1)) < 0.136 || dark_face
+}
+
+#[cfg(test)]
+pub(crate) fn assert_viewport_contrast(palette: crate::theme::colours::Palette, name: &str) {
+    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    let has_rim = edge_needs_rim(palette, false);
+    let check = |rgb: [f32; 3], gain: f32| {
+        let surface = luminance(rgb.map(|v| (v * gain).min(1.)));
+        let core = contrast(surface, luminance(EDGE_INK));
+        let rim = if has_rim {
+            contrast(surface, luminance(EDGE_RIM))
+        } else {
+            1.
+        };
+        assert!(core.max(rim) >= 3., "{name}: {surface}");
+    };
+    for sample in 0..=100 {
+        let t = sample as f32 / 100.;
+        check(
+            palette.linear(1),
+            GRADIENT[1] + (GRADIENT[0] - GRADIENT[1]) * t,
+        );
+        for face in 2..=5 {
+            check(palette.linear(face), 0.5 + 0.62 * t);
+        }
+    }
+    assert!(
+        contrast(
+            luminance(selection_ink(palette.linear(0))),
+            luminance(EDGE_INK)
+        ) >= 8.
+    );
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -27,8 +88,8 @@ pub struct Renderer {
 }
 
 /// Pipelines and buffers for drawing bodies from their cached meshes.
-struct BodyPass {
-    shaded: wgpu::RenderPipeline,
+pub(crate) struct BodyPass {
+    pub(crate) shaded: wgpu::RenderPipeline,
     depth_only: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     /// One camera slot per body, each `stride` bytes apart (the GPU's alignment).
@@ -42,7 +103,7 @@ struct BodyPass {
 }
 
 impl BodyPass {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("body shading"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("body.wgsl"))),
@@ -156,6 +217,17 @@ impl BodyPass {
         queue: &wgpu::Queue,
         scene: &crate::camera::Projection,
     ) -> Vec<(*const DisplayMesh, u32)> {
+        self.prepare_with_colour(device, queue, scene, None, false)
+    }
+
+    pub(crate) fn prepare_with_colour(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &crate::camera::Projection,
+        colour: Option<[f32; 3]>,
+        clean: bool,
+    ) -> Vec<(*const DisplayMesh, u32)> {
         let shown: std::collections::HashSet<_> =
             scene.bodies.iter().map(|b| Rc::as_ptr(&b.mesh)).collect();
         self.meshes.retain(|key, _| shown.contains(key));
@@ -185,8 +257,12 @@ impl BodyPass {
                 let mut camera = body.view.uniform();
                 let face = |f: Option<cad_model::FaceId>| f.map_or(-1., |f| f.0 as f32);
                 camera.style[1] = f32::from(u8::from(scene.clay));
-                camera.style[2] = face(body.hovered);
-                camera.style[3] = face(body.selected_face);
+                if let Some([r, g, b]) = colour {
+                    camera.colours[..4].fill([r, g, b, 1.]);
+                    camera.style[1] = 0.;
+                }
+                camera.style[2] = if clean { -1. } else { face(body.hovered) };
+                camera.style[3] = if clean { -1. } else { face(body.selected_face) };
                 let size = std::mem::size_of::<BodyCamera>();
                 slot[..size].copy_from_slice(bytemuck::bytes_of(&camera));
             }
@@ -200,7 +276,7 @@ impl BodyPass {
     }
 
     /// Draw every body with `pipeline` (shaded, or depth only for wireframe).
-    fn draw<'a>(
+    pub(crate) fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         pipeline: &'a wgpu::RenderPipeline,
@@ -402,11 +478,9 @@ impl Renderer {
         let w = (viewport.width() * pixels).clamp(1., self.config.width as f32 - x);
         let h = (viewport.height() * pixels).clamp(1., self.config.height as f32 - y);
         // Background: a soft vertical gradient at the far plane of the viewport.
-        let [r, g, b] = crate::camera::BACKGROUND;
-        let (top, bottom) = (
-            [r * 1.45, g * 1.45, b * 1.45],
-            [r * 0.55, g * 0.55, b * 0.55],
-        );
+        let palette = crate::theme::colours::active();
+        let background @ [r, g, b] = palette.linear(1);
+        let [top, bottom] = GRADIENT.map(|gain| background.map(|channel| channel * gain));
         let corner = |x: f32, y: f32| {
             let c = if y > 0. { top } else { bottom };
             [x, y, 0.9999, c[0], c[1], c[2]]
@@ -481,32 +555,66 @@ impl Renderer {
             ));
         }
         let overlay_end = points.len() as u32;
-        // Model edges hidden behind faces: faint, for wireframe and X-ray.
+        let background_light = luminance(background);
+        let hidden_ink = if background_light < 0.179 {
+            [0.48; 3]
+        } else {
+            [0.09; 3]
+        };
+        // Model edges hidden behind faces: faint in wireframe, visible through X-ray.
         if matches!(style, DisplayMode::Wireframe | DisplayMode::Xray) {
-            let color = if style == DisplayMode::Wireframe {
-                [0.25, 0.37, 0.51]
-            } else {
-                [0.39, 0.68, 0.86]
-            };
             for line in &scene.model_edges {
-                let flatten = |[x, y, _]: [f32; 3]| [x, y, 0.0001];
-                points.extend(ribbon(flatten(line.a), flatten(line.b), color, 0.53, 0.));
+                let flatten = |[x, y, _]: [f32; 3]| [x, y, 0.004];
+                points.extend(ribbon(
+                    flatten(line.a),
+                    flatten(line.b),
+                    hidden_ink,
+                    0.53,
+                    0.,
+                ));
             }
         }
         let hidden_end = points.len() as u32;
-        if matches!(style, DisplayMode::ShadedEdges | DisplayMode::Wireframe) {
+        if style == DisplayMode::ShadedEdges && edge_needs_rim(palette, scene.clay) {
             for line in &scene.model_edges {
-                let color = if style == DisplayMode::Wireframe {
-                    [0.60, 0.73, 0.86]
-                } else {
-                    line.color
-                };
-                points.extend(ribbon(line.a, line.b, color, line.width * 0.5, line.bias));
+                points.extend(ribbon(
+                    line.a,
+                    line.b,
+                    EDGE_RIM,
+                    EDGE_RIM_WIDTH,
+                    line.bias * 0.5,
+                ));
             }
         }
-        for &[a, b] in &scene.outline {
-            let at = |[x, y, z]: [f32; 3]| [x, y, if style == DisplayMode::Xray { 0. } else { z }];
-            points.extend(ribbon(at(a), at(b), [1., 0.74, 0.25], 1.1, 0.0008));
+        if matches!(style, DisplayMode::ShadedEdges | DisplayMode::Wireframe) {
+            let ink = if style == DisplayMode::Wireframe && background_light < 0.179 {
+                EDGE_RIM
+            } else {
+                EDGE_INK
+            };
+            for line in &scene.model_edges {
+                points.extend(ribbon(line.a, line.b, ink, EDGE_WIDTH, line.bias));
+            }
+        }
+        let selected = selection_ink(palette.linear(0));
+        for (is_selected, segments) in [
+            (false, scene.hover_outline.as_slice()),
+            (true, scene.outline.as_slice()),
+            (true, scene.selected_outline.as_slice()),
+        ] {
+            let (width, rim_width, ink, bias) = if is_selected {
+                (SELECTED_WIDTH, SELECTED_RIM_WIDTH, selected, 0.0011)
+            } else {
+                (HOVER_WIDTH, HOVER_RIM_WIDTH, [0.75; 3], 0.0007)
+            };
+            let at =
+                |[x, y, z]: [f32; 3]| [x, y, if style == DisplayMode::Xray { 0.003 } else { z }];
+            for (colour, width, bias) in [(EDGE_INK, rim_width, bias), (ink, width, bias + 0.0001)]
+            {
+                for &[a, b] in segments {
+                    points.extend(ribbon(at(a), at(b), colour, width, bias));
+                }
+            }
         }
         let outline_end = points.len() as u32;
         let bytes: &[u8] = bytemuck::cast_slice(&points);
@@ -534,9 +642,9 @@ impl Renderer {
                     resolve_target: self.msaa.as_ref().map(|_| &view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.024,
-                            g: 0.034,
-                            b: 0.044,
+                            r: r.into(),
+                            g: g.into(),
+                            b: b.into(),
                             a: 1.,
                         }),
                         store: wgpu::StoreOp::Store,

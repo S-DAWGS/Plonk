@@ -59,6 +59,8 @@ pub enum Action {
     Mold,
     Text,
     TestKit,
+    CustomiseToolbar,
+    ExportRender,
     Snapshot,
     Obj,
     Request(Request),
@@ -101,6 +103,11 @@ impl Action {
     }
 
     /// The name shown in the command palette.
+    /// The keyboard shortcut, as written in the command list ("" for none).
+    pub fn keys(self) -> &'static str {
+        COMMANDS.iter().find(|c| c.action == self).map_or("", |c| c.keys)
+    }
+
     pub fn title(self) -> &'static str {
         COMMANDS
             .iter()
@@ -257,6 +264,8 @@ const COMMANDS: &[Command] = &[
     command(SelectAll, "Select all", "⌘A", "every body pick everything"),
     command(Mold, "Make a mold", "", "cast casting resin silicone negative cavity two part"),
     command(Text, "Add text", "", "emboss engrave letters label words logo name font"),
+    command(ExportRender, "Export render (PNG)…", "", "picture image png logo render screenshot studio"),
+    command(CustomiseToolbar, "Customise toolbar", "", "toolbar tools shelf pin buttons size position"),
     command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),

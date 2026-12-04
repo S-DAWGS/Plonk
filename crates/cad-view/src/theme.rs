@@ -1,6 +1,7 @@
 use egui::{Color32, Context, Stroke, Visuals};
 
-pub const ACCENT: Color32 = Color32::from_rgb(41, 105, 195);
+#[path = "theme_colours.rs"]
+pub mod colours;
 
 pub fn apply(ctx: &Context) {
     #[cfg(target_os = "macos")]
@@ -17,6 +18,7 @@ pub fn apply(ctx: &Context) {
             .insert(0, "macOS system".into());
         ctx.set_fonts(fonts);
     }
+    colours::load();
     restyle(ctx);
 }
 
@@ -24,6 +26,42 @@ pub fn apply(ctx: &Context) {
 pub fn restyle(ctx: &Context) {
     let touch = touch_mode(ctx);
     let mut style = (*ctx.style()).clone();
+    style.visuals = visuals(colours::active());
+    // About 44 points is the smallest comfortable finger target.
+    let (padding, spacing, interact, text) = if touch {
+        (
+            egui::vec2(14., 10.),
+            egui::vec2(10., 10.),
+            egui::vec2(44., 40.),
+            17.,
+        )
+    } else {
+        (
+            egui::vec2(8., 4.),
+            egui::vec2(6., 6.),
+            egui::vec2(40., 18.),
+            13.,
+        )
+    };
+    style.spacing.button_padding = padding;
+    style.spacing.item_spacing = spacing;
+    style.spacing.interact_size = interact;
+    style.spacing.icon_width = if touch { 22. } else { 14. };
+    style.spacing.combo_height = if touch { 400. } else { 200. };
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(text + 4.),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(text));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(text));
+    ctx.set_style(style);
+}
+
+fn visuals(p: colours::Palette) -> Visuals {
     let mut dark = Visuals::dark();
     dark.panel_fill = Color32::from_rgb(32, 33, 36);
     dark.window_fill = Color32::from_rgb(43, 44, 48);
@@ -32,7 +70,6 @@ pub fn restyle(ctx: &Context) {
     dark.menu_rounding = 10.0.into();
     dark.extreme_bg_color = Color32::from_rgb(22, 23, 25);
     dark.faint_bg_color = Color32::from_rgb(49, 50, 54);
-    dark.selection.bg_fill = ACCENT;
     dark.selection.stroke = Stroke::new(1., Color32::from_rgb(245, 248, 252));
     dark.hyperlink_color = Color32::from_rgb(128, 183, 255);
     dark.widgets.noninteractive.bg_stroke = Stroke::new(1., Color32::from_rgb(57, 58, 62));
@@ -41,41 +78,41 @@ pub fn restyle(ctx: &Context) {
     dark.widgets.inactive.weak_bg_fill = Color32::from_rgb(45, 46, 50);
     dark.widgets.hovered.bg_fill = Color32::from_rgb(66, 67, 73);
     dark.widgets.hovered.weak_bg_fill = dark.widgets.hovered.bg_fill;
-    dark.widgets.active.bg_fill = ACCENT;
-    dark.widgets.active.weak_bg_fill = ACCENT;
     dark.widgets.open.bg_fill = dark.widgets.hovered.bg_fill;
     dark.widgets.open.weak_bg_fill = dark.widgets.hovered.bg_fill;
+    if !p.dark_base() {
+        dark = if p.light() {
+            Visuals::light()
+        } else {
+            Visuals::dark()
+        };
+        dark.panel_fill = p.panel();
+        dark.window_fill = p.panel();
+        dark.window_rounding = 11.0.into();
+        dark.menu_rounding = 10.0.into();
+        dark.widgets.noninteractive.fg_stroke.color = colours::ink(p.panel());
+    }
+    dark.selection.bg_fill = p.accent();
+    dark.selection.stroke.color = colours::ink(p.accent());
+    // egui also uses the active button foreground for headings on panels.
+    let pressed = if colours::ink(p.accent()) == colours::ink(p.panel()) {
+        p.accent()
+    } else {
+        p.panel()
+    };
+    dark.widgets.active.bg_fill = pressed;
+    dark.widgets.active.weak_bg_fill = pressed;
     for widget in [
         &mut dark.widgets.inactive,
         &mut dark.widgets.hovered,
         &mut dark.widgets.active,
         &mut dark.widgets.open,
     ] {
+        widget.fg_stroke.color = colours::ink(widget.bg_fill);
         widget.rounding = 7.0.into();
         widget.bg_stroke = Stroke::NONE;
     }
-    style.visuals = dark;
-    // About 44 points is the smallest comfortable finger target.
-    let (padding, spacing, interact, text) = if touch {
-        (egui::vec2(14., 10.), egui::vec2(10., 10.), egui::vec2(44., 40.), 17.)
-    } else {
-        (egui::vec2(8., 4.), egui::vec2(6., 6.), egui::vec2(40., 18.), 13.)
-    };
-    style.spacing.button_padding = padding;
-    style.spacing.item_spacing = spacing;
-    style.spacing.interact_size = interact;
-    style.spacing.icon_width = if touch { 22. } else { 14. };
-    style.spacing.combo_height = if touch { 400. } else { 200. };
-    style
-        .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(text + 4.));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(text));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(text));
-    ctx.set_style(style);
+    dark
 }
 
 const TOUCH_MODE: &str = "touch-mode";
@@ -172,10 +209,15 @@ fn alpha(opacity: f32) -> u8 {
     (opacity.clamp(0., 1.) * 255.).round() as u8
 }
 
+fn glass_colour(alpha: u8) -> Color32 {
+    let [r, g, b, _] = colours::active().panel().to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
 fn panel_glass(ctx: &Context) -> egui::Frame {
     let alpha = alpha(panel_opacity(ctx));
     // Docked panels share the same backdrop and meet without outlines.
-    egui::Frame::none().fill(Color32::from_rgba_unmultiplied(37, 38, 43, alpha))
+    egui::Frame::none().fill(glass_colour(alpha))
 }
 
 pub fn toolbar_frame(ctx: &Context) -> egui::Frame {
@@ -208,7 +250,7 @@ pub fn glass(
         .pivot(anchor)
         .show(ctx, |ui| {
             let frame = egui::Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(38, 39, 43, alpha))
+                .fill(glass_colour(alpha))
                 .stroke(Stroke::new(
                     1.,
                     Color32::from_rgba_unmultiplied(197, 201, 210, 48),
@@ -237,7 +279,7 @@ pub fn glass(
         });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Sidebar,
     Inspector,
@@ -272,7 +314,7 @@ impl Icon {
         });
         if selected {
             button = button.fill(if ui.is_enabled() {
-                ACCENT
+                ui.visuals().selection.bg_fill
             } else {
                 ui.visuals().faint_bg_color
             });
@@ -291,10 +333,10 @@ impl Icon {
         );
         let colour = if !ui.is_enabled() {
             Color32::from_gray(112)
-        } else if selected || response.hovered() {
-            Color32::WHITE
+        } else if selected {
+            ui.visuals().selection.stroke.color
         } else {
-            Color32::from_rgb(211, 213, 220)
+            ui.visuals().text_color()
         };
         let painter = ui.painter();
         let stroke = Stroke::new(1.25, colour);
@@ -453,23 +495,6 @@ impl Icon {
     }
 }
 
-pub fn sketch_icon(ui: &egui::Ui, rect: egui::Rect) {
-    let origin = egui::pos2(rect.left() + 7., rect.center().y - 7.);
-    let path = [
-        [1., 13.],
-        [2., 9.],
-        [10., 1.],
-        [13., 4.],
-        [5., 12.],
-        [1., 13.],
-    ];
-    ui.painter().add(egui::Shape::line(
-        path.into_iter()
-            .map(|[x, y]| origin + egui::vec2(x, y))
-            .collect(),
-        Stroke::new(1.25, Color32::from_rgb(211, 213, 220)),
-    ));
-}
 
 pub fn transport(ui: &mut egui::Ui, playing: bool, time: &mut f64, end: f64) -> (bool, bool, bool) {
     let result = ui.horizontal(|ui| {

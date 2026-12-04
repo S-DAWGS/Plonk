@@ -518,9 +518,6 @@ pub enum Request {
     CommandPalette,
     Simulation,
     Animate,
-    Center,
-    Fillet,
-    Chamfer,
     ImportStep,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
@@ -535,7 +532,6 @@ pub enum Request {
     /// Open or close the enclosure tools (bosses, lid lip, vents, openings).
     Enclosure,
     /// Start the pattern tool (it needs the document to size itself).
-    Pattern(Option<BodyId>),
     Undo,
     Redo,
 }
@@ -610,6 +606,13 @@ pub struct Modeling {
     extrude_holes: Vec<Profile>,
     /// Sides of the next sketch polygon.
     polygon_sides: usize,
+    /// Typed sizes for the tools that draw by two clicks: a rectangle's width
+    /// and depth (or height on a wall).
+    typed_size: [f64; 2],
+    /// Typed next segment of a sketch line: length and angle from the plane's
+    /// first axis, in degrees.
+    line_length: f64,
+    line_angle: f64,
     pattern: PatternSettings,
     /// The sketch curve selected with the Select tool (Backspace deletes it).
     pub selected_curve: Option<usize>,
@@ -645,6 +648,8 @@ pub struct Modeling {
     keyboard_busy: bool,
     /// Touch mode's Values key asked for the Tab box.
     want_values: bool,
+    /// A number key that opened the Tab box, waiting to go into its first value.
+    typed_seed: Option<String>,
 }
 
 impl Default for Modeling {
@@ -684,6 +689,9 @@ impl Default for Modeling {
             more_edges: Vec::new(),
             extrude_holes: Vec::new(),
             polygon_sides: 6,
+            typed_size: [20., 10.],
+            line_length: 10.,
+            line_angle: 0.,
             pattern: PatternSettings {
                 kind: PatternKind::Mirror,
                 axis: 0,
@@ -716,6 +724,7 @@ impl Default for Modeling {
             quick: None,
             keyboard_busy: false,
             want_values: false,
+            typed_seed: None,
         }
     }
 }

@@ -43,9 +43,6 @@ pub struct Line {
     pub bias: f32,
 }
 
-/// Viewport background.
-pub const BACKGROUND: [f32; 3] = [0.035, 0.041, 0.054];
-
 /// One body on screen: its cached display mesh and how it's drawn this frame.
 /// The GPU projects and lights it (see `body.wgsl`); the CPU never touches its
 /// triangles again unless X-ray or a simulation colour map needs them.
@@ -70,6 +67,9 @@ pub struct Projection {
     /// [x, y, depth, r, g, b] per corner. Used for X-ray and simulation colours.
     pub vertices: Vec<[f32; 6]>,
     pub outline: Vec<[[f32; 3]; 2]>,
+    /// Screen-only face and edge selection strokes, separate from export lines.
+    pub selected_outline: Vec<[[f32; 3]; 2]>,
+    pub hover_outline: Vec<[[f32; 3]; 2]>,
     pub background_grid: Vec<Line>,
     pub model_edges: Vec<Line>,
     /// Face grids, sketches, tool overlays and other scene markings.
@@ -133,12 +133,13 @@ impl Projection {
         for body in self.bodies.iter_mut().filter(|b| b.id == selection.0) {
             body.selected_face = Some(selection.1);
         }
+        let accent = crate::theme::colours::active().linear(0);
         for (&owner, triangle) in self.owners.iter().zip(self.vertices.chunks_exact_mut(3)) {
             if owner == selection {
                 for vertex in triangle {
-                    vertex[3] = 0.65 * vertex[3] + 0.35;
-                    vertex[4] = 0.65 * vertex[4] + 0.25;
-                    vertex[5] = 0.65 * vertex[5] + 0.07;
+                    for (value, accent) in vertex[3..].iter_mut().zip(accent) {
+                        *value = 0.65 * *value + 0.35 * accent;
+                    }
                 }
             }
         }
@@ -202,6 +203,7 @@ pub struct BodyCamera {
     /// Where the body is posed (a hinge angle, a slider position): applied to its
     /// mesh before the camera. Identity when it sits where it was modelled.
     pub model: [[f32; 4]; 4],
+    pub colours: [[f32; 4]; 5],
 }
 
 // SAFETY: `#[repr(C)]` and nothing but f32, so no padding and every bit pattern is valid.
@@ -286,6 +288,10 @@ impl View {
         let rotation = glam::Mat4::from_quat(self.rotation);
         let centre = self.centre.as_vec3();
         BodyCamera {
+            colours: [2, 3, 4, 5, 0].map(|i| {
+                let [r, g, b] = crate::theme::colours::active().linear(i);
+                [r, g, b, 1.]
+            }),
             rotation: rotation.to_cols_array_2d(),
             centre: [centre.x, centre.y, centre.z, (1. / self.radius) as f32],
             pan_scale: [self.pan[0], self.pan[1], self.horizontal, self.vertical],
@@ -620,7 +626,13 @@ pub fn project_scene_styled<'a>(
 
 /// Direction palette (Z blue, Y teal, X sand, curved terracotta) under a key light and
 /// a fill light fixed to the camera, so every visible face stays readable.
-pub(crate) fn face_colour(surface: Surface, normal: Vec3, rotation: Quat, clay: bool) -> Vec3 {
+pub(crate) fn face_colour(
+    surface: Surface,
+    normal: Vec3,
+    rotation: Quat,
+    clay: bool,
+    palette: &[Vec3; 4],
+) -> Vec3 {
     if clay {
         let seen = rotation * normal;
         let key = Vec3::new(-0.30, 0.46, 0.84).normalize();
@@ -629,10 +641,10 @@ pub(crate) fn face_colour(surface: Surface, normal: Vec3, rotation: Quat, clay: 
     }
     let n = normal.abs();
     let (base, sign) = match surface {
-        Surface::Plane if n.z >= n.x && n.z >= n.y => (Vec3::new(0.27, 0.46, 0.68), normal.z),
-        Surface::Plane if n.y >= n.x => (Vec3::new(0.18, 0.51, 0.48), normal.y),
-        Surface::Plane => (Vec3::new(0.64, 0.49, 0.32), normal.x),
-        _ => (Vec3::new(0.72, 0.34, 0.22), 0.),
+        Surface::Plane if n.z >= n.x && n.z >= n.y => (palette[0], normal.z),
+        Surface::Plane if n.y >= n.x => (palette[1], normal.y),
+        Surface::Plane => (palette[2], normal.x),
+        _ => (palette[3], 0.),
     };
     let seen = rotation * normal;
     let key = Vec3::new(-0.35, 0.55, 0.76).normalize();
@@ -802,6 +814,31 @@ mod tests {
     }
 
     #[test]
+    fn face_outline_excludes_diagonals_in_orthographic_and_perspective() {
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [2., 3., 4.]).unwrap()]);
+        for perspective in [false, true] {
+            let camera = Camera {
+                perspective,
+                ..Camera::default()
+            };
+            let scene = vertices(doc.ids().zip(doc.bodies()), &BoxKernel, &camera, 1.4, None);
+            let body = &scene.bodies[0];
+            for index in 0..body.mesh.surfaces.len() {
+                let mut outline = Vec::new();
+                body.mesh
+                    .face_outline(body.view, FaceId(index), &mut outline);
+                assert_eq!(outline.len(), 4);
+                assert!(outline
+                    .iter()
+                    .all(|&[a, b]| scene
+                        .model_edges
+                        .iter()
+                        .any(|line| [line.a, line.b] == [a, b] || [line.b, line.a] == [a, b])));
+            }
+        }
+    }
+
+    #[test]
     fn grid_covers_the_canvas_without_fading() {
         let camera = Camera {
             yaw: 0.,
@@ -968,7 +1005,7 @@ mod tests {
                 assert!(triangle.iter().all(|&i| mesh.vertices[i][2] == 8.));
             }
         }
-        for (hit, expected) in [(wall, "cylinder, radius 2 mm"), (top, "plane")] {
+        for (hit, expected) in [(wall, "cylinder, Ø4 · R2 mm"), (top, "plane")] {
             inspector.select(&doc, Some((hit, displayed.surface(hit))));
             let label = inspector.face_label().unwrap();
             assert!(label.ends_with(expected), "{label}");
