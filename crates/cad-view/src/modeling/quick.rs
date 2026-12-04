@@ -117,7 +117,7 @@ impl Modeling {
 
     /// Enter in the Tab box. Tools that draw by clicking finish the shape
     /// from the typed sizes; the rest apply as usual.
-    fn apply_typed(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub(super) fn apply_typed(&mut self, doc: &mut Document, kernel: &OcctKernel) {
         let [w, d] = self.typed_size;
         match self.tool {
             Tool::Corner { start, end } => {
@@ -323,6 +323,11 @@ impl Modeling {
             // after the clearing, with the cursor after it.
             if first && response.gained_focus() {
                 if let Some(text) = seed.take() {
+                    // The value itself too: the box only reads its text again
+                    // on the next key, and Enter might come first.
+                    if let Some(v) = crate::params::parse(&text) {
+                        *value = if positive { v.max(0.000_001) } else { v };
+                    }
                     let ctx = ui.ctx();
                     ctx.data_mut(|d| d.insert_temp(response.id, text.clone()));
                     let end = egui::text::CCursor::new(text.chars().count());
@@ -353,16 +358,21 @@ impl Modeling {
             .fixed_pos(place)
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
-                    egui::Grid::new("quick-values-grid")
+                    // Each tool's values get their own ids, so text left in a box
+                    // from the previous step (rectangle → height) can't land in
+                    // a different value that happens to sit in the same row.
+                    egui::Grid::new(("quick-values-grid", std::mem::discriminant(&self.tool)))
                         .num_columns(2)
                         .spacing([8., 4.])
                         .show(ui, |ui| match &mut self.tool {
                             Tool::Extrude {
                                 profile, height, ..
                             } => {
+                                // Height first: it's what's being set now, so a
+                                // number typed straight after the base goes there.
+                                field(ui, "Height", height, " mm", false);
                                 field(ui, "Width", &mut profile.width, " mm", true);
                                 field(ui, "Depth", &mut profile.depth, " mm", true);
-                                field(ui, "Height", height, " mm", false);
                             }
                             Tool::DragFace { offset, .. } => {
                                 field(ui, "Distance", offset, " mm", false)
@@ -756,6 +766,37 @@ mod tests {
         run(&ctx, &mut model, &mut doc, &kernel, vec![egui::Event::Text("20".into())]);
         run(&ctx, &mut model, &mut doc, &kernel, vec![]);
         assert_eq!(model.typed_size, [30., 20.]);
+    }
+
+    #[test]
+    fn typing_a_whole_block_gives_exactly_those_sizes() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        let mut model = Modeling::default();
+        model.tool = Tool::Corner { start: [0., 0.], end: [1., 1.] };
+        let ctx = egui::Context::default();
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        assert!(model.start_typing("3"));
+        assert!(model.start_typing("0"));
+        for _ in 0..3 {
+            run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        }
+        run(&ctx, &mut model, &mut doc, &kernel, vec![key(egui::Key::Tab)]);
+        run(&ctx, &mut model, &mut doc, &kernel, text("20"));
+        run(&ctx, &mut model, &mut doc, &kernel, vec![key(egui::Key::Enter)]);
+        assert!(matches!(model.tool, Tool::Extrude { .. }), "on to the height");
+        // Straight on: the number goes into Height.
+        assert!(model.start_typing("1"));
+        assert!(model.start_typing("2"));
+        for _ in 0..3 {
+            run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        }
+        let Tool::Extrude { profile, height, .. } = model.tool else { panic!("not extruding") };
+        assert_eq!((profile.width, profile.depth, height), (30., 20., 12.));
+        run(&ctx, &mut model, &mut doc, &kernel, vec![key(egui::Key::Enter)]);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        assert_eq!(doc.bodies().len(), 1);
+        assert_eq!(doc.bodies()[0].size(), [30., 20., 12.]);
     }
 
     #[test]

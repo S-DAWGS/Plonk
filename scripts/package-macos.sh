@@ -6,7 +6,7 @@ app="$target_dir/release/Plonk.app"
 "${CARGO:-$HOME/.cargo/bin/cargo}" build --release --locked --target-dir "$target_dir" -p cad-view
 mkdir -p "$app/Contents/MacOS"
 cp "$target_dir/release/cad-view" "$app/Contents/MacOS/cad-view"
-# Package the reviewed native render. See docs/macos-icon.md to regenerate.
+# Package the reviewed Dock icon. See docs/macos-icon.md.
 icon=assets/plonk-app-icon.png
 icon_dir=$(mktemp -d)
 trap 'rm -rf "$icon_dir"' EXIT

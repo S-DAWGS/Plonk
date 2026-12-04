@@ -104,6 +104,11 @@ impl Palette {
         ][self.preset];
         Color32::from_rgb(r, g, b)
     }
+    /// The default Dark preset, unchanged.
+    pub fn is_default_dark(self) -> bool {
+        self.preset == 0
+    }
+
     pub fn accent(self) -> Color32 {
         let [r, g, b] = self.colours[0];
         Color32::from_rgb(r, g, b)

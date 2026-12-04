@@ -1033,6 +1033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx,
                         simulation.open,
                         animator.open,
+                        print_panel.workspace,
                         [show_layers, show_inspector],
                         [doc.can_undo(), doc.can_redo()],
                     );
@@ -1054,11 +1055,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let studio =
                         (motion.open || fits.open || enclosure_tools.open) && !simulation.open;
-                    if show_inspector
-                        || simulation.open
-                        || modeling.active()
-                        || studio
-                        || animator.open
+                    // The 3D Print workspace has its own side panel.
+                    if !print_panel.workspace
+                        && (show_inspector
+                            || simulation.open
+                            || modeling.active()
+                            || studio
+                            || animator.open)
                     {
                         egui::SidePanel::right(if simulation.open {
                             "simulation-inspector"
@@ -1191,7 +1194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                     let old_plane = doc.active_workplane().map(|p| (p.axis(), p.offset()));
-                    if let Some(id) = show_layers
+                    // 3D Print keeps one slim side panel: no layers list.
+                    if let Some(id) = (show_layers && !print_panel.workspace)
                         .then(|| {
                             outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
                         })
@@ -1225,7 +1229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx.request_repaint();
                     }
                     workspace = ctx.available_rect();
-                    if !simulation.open && !animator.open {
+                    if !simulation.open && !animator.open && !print_panel.workspace {
                         let picked = toolbox::Picked {
                             body: inspector.selected().is_some(),
                             face: inspector.selected_face().is_some(),
@@ -1418,6 +1422,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                 }
+                // The 3D Print workspace's export buttons.
+                if let Some(request) = print_panel.request.take() {
+                    modeling.ask(request);
+                }
                 if let Some(request) = modeling.take_request() {
                     let message = match request {
                         Request::Undo | Request::Redo => {
@@ -1449,6 +1457,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message
                         }
                         Request::Animate => {
+                            if print_panel.workspace {
+                                print_panel.workspace = false;
+                                print_panel.open = false;
+                            }
                             animator.open = !animator.open;
                             animator.stop();
                             modeling.cancel();
@@ -1469,6 +1481,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None
                         }
                         Request::Simulation => {
+                            if print_panel.workspace {
+                                print_panel.workspace = false;
+                                print_panel.open = false;
+                            }
                             animator.open = false;
                             animator.stop();
                             modeling.cancel();
@@ -1522,6 +1538,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                         Request::SlicePrint => {
                             print_panel.open = true;
+                            None
+                        }
+                        Request::PrintWorkspace => {
+                            print_panel.workspace = !print_panel.workspace;
+                            print_panel.open = print_panel.workspace;
+                            modeling.cancel();
+                            if print_panel.workspace {
+                                animator.open = false;
+                                animator.stop();
+                                if simulation.open {
+                                    simulation.toggle();
+                                }
+                                motion.open = false;
+                                fits.open = false;
+                                enclosure_tools.open = false;
+                                print_panel.step = print::Step::Prepare;
+                            }
                             None
                         }
                         Request::ExportStep => files.export_step(&doc, &kernel),
@@ -1608,6 +1641,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shown.retain(|(id, _)| doc.index_of(*id).is_none() || doc.is_body_shown(*id));
                 // The toolpath preview stands in for the bodies it was sliced from.
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
+                // 3D Print: the parts as they'll print (tilted); the model isn't changed.
+                shown = print_panel.displayed(shown);
                 if let Some(axis) = modeling.section.filter(|_| !animator.open) {
                     shown = modeling::sectioned(
                         shown,

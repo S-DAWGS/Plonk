@@ -4,8 +4,9 @@
 //! Checks are worked out with the parts as modelled (not where Motion Studio has
 //! moved them), because measured sizes refer to the parts themselves.
 use crate::camera::{Line, View};
+use cad_fit::measured_fit::{self, SampleShape};
 use cad_fit::{Allowance, FeatureKind, FeatureRef, FitCheck, FitReport, Part, Study};
-use cad_model::{BodyId, Document, FaceId, Point, Tessellator};
+use cad_model::{BodyId, Document, FaceId, Point, Surface, Tessellator};
 use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use glam::DVec3;
@@ -25,6 +26,188 @@ pub struct FitCheckPanel {
     judged_by: Option<Allowance>,
     /// What the last "Make fit coupon" did.
     message: Option<String>,
+    measured_test: MeasuredTest,
+}
+
+struct MeasuredTest {
+    picked: Option<(BodyId, FaceId, SampleShape, f64)>,
+    measured: String,
+    clearance: f64,
+    step: f64,
+    depth: f64,
+    status: Option<String>,
+}
+
+impl Default for MeasuredTest {
+    fn default() -> Self {
+        Self {
+            picked: None,
+            measured: String::new(),
+            clearance: 0.2,
+            step: 0.1,
+            depth: 5.,
+            status: None,
+        }
+    }
+}
+
+impl MeasuredTest {
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        selected_face: Option<(BodyId, FaceId)>,
+        kernel: &OcctKernel,
+    ) {
+        ui.collapsing("Fit Test: Match a real part", |ui| {
+            ui.label("Select the curved face of a round socket or peg (press 3 for faces).");
+            if ui.add_enabled(selected_face.is_some(), egui::Button::new("Use selected face")).clicked() {
+                self.picked = selected_face.and_then(|(id, face)| {
+                    let body = doc.bodies().get(doc.index_of(id)?)?;
+                    let mesh = kernel.shared_mesh(body);
+                    let Surface::Cylinder { radius } = *mesh.faces.get(face.0)? else { return None };
+                    let shape = SampleShape::from_feature(Part::new(id, &mesh).feature_kind(face))?;
+                    Some((id, face, shape, radius * 2.))
+                });
+                self.status = self.picked.is_none().then(|| "Pick a straight cylindrical surface, not a flat end or rounded lip.".into());
+                self.measured.clear();
+            }
+            if let Some((id, face, shape, diameter)) = self.picked {
+                let current = doc.index_of(id).and_then(|idx| {
+                    kernel.shared_mesh(&doc.bodies()[idx]).faces.get(face.0).copied()
+                });
+                if !matches!(current, Some(Surface::Cylinder { radius }) if (2. * radius - diameter).abs() < 1e-8) {
+                    self.picked = None;
+                    self.status = Some("That face changed. Select it again.".into());
+                } else {
+                    let part = if shape == SampleShape::Socket { "socket" } else { "peg" };
+                    let mate = if shape == SampleShape::Socket { "Real part outside Ø" } else { "Real part inside Ø" };
+                    ui.label(format!("{} · {part} Ø{diameter:.2} mm", doc.body_info(id).name));
+                    if ui.horizontal(|ui| {
+                        ui.label(mate);
+                        let changed = ui.add(egui::TextEdit::singleline(&mut self.measured)
+                            .desired_width(65.).hint_text("Measured")).changed();
+                        ui.label("mm");
+                        changed
+                    }).inner {
+                        self.status = None;
+                    }
+                    number(ui, "Middle sample clearance (diameter difference)", &mut self.clearance, -2.0..=5.);
+                    number(ui, "Clearance step", &mut self.step, 0.01..=2.);
+                    number(ui, "Contact depth", &mut self.depth, 1.0..=50.);
+                    ui.weak("Plain cylinders only; no lip or taper is copied. In your slicer, match the final part’s orientation, material and settings.");
+                    let measurement = self.measured.trim();
+                    if measurement.is_empty() {
+                        ui.weak("Measure the real mating part first.");
+                    } else {
+                        let samples = measurement.parse::<f64>()
+                            .map_err(|_| "Enter a measured diameter in millimetres.".to_string())
+                            .and_then(|d| measured_fit::samples(shape, d, self.clearance, self.step, self.depth));
+                        match samples {
+                            Ok(samples) => {
+                                for p in &samples {
+                                    ui.label(format!("{} notch{} · Ø{:.2} mm · {:+.2} mm clearance", p.marks, if p.marks == 1 { "" } else { "es" }, p.diameter_mm, p.clearance_mm));
+                                }
+                                let mut format = None;
+                                ui.horizontal(|ui| {
+                                    if ui.button("Export 3MF…").on_hover_text("Three separately named parts").clicked() {
+                                        format = Some("3mf");
+                                    }
+                                    if ui.button("Export STL…").clicked() {
+                                        format = Some("stl");
+                                    }
+                                });
+                                if let Some(format) = format {
+                                    self.status = export_measured_samples(samples, kernel, format);
+                                }
+                            }
+                            Err(e) => { ui.label(e); }
+                        }
+                    }
+                }
+            }
+            if let Some(status) = &self.status {
+                ui.label(status);
+            }
+        });
+        ui.separator();
+    }
+}
+
+fn number(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(
+            egui::DragValue::new(value)
+                .clamp_range(range)
+                .speed(0.05)
+                .fixed_decimals(2)
+                .suffix(" mm"),
+        );
+    });
+}
+
+fn samples_document(samples: [measured_fit::Sample; 3]) -> Document {
+    let mut doc = Document::default();
+    for sample in samples {
+        let id = doc.add_all(vec![sample.body])[0];
+        let mut info = doc.body_info(id);
+        info.name = format!(
+            "{} {} · Ø{:.2} mm",
+            sample.marks,
+            ["Tightest", "Middle", "Loosest"][sample.marks - 1],
+            sample.diameter_mm
+        );
+        doc.set_body_info(id, info);
+    }
+    doc
+}
+
+fn sample_bytes(doc: &Document, kernel: &OcctKernel, format: &str) -> Result<Vec<u8>, String> {
+    for body in doc.bodies() {
+        let evaluated = kernel.evaluate(body);
+        match evaluated.as_ref() {
+            Ok(solid) if solid.facts.valid && solid.facts.solids == 1 => {}
+            _ => return Err("One fit sample could not be made as a closed solid.".into()),
+        }
+    }
+    if format == "3mf" {
+        Ok(cad_io::write_3mf(doc, kernel)?.bytes)
+    } else {
+        Ok(cad_io::prepare_stl(doc, kernel)?.0)
+    }
+}
+
+fn export_measured_samples(
+    samples: [measured_fit::Sample; 3],
+    kernel: &OcctKernel,
+    format: &str,
+) -> Option<String> {
+    let doc = samples_document(samples);
+    let bytes = match sample_bytes(&doc, kernel, format) {
+        Ok(bytes) => bytes,
+        Err(err) => return Some(err),
+    };
+    let path = rfd::FileDialog::new()
+        .set_title("Export fit samples")
+        .set_file_name(format!("Plonk Fit Test.{format}"))
+        .add_filter(
+            if format == "3mf" {
+                "3MF model"
+            } else {
+                "Binary STL"
+            },
+            &[format],
+        )
+        .save_file()?;
+    let path = path.with_extension(format);
+    Some(match std::fs::write(&path, bytes) {
+        Ok(()) => format!(
+            "Exported three samples to {}. Your model is unchanged.",
+            path.display()
+        ),
+        Err(err) => format!("Could not save the fit samples: {err}"),
+    })
 }
 
 impl FitCheckPanel {
@@ -49,6 +232,7 @@ impl FitCheckPanel {
         material: &str,
     ) {
         ui.heading("Fit Check");
+        self.measured_test.ui(ui, doc, selected_face, kernel);
         if self.judged_by != Some(allowance) {
             self.reports.clear();
             self.judged_by = Some(allowance);
@@ -359,4 +543,27 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
             }
         }
     });
+}
+
+#[cfg(test)]
+mod measured_tests {
+    use super::*;
+
+    #[test]
+    fn measured_part_samples_export_as_closed_stl_and_three_named_3mf_objects() {
+        let kernel = OcctKernel::default();
+        for shape in [SampleShape::Socket, SampleShape::Peg] {
+            let doc = samples_document(measured_fit::samples(shape, 20., 0.2, 0.1, 6.).unwrap());
+            let bytes = sample_bytes(&doc, &kernel, "stl").unwrap();
+            let check = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
+            assert!(check.closed && check.oriented && check.volume > 0.);
+            assert!(doc
+                .ids()
+                .zip(["1 Tightest", "2 Middle", "3 Loosest"])
+                .all(|(id, label)| doc.body_info(id).name.starts_with(label)));
+            let packaged = cad_io::write_3mf(&doc, &kernel).unwrap();
+            assert_eq!(packaged.objects, 3);
+            assert_eq!(sample_bytes(&doc, &kernel, "3mf").unwrap(), packaged.bytes);
+        }
+    }
 }

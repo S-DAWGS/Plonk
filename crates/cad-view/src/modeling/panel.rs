@@ -73,6 +73,7 @@ impl Modeling {
         ctx: &egui::Context,
         simulation: bool,
         animation: bool,
+        print: bool,
         sidebars: [bool; 2],
         history: [bool; 2],
     ) -> ToolbarControls {
@@ -132,7 +133,7 @@ impl Modeling {
                         });
                     });
                 });
-                let center = egui::Rect::from_center_size(bar.center(), egui::vec2(260., 34.));
+                let center = egui::Rect::from_center_size(bar.center(), egui::vec2(346., 34.));
                 ui.allocate_ui_at_rect(center, |ui| {
                     ui.with_layout(layout(egui::Direction::LeftToRight), |ui| {
                         egui::Frame::none()
@@ -141,15 +142,18 @@ impl Modeling {
                             .inner_margin(3.)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 2.;
-                                let current = if animation {
+                                let current = if print {
+                                    Request::PrintWorkspace
+                                } else if animation {
                                     Request::Animate
                                 } else {
                                     Request::Simulation
                                 };
                                 for (label, active, action) in [
-                                    ("Model", !simulation && !animation, current),
+                                    ("Model", !simulation && !animation && !print, current),
                                     ("Simulate", simulation, Request::Simulation),
                                     ("Animate", animation, Request::Animate),
+                                    ("3D Print", print, Request::PrintWorkspace),
                                 ] {
                                     let text = egui::RichText::new(label).color(if active {
                                         Color32::WHITE

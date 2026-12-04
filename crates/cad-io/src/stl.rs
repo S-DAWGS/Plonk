@@ -12,7 +12,18 @@ pub fn write_stl(
     kernel: &impl Tessellator,
     mut out: impl Write,
 ) -> io::Result<u32> {
-    let meshes: Vec<_> = doc.bodies().iter().map(|b| kernel.tessellate(b)).collect();
+    let meshes: Vec<_> = doc
+        .bodies()
+        .iter()
+        .map(|body| {
+            let mut mesh = kernel.tessellate(body);
+            // The kernel can leave a repeated vertex at a curved seam.
+            // This triangle has no area; discarding it adds no new surface.
+            mesh.triangles
+                .retain(|&[a, b, c]| a != b && b != c && c != a);
+            mesh
+        })
+        .collect();
     let count = meshes.iter().map(|m| m.triangles.len()).sum::<usize>();
     let count = u32::try_from(count).map_err(|_| io::Error::other("too many triangles for STL"))?;
     let mut header = [0u8; 80];
@@ -138,6 +149,38 @@ pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
 mod tests {
     use super::*;
     use cad_model::{Body, BoxKernel};
+
+    #[test]
+    fn collapsed_triangles_are_skipped_but_open_and_reversed_surfaces_fail() {
+        #[derive(Clone, Copy)]
+        enum Damage {
+            Collapsed,
+            Open,
+            Reversed,
+        }
+
+        impl Tessellator for Damage {
+            fn tessellate(&self, body: &Body) -> cad_model::Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                mesh.triangles.push([0, 0, 1]);
+                match self {
+                    Self::Collapsed => {}
+                    Self::Open => {
+                        mesh.triangles.remove(0);
+                    }
+                    Self::Reversed => mesh.triangles[0].swap(1, 2),
+                }
+                mesh
+            }
+        }
+
+        let doc = Document::from_bodies(vec![Body::new([1., 2., 3.], [2., 3., 4.]).unwrap()]);
+        let (clean, _) = prepare_stl(&doc, &BoxKernel).unwrap();
+        let (repaired, _) = prepare_stl(&doc, &Damage::Collapsed).unwrap();
+        assert_eq!(repaired, clean);
+        assert!(prepare_stl(&doc, &Damage::Open).is_err());
+        assert!(prepare_stl(&doc, &Damage::Reversed).is_err());
+    }
 
     #[test]
     fn box_round_trips_through_binary_stl() {

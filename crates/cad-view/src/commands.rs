@@ -131,7 +131,7 @@ const COMMANDS: &[Command] = &[
     command(Line, "Line", "I", "sketch"),
     command(Circle, "Circle", "C", "sketch radius"),
     command(Arc, "Arc", "A", "sketch curve"),
-    command(Extrude, "Extrude", "X", "push sketch boss pocket"),
+    command(Extrude, "Extrude", "E", "push sketch boss pocket"),
     command(Revolve, "Revolve", "V", "turn sketch axis lathe"),
     command(Loft, "Loft", "J", "profiles sections taper"),
     command(Sweep, "Sweep", "", "profile path"),
@@ -292,7 +292,7 @@ const COMMANDS: &[Command] = &[
         "",
         "print cura gcode",
     ),
-    command(Request(File::ExportStl), "Export STL…", "E", "mesh print"),
+    command(Request(File::ExportStl), "Export STL…", "", "mesh print"),
     command(Request(File::Export3mf), "Export 3MF…", "", "mesh print 3mf slicer cura prusa bambu"),
     command(
         Request(File::ExportUsdz),
@@ -373,6 +373,7 @@ pub fn shortcut(key: &str, command: bool, shift: bool) -> Option<Action> {
     let key = digit.unwrap_or_else(|| key.to_ascii_uppercase());
     match (key.as_str(), command, shift) {
         ("Q", false, false) => return Some(Polygon),
+        ("X", false, false) => return Some(Extrude),
         ("Z", true, false) => return Some(Request(File::Undo)),
         ("Z", true, true) => return Some(Request(File::Redo)),
         _ => {}
@@ -551,6 +552,9 @@ mod tests {
         assert_eq!(shortcut("q", false, false), Some(Polygon));
         assert_eq!(shortcut("v", false, false), Some(Revolve));
         assert_eq!(shortcut("j", false, false), Some(Loft));
+        assert_eq!(shortcut("e", false, false), Some(Extrude));
+        assert_eq!(shortcut("x", false, false), Some(Extrude));
+        assert_eq!(find("stl export"), [Request(File::ExportStl)]);
         assert_eq!(shortcut("e", false, true), Some(Request(File::ExportStep)));
         assert_eq!(shortcut("z", true, true), Some(Request(File::Redo)));
         assert_eq!(shortcut("s", true, true), Some(Request(File::SaveAs)));

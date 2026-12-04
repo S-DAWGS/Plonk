@@ -25,6 +25,7 @@ pub mod inserts;
 mod fit;
 mod geometry;
 mod joint;
+pub mod measured_fit;
 mod study;
 
 pub use fit::{Allowance, FeatureKind, FeatureRef, FitCheck, FitReport, Verdict};
@@ -143,6 +144,10 @@ impl Part {
             .collect();
         let faces = vec![face; triangles.len()];
         Self::from_triangles(self.id, triangles, faces, self.shape.surfaces.clone())
+    }
+
+    pub fn feature_kind(&self, face: FaceId) -> FeatureKind {
+        fit::kind(self, face)
     }
 
     pub fn surface(&self, face: FaceId) -> Option<Surface> {

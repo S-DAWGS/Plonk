@@ -518,6 +518,8 @@ pub enum Request {
     CommandPalette,
     Simulation,
     Animate,
+    /// Turn the 3D Print workspace on or off.
+    PrintWorkspace,
     ImportStep,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,

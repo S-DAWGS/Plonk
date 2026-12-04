@@ -26,7 +26,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Line | I | Click to place points on a flat face or the XY plane. Click the first point again to close the outline, or press Enter to finish an open line. |
 | Circle | C | Click the centre and a point on the circle. For an exact circle, type its radius in the tool panel. |
 | Arc | A | Click the centre, start point and end point. The arc goes counter-clockwise from start to end. |
-| Extrude | X | Click inside a closed sketch profile. Move along the arrow or type a signed distance. A freestanding sketch makes a solid. On a body, a positive distance adds material and a negative distance cuts a pocket. |
+| Extrude | E (X also works) | Click inside a closed sketch profile. Move along the arrow or type a signed distance. A freestanding sketch makes a solid. On a body, a positive distance adds material and a negative distance cuts a pocket. |
 | Revolve | V | Pick a closed sketch and two points on its axis. Set the angle and apply. |
 | Loft | J | Pick closed sketches in order and apply. The sections are joined with straight transitions. |
 | Sweep | Toolbar or ⌘K | Choose a closed profile on a plane perpendicular to the path’s start. Choose a named open sketch path and apply. |
@@ -48,7 +48,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Measure | D | Pick two points. Read the total distance and its X, Y and Z components. Start another measurement with the next click. |
 | Grid | G | Show or hide the workplane and planar face grids. In Face mode (3), hover or select a flat face. The grid follows the face up to its edges and holes. |
 | Snap | Toolbar, Shift | Set the step in millimetres. Nearby corners, midpoints and centres can provide precise placement. Hold Shift to temporarily flip the Snap setting. |
-| Export STL | E | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
+| Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |

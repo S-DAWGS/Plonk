@@ -3,7 +3,7 @@ use crate::{
     print_profile::PrintProfile,
     simulation::input,
 };
-use cad_model::{Body, BodyId, Document, FaceId};
+use cad_model::{Body, BodyId, Document, FaceId, Mesh};
 use cad_occt::OcctKernel;
 use cad_sim::elasticity::{
     Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
@@ -11,6 +11,7 @@ use cad_sim::elasticity::{
 };
 use egui::Color32;
 use glam::{DVec3, Vec2};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Outcome = Result<Analysis, &'static str>;
@@ -957,25 +958,95 @@ fn line(a: Vec2, b: Vec2, color: [f32; 3]) -> Line {
     }
 }
 
+const BAD_ANALYSIS_MESH: &str =
+    "The CAD solid is valid, but Plonk could not make a closed stress mesh that matches it. No result was calculated.";
+
 fn surface(kernel: &OcctKernel, body: &Body) -> Result<Vec<SurfaceTriangle>, &'static str> {
     let evaluated = kernel.evaluate(body);
     let s = evaluated
         .as_ref()
         .as_ref()
         .map_err(|_| "The CAD body could not be evaluated.")?;
-    if !s.facts.valid || s.facts.solids != 1 || !s.mesh.manifold {
-        return Err("Stress requires a valid, closed CAD solid.");
+    if !s.facts.valid || s.facts.solids != 1 {
+        return Err("Stress requires one valid CAD solid.");
     }
-    let mesh = &s.mesh.mesh;
-    Ok(mesh
-        .triangles
-        .iter()
-        .zip(&mesh.triangle_faces)
-        .map(|(indices, face)| SurfaceTriangle {
-            points: indices.map(|i| mesh.vertices[i]),
-            face: face.0,
-        })
-        .collect())
+    analysis_surface(&s.mesh.mesh, s.facts.volume).ok_or(BAD_ANALYSIS_MESH)
+}
+
+/// OCCT can emit zero-area triangles at the poles of curved faces. After the
+/// kernel's 1e-8 mm weld, these are triangles with a repeated vertex index.
+/// Drop only those redundant triangles, never move vertices or fill holes,
+/// and independently verify the remaining closed, oriented surface.
+fn analysis_surface(mesh: &Mesh, cad_volume: f64) -> Option<Vec<SurfaceTriangle>> {
+    if mesh.triangles.len() != mesh.triangle_faces.len()
+        || !cad_volume.is_finite()
+        || cad_volume <= 0.
+    {
+        return None;
+    }
+    let origin = DVec3::from_array(*mesh.vertices.first()?);
+    let mut volume = 0.;
+    let mut next = HashMap::with_capacity(mesh.triangles.len() * 3);
+    let mut degree = vec![0; mesh.vertices.len()];
+    let mut neighbor = vec![0; mesh.vertices.len()];
+    let mut faces_seen = vec![false; mesh.faces.len()];
+    let mut triangles = Vec::with_capacity(mesh.triangles.len());
+    for (&[a, b, c], &FaceId(face)) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
+        let points = [
+            *mesh.vertices.get(a)?,
+            *mesh.vertices.get(b)?,
+            *mesh.vertices.get(c)?,
+        ];
+        let seen = faces_seen.get_mut(face)?;
+        // A repeated index represents a collapsed edge and two opposite copies
+        // of the same other edge. Removing it cannot change surface area or volume.
+        if a == b || b == c || c == a {
+            continue;
+        }
+        let [x, y, z] = points.map(|p| DVec3::from_array(p) - origin);
+        let area = (y - x).cross(z - x).length_squared();
+        if !area.is_finite() || area <= 0. {
+            return None;
+        }
+        volume += x.dot(y.cross(z)) / 6.;
+        *seen = true;
+        triangles.push(SurfaceTriangle { points, face });
+        // Each directed edge may appear just once, with a partner below.
+        // (v, from) -> to is also a step around the triangle fan at v.
+        for (v, from, to) in [(a, b, c), (b, c, a), (c, a, b)] {
+            if next.insert((v, from), to).is_some() {
+                return None;
+            }
+            degree[v] += 1;
+            neighbor[v] = from;
+        }
+    }
+    if triangles.is_empty()
+        || !faces_seen.into_iter().all(|seen| seen)
+        || next.keys().any(|&(a, b)| !next.contains_key(&(b, a)))
+        || !volume.is_finite()
+        || volume <= 0.
+        // Guard against a closed but materially different approximation. This
+        // is a preflight sanity bound, not an accuracy claim about the solve.
+        || (volume - cad_volume).abs() / cad_volume > 0.005
+    {
+        return None;
+    }
+    for (v, (&count, &start)) in degree.iter().zip(&neighbor).enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let mut at = start;
+        for step in 1..=count {
+            at = *next.get(&(v, at))?;
+            // Distinct surface fans touching at a point still pass the edge
+            // check, but return to their own start before visiting all faces.
+            if (at == start) != (step == count) {
+                return None;
+            }
+        }
+    }
+    Some(triangles)
 }
 
 #[cfg(test)]
@@ -988,6 +1059,70 @@ mod tests {
             .find(|t| t.points.iter().all(|p| (p[axis] - value).abs() < 1e-6))
             .expect("fixture plane")
             .face
+    }
+
+    #[test]
+    fn rounded_mesh_can_drop_only_redundant_triangles() {
+        let doc = cad_io::decode(include_str!(
+            "../../../examples/parts/filleted-l-bracket.cadscene"
+        ))
+        .unwrap();
+        let kernel = OcctKernel::default();
+        let cached = kernel.evaluate(&doc.bodies()[0]);
+        let rounded = cached.as_ref().as_ref().unwrap();
+        let original = analysis_surface(&rounded.mesh.mesh, rounded.facts.volume).unwrap();
+        let mut mesh = (*rounded.mesh.mesh).clone();
+        let [a, b, _] = mesh.triangles[0];
+        mesh.triangles.push([a, a, b]);
+        mesh.triangle_faces.push(mesh.triangle_faces[0]);
+        let corrected = analysis_surface(&mesh, rounded.facts.volume).unwrap();
+        assert_eq!(corrected.len(), original.len());
+        assert!(corrected
+            .iter()
+            .zip(original)
+            .all(|(a, b)| a.points == b.points && a.face == b.face));
+
+        // Neither an actual missing triangle nor a mismatched volume may pass.
+        mesh.triangles.swap_remove(0);
+        mesh.triangle_faces.swap_remove(0);
+        assert!(analysis_surface(&mesh, rounded.facts.volume).is_none());
+        assert!(analysis_surface(&rounded.mesh.mesh, rounded.facts.volume * 1.1).is_none());
+    }
+
+    #[test]
+    fn tangent_bore_is_rejected_even_though_the_cad_solid_is_valid() {
+        // Use the native kernel directly: Plonk's normal hole tool already
+        // rejects tangent holes in blocks, but imported CAD can contain them.
+        let stock = cad_occt::Solid::cuboid([0.; 3], [20., 10., 8.]).unwrap();
+        let tool = cad_occt::Solid::z_cylinder([2., 5., -1.], 2., 10.).unwrap();
+        let cut = stock.cut(&tool).unwrap();
+        let facts = cut.facts().unwrap();
+        let mesh = cut.tessellate(cad_occt::Tolerance::default()).unwrap();
+        assert!(facts.valid);
+        assert_eq!(facts.solids, 1);
+        assert!(mesh.overused_edges > 0);
+        assert!(analysis_surface(&mesh.mesh, facts.volume).is_none());
+    }
+
+    #[test]
+    fn two_closed_triangle_fans_touching_at_one_vertex_are_not_manifold() {
+        let a = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let b = [[0, 4, 5], [0, 6, 4], [0, 5, 6], [4, 6, 5]];
+        let mesh = Mesh {
+            faces: vec![cad_model::Surface::Plane; 8],
+            triangle_faces: (0..8).map(FaceId).collect(),
+            vertices: vec![
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [-1., 0., 0.],
+                [0., -1., 0.],
+                [0., 0., -1.],
+            ],
+            triangles: a.into_iter().chain(b).collect(),
+        };
+        assert!(analysis_surface(&mesh, 1. / 3.).is_none());
     }
 
     #[test]

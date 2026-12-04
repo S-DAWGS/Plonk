@@ -172,7 +172,7 @@ impl FitCheck {
 
 /// A cylinder face is a boss when its normals point away from its middle, a hole
 /// when they point inward.
-fn kind(part: &Part, face: cad_model::FaceId) -> FeatureKind {
+pub(crate) fn kind(part: &Part, face: cad_model::FaceId) -> FeatureKind {
     match part.surface(face) {
         Some(Surface::Plane) => FeatureKind::Flat,
         Some(Surface::Cylinder { radius }) => {

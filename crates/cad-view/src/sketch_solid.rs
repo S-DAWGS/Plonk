@@ -258,6 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn a_dented_four_corner_shape_fills_inside_itself() {
+        // A quad dented at its last corner, as perspective can make a box top.
+        let q = [[0., 0.], [10., 0.], [10., 10.], [6., 3.]];
+        let tris = triangulate(&q);
+        assert_eq!(tris.len(), 2);
+        let area: f32 = tris
+            .iter()
+            .map(|[a, b, c]| {
+                let (a, b, c) = (q[*a], q[*b], q[*c]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.
+            })
+            .sum();
+        // The quad's area is 35. A fan from corner 0 covers 65 and spills
+        // outside it; the ear-clipped fill matches exactly.
+        assert!((area - 35.).abs() < 1e-4, "{area}");
+        // Either winding works.
+        let mut back = q;
+        back.reverse();
+        assert_eq!(triangulate(&back).len(), 2);
+    }
+
+    #[test]
     fn concave_outlines_fill_without_spilling() {
         // An L shape: 6 corners, 4 triangles, covering exactly its area (4).
         let l = [[0., 0.], [3., 0.], [3., 1.], [1., 1.], [1., 2.], [0., 2.]];

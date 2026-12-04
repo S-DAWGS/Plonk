@@ -326,6 +326,11 @@ pub struct Preview {
 
 impl Preview {
     /// Show a fresh toolpath for `bodies`, lined up with them in the scene.
+    /// Work the layer lines out again next time (the parts or their tilt changed).
+    pub fn forget(&mut self) {
+        self.cache = None;
+    }
+
     pub fn set_toolpath(&mut self, doc: &Document, kernel: &OcctKernel, bodies: Vec<BodyId>, path: Toolpath) {
         let tris = triangles(doc, kernel, &bodies);
         // Line the printed part up with the model: centre over centre, and

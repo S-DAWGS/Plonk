@@ -684,6 +684,29 @@ mod tests {
         }
     }
 
+    /// Produce the transparent, Machined Clay icon's part layer. All P pixels
+    /// are rendered by Plonk; the icon compositor only draws the plate behind it.
+    #[test]
+    #[ignore = "needs the Mac's GPU"]
+    fn renders_the_native_icon_part() {
+        let doc = cad_io::decode(LOGO).unwrap();
+        let settings = Settings {
+            transparent: true,
+            guides: false,
+            margin: 0.16,
+            ..Settings::drafting()
+        };
+        let job = job(&doc, &crate::camera::Camera::default(), &settings).unwrap();
+        let (raster, png) = render(&job, &OcctKernel::default()).unwrap();
+        assert_eq!([raster.width, raster.height], [1024, 1024]);
+        assert_eq!(raster.rgba[3], 0);
+        assert!(raster.rgba.chunks_exact(4).filter(|p| p[3] == 255).count() > 100_000);
+        if let Some(dir) = std::env::var_os("PLONK_RENDER_OUT").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("native-p.png"), png).unwrap();
+        }
+    }
+
     /// Run the same render job used by Export Render, without opening a window.
     #[test]
     #[ignore = "needs the Mac's GPU"]

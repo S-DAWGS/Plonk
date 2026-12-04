@@ -235,11 +235,10 @@ impl Modeling {
         if let Tool::FaceCorner { plane, start, end } = self.tool {
             if let Some(corners) = rect_corners(start, end, plane.normal) {
                 let ring: Vec<Pos2> = corners.iter().map(|p| screen(*p)).collect();
-                painter.add(egui::Shape::convex_polygon(
-                    ring,
-                    Color32::from_rgba_unmultiplied(82, 204, 180, 48),
-                    Stroke::new(2., Color32::from_rgb(114, 223, 202)),
-                ));
+                fill_quad(&painter, &ring, Color32::from_rgba_unmultiplied(82, 204, 180, 48));
+                let mut closed = ring.clone();
+                closed.push(ring[0]);
+                painter.add(egui::Shape::line(closed, Stroke::new(2., Color32::from_rgb(114, 223, 202))));
             }
             painter.circle_filled(screen(start), 3.5, Color32::from_rgb(114, 223, 202));
         }
@@ -267,12 +266,11 @@ impl Modeling {
             let bottom = corners.map(|[x, y]| screen([x, y, z]));
             let top = corners.map(|[x, y]| screen([x, y, z + height]));
             let stroke = Stroke::new(2., Color32::from_rgb(114, 223, 202));
-            painter.add(egui::Shape::convex_polygon(
-                top.to_vec(),
-                Color32::from_rgba_unmultiplied(82, 204, 180, 48),
-                stroke,
-            ));
+            // On screen the top can be any four-cornered shape (perspective, or
+            // flat as it starts to rise): fill it properly, not as a fan.
+            fill_quad(&painter, &top, Color32::from_rgba_unmultiplied(82, 204, 180, 48));
             for i in 0..4 {
+                painter.line_segment([top[i], top[(i + 1) % 4]], stroke);
                 painter.line_segment([bottom[i], bottom[(i + 1) % 4]], stroke);
                 painter.line_segment([bottom[i], top[i]], stroke);
             }
@@ -620,13 +618,52 @@ impl Modeling {
 
     /// The sketch in progress: placed points, the rubber band to the cursor and the
     /// circle or arc that the next click would add.
+    /// Where a sketch tool's next point would go: the snapped cursor, the
+    /// same point a click would use.
+    pub(super) fn sketch_cursor(&self) -> Option<Point> {
+        self.snapped.as_ref().map(|(_, s)| s.point)
+    }
+
+    /// The point the preview shows the shape reaching: while typing in the
+    /// Tab box, where the typed sizes put it (as Enter will); otherwise the
+    /// cursor.
+    pub(super) fn sketch_target(&self) -> Option<Point> {
+        if !self.typing() {
+            return self.sketch_cursor();
+        }
+        let axes = |normal: Point| {
+            let [first, _] = snapping::plane_axes(normal);
+            let u = in_plane(normal, first);
+            (u, cross(normal, u))
+        };
+        let at = |p: Point, u: Point, v: Point, a: f64, b: f64| [0, 1, 2].map(|i| p[i] + u[i] * a + v[i] * b);
+        match self.tool {
+            Tool::SketchCircle { plane: Some(plane), centre: Some(c) }
+            | Tool::SketchPolygon { plane: Some(plane), centre: Some(c) } => {
+                let (u, v) = axes(plane.normal);
+                Some(at(c, u, v, self.sketch_radius, 0.))
+            }
+            Tool::SketchRect { plane: Some(plane), start: Some(a) } => {
+                let (u, v) = axes(plane.normal);
+                Some(at(a, u, v, self.typed_size[0], self.typed_size[1]))
+            }
+            Tool::SketchLine { plane: Some(plane) } => {
+                let last = *self.sketch_points.last()?;
+                let (u, v) = axes(plane.normal);
+                let (s, c) = self.line_angle.to_radians().sin_cos();
+                Some(at(last, u, v, self.line_length * c, self.line_length * s))
+            }
+            _ => self.sketch_cursor(),
+        }
+    }
+
     pub(super) fn sketch_preview(&self, painter: &egui::Painter, screen: &dyn Fn(Point) -> Pos2) {
         if !self.sketching() {
             return;
         }
         let ink = Stroke::new(2., Color32::from_rgb(120, 220, 245));
         let faint = Stroke::new(1., Color32::from_rgb(90, 150, 170));
-        let cursor = self.snapped.as_ref().map(|(_, s)| s.point);
+        let cursor = self.sketch_target();
         let polyline = |points: &[Point]| points.iter().map(|&p| screen(p)).collect::<Vec<_>>();
         match self.tool {
             Tool::SketchLine { .. } => {
@@ -895,4 +932,19 @@ impl Modeling {
             );
         }
     }
+}
+
+/// Fill a four-cornered outline on screen as two triangles that stay inside
+/// it, whatever its shape or winding (a convex fan from one corner spills out
+/// of a dented one and draws a stray triangle).
+pub(super) fn fill_quad(painter: &egui::Painter, ring: &[Pos2], fill: Color32) {
+    let points: Vec<[f32; 2]> = ring.iter().map(|p| [p.x, p.y]).collect();
+    let mut mesh = egui::Mesh::default();
+    for p in ring {
+        mesh.colored_vertex(*p, fill);
+    }
+    for [a, b, c] in crate::sketch_solid::triangulate(&points) {
+        mesh.add_triangle(a as u32, b as u32, c as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }

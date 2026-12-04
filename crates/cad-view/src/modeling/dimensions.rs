@@ -55,8 +55,61 @@ impl Modeling {
                 legs
             }
             Tool::Corner { start, end } => {
-                let r = Rectangle::between(*start, *end);
+                // Typing in the Tab box: the typed size, the way the mouse went.
+                let end = if self.typing() {
+                    let [w, d] = self.typed_size;
+                    let sx = if end[0] < start[0] { -1. } else { 1. };
+                    let sy = if end[1] < start[1] { -1. } else { 1. };
+                    [start[0] + sx * w, start[1] + sy * d]
+                } else {
+                    *end
+                };
+                let r = Rectangle::between(*start, end);
                 box_dimensions(r.base, r.width, r.depth, None)
+            }
+            Tool::SketchCircle { plane: Some(plane), centre: Some(c) }
+            | Tool::SketchPolygon { plane: Some(plane), centre: Some(c) } => {
+                // Out to the cursor, or along the plane's first axis when typed.
+                let _ = plane;
+                let Some(edge) = self.sketch_target() else { return Vec::new() };
+                let r = distance(*c, edge);
+                if r < 1e-9 {
+                    return Vec::new();
+                }
+                let text = if matches!(self.tool, Tool::SketchPolygon { .. }) {
+                    format!("R {} mm · {} sides", round(r), self.polygon_sides)
+                } else {
+                    format!("Ø {} · R {} mm", round(2. * r), round(r))
+                };
+                vec![dim(*c, edge, text, NEUTRAL)]
+            }
+            Tool::SketchRect { plane: Some(plane), start: Some(a) } => {
+                let (u, v) = sketch_axes(plane.normal);
+                let Some(p) = self.sketch_target() else { return Vec::new() };
+                let d = [0, 1, 2].map(|i| p[i] - a[i]);
+                let along = |axis: Point| (0..3).map(|i| d[i] * axis[i]).sum::<f64>();
+                let (w, h) = (along(u), along(v));
+                let mut out = Vec::new();
+                if w.abs() > 1e-9 {
+                    out.push(dim(*a, plus_along(*a, u, w), format!("{} mm", round(w.abs())), X_RED));
+                }
+                if h.abs() > 1e-9 {
+                    let corner = plus_along(*a, u, w);
+                    out.push(dim(corner, plus_along(corner, v, h), format!("{} mm", round(h.abs())), Y_GREEN));
+                }
+                out
+            }
+            Tool::SketchLine { plane: Some(plane) } => {
+                let Some(&last) = self.sketch_points.last() else { return Vec::new() };
+                let (u, v) = sketch_axes(plane.normal);
+                let Some(to) = self.sketch_target() else { return Vec::new() };
+                let len = distance(last, to);
+                if len < 1e-9 {
+                    return Vec::new();
+                }
+                let d = [0, 1, 2].map(|i| to[i] - last[i]);
+                let angle = (0..3).map(|i| d[i] * v[i]).sum::<f64>().atan2((0..3).map(|i| d[i] * u[i]).sum::<f64>());
+                vec![dim(last, to, format!("{} mm · {}°", round(len), round(angle.to_degrees())), NEUTRAL)]
             }
             Tool::Extrude {
                 profile, height, ..
@@ -105,6 +158,17 @@ impl Modeling {
             _ => Vec::new(),
         }
     }
+}
+
+/// A sketch plane's two in-plane directions: the same ones typed sizes use.
+fn sketch_axes(normal: Point) -> (Point, Point) {
+    let [first, _] = snapping::plane_axes(normal);
+    let u = in_plane(normal, first);
+    (u, cross(normal, u))
+}
+
+fn plus_along(p: Point, dir: Point, by: f64) -> Point {
+    [0, 1, 2].map(|i| p[i] + dir[i] * by)
 }
 
 /// Width along X and depth along Y on the base, and height up Z from the
@@ -194,5 +258,64 @@ mod tests {
         let dims = box_dimensions([1., 2., 0.], 30., 12.5, Some(8.));
         assert_eq!(dims[2].a, [31., 2., 0.]);
         assert_eq!(dims[2].b, [31., 2., 8.]);
+    }
+
+    fn at(point: Point) -> ([f32; 2], crate::snapping::Snapped) {
+        ([0.; 2], crate::snapping::Snapped { point, kind: None, guides: Vec::new() })
+    }
+
+    #[test]
+    fn sketch_shapes_show_their_size_while_being_drawn() {
+        let doc = Document::default();
+        let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
+        let mut model = Modeling::default();
+        // Circle: centre placed, cursor 13.6 mm away (snapped point).
+        model.tool = Tool::SketchCircle { plane: Some(plane), centre: Some([0.; 3]) };
+        model.snapped = Some(at([13.6, 0., 0.]));
+        let dims = model.dimensions(&doc);
+        assert_eq!(dims.len(), 1);
+        assert_eq!(dims[0].text, "Ø 27.2 · R 13.6 mm");
+        assert_eq!(dims[0].b, [13.6, 0., 0.], "the line reaches the cursor");
+        // Rectangle: 30 across, 20 up, from its first corner.
+        model.tool = Tool::SketchRect { plane: Some(plane), start: Some([5., 5., 0.]) };
+        model.snapped = Some(at([35., 25., 0.]));
+        let texts: Vec<String> = model.dimensions(&doc).into_iter().map(|d| d.text).collect();
+        assert_eq!(texts, ["30 mm", "20 mm"]);
+        // Line: from the last point to the cursor, with its angle.
+        model.tool = Tool::SketchLine { plane: Some(plane) };
+        model.sketch_points = vec![[0.; 3]];
+        model.snapped = Some(at([0., 10., 0.]));
+        assert_eq!(model.dimensions(&doc)[0].text, "10 mm · 90°");
+        // Nothing placed yet: nothing to measure.
+        model.tool = Tool::SketchCircle { plane: Some(plane), centre: None };
+        assert!(model.dimensions(&doc).is_empty());
+    }
+
+    #[test]
+    fn typed_values_win_over_the_mouse_while_typing() {
+        let doc = Document::default();
+        let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
+        let mut model = Modeling::default();
+        model.tool = Tool::SketchRect { plane: Some(plane), start: Some([0.; 3]) };
+        model.snapped = Some(at([99., 99., 0.]));
+        model.typed_size = [30., 20.];
+        model.want_values = true;
+        let ctx = egui::Context::default();
+        let kernel = OcctKernel::default();
+        let mut doc_mut = Document::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            model.quick_box(ctx, &mut doc_mut, &kernel, screen)
+        });
+        assert!(model.typing());
+        let texts: Vec<String> = model.dimensions(&doc).into_iter().map(|d| d.text).collect();
+        assert_eq!(texts, ["30 mm", "20 mm"], "not the 99 mm the mouse is at");
+        // The block's base, typed 27.2 × 10 while the mouse dragged towards -Y.
+        model.tool = Tool::Corner { start: [1., 2.], end: [5., -3.] };
+        model.typed_size = [27.2, 10.];
+        let dims = model.dimensions(&doc);
+        assert_eq!(dims[0].text, "27.2 mm");
+        assert_eq!(dims[1].text, "10 mm");
+        assert_eq!(dims[1].a, [1., -8., 0.], "measured on the side the mouse went");
     }
 }

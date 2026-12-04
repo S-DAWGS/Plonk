@@ -1519,3 +1519,53 @@ fn clicking_the_hole_spot_twice_keeps_it_on_the_top_face() {
         assert_eq!(place.plane.normal, [0., 0., 1.], "{:?}", place.centre());
     }
 }
+
+#[test]
+fn rectangle_then_extrude_previews_the_whole_prism_from_the_first_move() {
+    use cad_model::Tessellator;
+    let kernel = OcctKernel::default();
+    for (w, h) in [(30., 20.), (-30., 20.), (30., -20.)] {
+        for distance in [0.05, 0.5, 5., -5.] {
+            let mut doc = Document::default();
+            let mut model = Modeling::default();
+            let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
+            // Sketch rectangle typed or dragged either way, then Extrude.
+            model.tool = Tool::SketchRect { plane: Some(plane), start: Some([2., 3., 0.]) };
+            model.typed_size = [w, h];
+            model.apply_typed(&mut doc, &kernel);
+            assert_eq!(doc.curves().len(), 4, "{w} {h}");
+            let profile = cad_model::closed_loops(doc.curves()).remove(0);
+            model.extrude = Some((profile, None));
+            model.tool = Tool::SketchExtrude { anchor: [0.; 2], per_mm: [0., 0.01], distance };
+            let preview = model.preview(&doc, &kernel);
+            assert_eq!(preview.len(), 1, "a preview body from the first move");
+            let body = &preview[0].1;
+            let mesh = kernel.shared_mesh(body);
+            // A whole box: 12 triangles, 8 corners, every face there.
+            let e = kernel.evaluate(body);
+            let facts = &e.as_ref().as_ref().unwrap().facts;
+            assert!(facts.valid && facts.solids == 1, "{w} {h} {distance}");
+            assert_eq!(facts.faces, 6, "{w} {h} {distance}");
+            let want = (w * h * distance as f64).abs();
+            assert!((facts.volume - want).abs() < 1e-6 * want.max(1.), "{} vs {want}", facts.volume);
+            assert!(mesh.triangles.len() >= 12, "{} triangles", mesh.triangles.len());
+            let area: f64 = mesh
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| mesh.vertices[i]);
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                    0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+                })
+                .sum();
+            let surface = 2. * (w * h).abs() + 2. * (w.abs() + h.abs()) * distance.abs();
+            assert!((area - surface).abs() < 1e-6 * surface, "mesh covers {area} of {surface}");
+            // Committing makes exactly what was previewed.
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.is_none(), "{:?}", model.error);
+            assert_eq!(doc.bodies().last(), Some(body));
+        }
+    }
+}
