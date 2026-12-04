@@ -227,6 +227,7 @@ mod tests {
     fn viewport_strokes_cover_bundled_and_custom_palettes() {
         for (index, name) in NAMES.into_iter().enumerate() {
             crate::render::assert_viewport_contrast(preset(index), name);
+            crate::render::assert_grid_axis_contrast(preset(index), name);
         }
         crate::render::assert_viewport_contrast(
             Palette::decode("preset=unknown\nAccent=000000\nViewport=7f7f7f\nTop and bottom=000000\nFront and back=ffffff"),

@@ -1,0 +1,4 @@
+# Keep exported APIs stable while introducing lint checks.
+avoid-breaking-exported-api = true
+# This only matters when clippy::too_many_lines is enabled explicitly.
+too-many-lines-threshold = 100

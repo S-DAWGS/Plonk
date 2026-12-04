@@ -1,4 +1,6 @@
 //! Open, save and export through the standard macOS file dialogs.
+use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
+use crate::document_save::{self, Revision};
 use crate::recovery::{self, Backup, Recent, AUTOSAVE_INTERVAL};
 use cad_model::{Body, Curve, Document, ItemInfo, Layer, Workplane};
 use cad_occt::OcctKernel;
@@ -14,6 +16,8 @@ pub struct Files {
     /// Where dialogs start when there is no file yet.
     folder: PathBuf,
     saved: SceneState,
+    revision: Option<Revision>,
+    diagnostics: Diagnostics,
     recovered: bool,
     root: PathBuf,
     recent: Recent,
@@ -33,6 +37,7 @@ struct SceneState {
     study: Vec<String>,
     params: Vec<String>,
     animation: cad_model::Animation,
+    pcb: Vec<String>,
 }
 
 impl SceneState {
@@ -48,6 +53,7 @@ impl SceneState {
             study: doc.study().to_vec(),
             params: doc.params().to_vec(),
             animation: doc.animation().clone(),
+            pcb: doc.pcb().to_vec(),
         }
     }
 
@@ -64,6 +70,7 @@ impl SceneState {
             && self.workplanes == doc.workplanes()
             && self.active_workplane == doc.active_workplane_index()
             && &self.animation == doc.animation()
+            && self.pcb == doc.pcb()
             && self
                 .body_info
                 .iter()
@@ -76,9 +83,12 @@ impl SceneState {
 }
 
 impl Files {
-    pub fn new(path: Option<PathBuf>, folder: PathBuf, doc: &Document) -> Self {
+    pub fn new(opened: Option<(PathBuf, Revision)>, folder: PathBuf, doc: &Document) -> Self {
         let root = recovery::application_data();
-        let path = path.map(|path| fs::canonicalize(&path).unwrap_or(path));
+        let (path, revision) = match opened {
+            Some((path, revision)) => (Some(path), Some(revision)),
+            None => (None, None),
+        };
         let mut recent = Recent::new(&root);
         if let Some(path) = &path {
             let _ = recent.record(path);
@@ -87,12 +97,22 @@ impl Files {
             path,
             folder,
             saved: SceneState::capture(doc),
+            revision,
+            diagnostics: Diagnostics::default(),
             recovered: false,
             recent,
             root,
             backup: None,
             autosave_at: None,
         }
+    }
+
+    pub(crate) fn use_diagnostics(&mut self, diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics;
+    }
+
+    pub(crate) fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     pub fn unsaved(&self, doc: &Document) -> bool {
@@ -117,6 +137,7 @@ impl Files {
     pub fn recover(&mut self, doc: &mut Document, backup: Backup) -> Result<(), String> {
         let restored = backup.load()?;
         self.path = backup.source.clone();
+        self.revision = None;
         self.backup = Some(backup);
         self.autosave_at = None;
         self.recovered = true;
@@ -124,8 +145,8 @@ impl Files {
         Ok(())
     }
 
-    pub fn autosave(&mut self, doc: &Document, now: Instant) -> (Option<Instant>, Option<String>) {
-        if !self.unsaved(doc) {
+    pub fn autosave(&mut self, doc: &Document, dirty: bool, now: Instant) -> (Option<Instant>, Option<String>) {
+        if !dirty {
             self.autosave_at = None;
             self.discard_backup();
             return (None, None);
@@ -135,7 +156,10 @@ impl Files {
             return (Some(*next), None);
         }
         *next = now + AUTOSAVE_INTERVAL;
+        let started = Instant::now();
         let result = Backup::write(&self.root, self.backup.as_ref(), self.path.as_deref(), doc);
+        self.diagnostics.record(Event::new(Operation::Autosave, if result.is_ok() { Outcome::Ok } else { Outcome::Error })
+            .elapsed(started.elapsed()).operation_id(self.diagnostics.next_operation_id()));
         match result {
             Ok(backup) => {
                 self.backup = Some(backup);
@@ -145,40 +169,90 @@ impl Files {
         }
     }
 
-    /// Quitting: keep unsaved work without asking. A scene with a file is
-    /// saved to it (and kept as a version); an untitled one is kept as a
-    /// backup, offered by Recover next launch. Returns what was done.
-    pub fn save_on_quit(&mut self, doc: &Document) -> Option<String> {
+    /// Save the scene or a recovery copy before closing the window.
+    pub fn save_on_quit(&mut self, doc: &Document) -> Result<Option<String>, String> {
         if !self.unsaved(doc) {
-            return None;
+            return Ok(None);
         }
-        let Some(path) = self.path.clone() else {
-            let backup =
-                Backup::write(&self.root, self.backup.as_ref(), self.path.as_deref(), doc);
-            return Some(match backup {
-                Ok(backup) => {
-                    self.backup = Some(backup);
-                    "Kept the untitled scene for Recover".into()
-                }
-                Err(error) => format!("Couldn't keep the untitled scene: {error}"),
-            });
+        let failure = match self.path.clone() {
+            Some(path) => match self.save_to(doc, &path, "Saved on quit") {
+                Ok(warning) => return Ok(Some(match warning {
+                    Some(warning) => format!("Saved on quit. {warning}"),
+                    None => format!("Saved {} on quit", path.display()),
+                })),
+                Err(error) => Some(error),
+            },
+            None => None,
         };
-        let mut bytes = Vec::new();
-        let written = cad_io::encode(doc, &mut bytes).and_then(|()| fs::write(&path, &bytes));
-        Some(match written {
-            Ok(()) => {
-                self.saved = SceneState::capture(doc);
-                self.recovered = false;
-                self.discard_backup();
-                let _ = crate::versions::save(&path, doc, "Saved on quit", true);
-                format!("Saved {} on quit", path.display())
+        // A conflict copy is not tied to the original's modification time.
+        let source = if failure.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+            None
+        } else {
+            self.path.as_deref()
+        };
+        let saved = Backup::write(&self.root, self.backup.as_ref(), source, doc);
+        self.diagnostics.record(Event::new(Operation::Recovery, if saved.is_ok() { Outcome::Ok } else { Outcome::Error }));
+        match saved {
+            Ok(backup) => {
+                self.backup = Some(backup);
+                Ok(Some(match failure {
+                    Some(error) => format!("Couldn't save on quit ({error}); kept a backup"),
+                    None => "Kept the untitled scene for Recover".into(),
+                }))
+            }
+            Err(error) => Err(match failure {
+                Some(save) => format!("Couldn't save the scene ({save}) or make a recovery copy ({error})."),
+                None => format!("Couldn't make a recovery copy ({error})."),
+            }),
+        }
+    }
+
+    pub(crate) fn preserve_electronics(
+        &self,
+        extension: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        let folder = self.root.join("Electronics Recovery");
+        fs::create_dir_all(&folder)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = folder.join(format!("Recovered-{}-{stamp}.{extension}", std::process::id()));
+        recovery::replace_file(&path, bytes)?;
+        if recovery::replace_file(&folder.join(".unread"), b"").is_err() {
+            self.diagnostics.record(Event::new(Operation::Recovery, Outcome::Error));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn take_electronics_recovery_notice(&self) -> Option<PathBuf> {
+        let folder = self.root.join("Electronics Recovery");
+        fs::remove_file(folder.join(".unread")).ok().map(|()| folder)
+    }
+
+    pub fn confirm_close(&mut self, doc: &Document) -> bool {
+        match self.save_on_quit(doc) {
+            Ok(message) => {
+                if let Some(message) = message {
+                    if self.unsaved(doc) {
+                        rfd::MessageDialog::new()
+                            .set_title("Plonk kept a recovery copy")
+                            .set_description(&message)
+                            .show();
+                    }
+                }
+                true
             }
             Err(error) => {
-                // The file couldn't be written: keep a backup instead.
-                let _ = Backup::write(&self.root, self.backup.as_ref(), Some(&path), doc);
-                format!("Couldn't save on quit ({error}); kept a backup")
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Couldn't save before closing")
+                    .set_description(format!("{error} Use Save As to save somewhere else."))
+                    .show();
+                false
             }
-        })
+        }
     }
 
     fn discard_backup(&mut self) {
@@ -188,13 +262,13 @@ impl Files {
     }
 
     /// Window title: the file name, with a dot while there are unsaved changes.
-    pub fn title(&self, doc: &Document) -> String {
+    pub fn title(&self, dirty: bool) -> String {
         let name = self
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
-        let dot = if self.unsaved(doc) { " •" } else { "" };
+        let dot = if dirty { " •" } else { "" };
         format!("{name}{dot} — Plonk")
     }
 
@@ -212,14 +286,17 @@ impl Files {
             .map_or("part".into(), |s| s.to_string_lossy().into_owned())
     }
 
-    /// Ask for a scene file and load it into `doc`. `None` when cancelled.
-    pub fn open(&mut self, doc: &mut Document) -> Option<String> {
-        let path = rfd::FileDialog::new()
+    /// Report whether the scene was replaced, separately from the status text.
+    pub fn open(&mut self, doc: &mut Document) -> (bool, Option<String>) {
+        let Some(path) = rfd::FileDialog::new()
             .set_title("Open a Plonk scene")
             .set_directory(self.start())
             .add_filter("Plonk scene", &["cadscene"])
-            .pick_file()?;
-        self.open_path(doc, path).1
+            .pick_file()
+        else {
+            return (false, None);
+        };
+        self.open_path(doc, path)
     }
 
     pub fn open_path(&mut self, doc: &mut Document, path: PathBuf) -> (bool, Option<String>) {
@@ -236,12 +313,14 @@ impl Files {
             }
         }
         let path = fs::canonicalize(&path).unwrap_or(path);
-        let loaded = fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| cad_io::decode(&text));
+        let started = Instant::now();
+        let loaded = document_save::open(&path, cad_io::read_scene);
+        self.diagnostics.record(Event::new(Operation::SceneOpen, if loaded.is_ok() { Outcome::Ok } else { Outcome::Error })
+            .elapsed(started.elapsed()).operation_id(self.diagnostics.next_operation_id()));
         match loaded {
-            Ok(opened) => {
+            Ok((opened, revision)) => {
                 *doc = opened;
+                self.revision = Some(revision);
                 self.saved = SceneState::capture(doc);
                 self.recovered = false;
                 self.autosave_at = None;
@@ -272,21 +351,63 @@ impl Files {
                 "cadscene",
             ),
         };
-        let mut bytes = Vec::new();
-        let written = cad_io::encode(doc, &mut bytes).and_then(|()| fs::write(&path, &bytes));
-        Some(match written {
-            Ok(()) => {
-                self.saved = SceneState::capture(doc);
-                self.recovered = false;
-                self.autosave_at = None;
-                self.discard_backup();
-                let _ = self.recent.record(&path);
-                let message = format!("Saved {}", path.display());
-                self.path = Some(path);
-                message
-            }
+        Some(match self.save_to(doc, &path, "Saved") {
+            Ok(Some(warning)) => format!("Saved {}. {warning}", path.display()),
+            Ok(None) => format!("Saved {}", path.display()),
             Err(error) => format!("Save failed: {error}"),
         })
+    }
+
+    fn save_to(&mut self, doc: &Document, path: &Path, version_name: &str) -> std::io::Result<Option<String>> {
+        let started = Instant::now();
+        let op = self.diagnostics.next_operation_id();
+        self.write_and_archive(doc, path, version_name, started, op).inspect_err(|error| {
+            let outcome = match error.kind() {
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => Outcome::Conflict,
+                _ => Outcome::Error,
+            };
+            self.diagnostics.record(Event::new(Operation::SceneSave, outcome)
+                .elapsed(started.elapsed()).operation_id(op).bodies(doc.bodies().len() as u64));
+        })
+    }
+
+    fn write_and_archive(
+        &mut self, doc: &Document, path: &Path, version_name: &str, started: Instant, op: u64,
+    ) -> std::io::Result<Option<String>> {
+        let path = document_save::destination(path)?;
+        let expected = if self.path.as_deref() == Some(path.as_path())
+            || self.path.as_deref().and_then(|p| fs::canonicalize(p).ok()).as_ref() == Some(&path)
+        {
+            if self.recovered {
+                return Err(document_save::conflict());
+            }
+            self.revision.clone()
+        } else {
+            // The user deliberately selected a different name in Save As.
+            Revision::at(&path)?
+        };
+        let _writer = document_save::lock(&path)?;
+        document_save::verify(&path, expected.as_ref())?;
+        let mut bytes = Vec::new();
+        cad_io::encode(doc, &mut bytes)?;
+        document_save::verify(&path, expected.as_ref())?;
+        recovery::replace_file(&path, &bytes)?;
+        self.diagnostics.record(Event::new(Operation::SceneSave, Outcome::Ok)
+            .elapsed(started.elapsed()).operation_id(op).bytes(bytes.len() as u64).bodies(doc.bodies().len() as u64));
+        // After replacement, never treat an unreadable revision as permission to overwrite.
+        self.revision = Revision::at(&path).ok().flatten();
+        self.saved = SceneState::capture(doc);
+        self.recovered = false;
+        self.autosave_at = None;
+        self.discard_backup();
+        let _ = self.recent.record(&path);
+        let started = Instant::now();
+        let archived = crate::versions::save_bytes(&path, &bytes, version_name, true);
+        self.diagnostics.record(Event::new(Operation::VersionWrite, if archived.is_ok() { Outcome::Ok } else { Outcome::Error })
+            .elapsed(started.elapsed()).operation_id(op));
+        let warning = archived.err().map(|_| "Couldn't keep a History version.".to_string());
+        self.path = Some(path);
+        Ok(warning)
     }
 
     fn export_path(&self, title: &str, kind: &str, extensions: &[&str]) -> Option<PathBuf> {
@@ -384,7 +505,11 @@ impl Files {
             .set_directory(self.start())
             .add_filter("STEP", &["step", "stp", "STEP", "STP"])
             .pick_file()?;
-        Some(match kernel.import_step(&path) {
+        let started = Instant::now();
+        let result = kernel.import_step(&path);
+        self.diagnostics.record(Event::new(Operation::StepImport, if result.is_ok() { Outcome::Ok } else { Outcome::Error })
+            .elapsed(started.elapsed()).operation_id(self.diagnostics.next_operation_id()));
+        Some(match result {
             Ok(bodies) => {
                 let count = bodies.len();
                 doc.add_all(bodies);
@@ -651,6 +776,92 @@ mod dxf_import_tests {
     use super::*;
 
     #[test]
+    fn electronics_recovery_notifies_once_and_keeps_the_copy() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let doc = Document::default();
+        let mut files = Files::new(None, scratch.path().to_owned(), &doc);
+        files.root = scratch.path().join("app-data");
+        let bytes = cad_sch::encode(&cad_sch::Schematic::default());
+        let path = files.preserve_electronics("cassch", bytes.as_bytes()).unwrap();
+        assert_eq!(files.take_electronics_recovery_notice().as_deref(), path.parent());
+        assert!(files.take_electronics_recovery_notice().is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn stale_editor_keeps_its_edits_without_overwriting_a_newer_save() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Shared.cadscene");
+        let original = Document::default();
+        let mut first = Files::new(None, scratch.path().to_owned(), &original);
+        first.root = scratch.path().join("first");
+        first.recent = Recent::new(&first.root);
+        first.save_to(&original, &path, "Saved").unwrap();
+        let mut other = Files::new(None, scratch.path().to_owned(), &original);
+        other.root = scratch.path().join("other");
+        other.recent = Recent::new(&other.root);
+        other.path = first.path.clone();
+        other.revision = first.revision.clone();
+
+        let mut newest = Document::default();
+        newest.add(Body::new([0.; 3], [7.; 3]).unwrap());
+        first.save_to(&newest, &path, "Saved").unwrap();
+        let committed = fs::read(&path).unwrap();
+        let archive = crate::versions::list(&path).remove(0);
+        assert_eq!(committed, fs::read(&archive.path).unwrap());
+
+        let mut stale = Document::default();
+        stale.add(Body::new([0.; 3], [6.; 3]).unwrap());
+        assert_eq!(
+            other.save_to(&stale, &path, "Saved").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists,
+        );
+        assert!(other.unsaved(&stale));
+        assert_eq!(fs::read(&path).unwrap(), committed);
+
+        assert!(other.save_on_quit(&stale).unwrap().unwrap().contains("kept a backup"));
+        assert_eq!(other.backup.as_ref().unwrap().load().unwrap().bodies(), stale.bodies());
+        let copy = scratch.path().join("Separate copy.cadscene");
+        other.save_to(&stale, &copy, "Saved").unwrap();
+        assert!(!other.unsaved(&stale));
+        assert_eq!(cad_io::read_scene(&copy).unwrap().bodies(), stale.bodies());
+        assert_eq!(fs::read(&path).unwrap(), committed);
+    }
+
+    #[test]
+    fn same_document_lock_excludes_another_writer() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Shared.cadscene");
+        let writer = document_save::lock(&path).unwrap();
+        assert_eq!(document_save::lock(&path).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(writer);
+        assert!(document_save::lock(&path).is_ok());
+    }
+
+    #[test]
+    fn board_metadata_alone_is_saved_on_close() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Board.cadscene");
+        let mut doc = Document::default();
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let mut files = Files::new(None, scratch.path().to_owned(), &doc);
+        files.root = scratch.path().join("app-data");
+        files.path = Some(fs::canonicalize(&path).unwrap());
+        files.revision = Revision::at(&path).unwrap();
+        assert!(!files.unsaved(&doc));
+
+        let board = cad_pcb::Pcb::rectangle(40., 30.);
+        doc.set_pcb(cad_pcb::kicad::write(&board).lines().map(str::to_owned).collect());
+        assert!(doc.bodies().is_empty());
+        assert!(files.unsaved(&doc));
+        assert!(files.save_on_quit(&doc).unwrap().is_some());
+        let reopened = cad_io::decode(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reopened.pcb(), doc.pcb());
+    }
+
+    #[test]
     fn quitting_saves_to_the_file_or_keeps_a_backup() {
         let dir = std::env::temp_dir().join(format!("cascade-quit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -664,10 +875,11 @@ mod dxf_import_tests {
         // and its recent list is the File menu's. So no path in `new`.
         let mut files = Files::new(None, dir.clone(), &doc);
         files.root = dir.join("app-data");
-        files.path = Some(scene.clone());
-        assert_eq!(files.save_on_quit(&doc), None, "nothing to save");
+        files.path = Some(fs::canonicalize(&scene).unwrap());
+        files.revision = Revision::at(&scene).unwrap();
+        assert_eq!(files.save_on_quit(&doc).unwrap(), None, "nothing to save");
         doc.add(cad_model::Body::new([0.; 3], [5.; 3]).unwrap());
-        assert!(files.save_on_quit(&doc).unwrap().contains("on quit"));
+        assert!(files.save_on_quit(&doc).unwrap().unwrap().contains("on quit"));
         let saved = cad_io::decode(&fs::read_to_string(&scene).unwrap()).unwrap();
         assert_eq!(saved.bodies().len(), 1);
         assert!(!files.unsaved(&doc));
@@ -677,9 +889,30 @@ mod dxf_import_tests {
         // Untitled: a backup that Recover will offer.
         let mut untitled = Files::new(None, dir.clone(), &Document::default());
         untitled.root = dir.join("app-data");
-        assert!(untitled.save_on_quit(&doc).unwrap().contains("Recover"));
+        assert!(untitled.save_on_quit(&doc).unwrap().unwrap().contains("Recover"));
         assert_eq!(untitled.recovery_candidates().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_close_only_reports_recovery_if_it_wrote_a_copy() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let not_a_folder = scratch.path().join("file");
+        fs::write(&not_a_folder, b"untouched").unwrap();
+        let mut doc = Document::default();
+        let mut files = Files::new(None, scratch.path().to_owned(), &doc);
+        files.path = Some(not_a_folder.join("Part.cadscene"));
+        files.root = not_a_folder.clone();
+        doc.add(cad_model::Body::new([0.; 3], [5.; 3]).unwrap());
+        let error = files.save_on_quit(&doc).unwrap_err();
+        assert!(error.contains("or make a recovery copy"), "{error}");
+        assert!(files.unsaved(&doc));
+        assert!(files.recovery_candidates().is_empty());
+        assert_eq!(fs::read(&not_a_folder).unwrap(), b"untouched");
+        files.root = scratch.path().join("recovery");
+        let result = files.save_on_quit(&doc).unwrap().unwrap();
+        assert!(result.contains("kept a backup"), "{result}");
+        assert_eq!(files.recovery_candidates()[0].load().unwrap().bodies(), doc.bodies());
     }
 
     #[test]

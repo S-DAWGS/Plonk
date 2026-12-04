@@ -1,6 +1,6 @@
-# Plonk
+# Plonk v0.1
 
-**A free 3D CAD app for makers, built for the Mac.** Model parts, put screws and text on them, check they fit, then make them on a 3D printer, as a mold, or as a circuit board.
+**Plonk is a CAD app optimised for macOS.** Draw a part, check the fit, and get it ready to 3D print without jumping between apps.
 
 No subscription and no account. Your files stay on your computer.
 
@@ -54,13 +54,18 @@ No subscription and no account. Your files stay on your computer.
 
 ## Get started
 
-You need a Mac with Apple silicon and [Rust](https://rustup.rs).
+You need an Apple silicon Mac, [Rustup](https://rustup.rs/), Xcode Command
+Line Tools, and CMake on your PATH. The checkout pins Rust in
+`rust-toolchain.toml`. Run from the checkout root:
 
 ```sh
-cargo run --release -p cad-view
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo run --release --locked -p cad-view -- examples/parts/four-hole-mounting-plate.cadscene
 ```
 
-The first build also builds the Open CASCADE geometry engine from source, which takes about 7 minutes. Later builds are quick.
+The first build compiles Open CASCADE from source. Later builds can reuse
+the same target directory. See [Contributing](CONTRIBUTING.md) for setup
+checks, test commands, and when to run the Cura and Metal tests.
 
 To make a proper Mac app (`Plonk.app`):
 
@@ -83,7 +88,7 @@ New to Plonk? The [user guide](docs/USER_GUIDE.md) walks you through your first 
 |---|---|
 | ⌘K | Search all commands |
 | Tab | Type exact values while a tool runs |
-| R / X / P | Rectangle, Extrude, Pull face |
+| R / E / P | Rectangle, Extrude, Pull face |
 | H / L / K / W | Hole, Fillet, Chamfer, Shell |
 | M / T | Move, Rotate |
 | I / C / A | Sketch line, circle, arc |
@@ -120,7 +125,7 @@ Plonk is written in Rust. Each part of the app lives in its own crate:
 Run the tests:
 
 ```sh
-cargo test --workspace --release
+cargo test --workspace --release --locked
 ```
 
 ## Credits

@@ -81,14 +81,30 @@ impl Sexp {
     }
 }
 
-/// Read one S-expression.
+/// Deepest bracket nesting [`parse`] accepts. KiCad boards nest about a dozen
+/// levels; the limit keeps code that walks the tree from running out of stack.
+pub const MAX_DEPTH: usize = 256;
+
+/// Read one S-expression nested at most [`MAX_DEPTH`] deep.
 pub fn parse(text: &str) -> Result<Sexp, String> {
+    parse_with_depth(text, MAX_DEPTH)
+}
+
+/// Read one S-expression nested at most `max_depth` deep.
+pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
     let mut chars = text.char_indices().peekable();
     let mut stack: Vec<Vec<Sexp>> = Vec::new();
     let mut done: Option<Sexp> = None;
     while let Some((at, c)) = chars.next() {
         match c {
-            '(' => stack.push(Vec::new()),
+            '(' => {
+                if stack.len() >= max_depth {
+                    return Err(format!(
+                        "Brackets nest more than {max_depth} deep at byte {at}"
+                    ));
+                }
+                stack.push(Vec::new())
+            }
             ')' => {
                 let list = stack.pop().ok_or(format!("Unexpected ')' at byte {at}"))?;
                 let item = Sexp::List(list);
@@ -206,6 +222,35 @@ pub fn num(v: f64) -> Sexp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth(s: &Sexp) -> usize {
+        match s {
+            Sexp::List(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The KiCad board stored in the USB LED example scene.
+    fn example_board() -> String {
+        include_str!("../../../examples/usb-led-board.cadscene")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pcb |"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn nesting_is_capped_at_the_given_depth() {
+        let board = example_board();
+        let deepest = depth(&parse(&board).unwrap());
+        assert!((4..MAX_DEPTH).contains(&deepest), "{deepest}");
+        assert!(parse_with_depth(&board, deepest).is_ok());
+        let error = parse_with_depth(&board, deepest - 1).unwrap_err();
+        assert!(error.contains(&format!("more than {} deep", deepest - 1)), "{error}");
+        assert!(crate::kicad::read(&board).is_ok());
+        assert_eq!(depth(&parse_with_depth("(a (b (c)))", 3).unwrap()), 3);
+        assert!(parse_with_depth("(a (b (c)))", 2).is_err());
+    }
 
     #[test]
     fn reads_nested_lists_and_quoted_text() {

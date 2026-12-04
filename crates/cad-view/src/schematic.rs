@@ -1,4 +1,6 @@
 //! The schematic canvas and .cassch file controls.
+use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
+use crate::document_save::{self, Revision};
 use crate::part_tester::{level_colour, picker};
 use cad_sch::{
     sim::{self, Level},
@@ -111,6 +113,8 @@ pub(crate) struct Editor {
     design: Schematic,
     saved: Schematic,
     path: Option<PathBuf>,
+    revision: Option<Revision>,
+    diagnostics: Diagnostics,
     undo: Vec<Schematic>,
     selected: Option<usize>,
     placing: String,
@@ -143,6 +147,8 @@ impl Default for Editor {
             design: Schematic::default(),
             saved: Schematic::default(),
             path: None,
+            revision: None,
+            diagnostics: Diagnostics::default(),
             undo: Vec::new(),
             selected: None,
             placing: "R_0805".into(),
@@ -161,16 +167,24 @@ impl Default for Editor {
 }
 
 impl Editor {
+    pub(crate) fn use_diagnostics(&mut self, diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics;
+    }
+
     pub(crate) fn design(&self) -> &Schematic {
         &self.design
     }
 
     pub(crate) fn use_file(&mut self, path: PathBuf) {
-        let result = fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|data| cad_sch::decode(&data));
+        let result = document_save::destination(&path).map_err(|e| e.to_string()).and_then(|path| {
+            document_save::open(&path, |path| {
+                fs::read_to_string(path).map_err(|e| e.to_string())
+                    .and_then(|data| cad_sch::decode(&data))
+            }).map(|(design, revision)| (path, design, revision))
+        });
         match result {
-            Ok(design) => {
+            Ok((path, design, revision)) => {
+                self.revision = Some(revision);
                 self.saved = design.clone();
                 self.design = design;
                 self.path = Some(path);
@@ -192,7 +206,7 @@ impl Editor {
         self.undo.push(self.design.clone());
     }
 
-    pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) {
+    pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) -> bool {
         let mut dialog = rfd::FileDialog::new().add_filter("Plonk schematic", &["cassch"]);
         if let Some(suggested) = self
             .path
@@ -212,23 +226,90 @@ impl Editor {
             self.path.clone()
         };
         let Some(mut path) = path else {
-            return;
+            return false;
         };
         if path.extension().is_none() {
             path.set_extension("cassch");
         }
-        match fs::write(&path, cad_sch::encode(&self.design)) {
-            Ok(()) => {
-                self.saved = self.design.clone();
-                self.status = format!("Saved {}", path.display());
-                self.path = Some(path);
+        let start = std::time::Instant::now();
+        let result = self.save_to(path);
+        let outcome = match &result {
+            Ok(()) => Outcome::Ok,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock) => Outcome::Conflict,
+            Err(_) => Outcome::Error,
+        };
+        self.diagnostics.record(Event::new(Operation::SchematicSave, outcome)
+            .elapsed(start.elapsed()).operation_id(self.diagnostics.next_operation_id()));
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.status = format!("Could not save schematic. {error}");
+                false
             }
-            Err(error) => self.status = format!("Could not save schematic. {error}"),
         }
     }
 
+    fn save_to(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let path = document_save::destination(&path)?;
+        let expected = if self.path.as_deref() == Some(path.as_path()) {
+            self.revision.clone()
+        } else {
+            Revision::at(&path)?
+        };
+        let _writer = document_save::lock(&path)?;
+        document_save::verify(&path, expected.as_ref())?;
+        let encoded = cad_sch::encode(&self.design);
+        document_save::verify(&path, expected.as_ref())?;
+        crate::recovery::replace_file(&path, encoded.as_bytes())?;
+        self.revision = Revision::at(&path).ok().flatten();
+        self.saved = self.design.clone();
+        self.status = format!("Saved {}", path.display());
+        self.path = Some(path);
+        Ok(())
+    }
+
+    fn dirty(&self) -> bool {
+        self.design != self.saved
+    }
+
+    pub(crate) fn confirm_close(&mut self, scene: Option<&Path>) -> bool {
+        use rfd::{MessageButtons, MessageDialogResult};
+        if !self.dirty() {
+            return true;
+        }
+        let choice = rfd::MessageDialog::new()
+            .set_title("Save changes to the schematic?")
+            .set_description("The schematic is saved separately from your CAD scene.")
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                "Save".into(),
+                "Discard".into(),
+                "Keep Editing".into(),
+            ))
+            .show();
+        match choice {
+            MessageDialogResult::No => return true,
+            MessageDialogResult::Custom(ref label) if label == "Discard" => return true,
+            MessageDialogResult::Yes => {}
+            MessageDialogResult::Custom(ref label) if label == "Save" => {}
+            _ => return false,
+        }
+        self.status.clear();
+        let saved = self.save(scene, false);
+        if !saved && !self.status.is_empty() {
+            rfd::MessageDialog::new()
+                .set_title("Couldn't save the schematic")
+                .set_description(&self.status)
+                .show();
+        }
+        saved
+    }
+
+    pub(crate) fn recovery_contents(&self) -> Option<String> {
+        self.dirty().then(|| cad_sch::encode(&self.design))
+    }
+
     fn can_open(&self) -> bool {
-        self.design == self.saved
+        !self.dirty()
             || rfd::MessageDialog::new()
                 .set_title("Replace the current schematic?")
                 .set_description("The schematic has unsaved edits.")
@@ -774,6 +855,48 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schematic_dirty_state_only_clears_after_a_successful_save() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Circuit.cassch");
+        let mut editor = Editor::default();
+        fs::write(&path, cad_sch::encode(&editor.design)).unwrap();
+        let previous = fs::read(&path).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        editor.design.labels.insert([0, 0], "SIGNAL".into());
+        assert!(editor.save_to(path.clone()).is_err());
+        assert!(editor.dirty());
+        assert!(editor.recovery_contents().is_some());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+
+        let new_path = scratch.path().join("New circuit.cassch");
+        editor.save_to(new_path.clone()).unwrap();
+        assert!(!editor.dirty());
+        assert_eq!(
+            cad_sch::decode(&fs::read_to_string(new_path).unwrap()).unwrap(),
+            editor.design
+        );
+    }
+
+    #[test]
+    fn an_external_schematic_save_does_not_clear_local_edits() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Shared.cassch");
+        let mut first = Editor::default();
+        first.save_to(path.clone()).unwrap();
+        let mut other = Editor::default();
+        other.use_file(path.clone());
+        assert!(other.path.is_some());
+        first.design.labels.insert([0, 0], "FIRST".into());
+        first.save_to(path.clone()).unwrap();
+        other.design.labels.insert([0, 0], "SECOND".into());
+        assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(other.dirty());
+        assert_eq!(cad_sch::decode(&fs::read_to_string(path).unwrap()).unwrap(), first.design);
+    }
 
     #[test]
     fn dragging_between_pins_creates_a_net() {

@@ -5,6 +5,11 @@ use cad_model::{
 use std::io::{self, Write};
 
 mod dxf;
+mod limits;
+pub use limits::{
+    read_scene, read_scene_with, read_text_limited, Limits, MAX_BOOLEAN_DEPTH, MAX_SCENE_BYTES,
+    MAX_STEP_BYTES,
+};
 mod dxf_read;
 pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
@@ -39,7 +44,19 @@ const RELATIVE: &str = "cadscene 3 mm";
 const EXTENDED: &str = "cadscene 2 mm";
 const HEADER: &str = "cadscene 1 mm";
 
+/// Read scene text within the default [`Limits`].
 pub fn decode(text: &str) -> Result<Document, String> {
+    decode_with(text, &Limits::DEFAULT)
+}
+
+/// Read scene text, refusing it if it is longer, holds more STEP text or nests
+/// Booleans deeper than `limits` allow.
+pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
+    if text.len() as u64 > limits.scene_bytes {
+        return Err(limits::too_big("This scene", text.len() as u64, limits.scene_bytes));
+    }
+    // STEP text across every imported body so far.
+    let mut step_bytes = 0usize;
     let mut lines = text.lines();
     let version = match lines.next() {
         Some(HEADER) => 1,
@@ -120,7 +137,19 @@ pub fn decode(text: &str) -> Result<Document, String> {
         let lineno = index + 2;
         if let Some((_, _, text)) = importing.as_mut() {
             if let Some(rest) = line.strip_prefix('|') {
-                text.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                step_bytes = step_bytes.saturating_add(rest.len() + 1);
+                if step_bytes > limits.step_bytes {
+                    return Err(format!(
+                        "line {lineno}: {}",
+                        limits::too_big(
+                            "The imported STEP text",
+                            step_bytes as u64,
+                            limits.step_bytes as u64
+                        )
+                    ));
+                }
+                text.push_str(rest);
                 text.push('\n');
                 continue;
             }
@@ -225,6 +254,12 @@ pub fn decode(text: &str) -> Result<Document, String> {
                 .ok_or_else(|| format!("line {lineno}: expected begin union|subtract|intersect"))?;
             if bodies.is_empty() {
                 return Err(format!("line {lineno}: begin before any body"));
+            }
+            if nested.len() >= limits.boolean_depth {
+                return Err(format!(
+                    "line {lineno}: Booleans nest more than {} deep",
+                    limits.boolean_depth
+                ));
             }
             nested.push((op, lineno, std::mem::take(&mut bodies)));
             continue;

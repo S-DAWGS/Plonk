@@ -1,4 +1,4 @@
-//! The gizmo: handles you drag right in the viewport.
+//! The gizmo: handles you drag in the viewport.
 //! - Move: an arrow per axis, plus a square per plane that slides along two axes.
 //! - Rotate: a ring per axis. Drag around it to turn, in 15° steps (Shift: free).
 //! - Fillet and chamfer: a size handle on the edge. Drag it to grow or shrink the

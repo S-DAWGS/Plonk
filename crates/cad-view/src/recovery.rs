@@ -3,6 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
@@ -61,15 +62,37 @@ fn unique_name() -> String {
 
 /// Protect the last usable file if a process is interrupted during a write.
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().expect("app support file has a parent");
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent_dir(path))?;
+    replace_file(path, bytes)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_with(path, |file| file.write_all(bytes))
+}
+
+fn replace_with(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let parent = parent_dir(path);
+    let permissions = match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() =>
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The destination is not a writable file")),
+        Ok(meta) => Some(meta.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let temporary = parent.join(format!(".{}.tmp", unique_name()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.sync_all()?;
         fs::rename(&temporary, path)
     })();
@@ -147,6 +170,83 @@ pub struct Backup {
     pub path: PathBuf,
     pub source: Option<PathBuf>,
     modified: SystemTime,
+    /// Held while this window autosaves here or has recovered it.
+    lease: Arc<Mutex<Option<Lease>>>,
+}
+
+/// A lock on `<autosave>.lock` while a running Plonk owns that autosave, so
+/// another Plonk window never offers to recover (or discard) live work. The
+/// system lets go when the app quits or crashes, so a crashed session's
+/// autosave is offered next time. Autosaves without a lock file (from before
+/// leases) are offered as they always were.
+struct Lease {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+const ELSEWHERE: &str = "This autosave is open in another Plonk window.";
+
+fn lock_path(backup: &Path) -> PathBuf {
+    let mut name = backup.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Lock files this process holds. A second lock from the same process would
+/// clash with its own, and this window's autosaves are its own anyway.
+fn held_here() -> MutexGuard<'static, Vec<PathBuf>> {
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Lease {
+    /// Lock `backup` for this process: `None` if another one holds it.
+    fn take(backup: &Path) -> io::Result<Option<Self>> {
+        fs::create_dir_all(parent_dir(backup))?;
+        let path = lock_path(backup);
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        held_here().push(path.clone());
+        Ok(Some(Self { _file: file, path }))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Closing the file releases the lock.
+        held_here().retain(|held| *held != self.path);
+    }
+}
+
+/// Another running Plonk holds `backup`. False for autosaves with no lock
+/// file, a released one, or one that can't be checked: those are offered.
+fn held_elsewhere(backup: &Path) -> bool {
+    let path = lock_path(backup);
+    if held_here().contains(&path) {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().write(true).open(&path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Make sure this process holds the lease before changing a backup.
+fn claim(lease: &Mutex<Option<Lease>>, backup: &Path) -> io::Result<()> {
+    let mut lease = lease.lock().unwrap_or_else(PoisonError::into_inner);
+    if lease.is_some() || held_here().contains(&lock_path(backup)) {
+        return Ok(());
+    }
+    match Lease::take(backup) {
+        Ok(Some(taken)) => *lease = Some(taken),
+        Ok(None) => return Err(io::Error::new(io::ErrorKind::ResourceBusy, ELSEWHERE)),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 impl Backup {
@@ -173,12 +273,16 @@ impl Backup {
                 }
             })
             .collect();
-        let path = match existing {
-            Some(backup) => backup.path.clone(),
-            None => root
-                .join("autosave")
-                .join(format!("{safe_stem}-{}.cadscene", unique_name())),
+        let (path, lease) = match existing {
+            Some(backup) => (backup.path.clone(), backup.lease.clone()),
+            None => (
+                root.join("autosave")
+                    .join(format!("{safe_stem}-{}.cadscene", unique_name())),
+                Arc::default(),
+            ),
         };
+        // Before the file exists, so no other window ever sees it unheld.
+        claim(&lease, &path)?;
         if let Some(source) = source {
             // Place source metadata after the version header so ordinary readers ignore it.
             if let Some(header) = scene.iter().position(|&byte| byte == b'\n') {
@@ -191,20 +295,26 @@ impl Backup {
             path,
             source: source.map(Path::to_owned),
             modified: SystemTime::now(),
+            lease,
         })
     }
 
+    /// Read the autosave, and hold it for this window from now on.
     pub fn load(&self) -> Result<cad_model::Document, String> {
-        fs::read_to_string(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(|s| cad_io::decode(&s))
+        claim(&self.lease, &self.path).map_err(|error| error.to_string())?;
+        cad_io::read_scene(&self.path)
     }
 
     pub fn discard(&self) -> io::Result<()> {
-        match fs::remove_file(&self.path) {
+        // Do not just probe the lease: another process could acquire it between
+        // a probe and the deletion. Hold it until after the backup is removed.
+        claim(&self.lease, &self.path)?;
+        let remove = |path: &Path| match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
-        }
+        };
+        remove(&self.path)?;
+        remove(&lock_path(&self.path))
     }
 
     pub fn candidates(root: &Path) -> Vec<Self> {
@@ -216,7 +326,7 @@ impl Backup {
             .filter_map(|entry| {
                 use std::io::BufRead as _;
                 let path = entry.path();
-                if path.extension()?.to_str()? != "cadscene" {
+                if path.extension()?.to_str()? != "cadscene" || held_elsewhere(&path) {
                     return None;
                 }
                 let modified = entry.metadata().ok()?.modified().ok()?;
@@ -232,24 +342,25 @@ impl Backup {
                             .or_else(|| line.strip_prefix(OLD_SOURCE_PREFIX))
                             .map(decode_path)
                     });
-                if let Some(saved) = source
-                    .as_ref()
-                    .and_then(|path| fs::metadata(path).ok())
-                    .and_then(|metadata| metadata.modified().ok())
-                {
-                    if modified <= saved {
-                        return None;
-                    }
-                }
+                // A newer save could belong to another window. Only the
+                // owning window can decide that its backup is obsolete.
                 Some(Self {
                     path,
                     source,
                     modified,
+                    lease: Arc::default(),
                 })
             })
             .collect();
         backups.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.path.cmp(&b.path)));
         backups
+    }
+
+    fn source_saved_at_or_after_backup(&self) -> bool {
+        self.source.as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .and_then(|metadata| metadata.modified().ok())
+            .is_some_and(|saved| saved >= self.modified)
     }
 
     pub fn title(&self) -> String {
@@ -266,6 +377,7 @@ impl Backup {
 pub enum Choice {
     Recover,
     Discard,
+    Later,
 }
 
 pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> Option<Choice> {
@@ -278,12 +390,18 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
             ui.set_min_width(300.);
             ui.label(candidate.title());
             ui.weak("Plonk found an autosave from a previous session.");
+            if candidate.source_saved_at_or_after_backup() {
+                ui.weak("The original was saved at or after this autosave. Recovery keeps both; use Save As.");
+            }
             if let Some(error) = error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
             ui.horizontal(|ui| {
                 if ui.button("Recover").clicked() {
                     choice = Some(Choice::Recover);
+                }
+                if ui.button("Later").clicked() {
+                    choice = Some(Choice::Later);
                 }
                 if ui.button("Discard").clicked() {
                     choice = Some(Choice::Discard);
@@ -295,6 +413,21 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_partial_write_leaves_the_last_saved_file_intact() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Part.cadscene");
+        std::fs::write(&path, b"last good scene").unwrap();
+        let result = super::replace_with(&path, |file| {
+            std::io::Write::write_all(file, b"only part of the new scene")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"last good scene");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn old_settings_are_copied_folders_and_all() {
         let root = std::env::temp_dir().join(format!("plonk-carry-{}", std::process::id()));
@@ -327,6 +460,105 @@ mod tests {
         assert_eq!(loaded.list().len(), 10);
         loaded.clear().unwrap();
         assert!(Recent::new(&root).list().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn one_body() -> cad_model::Document {
+        let mut doc = cad_model::Document::default();
+        doc.add(cad_model::Body::new([0.; 3], [3., 4., 5.]).unwrap());
+        doc
+    }
+
+    /// Another process's lock on `backup`, the way a second Plonk holds it.
+    #[cfg(target_os = "macos")]
+    fn other_window(backup: &Path) -> std::process::Child {
+        let child = std::process::Command::new("/usr/bin/lockf")
+            .arg("-k")
+            .arg(lock_path(backup))
+            .args(["/bin/sleep", "30"])
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !held_elsewhere(backup) {
+            assert!(start.elapsed().as_secs() < 10, "the other process never took the lock");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn another_windows_live_autosave_is_offered_only_after_it_quits_or_crashes() {
+        let root = std::env::temp_dir().join(unique_name());
+        let doc = one_body();
+        let original = root.join("project.cadscene");
+        atomic_write(&original, b"cadscene 1 mm\n").unwrap();
+        let written = Backup::write(&root, None, Some(&original), &doc).unwrap();
+        let path = written.path.clone();
+        // Make the ordering deterministic even on a filesystem with coarse times.
+        fs::File::open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert!(lock_path(&path).is_file());
+        drop(written); // this window closed: its lock is gone, its file stays
+        assert_eq!(Backup::candidates(&root).len(), 1);
+
+        let mut other = other_window(&path);
+        assert!(Backup::candidates(&root).is_empty(), "live work in another window was offered");
+        let stale = Backup { path: path.clone(), source: None, modified: SystemTime::now(), lease: Arc::default() };
+        assert!(stale.load().unwrap_err().contains("another Plonk window"));
+        assert_eq!(stale.discard().unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        let Err(error) = Backup::write(&root, Some(&stale), None, &doc) else { panic!("wrote over a live autosave") };
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert!(path.is_file(), "nothing touched the other window's autosave");
+
+        other.kill().unwrap(); // a crash: the system drops its lock
+        other.wait().unwrap();
+        let offered = Backup::candidates(&root);
+        assert_eq!(offered.len(), 1, "a newer original must not hide the crashed window's edits");
+        assert!(offered[0].source_saved_at_or_after_backup());
+        assert_eq!(offered[0].load().unwrap().bodies(), doc.bodies());
+        offered[0].discard().unwrap();
+        assert!(!path.exists() && !lock_path(&path).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_autosave_from_before_leases_is_still_offered() {
+        let root = std::env::temp_dir().join(unique_name());
+        let mut scene = Vec::new();
+        cad_io::encode(&one_body(), &mut scene).unwrap();
+        let path = root.join("autosave/Untitled-1-2.cadscene");
+        atomic_write(&path, &scene).unwrap();
+        let offered = Backup::candidates(&root);
+        assert_eq!(offered.len(), 1);
+        assert!(!lock_path(&path).exists());
+        // Recovering it holds it for this window from then on.
+        assert_eq!(offered[0].load().unwrap().bodies(), one_body().bodies());
+        let raw = OpenOptions::new().write(true).open(lock_path(&path)).unwrap();
+        assert!(matches!(raw.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(raw);
+        offered[0].discard().unwrap();
+        assert!(!path.exists() && !lock_path(&path).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_lease_lasts_while_the_window_keeps_its_backup() {
+        let root = std::env::temp_dir().join(unique_name());
+        let doc = one_body();
+        let locked = |path: &Path| {
+            let raw = OpenOptions::new().write(true).open(lock_path(path)).unwrap();
+            matches!(raw.try_lock(), Err(fs::TryLockError::WouldBlock))
+        };
+        let first = Backup::write(&root, None, None, &doc).unwrap();
+        let again = Backup::write(&root, Some(&first), None, &doc).unwrap();
+        assert_eq!(again.path, first.path);
+        let path = first.path.clone();
+        drop(first);
+        assert!(locked(&path), "the next autosave still holds it");
+        // This window still lists its own autosave, as before leases.
+        assert_eq!(Backup::candidates(&root).len(), 1);
+        drop(again);
+        assert!(!locked(&path));
         fs::remove_dir_all(root).unwrap();
     }
 

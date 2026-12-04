@@ -1,4 +1,5 @@
 //! Send the current selection to the installed slicer or export a local print file.
+use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::print_profile::PrintProfile;
 use crate::scratch::Scratch;
 use cad_model::{Body, BodyId, Document};
@@ -6,8 +7,12 @@ use cad_occt::OcctKernel;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    sync::mpsc,
+    io::Read,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -133,8 +138,13 @@ fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
 
 /// How the parts sit against the bed's space: the size they take up, and
 /// which way they don't fit (empty if they do).
+#[cfg(test)]
 pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'static str>) {
-    // The real solid's bounds, not the recipe box (a turned body's box is loose).
+    fit_bounds(solid_bounds(bodies, kernel), bed)
+}
+
+/// The real solids' extent, not the recipe box (a turned body's box is loose).
+fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<([f64; 3], [f64; 3])> {
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for b in bodies {
         if let Ok((l, h)) = crate::mold::bounds(kernel, b) {
@@ -144,9 +154,14 @@ pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'s
             }
         }
     }
-    if !low[0].is_finite() {
+    low[0].is_finite().then_some((low, high))
+}
+
+/// Check a calculated extent against the printer bed.
+fn fit_bounds(bounds: Option<([f64; 3], [f64; 3])>, bed: Bed) -> ([f64; 3], Vec<&'static str>) {
+    let Some((low, high)) = bounds else {
         return ([0.; 3], Vec::new());
-    }
+    };
     let size: [f64; 3] = std::array::from_fn(|k| high[k] - low[k]);
     let room = bed.envelope();
     let over = ["width", "depth", "height"]
@@ -189,6 +204,57 @@ pub fn bed_lines(low: [f64; 3], high: [f64; 3], plate: [f64; 2], view: crate::ca
 }
 
 #[derive(Default)]
+struct PreviewInput {
+    parts: Vec<(BodyId, Body)>,
+    profile: PrintProfile,
+    bed: Bed,
+    tilt: Tilt,
+    workspace: bool,
+}
+
+impl PreviewInput {
+    fn matches(&self, panel: &Panel, doc: &Document, selected: &[BodyId]) -> bool {
+        self.profile == panel.profile
+            && self.bed == panel.bed
+            && self.tilt == panel.active_tilt()
+            && self.workspace == panel.workspace
+            && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+    }
+}
+
+/// A preview slice running in the background. Dropping it (the setup
+/// changed, the panel closed, or a new preview started) stops CuraEngine, and
+/// whatever the thread still finds is never shown.
+struct PreviewJob {
+    input: PreviewInput,
+    receiver: mpsc::Receiver<Result<crate::print_preview::Prepared, String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The parts as they'll print, worked out once for as long as the parts, what
+/// is shown or selected, and the tilt stay the same.
+struct PrintPrep {
+    parts: Vec<(BodyId, Body)>,
+    tilt: Tilt,
+    set: Document,
+    /// The set's extent, for the bed. Worked out when first needed.
+    bounds: Option<Option<([f64; 3], [f64; 3])>>,
+}
+
+impl PrintPrep {
+    fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
+        self.tilt == tilt
+            && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+    }
+}
+
+#[derive(Default)]
 pub struct Panel {
     pub open: bool,
     /// Shown as the 3D Print workspace (a side panel with steps) rather than
@@ -201,9 +267,9 @@ pub struct Panel {
     /// itself never changes.
     pub bed: Bed,
     pub tilt: Tilt,
-    /// What the toolpath and layer lines were worked out for, to redo them
-    /// when the tilt or the parts change.
-    print_key: u64,
+    /// What the layer lines and bed were worked out for, to redo them when
+    /// the tilt or the parts change.
+    prep: Option<PrintPrep>,
     /// Material and quality for direct slicing; its fit allowance feeds Fit Check.
     pub profile: PrintProfile,
     confirmed: bool,
@@ -213,7 +279,10 @@ pub struct Panel {
     message: Option<String>,
     /// Layer lines and the toolpath preview.
     pub preview: crate::print_preview::Preview,
-    preview_job: Option<(Vec<BodyId>, mpsc::Receiver<Result<String, String>>)>,
+    preview_job: Option<PreviewJob>,
+    preview_worker: Option<std::thread::JoinHandle<()>>,
+    diagnostics: Diagnostics,
+    preview_input: Option<PreviewInput>,
     preview_message: Option<String>,
     /// What a 1 kg spool costs (SGD), for the cost estimate.
     spool_sgd: f64,
@@ -226,6 +295,11 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn use_diagnostics(&mut self, diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics;
+    }
+
+
     /// The tilt in use: only inside the 3D Print workspace.
     fn active_tilt(&self) -> Tilt {
         if self.workspace { self.tilt } else { [0.; 2] }
@@ -274,26 +348,74 @@ impl Panel {
 
     /// Slice in the background just to look at the toolpaths.
     fn start_preview(&mut self, doc: &Document, selected: &[BodyId]) -> Result<(), String> {
-        let ids: Vec<BodyId> = doc
-            .ids()
-            .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
-            .collect();
         if matches!(self.bed, Bed::Custom { .. }) && self.workspace {
             return Err("The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed.".into());
         }
+        if self.preview_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            let state = if self.preview_job.is_some() { "running" } else { "stopping" };
+            return Err(format!("The previous preview is still {state}. Try again in a moment."));
+        }
+        self.preview_worker = None;
         let bodies = self.print_set(doc, selected)?.bodies().to_vec();
         let app = cura_app()?;
         let profile = self.profile;
+        // Only one preview slices at a time: an older one stops here.
+        self.preview_job = None;
         let (send, receive) = mpsc::channel();
-        std::thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let diagnostics = self.diagnostics.clone();
+        let op = diagnostics.next_operation_id();
+        let started = Instant::now();
+        let worker = std::thread::Builder::new()
             .name("cura-preview".into())
             .spawn(move || {
-                let _ = send.send(slice_gcode(&app, bodies, profile).map(|(gcode, _)| gcode));
+                // Read and line up the toolpath here, not on the UI thread.
+                let result = slice_gcode_until(&app, bodies, profile, &stopped)
+                    .and_then(|sliced| {
+                        check_cancelled(&stopped)?;
+                        Ok(crate::print_preview::prepare(&sliced.gcode, Some(sliced.model)))
+                    });
+                let cancelled = stopped.load(Ordering::Relaxed);
+                let outcome = if cancelled { Outcome::Cancelled } else if result.is_ok() { Outcome::Ok } else { Outcome::Error };
+                diagnostics.record(Event::new(Operation::CuraPreview, outcome)
+                    .elapsed(started.elapsed()).operation_id(op));
+                if !cancelled {
+                    let _ = send.send(result);
+                }
             })
             .map_err(show)?;
-        self.preview_job = Some((ids, receive));
+        self.preview_worker = Some(worker);
+        self.preview_job = Some(PreviewJob {
+            input: self.preview_input(doc, selected),
+            receiver: receive,
+            stop,
+        });
         self.preview_message = None;
         Ok(())
+    }
+
+    fn preview_input(&self, doc: &Document, selected: &[BodyId]) -> PreviewInput {
+        PreviewInput {
+            parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
+            profile: self.profile,
+            bed: self.bed,
+            tilt: self.active_tilt(),
+            workspace: self.workspace,
+        }
+    }
+
+    pub fn check_preview(&mut self, doc: &Document, selected: &[BodyId]) {
+        let closed = !self.open && !self.workspace;
+        if self.preview_job.as_ref().is_some_and(|job| closed || !job.input.matches(self, doc, selected)) {
+            self.preview_job = None;
+            self.preview_message = None;
+        }
+        if self.preview_input.as_ref().is_some_and(|input| closed || !input.matches(self, doc, selected)) {
+            self.preview_input = None;
+            self.preview.toolpath = None;
+            self.preview.playing = false;
+        }
     }
 
     /// Lines for the 3D view: layer lines or toolpaths, and the bed in the
@@ -308,36 +430,17 @@ impl Panel {
         if !self.open {
             return Vec::new();
         }
-        let Ok(set) = self.print_set(doc, selected) else {
+        if !self.refresh_prep(doc, selected) {
+            return Vec::new();
+        }
+        let Some(prep) = self.prep.as_ref() else {
             return Vec::new();
         };
-        // Redo the layer lines when the parts or the tilt change.
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for b in set.bodies() {
-                format!("{b:?}").hash(&mut h);
-            }
-            h.finish()
-        };
-        if key != self.print_key {
-            self.print_key = key;
-            self.preview.forget();
-        }
-        let ids: Vec<BodyId> = set.ids().collect();
+        let ids: Vec<BodyId> = prep.set.ids().collect();
         let layer = self.profile.quality().layer_mm;
-        let mut lines = self.preview.lines(&set, kernel, &ids, layer, view);
+        let mut lines = self.preview.lines(&prep.set, kernel, &ids, layer, view);
         if self.workspace {
-            let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for b in set.bodies() {
-                if let Ok((l, h)) = crate::mold::bounds(kernel, b) {
-                    for k in 0..3 {
-                        low[k] = low[k].min(l[k]);
-                        high[k] = high[k].max(h[k]);
-                    }
-                }
-            }
-            if low[0].is_finite() {
+            if let Some((low, high)) = self.print_bounds(doc, selected, kernel) {
                 let palette = crate::theme::colours::active();
                 let accent = print_look(egui::Color32::BLACK, palette.accent()).accent;
                 let to_f = |c: egui::Color32| [c.r(), c.g(), c.b()].map(|v| {
@@ -352,6 +455,33 @@ impl Panel {
         lines
     }
 
+    /// Keep the parts as they'll print, working them out again (and the
+    /// layer lines with them) only when the parts, what is shown or
+    /// selected, or the tilt change. False when they can't be worked out.
+    fn refresh_prep(&mut self, doc: &Document, selected: &[BodyId]) -> bool {
+        let tilt = self.active_tilt();
+        if self.prep.as_ref().is_some_and(|prep| prep.matches(doc, selected, tilt)) {
+            return true;
+        }
+        self.preview.forget();
+        self.prep = self.print_set(doc, selected).ok().map(|set| PrintPrep {
+            parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
+            tilt,
+            set,
+            bounds: None,
+        });
+        self.prep.is_some()
+    }
+
+    /// The extent of the parts as they'll print, kept with them.
+    fn print_bounds(&mut self, doc: &Document, selected: &[BodyId], kernel: &OcctKernel) -> Option<([f64; 3], [f64; 3])> {
+        if !self.refresh_prep(doc, selected) {
+            return None;
+        }
+        let PrintPrep { set, bounds, .. } = self.prep.as_mut()?;
+        *bounds.get_or_insert_with(|| solid_bounds(set.bodies(), kernel))
+    }
+
     pub fn draw(
         &mut self,
         ctx: &egui::Context,
@@ -360,28 +490,26 @@ impl Panel {
         selected: &[BodyId],
     ) -> bool {
         let count = body_count(doc, selected);
-        if let Some((ids, receiver)) = &self.preview_job {
-            match receiver.try_recv() {
-                Ok(Ok(gcode)) => {
-                    let path = crate::print_preview::parse(&gcode);
-                    let ids = ids.clone();
-                    // Line the toolpath up with the parts as they print (tilted
-                    // in the workspace), and hide the real ones while it shows.
-                    match self.print_set(doc, selected) {
-                        Ok(set) => {
-                            let set_ids: Vec<BodyId> = set.ids().collect();
-                            self.preview.set_toolpath(&set, kernel, set_ids, path);
-                            self.preview.bodies = ids;
-                        }
-                        Err(e) => self.preview_message = Some(e),
-                    }
-                    self.preview_job = None;
+        self.check_preview(doc, selected);
+        if let Some(job) = &self.preview_job {
+            match job.receiver.try_recv() {
+                Ok(Ok(prepared)) => {
+                    // Read and lined up on the slicing thread, for the parts as
+                    // they print; check_preview above dropped it if they changed.
+                    // Hide the real parts while it shows.
+                    let Some(mut job) = self.preview_job.take() else { unreachable!() };
+                    let ids = job.input.parts.iter().map(|(id, _)| *id).collect();
+                    self.preview.show(ids, prepared);
+                    self.preview_input = Some(std::mem::take(&mut job.input));
                 }
                 Ok(Err(error)) => {
                     self.preview_message = Some(format!("Couldn't slice: {error}"));
                     self.preview_job = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.preview_job = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview_message = Some("The preview slice stopped before finishing.".into());
+                    self.preview_job = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
             }
         }
@@ -582,8 +710,8 @@ impl Panel {
             self.orient = None;
         }
         ui.weak("For printing only: your model isn't turned or changed.");
-        if let Ok(set) = self.print_set(doc, selected) {
-            let (size, over) = fit(set.bodies(), kernel, self.bed);
+        if self.refresh_prep(doc, selected) {
+            let (size, over) = fit_bounds(self.print_bounds(doc, selected, kernel), self.bed);
             let room = self.bed.envelope();
             let text = format!(
                 "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0})",
@@ -882,10 +1010,15 @@ impl Panel {
         let app = cura_app()?;
         let profile = self.profile;
         let (send, receive) = mpsc::channel();
+        let diagnostics = self.diagnostics.clone();
+        let op = diagnostics.next_operation_id();
+        let started = Instant::now();
         std::thread::Builder::new()
             .name("cura-slice".into())
             .spawn(move || {
                 let result = slice(&app, bodies, &path, profile).map(|stats| (path, stats));
+                diagnostics.record(Event::new(Operation::CuraSlice, if result.is_ok() { Outcome::Ok } else { Outcome::Error })
+                    .elapsed(started.elapsed()).operation_id(op));
                 let _ = send.send(result);
             })
             .map_err(show)?;
@@ -903,10 +1036,14 @@ pub fn body_count(doc: &Document, selected: &[BodyId]) -> usize {
     print_bodies(doc, selected).count()
 }
 
-fn print_bodies<'a>(doc: &'a Document, selected: &'a [BodyId]) -> impl Iterator<Item = &'a Body> {
-    doc.ids().zip(doc.bodies()).filter_map(move |(id, body)| {
-        (doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id))).then_some(body)
+fn print_parts<'a>(doc: &'a Document, selected: &'a [BodyId]) -> impl Iterator<Item = (BodyId, &'a Body)> {
+    doc.ids().zip(doc.bodies()).filter(move |(id, _)| {
+        doc.is_body_shown(*id) && (selected.is_empty() || selected.contains(id))
     })
+}
+
+fn print_bodies<'a>(doc: &'a Document, selected: &'a [BodyId]) -> impl Iterator<Item = &'a Body> {
+    print_parts(doc, selected).map(|(_, body)| body)
 }
 
 fn bodies(doc: &Document, selected: &[BodyId]) -> Result<Vec<Body>, String> {
@@ -999,9 +1136,38 @@ fn slice_gcode(
     bodies: Vec<Body>,
     profile: PrintProfile,
 ) -> Result<(String, SliceStats), String> {
+    slice_gcode_until(app, bodies, profile, &AtomicBool::new(false))
+        .map(|sliced| (sliced.gcode, sliced.stats))
+}
+
+/// Checked G-code, with the extent of the model it was sliced from.
+struct Sliced {
+    gcode: String,
+    stats: SliceStats,
+    /// The parts' extent in model space, before Cura centres them on the bed.
+    model: ([f64; 3], [f64; 3]),
+}
+
+const SLICE_STOPPED: &str = "The slice was stopped.";
+
+fn check_cancelled(stop: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) { Err(SLICE_STOPPED.into()) } else { Ok(()) }
+}
+
+/// [`slice_gcode`], giving up (and ending CuraEngine) once `stop` is set.
+fn slice_gcode_until(
+    app: &Path,
+    bodies: Vec<Body>,
+    profile: PrintProfile,
+    stop: &AtomicBool,
+) -> Result<Sliced, String> {
+    let stopped = || check_cancelled(stop);
     let resources = app.join("Contents/Resources");
     let engine = resources.join("CuraEngine");
-    let version = Command::new(&engine).arg("help").output().map_err(show)?;
+    let mut probe = Command::new(&engine);
+    probe.arg("help");
+    let version = output_within(probe, ENGINE_PROBE_LIMIT, stopped)
+        .map_err(|error| format!("Couldn't check the CuraEngine version: {error}"))?;
     if !engine_supported(&version) {
         return Err("This preset was verified with CuraEngine 5.13.0. Use Open in Cura for another version.".into());
     }
@@ -1012,7 +1178,9 @@ fn slice_gcode(
     if !machine.is_file() || !extruder.is_file() {
         return Err("The installed Cura is missing the Ender-3 definitions.".into());
     }
+    stopped()?;
     let (mesh, check) = prepared(bodies, &OcctKernel::default())?;
+    stopped()?;
     let size = [0, 1, 2].map(|i| check.high[i] - check.low[i]);
     // Keep a margin for the skirt and end-code lift, inside the physical bed.
     if size
@@ -1063,6 +1231,7 @@ fn slice_gcode(
     {
         cmd.args(["-s", setting]);
     }
+    stopped()?;
     let mut child = cmd
         .arg("-o")
         .arg(&raw)
@@ -1073,18 +1242,9 @@ fn slice_gcode(
         .stderr(log_file)
         .spawn()
         .map_err(show)?;
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(show)? {
-            break status;
-        }
-        if start.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("CuraEngine did not finish within two minutes.".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = wait_while(&mut child, SLICE_LIMIT, stopped)?
+        .ok_or("CuraEngine did not finish within two minutes.")?;
+    stopped()?;
     let log = fs::read_to_string(log).map_err(show)?;
     let failures: Vec<_> = log
         .lines()
@@ -1096,8 +1256,98 @@ fn slice_gcode(
             |line| (*line).to_owned(),
         ));
     }
+    stopped()?;
     let gcode = fs::read_to_string(raw).map_err(show)?;
-    check_slice(&gcode, &log)
+    stopped()?;
+    let (gcode, stats) = check_slice(&gcode, &log)?;
+    let model = (check.low.map(f64::from), check.high.map(f64::from));
+    Ok(Sliced { gcode, stats, model })
+}
+
+/// How long CuraEngine may take to print its version.
+const ENGINE_PROBE_LIMIT: Duration = Duration::from_secs(15);
+/// How long CuraEngine may take to slice.
+const SLICE_LIMIT: Duration = Duration::from_secs(120);
+/// Most output kept from each stream of a short command.
+const PROBE_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+fn terminate(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+fn wait_within(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>, String> {
+    wait_while(child, limit, || Ok(()))
+}
+
+fn wait_while(
+    child: &mut Child,
+    limit: Duration,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<Option<ExitStatus>, String> {
+    let start = Instant::now();
+    loop {
+        if let Err(error) = check() {
+            terminate(child);
+            return Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {}
+            Err(error) => {
+                terminate(child);
+                return Err(show(error));
+            }
+        }
+        if start.elapsed() >= limit {
+            terminate(child);
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Capture into files so a helper that inherits output cannot hold up the
+/// caller after the child exits. Check the budget while the child is running.
+fn output_within(
+    mut cmd: Command, limit: Duration, check: impl Fn() -> Result<(), String>,
+) -> Result<Output, String> {
+    check()?;
+    let scratch = Scratch::new(&std::env::temp_dir()).map_err(show)?;
+    let stdout = scratch.path().join("stdout");
+    let stderr = scratch.path().join("stderr");
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).map_err(show)?)
+        .stderr(File::create(&stderr).map_err(show)?)
+        .spawn()
+        .map_err(show)?;
+    let Some(status) = wait_while(&mut child, limit, || {
+        check()?;
+        for path in [&stdout, &stderr] {
+            if fs::metadata(path).map_err(show)?.len() > PROBE_OUTPUT_BYTES {
+                return Err("Version check produced too much output.".into());
+            }
+        }
+        Ok(())
+    })? else {
+        return Err(format!("it didn't finish within {} s", limit.as_secs_f32()));
+    };
+    let read = |path: &Path| -> Result<Vec<u8>, String> {
+        check()?;
+        let mut bytes = Vec::new();
+        File::open(path)
+            .map_err(show)?
+            .take(PROBE_OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(show)?;
+        if bytes.len() as u64 > PROBE_OUTPUT_BYTES {
+            return Err("Version check produced too much output.".into());
+        }
+        Ok(bytes)
+    };
+    Ok(Output { status, stdout: read(&stdout)?, stderr: read(&stderr)? })
 }
 
 fn engine_supported(output: &Output) -> bool {
@@ -1165,10 +1415,260 @@ fn check_slice(gcode: &str, log: &str) -> Result<(String, SliceStats), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_active_preview_worker_prevents_a_second_launch() {
+        let mut panel = Panel::default();
+        let (send, receive) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || { let _ = receive.recv(); });
+        panel.preview_worker = Some(worker);
+        let error = panel.start_preview(&Document::default(), &[]).unwrap_err();
+        assert!(error.contains("still stopping"));
+        panel.preview_job = Some(PreviewJob {
+            input: PreviewInput::default(),
+            receiver: mpsc::channel().1,
+            stop: Arc::default(),
+        });
+        assert!(panel.start_preview(&Document::default(), &[]).unwrap_err().contains("still running"));
+        send.send(()).unwrap();
+        panel.preview_worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_version_probe_kills_and_reaps_it() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut probe = Command::new("/bin/sh");
+        probe.args(["-c", r#"echo $$ > "$1"; exec /bin/sleep 30"#, "sh"]).arg(&pid_file);
+        let error = output_within(probe, Duration::from_secs(5), || {
+            if fs::read_to_string(&pid_file).is_ok_and(|pid| !pid.trim().is_empty()) {
+                Err(SLICE_STOPPED.into())
+            } else {
+                Ok(())
+            }
+        }).unwrap_err();
+        assert_eq!(error, SLICE_STOPPED);
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
+        assert!(ps.stdout.is_empty(), "{ps:?}");
+    }
+
+    #[test]
+    fn a_short_command_returns_its_output_in_time() {
+        let mut echo = Command::new("/bin/echo");
+        echo.arg("Cura_SteamEngine version 5.13.0");
+        let output = output_within(echo, Duration::from_secs(10), || Ok(())).unwrap();
+        assert!(output.status.success());
+        assert!(engine_supported(&output));
+        let mut other = Command::new("/bin/sh");
+        other.args(["-c", "echo Cura_SteamEngine version 5.12.0 1>&2; exit 3"]);
+        let output = output_within(other, Duration::from_secs(10), || Ok(())).unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "Cura_SteamEngine version 5.12.0");
+        assert!(!engine_supported(&output));
+    }
+
+    #[test]
+    fn a_command_past_its_deadline_is_killed_and_reaped() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut slow = Command::new("/bin/sh");
+        slow.arg("-c")
+            .arg(r#"echo $$ > "$1"; exec /bin/sleep 30"#)
+            .arg("sh")
+            .arg(&pid_file);
+        let start = Instant::now();
+        let error = output_within(slow, Duration::from_millis(300), || Ok(())).unwrap_err();
+        assert!(error.contains("didn't finish"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        // Reaped: no process left with that id, not even a zombie.
+        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
+        assert!(String::from_utf8_lossy(&ps.stdout).trim().is_empty(), "{ps:?}");
+        let mut done = Command::new("/usr/bin/true").spawn().unwrap();
+        assert!(wait_within(&mut done, Duration::from_secs(10)).unwrap().unwrap().success());
+    }
+
     fn block_doc() -> Document {
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([10., 20., 0.], 30., 20., 5.).unwrap());
         doc
+    }
+
+    const ONE_WALL: &str = ";LAYER:0\n;TYPE:WALL-OUTER\nG0 X80 Y90 Z0.2\nG1 X100 Y90 E1\n";
+
+    type PreviewSender = mpsc::Sender<Result<crate::print_preview::Prepared, String>>;
+
+    /// A preview job for the panel's current setup, as if a slice were running.
+    fn running_preview(panel: &mut Panel, doc: &Document, selected: &[BodyId]) -> (PreviewSender, Arc<AtomicBool>) {
+        let (send, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        panel.preview_job = Some(PreviewJob { input: panel.preview_input(doc, selected), receiver, stop: stop.clone() });
+        (send, stop)
+    }
+
+    fn draw_once(panel: &mut Panel, doc: &Document, kernel: &OcctKernel) {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| { panel.draw(ctx, doc, kernel, &[]); });
+    }
+
+    #[test]
+    fn changing_tilt_discards_a_completed_preview_before_it_is_drawn() {
+        let doc = block_doc();
+        let kernel = OcctKernel::default();
+        let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+        let (send, stop) = running_preview(&mut panel, &doc, &[]);
+        send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
+        panel.tilt = [90., 0.];
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(panel.preview.toolpath.is_none());
+        assert!(panel.preview_job.is_none());
+        assert!(stop.load(Ordering::Relaxed), "the stale slice was told to stop");
+    }
+
+    #[test]
+    fn a_finished_preview_is_shown_as_the_slicing_thread_prepared_it() {
+        let doc = block_doc();
+        let kernel = OcctKernel::default();
+        let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+        let (send, _) = running_preview(&mut panel, &doc, &[]);
+        let prepared = crate::print_preview::prepare(ONE_WALL, Some(([10., 20., 0.], [40., 40., 5.])));
+        send.send(Ok(prepared.clone())).unwrap();
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(panel.preview_job.is_none());
+        assert_eq!(panel.preview.toolpath.as_ref(), Some(&prepared.toolpath));
+        assert_eq!(panel.preview.layer, 1);
+        let id = doc.ids().next().unwrap();
+        assert!(panel.preview.hides(id), "the real part hides under its toolpath");
+        assert!(panel.preview_message.is_none());
+        // The same setup keeps it on the next frame.
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(panel.preview.toolpath.is_some());
+    }
+
+    #[test]
+    fn preview_errors_and_a_lost_worker_are_shown() {
+        let doc = block_doc();
+        let kernel = OcctKernel::default();
+        let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+        let (send, _) = running_preview(&mut panel, &doc, &[]);
+        send.send(Err("CuraEngine did not finish within two minutes.".into())).unwrap();
+        draw_once(&mut panel, &doc, &kernel);
+        let message = panel.preview_message.take().unwrap();
+        assert!(message.contains("within two minutes"), "{message}");
+        assert!(panel.preview_job.is_none());
+        let (send, _) = running_preview(&mut panel, &doc, &[]);
+        drop(send);
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(panel.preview_message.as_deref().is_some_and(|m| m.contains("stopped before finishing")));
+        assert!(panel.preview_job.is_none());
+        assert!(panel.preview.toolpath.is_none());
+    }
+
+    #[test]
+    fn a_running_preview_stops_when_its_setup_changes_or_the_panel_closes() {
+        let mut doc = block_doc();
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        let (_send, stop) = running_preview(&mut panel, &doc, &[]);
+        panel.check_preview(&doc, &[]);
+        assert!(!stop.load(Ordering::Relaxed), "an unchanged setup keeps slicing");
+        doc.resize(ids[0], [20., 20., 20.]).unwrap();
+        panel.check_preview(&doc, &[]);
+        assert!(stop.load(Ordering::Relaxed) && panel.preview_job.is_none());
+        let (_send, stop) = running_preview(&mut panel, &doc, &[]);
+        panel.workspace = false;
+        panel.open = false;
+        panel.check_preview(&doc, &[]);
+        assert!(stop.load(Ordering::Relaxed) && panel.preview_job.is_none());
+    }
+
+    #[test]
+    fn a_stopped_slice_ends_its_engine_promptly() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut slow = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = slow.id();
+        let flag = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let error = wait_while(&mut slow, SLICE_LIMIT, || {
+            if stop.load(Ordering::Relaxed) { Err(SLICE_STOPPED.to_owned()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        stopper.join().unwrap();
+        assert_eq!(error, SLICE_STOPPED);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        assert!(String::from_utf8_lossy(&ps.stdout).trim().is_empty(), "{ps:?}");
+    }
+
+    #[test]
+    fn the_print_set_is_kept_until_the_parts_or_tilt_change() {
+        let kernel = OcctKernel::default();
+        let mut doc = block_doc();
+        doc.add(Body::new([50., 0., 0.], [5.; 3]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        let address = |panel: &Panel| panel.prep.as_ref().unwrap().set.bodies().as_ptr();
+        let first = panel.print_bounds(&doc, &[], &kernel).unwrap();
+        assert!((first.0[0] - 10.).abs() < 1e-6 && (first.1[0] - 55.).abs() < 1e-6, "{first:?}");
+        let kept = address(&panel);
+        assert_eq!(panel.print_bounds(&doc, &[], &kernel), Some(first));
+        assert_eq!(address(&panel), kept, "an unchanged frame reuses the set");
+        // The same answer as working it out afresh, for every change that matters.
+        let check = |panel: &mut Panel, doc: &Document, selected: &[BodyId], what: &str| {
+            let cached = panel.print_bounds(doc, selected, &kernel);
+            let fresh = solid_bounds(panel.print_set(doc, selected).unwrap().bodies(), &kernel);
+            assert_eq!(cached, fresh, "{what}");
+            assert_eq!(panel.prep.as_ref().unwrap().set.bodies(), panel.print_set(doc, selected).unwrap().bodies(), "{what}");
+        };
+        panel.tilt = [90., 0.];
+        check(&mut panel, &doc, &[], "tilt");
+        check(&mut panel, &doc, &ids[1..], "selection");
+        doc.resize(ids[1], [8.; 3]).unwrap();
+        check(&mut panel, &doc, &ids[1..], "edited part");
+        let mut info = doc.body_info(ids[1]);
+        info.visible = false;
+        doc.set_body_info(ids[1], info);
+        // Only a hidden part chosen: nothing to print, and nothing kept.
+        assert_eq!(panel.print_bounds(&doc, &ids[1..], &kernel), None);
+        assert!(panel.prep.is_none());
+        check(&mut panel, &doc, &[], "hidden part");
+        panel.workspace = false;
+        check(&mut panel, &doc, &[], "left the workspace (no tilt)");
+    }
+
+    #[test]
+    fn a_preview_stays_only_while_its_setup_matches() {
+        let mut doc = block_doc();
+        doc.add(Body::new([0.; 3], [5.; 3]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        let chosen = &ids[..1];
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        for change in 0..7 {
+            panel.workspace = true;
+            panel.bed = Bed::Ender3;
+            panel.tilt = [0.; 2];
+            panel.profile = PrintProfile::default();
+            panel.preview_input = Some(panel.preview_input(&doc, chosen));
+            panel.preview.toolpath = Some(Default::default());
+            panel.check_preview(&doc, chosen);
+            assert!(panel.preview.toolpath.is_some(), "unchanged setup must keep the preview");
+            let mut selection = chosen;
+            match change {
+                0 => panel.tilt = [90., 0.],
+                1 => panel.bed = Bed::Custom { width: 200., depth: 200., height: 200. },
+                2 => panel.profile.material = 1,
+                3 => panel.profile.quality = 0,
+                4 => selection = &ids[1..],
+                5 => doc.resize(ids[0], [20., 20., 20.]).unwrap(),
+                _ => panel.workspace = false,
+            }
+            panel.check_preview(&doc, selection);
+            assert!(panel.preview.toolpath.is_none(), "stale input {change} was accepted");
+        }
     }
 
     #[test]

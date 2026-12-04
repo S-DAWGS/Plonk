@@ -435,7 +435,10 @@ impl View {
 
     /// Draw the entire visible workplane. Bounds are in the scene's clip space
     /// and can include the area behind the translucent panels.
-    pub fn grid_on(self, bounds: [[f32; 2]; 2], orientation: PlaneAxis, offset: f64) -> Vec<Line> {
+    pub fn grid_on(
+        self, bounds: [[f32; 2]; 2], orientation: PlaneAxis, offset: f64,
+        axis_colours: [[f32; 3]; 3],
+    ) -> Vec<Line> {
         let axes = orientation.planar_axes();
         let axis = orientation.perpendicular_axis();
         let mut origin = [0.; 3];
@@ -465,10 +468,7 @@ impl View {
             let last = (high[i] / minor).ceil() as i64;
             for k in first..=last {
                 let (color, width) = if k == 0 {
-                    (
-                        [[0.47, 0.15, 0.17], [0.15, 0.36, 0.23], [0.17, 0.29, 0.52]][axes[other]],
-                        1.5,
-                    )
+                    (axis_colours[axes[other]], 2.35)
                 } else if k % major == 0 {
                     ([0.105, 0.126, 0.16], 1.1)
                 } else {
@@ -848,7 +848,8 @@ mod tests {
         };
         let bounds = [[-1.6, -1.2], [1.4, 1.3]];
         let view = View::new(&[], &camera, 1.5);
-        let lines = view.grid_on(bounds, PlaneAxis::XY, 0.);
+        let inks = [[0.5, 0.1, 0.1], [0.1, 0.5, 0.1], [0.1, 0.1, 0.5]];
+        let lines = view.grid_on(bounds, PlaneAxis::XY, 0., inks);
         assert!(lines.len() > 30 && lines.len() < 120);
         assert!(lines.iter().all(|line| {
             let axis = usize::from(line.a[0] == line.b[0]);
@@ -860,7 +861,10 @@ mod tests {
         }));
         assert!(lines.iter().any(|l| l.color[0] > l.color[1] + 0.1));
         assert!(lines.iter().any(|l| l.color[1] > l.color[0] + 0.1));
-        let oblique = View::new(&[], &Camera::default(), 1.5).grid_on(bounds, PlaneAxis::XY, 0.);
+        for colour in &inks[..2] {
+            assert!(lines.iter().any(|line| line.color == *colour && line.width > 2.));
+        }
+        let oblique = View::new(&[], &Camera::default(), 1.5).grid_on(bounds, PlaneAxis::XY, 0., inks);
         assert!(oblique
             .iter()
             .any(|line| line.a[2] == 0.998 || line.b[2] == 0.998));

@@ -31,6 +31,8 @@ fn examples() -> impl Iterator<Item = PathBuf> {
         .into_iter()
         .chain(scenes_in(&root.join("parts")))
         .chain(scenes_in(&root.join("profile-tools")))
+        .chain(scenes_in(&root.join("threads")))
+        .chain(scenes_in(&root.join("logo")))
 }
 
 fn read_scene(path: &Path) -> (String, Document) {

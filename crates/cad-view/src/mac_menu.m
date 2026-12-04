@@ -2,6 +2,59 @@
 
 extern void cascade_menu_action(int tag);
 
+// The matching Rust commands and these registrations are checked together.
+typedef NS_ENUM(int, PlonkMenuTag) {
+    PlonkMenuOpen = 1,
+    PlonkMenuSave = 2,
+    PlonkMenuSaveAs = 3,
+    PlonkMenuImportStep = 4,
+    PlonkMenuExportStl = 5,
+    PlonkMenuExportStep = 6,
+    PlonkMenuUndo = 7,
+    PlonkMenuRedo = 8,
+    PlonkMenuToggleLayers = 9,
+    PlonkMenuToggleInspector = 10,
+    PlonkMenuToggleGrid = 11,
+    PlonkMenuToggleSnap = 12,
+    PlonkMenuResetView = 13,
+    PlonkMenuToggleTransparency = 14,
+    PlonkMenuCommandPalette = 15,
+    PlonkMenuOpenCura = 16,
+    PlonkMenuSlicePrint = 17,
+    PlonkMenuMotionStudio = 18,
+    PlonkMenuFitCheck = 19,
+    PlonkMenuEnclosure = 20,
+    PlonkMenuAnimate = 21,
+    PlonkMenuExportUsdz = 22,
+    PlonkMenuDuplicate = 23,
+    PlonkMenuSaveVersion = 24,
+    PlonkMenuSelectAll = 25,
+    PlonkMenuImportScan = 26,
+    PlonkMenuExport3mf = 27,
+    PlonkMenuCustomiseToolbar = 28,
+    PlonkMenuExportRender = 29,
+    PlonkMenuViewTop = 30,
+    PlonkMenuViewBottom = 31,
+    PlonkMenuViewFront = 32,
+    PlonkMenuViewBack = 33,
+    PlonkMenuViewLeft = 34,
+    PlonkMenuViewRight = 35,
+    PlonkMenuViewIso = 36,
+    PlonkMenuOrthographic = 37,
+    PlonkMenuPerspective = 38,
+    PlonkMenuThemeDark = 40,
+    PlonkMenuThemeLight = 41,
+    PlonkMenuThemeMidnight = 42,
+    PlonkMenuThemeSakura = 43,
+    PlonkMenuThemeMatcha = 44,
+    PlonkMenuThemeHighContrast = 45,
+    PlonkMenuThemeCustom = 46,
+    PlonkMenuShowSchematic = 80,
+    PlonkMenuShowBoard = 81,
+    PlonkMenuShowDesign = 82,
+    PlonkMenuQuit = 90,
+};
+
 @interface CascadeMenuTarget : NSObject
 @end
 
@@ -25,7 +78,7 @@ static NSMenuItem *standard(NSMenu *menu, NSString *title, SEL selector, NSStrin
 }
 
 static NSMenuItem *command(NSMenu *menu, NSString *title, NSString *key,
-                           NSEventModifierFlags modifiers, int tag) {
+                           NSEventModifierFlags modifiers, PlonkMenuTag tag) {
     NSMenuItem *item = standard(menu, title, @selector(choose:), key);
     item.target = target;
     item.tag = tag;
@@ -46,76 +99,81 @@ void cascade_install_menu(void) {
         cmd | NSEventModifierFlagOption;
     standard(app, @"Show All", @selector(unhideAllApplications:), @"");
     [app addItem:NSMenuItem.separatorItem];
-    standard(app, @"Quit Plonk", @selector(terminate:), @"q");
+    command(app, @"Quit Plonk", @"q", cmd, PlonkMenuQuit);
 
     NSMenu *file = submenu(bar, @"File");
-    command(file, @"Open…", @"o", cmd, 1);
+    command(file, @"Open…", @"o", cmd, PlonkMenuOpen);
     standard(file, @"Close Window", @selector(performClose:), @"w");
     [file addItem:NSMenuItem.separatorItem];
-    command(file, @"Save", @"s", cmd, 2);
-    command(file, @"Save As…", @"s", cmd | shift, 3);
-    command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, 24);
+    command(file, @"Save", @"s", cmd, PlonkMenuSave);
+    command(file, @"Save As…", @"s", cmd | shift, PlonkMenuSaveAs);
+    command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, PlonkMenuSaveVersion);
     [file addItem:NSMenuItem.separatorItem];
-    command(file, @"Import STEP…", @"", 0, 4);
-    command(file, @"Import Scan…", @"", 0, 26);
+    command(file, @"Import STEP…", @"", 0, PlonkMenuImportStep);
+    command(file, @"Import Scan…", @"", 0, PlonkMenuImportScan);
     NSMenu *export = submenu(file, @"Export");
-    command(export, @"STL…", @"", 0, 5);
-    command(export, @"3MF…", @"", 0, 27);
-    command(export, @"Render PNG…", @"", 0, 29);
-    command(export, @"STEP…", @"", 0, 6);
-    command(export, @"USDZ for iPhone AR…", @"", 0, 22);
+    command(export, @"STL…", @"", 0, PlonkMenuExportStl);
+    command(export, @"3MF…", @"", 0, PlonkMenuExport3mf);
+    command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
+    command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
+    command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);
     [export addItem:NSMenuItem.separatorItem];
-    command(export, @"Open in Cura", @"", 0, 16);
-    command(export, @"Slice & Export…", @"", 0, 17);
+    command(export, @"Open in Cura", @"", 0, PlonkMenuOpenCura);
+    command(export, @"Slice & Export…", @"", 0, PlonkMenuSlicePrint);
 
     NSMenu *edit = submenu(bar, @"Edit");
     edit.autoenablesItems = NO;
-    undo = command(edit, @"Undo", @"z", cmd, 7);
-    redo = command(edit, @"Redo", @"z", cmd | shift, 8);
+    undo = command(edit, @"Undo", @"z", cmd, PlonkMenuUndo);
+    redo = command(edit, @"Redo", @"z", cmd | shift, PlonkMenuRedo);
     [edit addItem:NSMenuItem.separatorItem];
-    command(edit, @"Duplicate", @"d", cmd, 23);
-    command(edit, @"Select All", @"a", cmd, 25);
+    command(edit, @"Duplicate", @"d", cmd, PlonkMenuDuplicate);
+    command(edit, @"Select All", @"a", cmd, PlonkMenuSelectAll);
 
     NSMenu *view = submenu(bar, @"View");
-    layers = command(view, @"Layers Sidebar", @"", 0, 9);
-    inspector = command(view, @"Inspector", @"", 0, 10);
+    layers = command(view, @"Layers Sidebar", @"", 0, PlonkMenuToggleLayers);
+    inspector = command(view, @"Inspector", @"", 0, PlonkMenuToggleInspector);
     [view addItem:NSMenuItem.separatorItem];
-    grid = command(view, @"Show Grid", @"", 0, 11);
-    snap = command(view, @"Snap to Grid", @"", 0, 12);
-    command(view, @"Reset View", @"", 0, 13);
-    command(view, @"Customise Toolbar…", @"", 0, 28);
+    grid = command(view, @"Show Grid", @"", 0, PlonkMenuToggleGrid);
+    snap = command(view, @"Snap to Grid", @"", 0, PlonkMenuToggleSnap);
+    command(view, @"Reset View", @"", 0, PlonkMenuResetView);
+    command(view, @"Customise Toolbar…", @"", 0, PlonkMenuCustomiseToolbar);
     NSMenu *camera = [[NSMenu alloc] initWithTitle:@"Camera"];
     NSMenuItem *cameraItem = [[NSMenuItem alloc] initWithTitle:@"Camera" action:nil keyEquivalent:@""];
     cameraItem.submenu = camera;
     [view addItem:cameraItem];
-    command(camera, @"Top", @"", 0, 30);
-    command(camera, @"Bottom", @"", 0, 31);
-    command(camera, @"Front", @"", 0, 32);
-    command(camera, @"Back", @"", 0, 33);
-    command(camera, @"Left", @"", 0, 34);
-    command(camera, @"Right", @"", 0, 35);
-    command(camera, @"Isometric", @"", 0, 36);
+    command(camera, @"Top", @"", 0, PlonkMenuViewTop);
+    command(camera, @"Bottom", @"", 0, PlonkMenuViewBottom);
+    command(camera, @"Front", @"", 0, PlonkMenuViewFront);
+    command(camera, @"Back", @"", 0, PlonkMenuViewBack);
+    command(camera, @"Left", @"", 0, PlonkMenuViewLeft);
+    command(camera, @"Right", @"", 0, PlonkMenuViewRight);
+    command(camera, @"Isometric", @"", 0, PlonkMenuViewIso);
     [camera addItem:NSMenuItem.separatorItem];
-    command(camera, @"Flat (Orthographic)", @"", 0, 37);
-    command(camera, @"Perspective", @"", 0, 38);
+    command(camera, @"Flat (Orthographic)", @"", 0, PlonkMenuOrthographic);
+    command(camera, @"Perspective", @"", 0, PlonkMenuPerspective);
     [view addItem:NSMenuItem.separatorItem];
-    command(view, @"Animate", @"", 0, 21);
-    command(view, @"Motion Studio", @"", 0, 18);
-    command(view, @"Fit Check", @"", 0, 19);
-    command(view, @"Enclosure Tools", @"", 0, 20);
+    command(view, @"Animate", @"", 0, PlonkMenuAnimate);
+    command(view, @"Motion Studio", @"", 0, PlonkMenuMotionStudio);
+    command(view, @"Fit Check", @"", 0, PlonkMenuFitCheck);
+    command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);
     [view addItem:NSMenuItem.separatorItem];
     NSMenu *theme = submenu(view, @"Theme");
-    NSArray *themes = @[@"Dark", @"Light", @"Midnight blue", @"Sakura", @"Matcha", @"High contrast", @"Custom…"];
-    for (NSUInteger i = 0; i < themes.count; ++i) command(theme, themes[i], @"", 0, 40 + (int)i);
-    opacity = command(view, @"Reduce Transparency", @"", 0, 14);
+    command(theme, @"Dark", @"", 0, PlonkMenuThemeDark);
+    command(theme, @"Light", @"", 0, PlonkMenuThemeLight);
+    command(theme, @"Midnight blue", @"", 0, PlonkMenuThemeMidnight);
+    command(theme, @"Sakura", @"", 0, PlonkMenuThemeSakura);
+    command(theme, @"Matcha", @"", 0, PlonkMenuThemeMatcha);
+    command(theme, @"High contrast", @"", 0, PlonkMenuThemeHighContrast);
+    command(theme, @"Custom…", @"", 0, PlonkMenuThemeCustom);
+    opacity = command(view, @"Reduce Transparency", @"", 0, PlonkMenuToggleTransparency);
     standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")
         .keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;
 
     NSMenu *electronics = submenu(bar, @"Electronics");
-    command(electronics, @"Schematic", @"", 0, 80);
-    command(electronics, @"Board Editor", @"", 0, 81);
+    command(electronics, @"Schematic", @"", 0, PlonkMenuShowSchematic);
+    command(electronics, @"Board Editor", @"", 0, PlonkMenuShowBoard);
     [electronics addItem:NSMenuItem.separatorItem];
-    command(electronics, @"3D Design", @"", 0, 82);
+    command(electronics, @"3D Design", @"", 0, PlonkMenuShowDesign);
 
     NSMenu *window = submenu(bar, @"Window");
     standard(window, @"Minimise", @selector(performMiniaturize:), @"m");
@@ -125,7 +183,7 @@ void cascade_install_menu(void) {
     NSApp.windowsMenu = window;
 
     NSMenu *help = submenu(bar, @"Help");
-    command(help, @"Search Commands…", @"k", cmd, 15);
+    command(help, @"Search Commands…", @"k", cmd, PlonkMenuCommandPalette);
     NSApp.helpMenu = help;
     NSApp.mainMenu = bar;
 }

@@ -1,0 +1,71 @@
+name: Plonk quality
+
+'on':
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plonk-quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: macOS ARM64 tests
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Prefer Rustup tools
+        run: |
+          test -x "$HOME/.cargo/bin/rustup"
+          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Verify prerequisites
+        run: |
+          test "$(uname -m)" = arm64
+          xcode-select -p
+          xcrun --find clang++
+          cmake --version
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
+      - name: Check shell and Python tooling
+        run: |
+          for script in scripts/*.sh; do sh -n "$script"; done
+          python3 -B -m unittest discover -s probes/kernel-probe -p test_run.py
+          python3 -B - <<'PY'
+          import pathlib, subprocess
+          for path in subprocess.check_output(
+              ["git", "ls-files", "-z", "*.py"]
+          ).split(b"\0"):
+              if path:
+                  file = pathlib.Path(path.decode())
+                  compile(file.read_bytes(), str(file), "exec")
+          PY
+      - name: Workspace tests (required)
+        run: cargo test --workspace --release --locked
+      - name: Check whether the iPhone scan export compiles and runs
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          xcrun --sdk macosx swiftc apps/ios-scan/Sources/ScanExport.swift \
+            apps/ios-scan/Tests/ExportCheck.swift -o "$scratch/scan-export-check"
+          "$scratch/scan-export-check"
+      - name: Rust format debt (report only initially)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Rust lint debt (manual, report only initially)
+        if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() }}
+        continue-on-error: true
+        run: cargo clippy --workspace --release --locked --all-targets

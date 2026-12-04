@@ -5,8 +5,10 @@ mod board;
 mod board_editor;
 mod camera;
 mod commands;
+mod diagnostics;
 mod display;
 mod display_mesh;
+mod document_save;
 mod enclosure;
 mod files;
 mod fit_check;
@@ -15,6 +17,7 @@ mod history;
 mod inspector;
 #[cfg(target_os = "macos")]
 mod mac_menu;
+mod menu_commands;
 mod modeling;
 mod mold;
 mod render_studio;
@@ -58,9 +61,11 @@ use cad_model::{Body, BodyId, Document, Motion};
 use camera::Camera;
 use commands::Action;
 use display::DisplayMode;
+use menu_commands::{MenuCommand, MenuRoute};
 use modeling::Request;
 use selection::Mode;
 use std::{env, fs, path::PathBuf, sync::Arc};
+use diagnostics::{Diagnostics, Event as Diagnostic, Operation, Outcome};
 use winit::{
     event::{ElementState, Event, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
@@ -70,9 +75,9 @@ use winit::{
 
 /// Choices from the native Mac menu bar, delivered to the event loop.
 enum AppEvent {
-    /// A menu bar command; the numbers are the item tags in `mac_menu.m`.
+    /// A validated native menu command.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Menu(i32),
+    Menu(MenuCommand),
     /// File → Open Recent, Export → Face as DXF and Import DXF as Sketch.
     #[cfg(target_os = "macos")]
     File(recent_menu::FileCommand),
@@ -92,9 +97,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut opened = args.next().map(PathBuf::from);
     let mut electronics = board_editor::Workspace::default();
-    // The scene's board as the Electronics workspace last loaded it, to tell
-    // whether it was edited there; and whether that workspace is showing.
-    let mut electronics_loaded: Option<cad_pcb::Pcb> = None;
     let mut was_electronics = false;
     if opened
         .as_ref()
@@ -103,15 +105,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         electronics.open_schematic(opened.take().unwrap());
     }
-    let scene = match &opened {
-        Some(path) => fs::read_to_string(path)?,
-        None if smoke => cad_io::DEMO.into(),
-        None => "cadscene 1 mm".into(),
-    };
     if args.next().is_some() {
         return Err("usage: cad-view [--smoke] [SCENE|SCHEMATIC.cassch]".into());
     }
-    let mut doc = cad_io::decode(&scene)?;
+    let diagnostics = if smoke {
+        Diagnostics::default()
+    } else {
+        Diagnostics::new(recovery::application_data().join("diagnostics"))
+    };
+    electronics.use_diagnostics(diagnostics.clone());
+    let (mut doc, opened) = match opened {
+        Some(path) => {
+            let path = document_save::destination(&path)?;
+            let start = std::time::Instant::now();
+            let loaded = document_save::open(&path, cad_io::read_scene);
+            diagnostics.record(Diagnostic::new(Operation::SceneOpen, if loaded.is_ok() { Outcome::Ok } else { Outcome::Error })
+                .elapsed(start.elapsed()).operation_id(diagnostics.next_operation_id()));
+            let (doc, revision) = loaded?;
+            (doc, Some((path, revision)))
+        }
+        None if smoke => (cad_io::decode(cad_io::DEMO)?, None),
+        None => (Document::default(), None),
+    };
     let snapshot_dir = if env::current_exe()?
         .parent()
         .is_some_and(|p| p.ends_with("Contents/MacOS"))
@@ -122,10 +137,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::current_dir()?
     };
     let mut files = files::Files::new(opened, snapshot_dir.clone(), &doc);
+    files.use_diagnostics(diagnostics.clone());
     let mut recovery = files.recovery_candidates();
     let mut recovery_error = None;
     let mut display_mode = DisplayMode::default();
-    let mut title = files.title(&doc);
+    let mut title = files.title(files.unsaved(&doc));
     // Command and Shift keys held, for shortcuts like Cmd+S.
     let mut held = winit::keyboard::ModifiersState::empty();
     let mut event_builder = EventLoopBuilder::<AppEvent>::with_user_event();
@@ -202,6 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut palette = commands::Palette::default();
     let mut simulation = simulation::Panel::default();
     let mut print_panel = print::Panel::default();
+    print_panel.use_diagnostics(diagnostics.clone());
     // The material and quality chosen last time.
     print_panel.profile = print_profile::PrintProfile::load();
     let mut outliner = outliner::Outliner::default();
@@ -239,14 +256,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fits = fit_check::FitCheckPanel::default();
     let mut enclosure_tools = enclosure::EnclosurePanel::default();
     let mut displayed_view = None;
+    let mut checked_close = false;
+    let mut frame_samples_at = std::time::Instant::now();
+    let mut surface_log_at = frame_samples_at;
+    let mut memory_log_at = frame_samples_at;
     window.request_redraw();
     events.run(move |event, target| {
         // Closing the window, ⌘Q and Quit from the Dock all end here: keep
         // unsaved work (saved to its file, or a backup when untitled).
         if let Event::LoopExiting = event {
             if !smoke {
-                if let Some(message) = files.save_on_quit(&doc) {
-                    eprintln!("{message}");
+                if !checked_close {
+                    let board = electronics.pcb_recovery_contents();
+                    let projected = electronics.sync_board(&mut doc, &kernel);
+                    if projected.is_err() {
+                        diagnostics.record(Diagnostic::new(Operation::ElectronicsSync, Outcome::Error));
+                    }
+                    let saved = files.save_on_quit(&doc);
+                    let separate_board = if projected.is_err() || saved.is_err() {
+                        board
+                    } else {
+                        None
+                    };
+                    electronics.preserve_on_exit(&files, separate_board);
+                    if saved.is_err() {
+                        diagnostics.record(Diagnostic::new(Operation::Recovery, Outcome::Error));
+                    }
                 }
                 // Remember where the window was and how big.
                 let scale = window.scale_factor();
@@ -265,6 +300,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     );
                 }
+                diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
+                let _ = diagnostics.flush_for(std::time::Duration::from_millis(100));
             }
             return;
         }
@@ -272,86 +309,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(event, Event::NewEvents(StartCause::Init)) {
             mac_menu::install(native_events.clone());
         }
-        if let Event::UserEvent(AppEvent::Menu(tag)) = event {
-            if (40..=46).contains(&tag) {
-                theme::colours::menu(&ctx, tag);
+        if !smoke && matches!(event, Event::NewEvents(StartCause::Init)) {
+            if let Some(folder) = files.take_electronics_recovery_notice() {
+                rfd::MessageDialog::new()
+                    .set_title("Electronics recovery available")
+                    .set_description(format!(
+                        "Plonk kept a copy of unsaved Electronics work in {}.",
+                        folder.display()
+                    ))
+                    .show();
+            }
+        }
+        if let Event::UserEvent(AppEvent::Menu(command)) = event {
+            use MenuCommand as Menu;
+            let electronics_open = electronics.tab.is_some();
+            let typing =
+                !electronics_open && command == Menu::SelectAll && ctx.wants_keyboard_input();
+            let route = command.route(electronics_open, typing);
+            match route {
+                MenuRoute::Quit => {
+                    if smoke || confirm_window_close(&mut files, &mut doc, &mut electronics, &kernel) {
+                        checked_close = true;
+                        target.exit();
+                    } else {
+                        window.request_redraw();
+                    }
+                    return;
+                }
+                MenuRoute::Theme => theme::colours::menu(&ctx, command.tag()),
+                MenuRoute::OpenSchematic => electronics.tab = Some(board_editor::Tab::Schematic),
+                MenuRoute::OpenBoard => electronics.tab = Some(board_editor::Tab::Board),
+                MenuRoute::OpenDesign => electronics.tab = None,
+                MenuRoute::ElectronicsFile => {
+                    if electronics.tab == Some(board_editor::Tab::Board)
+                        && matches!(command, Menu::Save | Menu::SaveAs)
+                    {
+                        match electronics.sync_board(&mut doc, &kernel) {
+                            Ok(_) => {
+                                if let Some(status) = files.save(&doc, command == Menu::SaveAs) {
+                                    outliner.refresh_versions = true;
+                                    electronics.set_status(status);
+                                }
+                            }
+                            Err(error) => electronics.set_status(format!("Couldn't save the board: {error}")),
+                        }
+                    } else {
+                        electronics.file_command(command.tag(), files.path.as_deref());
+                    }
+                }
+                MenuRoute::Ignore => return,
+                MenuRoute::SelectText => {
+                    // ⌘A while editing text must not select every body.
+                    ui.egui_input_mut().events.push(egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    });
+                }
+                MenuRoute::Design => {}
+            }
+            if route != MenuRoute::Design {
                 window.request_redraw();
                 return;
             }
-            match tag {
-                80 => electronics.tab = Some(board_editor::Tab::Schematic),
-                81 => electronics.tab = Some(board_editor::Tab::Board),
-                82 => electronics.tab = None,
-                1..=3 if electronics.tab.is_some() => electronics.file_command(tag, files.path.as_deref()),
-                _ if electronics.tab.is_some() => return,
-                _ => {}
-            }
-            if matches!(tag, 80..=82) || electronics.tab.is_some() {
-                window.request_redraw();
-                return;
-            }
-            // ⌘A while typing in a text box selects its text, not every body.
-            if tag == 25 && ctx.wants_keyboard_input() {
-                ui.egui_input_mut().events.push(egui::Event::Key {
-                    key: egui::Key::A,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::COMMAND,
-                });
-                window.request_redraw();
-                return;
-            }
-            let request = match tag {
-                1 => Some(Request::Open),
-                2 => Some(Request::Save),
-                3 => Some(Request::SaveAs),
-                4 => Some(Request::ImportStep),
-                5 => Some(Request::ExportStl),
-                27 => Some(Request::Export3mf),
-                6 => Some(Request::ExportStep),
-                7 => Some(Request::Undo),
-                8 => Some(Request::Redo),
-                15 => Some(Request::CommandPalette),
-                16 => Some(Request::OpenCura),
-                17 => Some(Request::SlicePrint),
-                18 => Some(Request::MotionStudio),
-                19 => Some(Request::FitCheck),
-                20 => Some(Request::Enclosure),
-                21 => Some(Request::Animate),
-                22 => Some(Request::ExportUsdz),
-                23 => Some(Request::Duplicate),
-                24 => Some(Request::SaveVersion),
-                25 => Some(Request::SelectAll),
+            let request = match command {
+                Menu::Open => Some(Request::Open),
+                Menu::Save => Some(Request::Save),
+                Menu::SaveAs => Some(Request::SaveAs),
+                Menu::ImportStep => Some(Request::ImportStep),
+                Menu::ExportStl => Some(Request::ExportStl),
+                Menu::Export3mf => Some(Request::Export3mf),
+                Menu::ExportStep => Some(Request::ExportStep),
+                Menu::Undo => Some(Request::Undo),
+                Menu::Redo => Some(Request::Redo),
+                Menu::CommandPalette => Some(Request::CommandPalette),
+                Menu::OpenCura => Some(Request::OpenCura),
+                Menu::SlicePrint => Some(Request::SlicePrint),
+                Menu::MotionStudio => Some(Request::MotionStudio),
+                Menu::FitCheck => Some(Request::FitCheck),
+                Menu::Enclosure => Some(Request::Enclosure),
+                Menu::Animate => Some(Request::Animate),
+                Menu::ExportUsdz => Some(Request::ExportUsdz),
+                Menu::Duplicate => Some(Request::Duplicate),
+                Menu::SaveVersion => Some(Request::SaveVersion),
+                Menu::SelectAll => Some(Request::SelectAll),
                 _ => None,
             };
             if let Some(request) = request {
                 modeling.ask(request);
             }
-            match tag {
-                9 => show_layers = !show_layers,
-                10 => {
+            match command {
+                Menu::ToggleLayers => show_layers = !show_layers,
+                Menu::ToggleInspector => {
                     if simulation.open {
                         simulation.toggle();
                     } else {
                         show_inspector = !show_inspector;
                     }
                 }
-                11 => modeling.grid = !modeling.grid,
-                12 => modeling.snap.on = !modeling.snap.on,
-                13 => camera = Camera::default(),
-                30..=36 => {
-                    let (action, ..) = display::VIEWS[(tag - 30) as usize];
-                    if let Some((yaw, pitch)) = display::angles(action) {
-                        set_view(&mut camera, yaw, pitch);
-                    }
-                }
-                37 | 38 => camera.perspective = tag == 38,
-                14 => theme::toggle_transparency(&ctx),
-                28 => shelf.customising = true,
-                29 => render_panel.open = true,
+                Menu::ToggleGrid => modeling.grid = !modeling.grid,
+                Menu::ToggleSnap => modeling.snap.on = !modeling.snap.on,
+                Menu::ResetView => camera = Camera::default(),
+                Menu::ViewTop => set_standard_view(&mut camera, Action::ViewTop),
+                Menu::ViewBottom => set_standard_view(&mut camera, Action::ViewBottom),
+                Menu::ViewFront => set_standard_view(&mut camera, Action::ViewFront),
+                Menu::ViewBack => set_standard_view(&mut camera, Action::ViewBack),
+                Menu::ViewLeft => set_standard_view(&mut camera, Action::ViewLeft),
+                Menu::ViewRight => set_standard_view(&mut camera, Action::ViewRight),
+                Menu::ViewIso => set_standard_view(&mut camera, Action::ViewIso),
+                Menu::Orthographic => camera.perspective = false,
+                Menu::Perspective => camera.perspective = true,
+                Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
+                Menu::CustomiseToolbar => shelf.customising = true,
+                Menu::ExportRender => render_panel.open = true,
                 #[cfg(target_os = "macos")]
-                26 if recovery.is_empty() => scan::choose(&window, native_events.clone()),
+                Menu::ImportScan if recovery.is_empty() => scan::choose(&window, native_events.clone()),
                 _ => {}
             }
             window.request_redraw();
@@ -455,7 +529,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]
         };
         match event {
-            WindowEvent::CloseRequested => target.exit(),
+            WindowEvent::CloseRequested => {
+                if smoke || confirm_window_close(&mut files, &mut doc, &mut electronics, &kernel) {
+                    checked_close = true;
+                    target.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::Resized(s) => {
                 renderer.resize(s.width, s.height);
                 window.request_redraw();
@@ -946,34 +1027,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
-                // Switching between 3D and Electronics carries the board across:
-                // in, the editor gets the scene's board; out, edits rebuild it in 3D.
+                let frame_start = std::time::Instant::now();
+                if frame_start >= memory_log_at {
+                    memory_log_at = frame_start + std::time::Duration::from_secs(15);
+                    diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
+                }
+                // Commit board edits before returning to Design. If projection fails,
+                // keep the edited board open instead of losing it on the next visit.
                 if electronics.tab.is_some() != was_electronics {
-                    was_electronics = electronics.tab.is_some();
-                    if was_electronics {
-                        match board::scene_board(&doc) {
-                            Some(scene) => {
-                                electronics.pcb = scene.clone();
-                                electronics_loaded = Some(scene);
+                    if electronics.tab.is_some() {
+                        electronics.use_scene_board(&doc);
+                    } else {
+                        match electronics.sync_board(&mut doc, &kernel) {
+                            Ok(Some(status)) => modeling.status = Some(status),
+                            Ok(None) => {}
+                            Err(error) => {
+                                electronics.set_status(format!("Couldn't update the board in 3D: {error}"));
+                                electronics.tab = Some(board_editor::Tab::Board);
                             }
-                            None if electronics_loaded.is_some() => {
-                                // A scene without a board: start a fresh one.
-                                electronics.pcb = cad_pcb::Pcb::rectangle(70., 55.);
-                                electronics_loaded = None;
-                            }
-                            None => {}
                         }
-                    } else if electronics_loaded.as_ref() != Some(&electronics.pcb)
-                        && (electronics_loaded.is_some() || !electronics.pcb.footprints.is_empty())
-                    {
-                        modeling.status = Some(
-                            match board::update(&mut doc, &kernel, &electronics.pcb) {
-                                Ok(message) => message,
-                                Err(error) => format!("The board couldn't be shown in 3D: {error}"),
-                            },
-                        );
-                        electronics_loaded = Some(electronics.pcb.clone());
                     }
+                    was_electronics = electronics.tab.is_some();
                 }
                 if electronics.tab.is_some() && recovery.is_empty() {
                     params::publish(&doc);
@@ -985,6 +1059,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let result = renderer.draw(
                         &camera::Projection::default(), display_mode, ctx.screen_rect(), &ctx, output,
                     );
+                    observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
+                        frame_start, &result, doc.bodies().len(), 0);
                     match result {
                         Ok(()) if smoke => { println!("Presented Electronics workspace"); target.exit(); }
                         Ok(()) => {}
@@ -1331,6 +1407,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 false
                             }
                         }
+                    } else if matches!(restore, recovery::Choice::Later) {
+                        recovery.remove(0);
+                        recovery_error = None;
+                        false
                     } else {
                         match backup.discard() {
                             Ok(()) => {
@@ -1351,6 +1431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
+                    electronics.reset_scene_board(&doc);
                     reload_study = true;
                     new_scene = true;
                     scans = scan::Scans::default();
@@ -1441,8 +1522,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None
                         }
                         Request::Open => {
-                            let message = files.open(&mut doc);
-                            if message.is_some() {
+                            let (opened, message) = files.open(&mut doc);
+                            if opened {
+                                electronics.reset_scene_board(&doc);
                                 reload_study = true;
                                 new_scene = true;
                                 scans = scan::Scans::default();
@@ -1515,13 +1597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Request::Save | Request::SaveAs => {
                             let message = files.save(&doc, request == Request::SaveAs);
-                            // Every save also keeps an automatic version.
-                            if message.as_deref().is_some_and(|m| m.starts_with("Saved")) {
-                                if let Some(scene) = files.path.as_deref() {
-                                    let _ = versions::save(scene, &doc, "Saved", true);
-                                    outliner.refresh_versions = true;
-                                }
-                            }
+                            outliner.refresh_versions = true;
                             message
                         }
                         Request::SaveVersion => {
@@ -1598,10 +1674,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     menu.update(files.recent());
                 }
-                if files.title(&doc) != title {
-                    title = files.title(&doc);
-                    window.set_title(&title);
-                }
                 if reload_study {
                     study = cad_fit::Study::decode(doc.study(), |n| doc.body_numbered(n))
                         .unwrap_or_else(|problem| {
@@ -1627,6 +1699,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if settled && lines.as_slice() != doc.study() {
                     doc.change_study(lines);
                 }
+                let dirty = files.unsaved(&doc);
+                let new_title = files.title(dirty);
+                if new_title != title {
+                    title = new_title;
+                    window.set_title(&title);
+                }
                 // A new body being extruded has no id in the document yet; the
                 // preview gives it the next one.
                 let mut shown: Vec<(cad_model::BodyId, cad_model::Body)> = if modeling.active() {
@@ -1638,7 +1716,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
-                shown.retain(|(id, _)| doc.index_of(*id).is_none() || doc.is_body_shown(*id));
+                let hidden: std::collections::HashSet<_> =
+                    doc.ids().filter(|&id| !doc.is_body_shown(id)).collect();
+                shown.retain(|(id, _)| !hidden.contains(id));
+                print_panel.check_preview(&doc, &inspector.all(&doc));
                 // The toolpath preview stands in for the bodies it was sliced from.
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 // 3D Print: the parts as they'll print (tilted); the model isn't changed.
@@ -1696,7 +1777,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (axis, offset) = active.map_or((cad_model::PlaneAxis::XY, 0.), |plane| {
                         (plane.axis(), plane.offset())
                     });
-                    points.background_grid = render_view.grid_on(bounds, axis, offset);
+                    let axis_colours = render::viewport_axis_colours(theme::colours::active());
+                    points.background_grid = render_view.grid_on(bounds, axis, offset, axis_colours);
                 }
                 // Locked bodies are drawn but can't be picked.
                 points.locked = doc.ids().filter(|&id| doc.is_body_locked(id)).collect();
@@ -1788,7 +1870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let now = std::time::Instant::now();
                 let (autosave_at, error) = if recovery.is_empty() {
-                    files.autosave(&doc, now)
+                    files.autosave(&doc, dirty, now)
                 } else {
                     (None, None)
                 };
@@ -1808,7 +1890,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chain(print_at)
                     .min();
                 target.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-                match renderer.draw(&points, display_mode, workspace, &ctx, output) {
+                let frame = renderer.draw(&points, display_mode, workspace, &ctx, output);
+                observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
+                    frame_start, &frame, doc.bodies().len(), points.triangle_count());
+                match frame {
                     Ok(()) if smoke => {
                         println!(
                             "Presented {} triangles from {} bodies",
@@ -1833,16 +1918,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.request_redraw();
                     }
                     Err(wgpu::SurfaceError::Timeout) => window.request_redraw(),
-                    Err(wgpu::SurfaceError::OutOfMemory) => {
-                        eprintln!("renderer out of memory");
-                        target.exit();
-                    }
+                    Err(wgpu::SurfaceError::OutOfMemory) => target.exit(),
                 }
             }
             _ => {}
         }
     })?;
     Ok(())
+}
+
+fn observe_frame(
+    diagnostics: &Diagnostics,
+    frame_samples_at: &mut std::time::Instant,
+    surface_log_at: &mut std::time::Instant,
+    start: std::time::Instant,
+    result: &Result<(), wgpu::SurfaceError>,
+    bodies: usize,
+    triangles: usize,
+) {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let elapsed = now - start;
+    let outcome = match result {
+        Ok(()) => Outcome::Ok,
+        Err(wgpu::SurfaceError::Lost) => Outcome::Lost,
+        Err(wgpu::SurfaceError::Outdated) => Outcome::Outdated,
+        Err(wgpu::SurfaceError::Timeout) => Outcome::Timeout,
+        Err(wgpu::SurfaceError::OutOfMemory) => Outcome::OutOfMemory,
+    };
+    if result.is_ok() && now >= *frame_samples_at {
+        *frame_samples_at = now + Duration::from_secs(1);
+        diagnostics.record(Diagnostic::new(Operation::Frame, outcome)
+            .elapsed(elapsed).bodies(bodies as u64).triangles(triangles as u64));
+    } else if result.is_err() && (matches!(outcome, Outcome::OutOfMemory) || now >= *surface_log_at) {
+        *surface_log_at = now + Duration::from_secs(1);
+        diagnostics.record(Diagnostic::new(Operation::Surface, outcome)
+            .elapsed(elapsed).bodies(bodies as u64).triangles(triangles as u64));
+    }
+}
+
+fn confirm_window_close(
+    files: &mut files::Files,
+    doc: &mut Document,
+    electronics: &mut board_editor::Workspace,
+    kernel: &cad_occt::OcctKernel,
+) -> bool {
+    if let Err(error) = electronics.sync_board(doc, kernel) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Couldn't keep the PCB changes")
+            .set_description(format!("{error} The board is still open for editing."))
+            .show();
+        electronics.tab = Some(board_editor::Tab::Board);
+        return false;
+    }
+    electronics.confirm_schematic_close(files.path.as_deref()) && files.confirm_close(doc)
 }
 
 /// The selected body, if it can be moved: shown and not locked.
@@ -2212,6 +2342,12 @@ fn execute_action(
 }
 
 /// Look along a preset direction, centred again.
+fn set_standard_view(camera: &mut Camera, action: Action) {
+    if let Some((yaw, pitch)) = display::angles(action) {
+        set_view(camera, yaw, pitch);
+    }
+}
+
 fn set_view(camera: &mut Camera, yaw: f32, pitch: f32) {
     camera.yaw = yaw;
     camera.pitch = pitch;

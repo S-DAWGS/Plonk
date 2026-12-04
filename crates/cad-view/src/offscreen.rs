@@ -327,8 +327,7 @@ pub fn run_cli() -> Result<(), String> {
             _ => return Err("Unknown render option".into()),
         }
     }
-    let text = fs::read_to_string(&input).map_err(|e| format!("Cannot read scene: {e}"))?;
-    let doc = cad_io::decode(&text)?;
+    let doc = cad_io::read_scene(&input)?;
     let shown: Vec<_> = doc
         .ids()
         .zip(doc.bodies().iter())

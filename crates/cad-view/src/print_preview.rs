@@ -219,6 +219,35 @@ pub fn duration(seconds: u64) -> String {
     }
 }
 
+/// A toolpath read from G-code and lined up with the model, ready to show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prepared {
+    pub toolpath: Toolpath,
+    /// Shift from the printer's bed to model space.
+    pub shift: [f64; 3],
+}
+
+/// Read G-code and line it up with the model's bounds (`low`, `high`), in
+/// model space. Needs no kernel, so it runs on the slicing thread.
+pub fn prepare(gcode: &str, model: Option<([f64; 3], [f64; 3])>) -> Prepared {
+    let toolpath = parse(gcode);
+    let shift = align(model, &toolpath);
+    Prepared { toolpath, shift }
+}
+
+/// Line the printed part up with the model: centre over centre, and each
+/// layer's lines mid-layer (Cura gives the top of the layer).
+pub fn align(model: Option<([f64; 3], [f64; 3])>, path: &Toolpath) -> [f64; 3] {
+    match (model, path.part_bounds()) {
+        (Some((ml, mh)), Some((pl, ph))) => [
+            0.5 * (ml[0] + mh[0]) - 0.5 * (pl[0] + ph[0]),
+            0.5 * (ml[1] + mh[1]) - 0.5 * (pl[1] + ph[1]),
+            ml[2] - 0.1,
+        ],
+        _ => [0.; 3],
+    }
+}
+
 /// Every triangle of the bodies being printed, in model space.
 fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Vec<[[f64; 3]; 3]> {
     let mut out = Vec::new();
@@ -325,27 +354,17 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Show a fresh toolpath for `bodies`, lined up with them in the scene.
     /// Work the layer lines out again next time (the parts or their tilt changed).
     pub fn forget(&mut self) {
         self.cache = None;
     }
 
-    pub fn set_toolpath(&mut self, doc: &Document, kernel: &OcctKernel, bodies: Vec<BodyId>, path: Toolpath) {
-        let tris = triangles(doc, kernel, &bodies);
-        // Line the printed part up with the model: centre over centre, and
-        // each layer's lines mid-layer (Cura gives the top of the layer).
-        self.shift = match (bounds_of(&tris), path.part_bounds()) {
-            (Some((ml, mh)), Some((pl, ph))) => [
-                0.5 * (ml[0] + mh[0]) - 0.5 * (pl[0] + ph[0]),
-                0.5 * (ml[1] + mh[1]) - 0.5 * (pl[1] + ph[1]),
-                ml[2] - 0.1,
-            ],
-            _ => [0.; 3],
-        };
-        self.layer = path.layers.len();
+    /// Show a toolpath read and lined up off the UI thread, for `bodies`.
+    pub fn show(&mut self, bodies: Vec<BodyId>, prepared: Prepared) {
+        self.shift = prepared.shift;
+        self.layer = prepared.toolpath.layers.len();
         self.bodies = bodies;
-        self.toolpath = Some(path);
+        self.toolpath = Some(prepared.toolpath);
         self.playing = false;
     }
 
@@ -477,6 +496,49 @@ G1 E4.5 ; prime
 G1 X110 Y105 E5
 ;End of Gcode
 ";
+
+    #[test]
+    fn prepare_reads_and_lines_the_toolpath_up_with_the_model() {
+        // The part (skirt left out) spans x 100–120, y 100–110 on the bed;
+        // the model is 20 × 10 from the origin, 5 tall.
+        let prepared = prepare(SAMPLE, Some(([0., 0., 0.], [20., 10., 5.])));
+        assert_eq!(prepared.toolpath, parse(SAMPLE));
+        let expected = [-100., -100., -0.1];
+        for k in 0..3 {
+            assert!((prepared.shift[k] - expected[k]).abs() < 1e-9, "{:?}", prepared.shift);
+        }
+        // Lifted models sit their first layer on the model's bottom.
+        let lifted = prepare(SAMPLE, Some(([5., 5., 12.], [25., 15., 17.])));
+        assert!((lifted.shift[2] - 11.9).abs() < 1e-9 && (lifted.shift[0] + 95.).abs() < 1e-9, "{:?}", lifted.shift);
+    }
+
+    #[test]
+    fn without_a_model_or_a_part_nothing_moves() {
+        assert_eq!(prepare(SAMPLE, None).shift, [0.; 3]);
+        let skirt_only = ";LAYER:0\n;TYPE:SKIRT\nG0 X0 Y0 Z0.2\nG1 X10 Y0 E1\n";
+        let prepared = prepare(skirt_only, Some(([0.; 3], [1.; 3])));
+        assert_eq!(prepared.shift, [0.; 3]);
+        assert_eq!(prepared.toolpath.layers.len(), 1);
+        assert_eq!(prepare("", Some(([0.; 3], [1.; 3]))), Prepared::default());
+    }
+
+    #[test]
+    fn showing_a_prepared_toolpath_starts_at_its_top_layer_and_hides_its_parts() {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        let id = doc.ids().next().unwrap();
+        let mut preview = Preview { playing: true, layer: 99, ..Preview::default() };
+        assert!(!preview.hides(id));
+        let prepared = prepare(SAMPLE, Some(([0.; 3], [20., 10., 5.])));
+        preview.show(vec![id], prepared.clone());
+        assert_eq!(preview.layer, 2);
+        assert!(!preview.playing);
+        assert!(preview.hides(id));
+        assert_eq!(preview.shift, prepared.shift);
+        assert_eq!(preview.toolpath, Some(prepared.toolpath));
+        preview.toolpath = None;
+        assert!(!preview.hides(id));
+    }
 
     #[test]
     fn reads_layers_kinds_time_and_filament() {

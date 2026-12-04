@@ -24,6 +24,7 @@ pub(crate) struct Workspace {
     schematic: schematic::Editor,
     board: Editor,
     pub(crate) pcb: Pcb,
+    scene_board_snapshot: Pcb,
     synced: Option<Schematic>,
     status: String,
     tester: crate::part_tester::PartTester,
@@ -31,11 +32,13 @@ pub(crate) struct Workspace {
 
 impl Default for Workspace {
     fn default() -> Self {
+        let pcb = Pcb::rectangle(70., 55.);
         Self {
             tab: None,
             schematic: schematic::Editor::default(),
             board: Editor::default(),
-            pcb: Pcb::rectangle(70., 55.),
+            scene_board_snapshot: pcb.clone(),
+            pcb,
             synced: None,
             status: String::new(),
             tester: crate::part_tester::PartTester::default(),
@@ -55,8 +58,85 @@ impl Workspace {
                 self.schematic.open(scene);
                 self.tab = Some(Tab::Schematic);
             }
-            2 | 3 => self.schematic.save(scene, tag == 3),
+            2 | 3 => { self.schematic.save(scene, tag == 3); }
             _ => {}
+        }
+    }
+
+    pub(crate) fn use_scene_board(&mut self, doc: &cad_model::Document) {
+        if self.board_dirty() {
+            return;
+        }
+        let pcb = crate::board::scene_board(doc).unwrap_or_else(|| Pcb::rectangle(70., 55.));
+        if self.pcb != pcb {
+            self.replace_board(pcb);
+        }
+    }
+
+    pub(crate) fn reset_scene_board(&mut self, doc: &cad_model::Document) {
+        let pcb = crate::board::scene_board(doc).unwrap_or_else(|| Pcb::rectangle(70., 55.));
+        self.replace_board(pcb);
+    }
+
+    fn replace_board(&mut self, pcb: Pcb) {
+        self.pcb = pcb.clone();
+        self.scene_board_snapshot = pcb;
+        self.board = Editor::default();
+        self.synced = None;
+    }
+
+    fn board_dirty(&self) -> bool {
+        self.pcb != self.scene_board_snapshot
+    }
+
+    pub(crate) fn sync_board(
+        &mut self,
+        doc: &mut cad_model::Document,
+        kernel: &cad_occt::OcctKernel,
+    ) -> Result<Option<String>, String> {
+        self.sync_board_with(|pcb| crate::board::update(doc, kernel, pcb))
+    }
+
+    fn sync_board_with(
+        &mut self,
+        update: impl FnOnce(&Pcb) -> Result<String, String>,
+    ) -> Result<Option<String>, String> {
+        if !self.board_dirty() {
+            return Ok(None);
+        }
+        let status = update(&self.pcb)?;
+        self.scene_board_snapshot = self.pcb.clone();
+        Ok(Some(status))
+    }
+
+    pub(crate) fn set_status(&mut self, status: String) {
+        self.status = status;
+    }
+
+    pub(crate) fn use_diagnostics(&mut self, diagnostics: crate::diagnostics::Diagnostics) {
+        self.schematic.use_diagnostics(diagnostics);
+    }
+
+    pub(crate) fn confirm_schematic_close(&mut self, scene: Option<&Path>) -> bool {
+        self.schematic.confirm_close(scene)
+    }
+
+    pub(crate) fn pcb_recovery_contents(&self) -> Option<String> {
+        self.board_dirty().then(|| cad_pcb::kicad::write(&self.pcb))
+    }
+
+    pub(crate) fn preserve_on_exit(&self, files: &crate::files::Files, board: Option<String>) {
+        for (extension, contents) in [
+            ("cassch", self.schematic.recovery_contents()),
+            ("kicad_pcb", board),
+        ] {
+            if let Some(contents) = contents {
+                use crate::diagnostics::{Event, Operation, Outcome};
+                let saved = files.preserve_electronics(extension, contents.as_bytes());
+                files.diagnostics().record(Event::new(Operation::Recovery,
+                    if saved.is_ok() { Outcome::Ok } else { Outcome::Error }));
+
+            }
         }
     }
 
@@ -725,6 +805,35 @@ fn copper_anchor(pcb: &Pcb, side: Side, p: Xy, tolerance: f64) -> Option<Anchor>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_scene_resets_board_undo_even_for_an_identical_board() {
+        let mut workspace = Workspace::default();
+        let doc = cad_model::Document::default();
+        workspace.board.checkpoint(workspace.pcb.clone());
+        workspace.use_scene_board(&doc);
+        assert_eq!(workspace.board.undo.len(), 1);
+        workspace.reset_scene_board(&doc);
+        assert!(workspace.board.undo.is_empty());
+    }
+
+    #[test]
+    fn an_outline_only_edit_stays_dirty_until_the_scene_accepts_it() {
+        let mut workspace = Workspace::default();
+        let mut doc = cad_model::Document::default();
+        assert_eq!(workspace.sync_board_with(|_| panic!("unchanged board")), Ok(None));
+        workspace.pcb.thickness_mm = 2.;
+        assert!(workspace.sync_board_with(|_| Err("projection failed".into())).is_err());
+        assert!(workspace.board_dirty());
+
+        // Reentering Electronics must not replace an edited board after an error.
+        workspace.use_scene_board(&doc);
+        assert_eq!(workspace.pcb.thickness_mm, 2.);
+        let kernel = cad_occt::OcctKernel::default();
+        assert!(workspace.sync_board(&mut doc, &kernel).unwrap().is_some());
+        assert!(!workspace.board_dirty());
+        assert_eq!(crate::board::scene_board(&doc).unwrap().thickness_mm, 2.);
+    }
 
     #[test]
     fn dragging_pad_to_pad_routes_the_board() {

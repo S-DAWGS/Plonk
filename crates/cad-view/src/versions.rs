@@ -6,6 +6,7 @@
 use cad_model::Document;
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -86,14 +87,20 @@ pub fn save(
     name: &str,
     auto: bool,
 ) -> Result<Option<Version>, String> {
+    let scene = crate::document_save::destination(scene).map_err(|e| e.to_string())?;
+    let _writer = crate::document_save::lock(&scene).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     cad_io::encode(doc, &mut bytes).map_err(|e| e.to_string())?;
+    save_bytes(&scene, &bytes, name, auto)
+}
+
+/// Archive the bytes already committed by a save. Caller holds the document lock.
+pub(crate) fn save_bytes(scene: &Path, bytes: &[u8], name: &str, auto: bool) -> Result<Option<Version>, String> {
     let existing = list(scene);
     if auto
         && existing
             .first()
-            .and_then(|v| fs::read(&v.path).ok())
-            .is_some_and(|newest| newest == bytes)
+            .is_some_and(|v| same_bytes(&v.path, bytes).unwrap_or(false))
     {
         return Ok(None);
     }
@@ -114,19 +121,31 @@ pub fn save(
         if auto { "a" } else { "n" },
         clean(name)
     ));
-    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    crate::recovery::replace_file(&path, bytes).map_err(|e| e.to_string())?;
     if auto {
-        for old in list(scene).into_iter().filter(|v| v.auto).skip(KEEP_AUTO) {
+        for old in existing.into_iter().filter(|v| v.auto).skip(KEEP_AUTO - 1) {
             let _ = fs::remove_file(old.path);
         }
     }
     Ok(parse(&path))
 }
 
+fn same_bytes(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    for expected in bytes.chunks(buffer.len()) {
+        let chunk = &mut buffer[..expected.len()];
+        file.read_exact(chunk)?;
+        if chunk != expected { return Ok(false); }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 pub fn load(version: &Path) -> Result<Document, String> {
-    fs::read_to_string(version)
-        .map_err(|e| e.to_string())
-        .and_then(|text| cad_io::decode(&text).map_err(|e| e.to_string()))
+    cad_io::read_scene(version)
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago".

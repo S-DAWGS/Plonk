@@ -7,7 +7,7 @@
 # - Stops if Plonk is open, so nothing unsaved is lost. Quit Plonk first.
 # - Checks the new app's signature before touching the installed one.
 # - Swaps the app in place: the Dock keeps pointing at the same path,
-#   /Applications/Plonk.app, and shows the new icon.
+#   /Applications/Plonk.app, and (with its icon cache cleared) shows the new icon.
 # - Adds Plonk to the Dock only if it isn't there yet.
 #
 # For testing: INSTALL_DIR picks another folder, SKIP_DOCK=1 leaves the Dock alone.
@@ -52,7 +52,9 @@ if ! defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q "\"$url\
   defaults write com.apple.dock persistent-apps -array-add "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>$url</string><key>_CFURLStringType</key><integer>15</integer></dict><key>file-label</key><string>Plonk</string></dict><key>tile-type</key><string>file-tile</string></dict>"
   echo "Added Plonk to the Dock"
 fi
-# Restart the Dock so it shows the new icon (it takes a second).
+# The Dock keeps its own copy of app icons and would keep showing the old
+# logo, so drop that copy (the Dock rebuilds it), then restart the Dock.
+rm -f "$(getconf DARWIN_USER_CACHE_DIR)com.apple.dock.iconcache"
 killall Dock 2>/dev/null || true
 sleep 2
 if defaults read com.apple.dock persistent-apps | grep -q "\"$url\""; then

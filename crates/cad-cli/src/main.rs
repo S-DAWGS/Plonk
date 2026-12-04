@@ -1,5 +1,5 @@
 use cad_occt::OcctKernel;
-use std::{env, fs, io, process::ExitCode};
+use std::{env, fs, io, path::Path, process::ExitCode};
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let usage = "usage: cad-cli <check|export-obj|normalize> SCENE\n       cad-cli export-stl SCENE OUT.stl\n       cad-cli check-stl FILE.stl\n       cad-cli export-face-dxf SCENE BODY NX NY NZ OUT.dxf";
@@ -26,10 +26,7 @@ fn run() -> Result<(), String> {
     }
     if let [cmd, path, out] = args.as_slice() {
         if cmd == "export-stl" {
-            let doc = cad_io::decode(
-                &fs::read_to_string(path)
-                    .map_err(|e| format!("{}: {e}", path.to_string_lossy()))?,
-            )?;
+            let doc = cad_io::read_scene(Path::new(path))?;
             let kernel = OcctKernel::default();
             for (index, body) in doc.bodies().iter().enumerate() {
                 if let Err(error) = kernel.evaluate(body).as_ref() {
@@ -52,9 +49,7 @@ fn run() -> Result<(), String> {
     let [cmd, path] = args.as_slice() else {
         return Err(usage.into());
     };
-    let doc = cad_io::decode(
-        &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?,
-    )?;
+    let doc = cad_io::read_scene(Path::new(path))?;
     let out = io::stdout().lock();
     let kernel = OcctKernel::default();
     match cmd.to_str() {
@@ -103,9 +98,7 @@ fn export_face_dxf(
     normal: [&std::ffi::OsString; 3],
     out: &std::ffi::OsStr,
 ) -> Result<(), String> {
-    let doc = cad_io::decode(
-        &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?,
-    )?;
+    let doc = cad_io::read_scene(Path::new(path))?;
     let number = |s: &std::ffi::OsStr| {
         s.to_string_lossy()
             .parse::<f64>()

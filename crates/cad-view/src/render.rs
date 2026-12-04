@@ -21,6 +21,39 @@ fn luminance([r, g, b]: [f32; 3]) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+/// Keep the standard X/Y/Z hues, using saturated ink on light viewports
+/// and brighter strokes on dark ones. Score both ends of the actual gradient.
+pub(crate) fn viewport_axis_colours(palette: crate::theme::colours::Palette) -> [[f32; 3]; 3] {
+    let dark_ink = [[161, 43, 30], [0, 101, 80], [34, 69, 146]];
+    let light_ink = [[255, 128, 97], [69, 223, 168], [137, 183, 255]];
+    let [high, low] = GRADIENT.map(|gain| {
+        luminance(palette.linear(1).map(|channel| (channel * gain).min(1.)))
+    });
+    let linear = |rgb: [[u8; 3]; 3]| rgb.map(|colour| colour.map(egui::ecolor::linear_f32_from_gamma_u8));
+    let score = |rgb: [[f32; 3]; 3]| {
+        rgb.into_iter().map(|colour| {
+            let ink = luminance(colour);
+            let closest = ink.clamp(low, high);
+            (ink.max(closest) + 0.05) / (ink.min(closest) + 0.05)
+        }).fold(f32::INFINITY, f32::min)
+    };
+    let dark = linear(dark_ink);
+    let light = linear(light_ink);
+    if score(dark) >= score(light) { dark } else { light }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_grid_axis_contrast(palette: crate::theme::colours::Palette, name: &str) {
+    for colour in viewport_axis_colours(palette) {
+        let ink = luminance(colour);
+        for sample in 0..=100 {
+            let gain = GRADIENT[1] + (GRADIENT[0] - GRADIENT[1]) * sample as f32 / 100.;
+            let bg = luminance(palette.linear(1).map(|channel| (channel * gain).min(1.)));
+            assert!((ink.max(bg) + 0.05) / (ink.min(bg) + 0.05) >= 3., "{name}: {colour:?}");
+        }
+    }
+}
+
 fn selection_ink(accent: [f32; 3]) -> [f32; 3] {
     // Lift dark custom accents towards white while retaining their hue.
     let light = luminance(accent);

@@ -12,9 +12,12 @@ extern "C" {
 
 #[no_mangle]
 extern "C" fn cascade_menu_action(tag: i32) {
+    let Some(command) = crate::menu_commands::MenuCommand::from_tag(tag) else {
+        return;
+    };
     EVENTS.with(|slot| {
         if let Some(events) = slot.get() {
-            let _ = events.send_event(crate::AppEvent::Menu(tag));
+            let _ = events.send_event(crate::AppEvent::Menu(command));
         }
     });
 }
