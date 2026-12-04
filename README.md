@@ -1,133 +1,97 @@
-# Plonk v0.1
+# Plonk
 
-**Plonk is a CAD app optimised for macOS.** Draw a part, check the fit, and get it ready to 3D print without jumping between apps.
+**A CAD app made for the Mac.**
 
-No subscription and no account. Your files stay on your computer.
+No subscription, no account. Your files stay on your Mac.
 
-## What it does
+## Install
 
-**Model**
-- Draw a rectangle and pull it up into a block. Push and pull any flat face.
-- Sketch lines, circles, arcs, splines, rectangles and polygons on any face or on the ground.
-- Extrude, revolve, loft, sweep and pipe sketches into solids.
-- Holes, fillets, chamfers, shells, drafts, split, and union / subtract / intersect.
-- Mirror, rows, grids and circles of copies.
-- Press **Tab** while a tool runs to type exact sizes, with live dimension lines on the model.
+Plonk runs on Apple silicon Macs (M1 or newer). There's no download yet: your Mac builds it from this folder, then puts it in Applications and the Dock for you.
 
-**Design smarter**
-- **Sizes:** name your numbers (`wall = 2`) and type sums like `wall*2` in any box. Link steps to a size and change it once.
-- **Sketch constraints:** horizontal, vertical, parallel, perpendicular, equal, fixed lengths and radii.
-- **History:** every step listed per body, with edit, remove, jump back, and saved versions.
+**1. Get the tools (once).** Open Terminal and run these three lines one at a time. The CMake line needs [Homebrew](https://brew.sh).
 
-**Make it real**
-- **Heat-set insert holes** in M2 to M6, with a check that there's enough plastic around them.
-- **Printable threads** for bolts and nuts, M3 to M20.
-- **Text** raised or cut into any side, in your Mac's fonts.
-- **Molds:** a two-part mold around any part, with pour hole, vents and alignment pins.
-- **Enclosures:** screw posts, lid lips, vents and cable holes.
+```sh
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+brew install cmake
+```
 
-**3D printing**
-- Slice with CuraEngine and watch the real toolpaths build layer by layer, with print time, grams and cost in S$.
-- **Best way up:** tries every side on the bed and picks the one with the fewest supports.
-- **Printer test kit:** print it once and Plonk learns your printer's real gaps and insert hole sizes.
-- **Strength check:** how much load a printed part takes before it breaks, layer direction included.
-- Export STL, 3MF and STEP, or open the part straight in Cura.
+**2. Install Plonk.** In Terminal, go into this folder and run:
 
-**Check before you print**
-- **Fit Check** and **Motion Studio:** gaps between parts, and hinges or sliders moved through their range to find collisions.
-- **Section view:** slide a cut through the model to see inside.
-- **Simulation:** stress, airflow and heat inside a box.
+```sh
+sh scripts/package-macos.sh && sh scripts/install-macos.sh
+```
 
-**Electronics**
-- Draw a schematic and test the circuit, with a categorised parts library and a part tester.
-- Lay out the board, export to KiCad, and make Gerber files for JLCPCB.
-- The board shows up in 3D, ready to design a case around.
+The first time takes a while (it builds the 3D geometry engine). When it's done, Plonk is in Applications and on your Dock. Open it like any other app.
 
-**Scan and share**
-- Scan real objects with an iPhone's LiDAR sensor (`apps/ios-scan`) and design a case around the scan.
-- Export USDZ to see your model at real size in iPhone AR.
-- Animate parts and play them back.
+**To update,** quit Plonk and run step 2 again. It's much quicker after the first time.
 
-**Feels good to use**
-- ⌘K to search every command.
-- Touch mode for iPad-style use, adjustable panel transparency, a window that remembers its size, and autosave.
+New here? The [user guide](docs/USER_GUIDE.md) walks you through your first part.
 
-## Get started
+## Features
 
-You need an Apple silicon Mac, [Rustup](https://rustup.rs/), Xcode Command
-Line Tools, and CMake on your PATH. The checkout pins Rust in
-`rust-toolchain.toml`. Run from the checkout root:
+* **Modelling** — sketch on any face, then extrude, revolve, loft, sweep and pipe. Holes, fillets, chamfers, shells, drafts, Booleans, mirrors and patterns. Press **Tab** mid-tool to type exact sizes.
+* **Design smarter** — named sizes (`wall = 2`) and sums like `wall*2` in any box, sketch constraints, and a full history with saved versions.
+* **Make it real** — heat-set insert holes (M2–M6), printable threads (M3–M20), raised or cut text in your Mac's fonts, two-part molds and enclosures.
+* **3D printing** — slice with CuraEngine and watch the real toolpaths build layer by layer, with time, grams and cost in S$. Plonk finds the best way up and learns your printer from a test kit.
+* **Check before you print** — Fit Check, Motion Studio for hinges and sliders, section view, and stress, airflow and heat simulation.
+* **Strength check** — estimate how print-layer direction affects strength. Verify critical parts with physical tests.
+* **Electronics** — schematics with a circuit tester, board layout, KiCad export and Gerbers for JLCPCB. The board shows up in 3D, ready for a case.
+* **Scan and share** — scan real objects with an iPhone's LiDAR ([`apps/ios-scan`](apps/ios-scan/README.md)), export USDZ for AR, and animate parts.
+* **Extras** — ⌘K command search, Touch mode, adjustable panel transparency, autosave with crash recovery, and STL, 3MF and STEP export.
+
+## Try it
+
+Open any file in [`examples/`](examples): a mounting plate, threaded fits, a switch enclosure, a USB LED board and more.
+
+| Key | Does | Key | Does |
+|---|---|---|---|
+| ⌘K | Search all commands | Tab | Type exact values |
+| R / E / P | Rectangle, Extrude, Pull | H / L / K / W | Hole, Fillet, Chamfer, Shell |
+| I / C / A | Line, circle, arc | M / T | Move, Rotate |
+| N | Mirror and pattern | D | Measure |
+| 1 2 3 4 | Pick sketches, edges, faces, bodies | 5 6 7 8 | Top, front, right, iso |
+| ⌘D | Duplicate | ⌘Z / ⇧⌘Z | Undo / redo |
+
+More guides: [Threads](docs/THREADS.md) · [Print strength](docs/PRINT_STRENGTH.md) · [Motion and fit](docs/MOTION_AND_FIT.md) · [Simulation](docs/SIMULATION.md) · [Stress](docs/STRESS_ANALYSIS.md) · [Airflow](docs/AIRFLOW_ANALYSIS.md) · [Heat](docs/THERMAL.md)
+
+## Privacy
+
+Plonk works offline and keeps everything on your Mac.
+
+* No account and no cloud. Scenes, autosaves and settings live in your files and in `~/Library/Application Support/Plonk`.
+* Slicing runs the CuraEngine from your own Cura install, on your Mac.
+* [Local diagnostics](docs/local-diagnostics.md) record timings and outcomes only, never filenames or geometry, and never leave your Mac unless you share them.
+
+## Contributing
+
+Plonk is written in Rust, one crate per part of the app:
+
+| Crate | What it does |
+|---|---|
+| `cad-model` | Bodies, sketches, steps, sizes, undo |
+| `cad-occt` | Exact 3D geometry through Open CASCADE |
+| `cad-io` | Scene files, STL, 3MF, OBJ, DXF |
+| `cad-view` | The Mac app: viewport, tools and panels |
+| `cad-fit` | Fit Check, Motion Studio, inserts, enclosures |
+| `cad-sim` | Stress, airflow and heat |
+| `cad-motion` | Hinges and sliders |
+| `cad-pcb` / `cad-sch` | Circuit boards and schematics |
+| `cad-cli` | Command-line checks and exports |
+
+To run straight from the source while you work on it:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo run --release --locked -p cad-view -- examples/parts/four-hole-mounting-plate.cadscene
 ```
 
-The first build compiles Open CASCADE from source. Later builds can reuse
-the same target directory. See [Contributing](CONTRIBUTING.md) for setup
-checks, test commands, and when to run the Cura and Metal tests.
+Run the tests with `cargo test --workspace --release --locked`. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup checks and when to run the Cura and Metal tests.
 
-To make a proper Mac app (`Plonk.app`):
+## License
 
-```sh
-sh scripts/package-macos.sh
-```
-
-To install it in Applications and keep it in the Dock (quit Plonk first; run it
-again after each update):
-
-```sh
-sh scripts/install-macos.sh
-```
-
-New to Plonk? The [user guide](docs/USER_GUIDE.md) walks you through your first part. Try the example files in [`examples/`](examples) too.
-
-## Handy shortcuts
-
-| Key | Does |
-|---|---|
-| ⌘K | Search all commands |
-| Tab | Type exact values while a tool runs |
-| R / E / P | Rectangle, Extrude, Pull face |
-| H / L / K / W | Hole, Fillet, Chamfer, Shell |
-| M / T | Move, Rotate |
-| I / C / A | Sketch line, circle, arc |
-| N | Mirror and pattern |
-| D | Measure |
-| 1 2 3 4 | Pick sketches, edges, faces or bodies |
-| 5 6 7 8 | Top, front, right and iso views |
-| ⌘D | Duplicate |
-| ⌘Z / ⇧⌘Z | Undo / redo |
-
-## More docs
-
-- [User guide](docs/USER_GUIDE.md)
-- [Threads](docs/THREADS.md) · [Print strength](docs/PRINT_STRENGTH.md) · [Motion and fit](docs/MOTION_AND_FIT.md)
-- [Simulation](docs/SIMULATION.md) · [Stress](docs/STRESS_ANALYSIS.md) · [Airflow](docs/AIRFLOW_ANALYSIS.md) · [Heat](docs/THERMAL.md)
-- [iPhone scanner](apps/ios-scan/README.md)
-
-## How it's built
-
-Plonk is written in Rust. Each part of the app lives in its own crate:
-
-| Crate | What it does |
-|---|---|
-| `cad-model` | The model: bodies, sketches, steps, sizes, undo |
-| `cad-occt` | Exact 3D geometry through Open CASCADE |
-| `cad-io` | Scene files, STL, 3MF, OBJ, DXF |
-| `cad-view` | The Mac app: viewport, tools and panels |
-| `cad-fit` | Fit Check, Motion Studio, inserts and enclosure tools |
-| `cad-sim` | Stress, airflow and heat |
-| `cad-motion` | Hinges and sliders |
-| `cad-pcb` / `cad-sch` | Circuit boards and schematics |
-| `cad-cli` | Command-line checks and exports |
-
-Run the tests:
-
-```sh
-cargo test --workspace --release --locked
-```
+Plonk's own source and docs are under the [MIT License](LICENSE). [Third-party components and fonts](THIRD_PARTY_NOTICES.md) keep their own licenses. The steps above are for building your own copy, not for redistributing a packaged app.
 
 ## Credits
 
-Designed and built by Sol. Plonk is built on [Open CASCADE Technology](https://dev.opencascade.org/) for its 3D geometry, with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs/) for the interface and drawing.
+Designed and built by Sol. Thanks to the [Open CASCADE](https://github.com/Open-Cascade-SAS/OCCT), [egui](https://github.com/emilk/egui), [wgpu](https://wgpu.rs/) and [winit](https://github.com/rust-windowing/winit) contributors. Direct slicing uses [UltiMaker CuraEngine](https://github.com/Ultimaker/CuraEngine) from your own Cura installation.

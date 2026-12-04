@@ -6,3 +6,6 @@
 
 # Plonk scene versions (History panel)
 .*.cadscene.versions/
+
+# macOS Finder files
+.DS_Store

@@ -1,0 +1,45 @@
+name: Bug report
+description: Something in Plonk doesn't work as expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open examples/parts/four-hole-mounting-plate.cadscene
+        2. Select the top face and press P
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plonk version or commit
+      placeholder: e.g. main at e711707
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: e.g. MacBook Air M2, macOS 15.2
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Scene file or screenshot
+      description: Attach a .cadscene file if you can share it. Leave out anything private.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Error messages, Cura version for slicing problems, or whether it worked before.

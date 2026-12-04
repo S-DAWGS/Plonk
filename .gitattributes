@@ -1,0 +1,14 @@
+# Keep line endings stable for text files, whatever the checkout.
+* text=auto eol=lf
+
+# Plonk scenes and schematics are plain text.
+*.cadscene text eol=lf
+*.cassch   text eol=lf
+
+# Never merge or diff these as text.
+*.stl  binary
+*.png  binary
+*.obj  -diff
+*.icns binary
+*.3mf  binary
+*.usdz binary

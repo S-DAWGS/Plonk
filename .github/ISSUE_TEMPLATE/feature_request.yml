@@ -1,0 +1,20 @@
+name: Idea
+description: Suggest something Plonk could do.
+labels: [idea]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to make or do?
+      description: The real part or task. This helps more than a feature name.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it today?
+      description: Another app, a workaround, or not at all.
