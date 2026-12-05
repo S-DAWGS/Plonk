@@ -147,11 +147,10 @@ pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'s
 fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<([f64; 3], [f64; 3])> {
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for b in bodies {
-        if let Ok((l, h)) = crate::mold::bounds(kernel, b) {
-            for k in 0..3 {
-                low[k] = low[k].min(l[k]);
-                high[k] = high[k].max(h[k]);
-            }
+        let (l, h) = crate::mold::bounds(kernel, b).ok()?;
+        for k in 0..3 {
+            low[k] = low[k].min(l[k]);
+            high[k] = high[k].max(h[k]);
         }
     }
     low[0].is_finite().then_some((low, high))
@@ -308,7 +307,14 @@ impl Panel {
     /// The parts as they'll print (shown or selected ones, tilted in the
     /// workspace), as their own document so nothing touches the real one.
     pub fn print_set(&self, doc: &Document, selected: &[BodyId]) -> Result<Document, String> {
-        Ok(Document::from_bodies(tilted(&bodies(doc, selected)?, self.active_tilt())?))
+        let mut set = Document::from_bodies(tilted(&bodies(doc, selected)?, self.active_tilt())?);
+        let export_ids: Vec<_> = set.ids().collect();
+        for (export_id, (source_id, _)) in export_ids.into_iter().zip(print_parts(doc, selected)) {
+            let mut info = set.body_info(export_id);
+            info.name = doc.body_info(source_id).name;
+            set.set_body_info(export_id, info);
+        }
+        Ok(set)
     }
 
     /// What the viewport draws in the 3D Print workspace: the shown parts
@@ -323,6 +329,10 @@ impl Panel {
             Ok(turned) => shown.into_iter().map(|(id, _)| id).zip(turned).collect(),
             Err(_) => shown,
         }
+    }
+
+    fn direct_slicing_available(&self) -> bool {
+        !self.workspace || matches!(self.bed, Bed::Ender3)
     }
 
     pub fn busy(&self) -> bool {
@@ -348,7 +358,7 @@ impl Panel {
 
     /// Slice in the background just to look at the toolpaths.
     fn start_preview(&mut self, doc: &Document, selected: &[BodyId]) -> Result<(), String> {
-        if matches!(self.bed, Bed::Custom { .. }) && self.workspace {
+        if !self.direct_slicing_available() {
             return Err("The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed.".into());
         }
         if self.preview_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
@@ -549,7 +559,7 @@ impl Panel {
                     self.message = Some("The slicing worker stopped before finishing.".into());
                     self.job = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
             }
         }
         let mut start = false;
@@ -573,10 +583,13 @@ impl Panel {
                         ui.visuals_mut().widgets.active.bg_fill = look.accent;
                     }
                     let accent = look.accent;
-                    ui.horizontal(|ui| {
-                        ui.heading("3D Print");
+                    ui.heading("3D Print");
+                    ui.weak(if self.direct_slicing_available() {
+                        "Ender-3 · slice in Plonk"
+                    } else {
+                        "Custom printer · export to your slicer"
                     });
-                    ui.label(egui::RichText::new(PROFILE).weak());
+                    ui.add_space(6.);
                     // Prepare → Preview → Export.
                     ui.horizontal(|ui| {
                         for (k, step) in Step::ALL.into_iter().enumerate() {
@@ -604,7 +617,7 @@ impl Panel {
                             Step::Prepare => {
                                 self.prepare_ui(ui, doc, kernel, selected, count);
                             }
-                            Step::Preview => self.preview_ui(ui, &mut preview_now),
+                            Step::Preview => self.preview_ui(ui, count, &mut preview_now),
                             Step::Export => self.export_ui(ui, doc, kernel, selected, count, busy, &mut start),
                         }
                         if let Some(next) = self.step.next() {
@@ -627,10 +640,13 @@ impl Panel {
                     ui.separator();
                     self.export_ui(ui, doc, kernel, selected, count, busy, &mut start);
                     ui.separator();
-                    self.preview_ui(ui, &mut preview_now);
+                    self.preview_ui(ui, count, &mut preview_now);
                 });
         }
         self.open = open;
+        // Changing the bed, tilt or profile in this frame invalidates its preview
+        // before the viewport draws, not one frame after the controls change.
+        self.check_preview(doc, selected);
         if preview_now {
             if let Err(error) = self.start_preview(doc, selected) {
                 self.preview_message = Some(error);
@@ -646,31 +662,44 @@ impl Panel {
         if !self.workspace {
             ui.heading(PROFILE);
         }
-        if self.profile.ui(ui) {
-            self.preview_job = None;
-            self.preview_message = None;
-            self.preview.toolpath = None;
-            self.orient = None;
-            self.confirmed = false;
-            self.profile.save();
-        }
-        ui.label(egui::RichText::new(self.profile.summary()).weak());
         if self.workspace {
-            ui.separator();
-            self.setup_ui(ui, doc, kernel, selected);
+            ui.group(|ui| self.setup_ui(ui, doc, kernel, selected));
+            ui.add_space(6.);
         }
-        ui.separator();
-        self.orient_ui(ui, doc, kernel, selected);
-        ui.separator();
-        if crate::calibration::ui(ui) {
-            self.make_kit = true;
-        }
+        ui.group(|ui| {
+            ui.strong(if self.direct_slicing_available() {
+                "Filament, quality & supports"
+            } else {
+                "Estimates in Plonk"
+            });
+            if !self.direct_slicing_available() {
+                ui.weak("Choose the actual filament and support settings in your printer’s slicer.");
+            }
+            if self.profile.ui(ui) {
+                self.preview_message = None;
+                self.orient = None;
+                self.confirmed = false;
+                self.profile.save();
+            }
+            if self.direct_slicing_available() {
+                ui.weak(self.profile.summary());
+            }
+        });
+        ui.add_space(6.);
+        ui.group(|ui| self.orient_ui(ui, doc, kernel, selected));
+        ui.add_space(4.);
+        ui.collapsing("Printer calibration", |ui| {
+            if crate::calibration::ui(ui) {
+                self.make_kit = true;
+            }
+        });
     }
 
     /// The bed and the print-only tilt (3D Print workspace).
     fn setup_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
-        ui.strong("Bed");
-        ui.horizontal(|ui| {
+        ui.strong("Printer & bed");
+        let previous_bed = self.bed;
+        ui.horizontal_wrapped(|ui| {
             let custom = matches!(self.bed, Bed::Custom { .. });
             if ui.selectable_label(!custom, "Ender-3").on_hover_text("220 × 220 mm plate. The tested printer: Plonk makes its G-code").clicked() {
                 self.bed = Bed::Ender3;
@@ -686,8 +715,12 @@ impl Panel {
                     ui.add(egui::DragValue::new(v).speed(1.).clamp_range(20. ..=2000.).suffix(" mm").custom_parser(crate::params::parse));
                 }
             });
-            ui.weak("Plonk shows and checks the fit; slice it with the printer's own slicer (Export step).");
         }
+        if self.bed != previous_bed {
+            self.confirmed = false;
+            self.preview_message = None;
+        }
+        ui.add_space(4.);
         ui.strong("Tilt for printing");
         let before = self.tilt;
         ui.horizontal(|ui| {
@@ -710,8 +743,8 @@ impl Panel {
             self.orient = None;
         }
         ui.weak("For printing only: your model isn't turned or changed.");
-        if self.refresh_prep(doc, selected) {
-            let (size, over) = fit_bounds(self.print_bounds(doc, selected, kernel), self.bed);
+        if let Some(bounds) = self.print_bounds(doc, selected, kernel) {
+            let (size, over) = fit_bounds(Some(bounds), self.bed);
             let room = self.bed.envelope();
             let text = format!(
                 "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0})",
@@ -722,6 +755,8 @@ impl Panel {
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 110, 100), format!("Too big in {}: {text}", over.join(" and ")));
             }
+        } else if body_count(doc, selected) > 0 {
+            ui.weak("Couldn’t check print size. Check the selected bodies before exporting.");
         }
     }
 
@@ -763,25 +798,23 @@ impl Panel {
 
     /// Save G-code with the tested preset, or hand the part to another slicer.
     fn export_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], count: usize, busy: bool, start: &mut bool) {
-        let custom = self.workspace && matches!(self.bed, Bed::Custom { .. });
-        if custom {
-            ui.colored_label(
-                egui::Color32::from_rgb(240, 160, 90),
-                "G-code is only for the tested Ender-3. For this custom bed, export a 3MF or STL and slice it with the printer's own slicer.",
-            );
+        let direct = self.direct_slicing_available();
+        if direct {
+            ui.strong("Save printer G-code");
+            ui.weak("Ender-3 preset · one filament · skirt on the first layer");
+            let preset = format!("Use the Ender-3 / {} preset", self.profile.material().name);
+            ui.checkbox(&mut self.confirmed, preset);
         }
-        ui.label("Skirt around the first layer. For other printers or presets, use Open in Cura or export a 3MF.");
-        let preset = format!("Use this Ender-3 / {} preset", self.profile.material().name);
-        ui.checkbox(&mut self.confirmed, preset);
         if busy {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("CuraEngine is slicing…");
             });
         }
-        if ui
-            .add_enabled(self.confirmed && !busy && count > 0 && !custom, egui::Button::new("Slice & Save G-code…"))
-            .clicked()
+        if direct
+            && ui
+                .add_enabled(self.confirmed && !busy && count > 0, egui::Button::new("Slice & Save G-code…"))
+                .clicked()
         {
             *start = true;
         }
@@ -796,19 +829,20 @@ impl Panel {
             }
         }
         if self.workspace {
-            ui.separator();
-            ui.strong("Other slicers");
+            if direct { ui.separator(); }
+            ui.strong("Export to another slicer");
+            ui.weak("For multiple filaments, use 3MF to keep bodies separate. Assign body and support filaments in your printer’s slicer.");
             if self.tilt != [0., 0.] {
                 ui.weak(format!("These export the parts tilted X {}° Y {}°, as on the bed.", self.tilt[0], self.tilt[1]));
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Export 3MF…").on_hover_text("Each part as its own object, in mm: Cura, PrusaSlicer, Bambu Studio").clicked() {
+                if ui.add_enabled(count > 0, egui::Button::new("Export 3MF…")).on_hover_text("Each part as its own object, in mm: Cura, PrusaSlicer, Bambu Studio").clicked() {
                     self.export_mesh(doc, kernel, selected, true);
                 }
-                if ui.button("Export STL…").on_hover_text("A mesh for any slicer").clicked() {
+                if ui.add_enabled(count > 0, egui::Button::new("Export STL…")).on_hover_text("A mesh for any slicer").clicked() {
                     self.export_mesh(doc, kernel, selected, false);
                 }
-                if ui.button("Open in Cura").on_hover_text("Choose any printer and preset there").clicked() {
+                if ui.add_enabled(count > 0, egui::Button::new("Open in Cura")).on_hover_text("Choose any printer and preset there").clicked() {
                     self.request = Some(crate::modeling::Request::OpenCura);
                 }
             });
@@ -888,9 +922,10 @@ impl Panel {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, preview_now: &mut bool) {
+    fn preview_ui(&mut self, ui: &mut egui::Ui, count: usize, preview_now: &mut bool) {
         use crate::print_preview::{duration, grams, Kind};
-        ui.strong("Preview");
+        ui.strong("Before slicing");
+        ui.weak("Geometry estimates, not the printer’s toolpaths.");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
             .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, before slicing.");
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
@@ -915,12 +950,21 @@ impl Panel {
                 ),
             );
         }
-        ui.horizontal(|ui| {
+        ui.separator();
+        ui.strong("Sliced toolpaths");
+        if !self.direct_slicing_available() {
+            ui.weak("For a custom printer, export a 3MF and open its layer preview in your printer’s slicer.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             if self.preview_job.is_some() {
                 ui.spinner();
                 ui.label("Slicing for the preview…");
+                if ui.button("Cancel").clicked() {
+                    self.preview_job = None;
+                }
             } else if ui
-                .button(if self.preview.toolpath.is_some() { "Slice again" } else { "Slice preview" })
+                .add_enabled(count > 0, egui::Button::new(if self.preview.toolpath.is_some() { "Slice again" } else { "Slice preview" }))
                 .on_hover_text("Slice with CuraEngine and show the real toolpaths on the model")
                 .clicked()
             {
@@ -928,8 +972,12 @@ impl Panel {
             }
             if self.preview.toolpath.is_some() && ui.button("Hide toolpaths").clicked() {
                 self.preview.toolpath = None;
+                self.preview.playing = false;
             }
         });
+        if count == 0 {
+            ui.weak("Show or select a solid body first.");
+        }
         if let Some(message) = &self.preview_message {
             ui.colored_label(egui::Color32::LIGHT_RED, message);
         }
@@ -1003,7 +1051,7 @@ impl Panel {
         selected: &[BodyId],
         path: PathBuf,
     ) -> Result<(), String> {
-        if matches!(self.bed, Bed::Custom { .. }) && self.workspace {
+        if !self.direct_slicing_available() {
             return Err("Plonk only makes G-code for the tested Ender-3. Export a 3MF or STL for this printer.".into());
         }
         let bodies = self.print_set(doc, selected)?.bodies().to_vec();
@@ -1453,6 +1501,21 @@ mod tests {
     }
 
     #[test]
+    fn custom_printers_do_not_use_the_ender3_engine() {
+        let mut panel = Panel {
+            workspace: true,
+            bed: Bed::Custom { width: 260., depth: 260., height: 260. },
+            ..Panel::default()
+        };
+        let doc = Document::default();
+        assert!(!panel.direct_slicing_available());
+        assert!(panel.start_preview(&doc, &[]).unwrap_err().contains("custom bed"));
+        assert!(panel.start(&doc, &[], "not-written.gcode".into()).unwrap_err().contains("only makes G-code"));
+        panel.bed = Bed::Ender3;
+        assert!(panel.direct_slicing_available());
+    }
+
+    #[test]
     fn a_short_command_returns_its_output_in_time() {
         let mut echo = Command::new("/bin/echo");
         echo.arg("Cura_SteamEngine version 5.13.0");
@@ -1668,6 +1731,25 @@ mod tests {
             }
             panel.check_preview(&doc, selection);
             assert!(panel.preview.toolpath.is_none(), "stale input {change} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_multi_body_handoff_exports_named_objects() {
+        let mut doc = block_doc();
+        doc.add(Body::new([21., 0., 0.], [25., 5., 5.]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        for (id, name) in ids.into_iter().zip(["Switch housing", "Snap insert"]) {
+            let mut info = doc.body_info(id);
+            info.name = name.into();
+            doc.set_body_info(id, info);
+        }
+        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let set = panel.print_set(&doc, &[]).unwrap();
+        let output = cad_io::write_3mf(&set, &OcctKernel::default()).unwrap();
+        assert_eq!(output.objects, 2);
+        for name in ["Switch housing", "Snap insert"] {
+            assert!(output.bytes.windows(name.len()).any(|w| w == name.as_bytes()));
         }
     }
 

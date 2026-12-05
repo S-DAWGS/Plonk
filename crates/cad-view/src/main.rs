@@ -38,6 +38,7 @@ mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
 mod recovery;
+mod roadmap;
 mod render;
 mod offscreen;
 mod scan;
@@ -223,6 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_panel.profile = print_profile::PrintProfile::load();
     let mut outliner = outliner::Outliner::default();
     let mut touch_bar = touch::Bar::default();
+    let mut show_roadmap = false;
     let mut show_layers = true;
     let mut show_inspector = true;
     let mut modeling = modeling::Modeling::default();
@@ -340,6 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 MenuRoute::OpenSchematic => electronics.tab = Some(board_editor::Tab::Schematic),
                 MenuRoute::OpenBoard => electronics.tab = Some(board_editor::Tab::Board),
                 MenuRoute::OpenDesign => electronics.tab = None,
+                MenuRoute::Roadmap => show_roadmap = true,
                 MenuRoute::ElectronicsFile => {
                     if electronics.tab == Some(board_editor::Tab::Board)
                         && matches!(command, Menu::Save | Menu::SaveAs)
@@ -1054,6 +1057,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
+                        roadmap::show(ctx, &mut show_roadmap);
                     });
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                     let result = renderer.draw(
@@ -1090,6 +1094,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                     theme::colours::editor(ctx);
+                    roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.

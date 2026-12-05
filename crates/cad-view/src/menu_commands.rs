@@ -73,6 +73,7 @@ menu_commands! {
     ShowSchematic = 80,
     ShowBoard = 81,
     ShowDesign = 82,
+    Roadmap = 83,
     Quit = 90,
 }
 
@@ -83,6 +84,7 @@ pub(crate) enum MenuRoute {
     OpenSchematic,
     OpenBoard,
     OpenDesign,
+    Roadmap,
     ElectronicsFile,
     SelectText,
     Design,
@@ -100,6 +102,7 @@ impl MenuCommand {
             ShowSchematic => MenuRoute::OpenSchematic,
             ShowBoard => MenuRoute::OpenBoard,
             ShowDesign => MenuRoute::OpenDesign,
+            Roadmap => MenuRoute::Roadmap,
             Open | Save | SaveAs if electronics_open => MenuRoute::ElectronicsFile,
             _ if electronics_open => MenuRoute::Ignore,
             SelectAll if typing => MenuRoute::SelectText,
@@ -149,7 +152,7 @@ mod tests {
         for &(_, tag) in MenuCommand::TAGS {
             assert_eq!(MenuCommand::from_tag(tag).unwrap().tag(), tag);
         }
-        for unused in [0, 39, 47, 79, 83, 91] {
+        for unused in [0, 39, 47, 79, 84, 91] {
             assert!(MenuCommand::from_tag(unused).is_none(), "{unused}");
         }
     }
@@ -166,6 +169,7 @@ mod tests {
                         80 => MenuRoute::OpenSchematic,
                         81 => MenuRoute::OpenBoard,
                         82 => MenuRoute::OpenDesign,
+                        83 => MenuRoute::Roadmap,
                         1..=3 if electronics => MenuRoute::ElectronicsFile,
                         _ if electronics => MenuRoute::Ignore,
                         25 if typing => MenuRoute::SelectText,

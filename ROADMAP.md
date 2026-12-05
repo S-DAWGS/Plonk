@@ -12,10 +12,10 @@ Where Plonk is heading, and where help is most welcome. This is a direction, not
 
 | Area | What needs doing |
 |---|---|
-| Recovery | Let you skip a recovery prompt for later, and never hide an autosave that's newer than its saved file |
+| Recovery | Let you skip a recovery prompt for later, and never hide an autosave that's newer than its saved file "probably have an icon running during autosave, |
 | Speed | Keep heavy work (slicing, meshing, simulation) off the screen so Plonk never freezes |
 | Diagnostics | Report it once if the local log can't be written |
-| Testing | More example scenes that save, reopen and export in the test suite |
+| User Testing | More example scenes that save, reopen and export in the test suite, real life examples/application of software being used |
 
 ## Next
 

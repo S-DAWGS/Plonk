@@ -52,6 +52,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuShowSchematic = 80,
     PlonkMenuShowBoard = 81,
     PlonkMenuShowDesign = 82,
+    PlonkMenuRoadmap = 83,
     PlonkMenuQuit = 90,
 };
 
@@ -184,6 +185,7 @@ void cascade_install_menu(void) {
 
     NSMenu *help = submenu(bar, @"Help");
     command(help, @"Search Commands…", @"k", cmd, PlonkMenuCommandPalette);
+    command(help, @"Roadmap", @"", 0, PlonkMenuRoadmap);
     NSApp.helpMenu = help;
     NSApp.mainMenu = bar;
 }
