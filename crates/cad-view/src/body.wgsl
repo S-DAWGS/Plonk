@@ -7,6 +7,7 @@ struct Camera {
     centre: vec4<f32>,     // xyz: view centre (mm), w: 1 / view radius
     pan_scale: vec4<f32>,  // pan x, pan y, horizontal scale, vertical scale
     style: vec4<f32>,      // perspective (0/1), clay (0/1), hovered face, selected face (-1: none)
+    depth: vec4<f32>,      // clip depth offset, scale, padding
     model: mat4x4<f32>,    // the body's pose (Motion Studio), identity when not moved
     colours: array<vec4<f32>, 5>,
 }
@@ -72,7 +73,7 @@ fn shade(normal: vec3<f32>, curved: bool) -> vec3<f32> {
     if which == camera.style.w {
         color = 0.65 * color + 0.35 * camera.colours[4].xyz;
     }
-    return Corner(vec4<f32>(xy, 0.5 - q.z * 0.25, 1.0), color);
+    return Corner(vec4<f32>(xy, camera.depth.x - q.z * camera.depth.y, 1.0), color);
 }
 
 @fragment fn fragment(input: Corner) -> @location(0) vec4<f32> {

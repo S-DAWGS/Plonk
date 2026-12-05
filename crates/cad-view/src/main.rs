@@ -1738,6 +1738,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &kernel,
                     );
                 }
+                render_view = modeling.extrusion_view(render_view, &shown, &kernel);
                 let chosen =
                     if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
                         inspector.all(&doc)

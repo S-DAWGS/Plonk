@@ -1569,3 +1569,99 @@ fn rectangle_then_extrude_previews_the_whole_prism_from_the_first_move() {
         }
     }
 }
+
+fn offset_rectangle_extrusion(kernel: &OcctKernel) -> (Document, Modeling) {
+    let mut doc = Document::default();
+    let mut model = Modeling::default();
+    let plane = Plane {
+        origin: [0.; 3],
+        normal: [0., 0., 1.],
+    };
+    model.tool = Tool::SketchRect {
+        plane: Some(plane),
+        start: Some([0., -42., 0.]),
+    };
+    model.typed_size = [16., 16.];
+    model.apply_typed(&mut doc, kernel);
+    let profile = cad_model::closed_loops(doc.curves()).remove(0);
+    model.extrude = Some((profile, None));
+    model.tool = Tool::SketchExtrude {
+        anchor: [0.; 2],
+        per_mm: [0., 0.01],
+        distance: 25.,
+    };
+    (doc, model)
+}
+
+#[test]
+fn offset_rectangle_extrusion_keeps_visible_preview_faces_inside_depth_range() {
+    use cad_model::Tessellator;
+    let kernel = OcctKernel::default();
+    let (doc, model) = offset_rectangle_extrusion(&kernel);
+    let preview = model.preview(&doc, &kernel);
+    assert_eq!(preview.len(), 1);
+    let mesh = kernel.shared_mesh(&preview[0].1);
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5)
+        .including_workplane(doc.active_workplane());
+    let expanded = model.extrusion_view(view, &preview, &kernel);
+    assert_eq!(view.ray([0.2, -0.3]), expanded.ray([0.2, -0.3]));
+    let mut visible = 0;
+    let mut formerly_clipped = false;
+    for &vertex in &mesh.vertices {
+        let [x, y, depth] = expanded.project(vertex);
+        let old = view.project(vertex);
+        assert_eq!([x, y], [old[0], old[1]]);
+        let reconstructed = expanded.unproject([x, y], depth);
+        let error =
+            glam::DVec3::from_array(reconstructed).distance(glam::DVec3::from_array(vertex));
+        assert!(error < 1e-4, "projection round-trip error: {error}");
+        formerly_clipped |= !(0.0..=1.0).contains(&old[2]);
+        if x.abs() < 1. && y.abs() < 1. {
+            visible += 1;
+            assert!((0.0..=1.0).contains(&depth), "{vertex:?} clips at {depth}");
+        }
+    }
+    assert!(
+        visible >= 4,
+        "the fixture must show the rectangle in the viewport"
+    );
+    assert!(
+        formerly_clipped,
+        "the fixture must exceed the old clipping range"
+    );
+}
+
+#[test]
+#[ignore = "requires a working graphics adapter"]
+fn offset_rectangle_extrusion_gpu_renders_previously_clipped_faces() {
+    use crate::offscreen::{render_rgba, RenderOptions};
+    let kernel = OcctKernel::default();
+    let (doc, model) = offset_rectangle_extrusion(&kernel);
+    let preview = model.preview(&doc, &kernel);
+    let [(id, body)] = preview.as_slice() else {
+        panic!("expected one preview body");
+    };
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5)
+        .including_workplane(doc.active_workplane());
+    let expanded = model.extrusion_view(view, &preview, &kernel);
+    let options = RenderOptions {
+        width: 192,
+        height: 128,
+        background: [0; 4],
+        ..RenderOptions::default()
+    };
+    let coverage = |view| {
+        let scene = project_bodies(std::iter::once((*id, body)), &kernel, view, None);
+        render_rgba(&scene, &options)
+            .unwrap()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] != 0)
+            .count()
+    };
+    let clipped = coverage(view);
+    let full = coverage(expanded);
+    assert!(
+        full > clipped,
+        "fixed render shows {full} pixels; clipped shows {clipped}"
+    );
+}

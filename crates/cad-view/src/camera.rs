@@ -200,6 +200,8 @@ pub struct BodyCamera {
     pub pan_scale: [f32; 4],
     /// Perspective (0 or 1), clay (0 or 1), hovered face, selected face (−1: none).
     pub style: [f32; 4],
+    /// Clip depth offset and scale; z/w are padding for WGSL alignment.
+    pub depth: [f32; 4],
     /// Where the body is posed (a hinge angle, a slider position): applied to its
     /// mesh before the camera. Identity when it sits where it was modelled.
     pub model: [[f32; 4]; 4],
@@ -220,6 +222,8 @@ pub struct View {
     vertical: f32,
     pan: [f32; 2],
     perspective: bool,
+    /// Far and near limits along the view axis, in view-radius units.
+    depth_range: [f32; 2],
     /// A body drawn somewhere other than where it was modelled: p' = R p + t,
     /// applied before the camera (Motion Studio playback). `None` for most views.
     pose: Option<(DMat3, DVec3)>,
@@ -251,6 +255,7 @@ impl View {
             vertical: 0.53 * camera.zoom * aspect.min(1.),
             pan: camera.pan,
             perspective: camera.perspective,
+            depth_range: [-2., 2.],
             pose: None,
         }
     }
@@ -287,6 +292,7 @@ impl View {
     pub fn uniform(self) -> BodyCamera {
         let rotation = glam::Mat4::from_quat(self.rotation);
         let centre = self.centre.as_vec3();
+        let (offset, scale) = self.depth_transform();
         BodyCamera {
             colours: [2, 3, 4, 5, 0].map(|i| {
                 let [r, g, b] = crate::theme::colours::active().linear(i);
@@ -296,6 +302,7 @@ impl View {
             centre: [centre.x, centre.y, centre.z, (1. / self.radius) as f32],
             pan_scale: [self.pan[0], self.pan[1], self.horizontal, self.vertical],
             style: [f32::from(u8::from(self.perspective)), 0., -1., -1.],
+            depth: [offset, scale, 0., 0.],
             model: self
                 .pose
                 .map_or(glam::Mat4::IDENTITY, |(r, t)| {
@@ -366,11 +373,42 @@ impl View {
         self
     }
 
+    /// Extend the clipping range without changing the view centre, the screen
+    /// projection or the mouse ray. Bounds are in world coordinates.
+    pub fn including_depth_bounds(mut self, low: [f64; 3], high: [f64; 3]) -> Self {
+        let low = (DVec3::from_array(low) - self.centre) / self.radius;
+        let high = (DVec3::from_array(high) - self.centre) / self.radius;
+        let axis = (self.rotation.conjugate() * Vec3::Z).as_dvec3();
+        let middle = axis.dot(low * 0.5 + high * 0.5);
+        let half_depth = axis.abs().dot((high - low) * 0.5);
+        let far = (middle - half_depth) as f32;
+        let near = (middle + half_depth) as f32;
+        if far.is_finite() && near.is_finite() && far <= near {
+            let margin = 0.01 * (near.abs().max(far.abs()).max(1.));
+            self.depth_range[0] = self.depth_range[0].min(far - margin);
+            // Don't reveal geometry past the perspective projection's near limit.
+            let near_limit = if self.perspective {
+                EYE - 0.2
+            } else {
+                f32::INFINITY
+            };
+            self.depth_range[1] = self.depth_range[1].max((near + margin).min(near_limit));
+        }
+        self
+    }
+
+    fn depth_transform(self) -> (f32, f32) {
+        let [far, near] = self.depth_range;
+        let scale = (near - far).recip();
+        (near * scale, scale)
+    }
+
     pub fn unproject(self, clip: [f32; 2], depth: f32) -> [f64; 3] {
+        let (offset, scale) = self.depth_transform();
         let point = Vec3::new(
             clip[0] / self.horizontal,
             clip[1] / self.vertical,
-            (0.5 - depth) * 4.,
+            (offset - depth) / scale,
         );
         let world = self.centre + (self.rotation.conjugate() * point).as_dvec3() * self.radius;
         match self.pose {
@@ -391,10 +429,11 @@ impl View {
         } else {
             1.
         };
+        let (offset, scale) = self.depth_transform();
         [
             x * s * self.horizontal,
             y * s * self.vertical,
-            0.5 - q.z * 0.25,
+            offset - q.z * scale,
         ]
     }
 
@@ -836,6 +875,24 @@ mod tests {
                         .any(|line| [line.a, line.b] == [a, b] || [line.b, line.a] == [a, b])));
             }
         }
+    }
+
+    #[test]
+    fn perspective_depth_fit_keeps_the_eye_and_does_not_draw_behind_it() {
+        let camera = Camera {
+            yaw: 0.,
+            pitch: std::f32::consts::FRAC_PI_2,
+            perspective: true,
+            ..Camera::default()
+        };
+        let view = View::new(&[], &camera, 1.);
+        let expanded = view.including_depth_bounds([-1., -1., -80.], [1., 1., 80.]);
+        assert_eq!(view.ray([0.1, 0.2]), expanded.ray([0.1, 0.2]));
+        let front = expanded.project([1., 1., 45.]);
+        assert_eq!(front[..2], view.project([1., 1., 45.])[..2]);
+        assert!((0.0..1.0).contains(&front[2]));
+        assert!((0.0..1.0).contains(&expanded.project([0., 0., -80.])[2]));
+        assert!(expanded.project([0., 0., 60.])[2] < 0.);
     }
 
     #[test]

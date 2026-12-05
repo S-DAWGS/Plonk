@@ -1410,6 +1410,25 @@ impl Modeling {
         bodies
     }
 
+    /// Include the actual solid preview in the depth range, not the old sketch
+    /// or host bounds. All bodies and grid lines must use the same depth scale.
+    pub fn extrusion_view(
+        &self,
+        view: View,
+        shown: &[(BodyId, Body)],
+        kernel: &OcctKernel,
+    ) -> View {
+        if !matches!(self.tool, Tool::SketchExtrude { .. } | Tool::Extrude { .. }) {
+            return view;
+        }
+        shown.iter().fold(view, |view, (_, body)| {
+            match kernel.evaluate(body).as_ref() {
+                Ok(result) => view.including_depth_bounds(result.facts.lower, result.facts.upper),
+                Err(_) => view,
+            }
+        })
+    }
+
     /// A new body from extruding a sketch that is not on any body's face.
     fn new_body(&self, doc: &Document) -> Option<Result<Body, String>> {
         if let Some(tool) = &self.shape_tool {
