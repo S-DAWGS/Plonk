@@ -135,6 +135,26 @@ pub(crate) struct BodyPass {
     meshes: HashMap<*const DisplayMesh, (Rc<DisplayMesh>, wgpu::Buffer)>,
 }
 
+// Each dynamic offset must be a multiple of the device limit, even when the
+// uniform itself is larger than that limit.
+fn body_camera_stride(alignment: u32) -> u64 {
+    let alignment = u64::from(alignment);
+    (std::mem::size_of::<BodyCamera>() as u64).div_ceil(alignment) * alignment
+}
+
+#[test]
+fn body_camera_slots_use_aligned_dynamic_offsets() {
+    let size = std::mem::size_of::<BodyCamera>() as u64;
+    for alignment in [16, 64, 128, 256, 512, 1024] {
+        let stride = body_camera_stride(alignment);
+        let alignment = u64::from(alignment);
+        assert!(stride >= size && stride - size < alignment);
+        for index in [1, 2, 15, 16, 31] {
+            assert_eq!((index * stride) % alignment, 0);
+        }
+    }
+}
+
 impl BodyPass {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -200,8 +220,7 @@ impl BodyPass {
                 multiview: None,
             })
         };
-        let stride = u64::from(device.limits().min_uniform_buffer_offset_alignment)
-            .max(std::mem::size_of::<BodyCamera>() as u64);
+        let stride = body_camera_stride(device.limits().min_uniform_buffer_offset_alignment);
         let (cameras, cameras_group) = Self::camera_slots(device, &layout, stride, 16);
         Self {
             shaded: pipeline(wgpu::ColorWrites::ALL),
