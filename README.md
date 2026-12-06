@@ -6,7 +6,19 @@ No subscription, no account. Your files stay on your Mac.
 
 ## Install
 
-Plonk runs on Apple silicon Macs (M1 or newer). There's no download yet: your Mac builds it from this folder, then puts it in Applications and the Dock for you.
+Plonk runs on Apple silicon Macs (M1 or newer).
+
+### Download the macOS preview
+
+1. Open [Plonk's GitHub Releases](https://github.com/S-DAWGS/Plonk/releases) and choose the preview you want.
+2. Under **Assets**, download the ZIP ending in `-macOS-arm64.zip`. GitHub's **Source code (zip)** is not the app.
+3. Unzip it, drag **Plonk.app** into **Applications**, and open it from there.
+
+To update, quit Plonk first, then replace the app in Applications with the new copy.
+
+The current preview isn't notarized. If macOS blocks it, you can build and install your own copy using the steps below.
+
+### Build from source
 
 **1. Get the tools (once).** Open Terminal and run these three lines one at a time. The CMake line needs [Homebrew](https://brew.sh).
 
@@ -90,7 +102,7 @@ Run the tests with `cargo test --workspace --release --locked`. [CONTRIBUTING.md
 
 ## License
 
-Plonk's own source and docs are under the [MIT License](LICENSE). [Third-party components and fonts](THIRD_PARTY_NOTICES.md) keep their own licenses. The steps above are for building your own copy, not for redistributing a packaged app.
+Plonk's own source and docs are under the [MIT License](LICENSE). [Third-party components and fonts](THIRD_PARTY_NOTICES.md) keep their own licenses. The source build steps are for building your own copy, not for redistributing a packaged app.
 
 ## Credits
 
