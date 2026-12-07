@@ -483,7 +483,7 @@ impl Files {
         })
     }
 
-    /// Add every solid of a chosen STEP file as a body, as one undo step.
+    /// Choose STL meshes for the shared import path.
     pub fn choose_stl(&self) -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
             .set_title("Import STL")
@@ -492,6 +492,7 @@ impl Files {
             .pick_files()
     }
 
+    /// Add every solid of a chosen STEP file as a body, as one undo step.
     pub fn import_step(&self, doc: &mut Document, kernel: &OcctKernel) -> Option<String> {
         let path = rfd::FileDialog::new()
             .set_title("Import a STEP part")
@@ -685,17 +686,26 @@ impl Files {
 
     /// Exact STEP solids of the visible bodies, for other CAD programs.
     pub fn export_step(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
-        let shown: Vec<_> = visible_export_bodies(doc).map(|(_, body)| body).collect();
-        if shown.is_empty() {
-            return Some("Nothing to export: no visible bodies.".into());
-        }
+        let (solids, skipped) = match visible_step_solids(doc) {
+            Ok(selection) => selection,
+            Err(message) => return Some(message.into()),
+        };
         let path = self.export_path("Export STEP for other CAD apps", "STEP", &["step", "stp"])?;
-        Some(match kernel.write_step(shown, &path) {
-            Ok(count) => format!(
-                "Exported {count} bod{} to {}",
-                if count == 1 { "y" } else { "ies" },
-                path.display()
-            ),
+        Some(match kernel.write_step(solids, &path) {
+            Ok(count) => {
+                let mut message = format!(
+                    "Exported {count} CAD solid{} to {}",
+                    if count == 1 { "" } else { "s" },
+                    path.display()
+                );
+                if skipped != 0 {
+                    message.push_str(&format!(
+                        ". Skipped {skipped} STL {} (STEP exports CAD solids only).",
+                        if skipped == 1 { "mesh" } else { "meshes" }
+                    ));
+                }
+                message
+            }
             Err(error) => format!("STEP export failed: {error}"),
         })
     }
@@ -705,6 +715,25 @@ fn visible_export_bodies(doc: &Document) -> impl Iterator<Item = (BodyId, &Body)
     doc.ids()
         .zip(doc.bodies())
         .filter(|(id, _)| doc.is_body_shown(*id))
+}
+
+fn visible_step_solids(doc: &Document) -> Result<(Vec<&Body>, usize), &'static str> {
+    let mut solids = Vec::new();
+    let mut skipped = 0;
+    for (_, body) in visible_export_bodies(doc) {
+        if body.is_mesh() {
+            skipped += 1;
+        } else {
+            // Pass every non-mesh body to the STEP writer. An invalid CAD
+            // solid must still stop the export instead of being dropped.
+            solids.push(body);
+        }
+    }
+    if solids.is_empty() {
+        Err("Nothing to export: no visible CAD solids. STEP cannot include imported STL meshes.")
+    } else {
+        Ok((solids, skipped))
+    }
 }
 
 fn visible_export_volume(doc: &Document, kernel: &OcctKernel) -> Result<f64, String> {
@@ -731,15 +760,24 @@ fn prepare_visible_stl(
     kernel: &OcctKernel,
 ) -> Result<(Vec<u8>, cad_io::StlCheck, f64), String> {
     let volume = visible_export_volume(doc, kernel)?;
-    let set = Document::from_bodies(
-        visible_export_bodies(doc).map(|(_, body)| body.clone()).collect(),
-    );
-    let (bytes, check) = cad_io::prepare_stl(&set, kernel).map_err(|error| {
-        if set.bodies().len() > 1 && error.starts_with("STL requires a closed") {
-            format!("{error} Use File → Export 3MF to keep the bodies separate.")
-        } else {
-            error
+    let visible: Vec<_> = visible_export_bodies(doc).collect();
+    let mut set = Document::from_bodies(visible.iter().map(|(_, body)| (*body).clone()).collect());
+    for (i, &(source_id, _)) in visible.iter().enumerate() {
+        let id = set.id_at(i).expect("one ID per exported body");
+        let mut info = set.body_info(id);
+        info.name = doc.body_info(source_id).name;
+        set.set_body_info(id, info);
+    }
+    let (bytes, check) = cad_io::prepare_stl_checked(&set, kernel).map_err(|error| match error {
+        cad_io::StlPrepareError::CombinedSurface if visible.len() > 1 => {
+            // An imported mesh cannot be unioned with other CAD bodies.
+            if visible.iter().any(|(_, body)| body.is_mesh()) {
+                "The visible bodies cannot be exported as one closed STL. Use File → Export 3MF to keep the bodies separate.".to_owned()
+            } else {
+                format!("{error} Use File → Export 3MF to keep the bodies separate.")
+            }
         }
+        error => error.to_string(),
     })?;
     Ok((bytes, check, volume))
 }
@@ -838,6 +876,65 @@ mod dxf_import_tests {
         doc.set_body_info(ids[0], hidden);
         assert!(prepare_visible_stl(&doc, &kernel).unwrap_err().contains("Show at least one"));
         assert!(prepare_visible_3mf(&doc, &kernel).unwrap_err().contains("Show at least one"));
+    }
+
+    fn open_triangle() -> Body {
+        Body::imported_mesh([[[10., 0., 0.], [11., 0., 0.], [10., 1., 0.]]]).unwrap()
+    }
+
+    #[test]
+    fn file_step_exports_solids_and_counts_only_visible_meshes_as_skipped() {
+        let solid = Body::new([0.; 3], [2., 3., 4.]).unwrap();
+        let mut doc = Document::from_bodies(vec![solid.clone(), open_triangle(), open_triangle()]);
+        let hidden_mesh_id = doc.id_at(2).unwrap();
+        let mut hidden_mesh = doc.body_info(hidden_mesh_id);
+        hidden_mesh.visible = false;
+        doc.set_body_info(hidden_mesh_id, hidden_mesh);
+
+        let (solids, skipped) = visible_step_solids(&doc).unwrap();
+        assert_eq!(solids, [&solid]);
+        assert_eq!(skipped, 1);
+
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("mixed.step");
+        let kernel = OcctKernel::default();
+        assert_eq!(kernel.write_step(solids, &path).unwrap(), 1);
+        assert_eq!(kernel.import_step(&path).unwrap().len(), 1);
+        assert!(visible_step_solids(&Document::from_bodies(vec![open_triangle()]))
+            .unwrap_err()
+            .contains("no visible CAD solids"));
+    }
+
+    #[test]
+    fn file_print_exports_name_invalid_mesh_and_work_when_it_is_hidden() {
+        let solid = Body::new([0.; 3], [2., 3., 4.]).unwrap();
+        let mut doc = Document::from_bodies(vec![solid, open_triangle()]);
+        let id = doc.id_at(1).unwrap();
+        let mut item = doc.body_info(id);
+        item.name = "Open cover".into();
+        doc.set_body_info(id, item.clone());
+        let kernel = OcctKernel::default();
+        for message in [
+            prepare_visible_stl(&doc, &kernel).unwrap_err(),
+            prepare_visible_3mf(&doc, &kernel).unwrap_err(),
+        ] {
+            assert!(message.contains("Open cover") && message.contains("hide it"), "{message}");
+            assert!(message.contains("mesh editor") && !message.contains("Union"), "{message}");
+        }
+        item.visible = false;
+        doc.set_body_info(id, item);
+        assert_eq!(prepare_visible_stl(&doc, &kernel).unwrap().1.triangles, 12);
+        assert_eq!(prepare_visible_3mf(&doc, &kernel).unwrap().objects, 1);
+    }
+
+    #[test]
+    fn file_combined_stl_surface_failure_offers_separate_bodies_in_3mf() {
+        let solid = Body::new([0.; 3], [2., 3., 4.]).unwrap();
+        let doc = Document::from_bodies(vec![solid; 2]);
+        let kernel = OcctKernel::default();
+        let message = prepare_visible_stl(&doc, &kernel).unwrap_err();
+        assert!(message.contains("Export 3MF") && message.contains("separate"), "{message}");
+        assert_eq!(prepare_visible_3mf(&doc, &kernel).unwrap().objects, 2);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Binary STL export and an independent re-read check of the written file.
-use cad_model::{Document, Tessellator};
+use cad_model::{Body, Document, Tessellator};
 use std::{
     collections::HashMap,
+    fmt,
     io::{self, Write},
 };
 
@@ -56,17 +57,56 @@ pub fn write_stl(
     Ok(count)
 }
 
+/// Distinguish an invalid imported mesh from a combined-surface failure.
+#[derive(Debug)]
+pub enum StlPrepareError {
+    ImportedMesh(String),
+    CombinedSurface,
+    Serialization(String),
+}
+
+pub(crate) fn repair_stl_message(name: &str) -> String {
+    format!(
+        "STL mesh ‘{name}’ is not a closed, outward-facing solid. Repair it in a mesh editor and re-import it, or hide it to export the other bodies."
+    )
+}
+
+impl fmt::Display for StlPrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImportedMesh(name) => f.write_str(&repair_stl_message(name)),
+            Self::CombinedSurface => f.write_str("STL requires a closed, oriented mesh with positive volume. Combine touching bodies with Union or export them separately."),
+            Self::Serialization(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StlPrepareError {}
+
 /// Prepare an STL only if its serialized mesh is closed and consistently oriented.
 /// Call this before opening or replacing a destination file.
 pub fn prepare_stl(
     doc: &Document,
     kernel: &impl Tessellator,
 ) -> Result<(Vec<u8>, StlCheck), String> {
+    prepare_stl_checked(doc, kernel).map_err(|error| error.to_string())
+}
+
+pub fn prepare_stl_checked(
+    doc: &Document,
+    kernel: &impl Tessellator,
+) -> Result<(Vec<u8>, StlCheck), StlPrepareError> {
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        if matches!(body, Body::ImportedMesh { facets, .. } if !facets.printable()) {
+            return Err(StlPrepareError::ImportedMesh(doc.body_info(id).name));
+        }
+    }
     let mut bytes = Vec::new();
-    write_stl(doc, kernel, &mut bytes).map_err(|error| error.to_string())?;
-    let check = check_stl(&read_stl(&bytes)?);
+    write_stl(doc, kernel, &mut bytes)
+        .map_err(|error| StlPrepareError::Serialization(error.to_string()))?;
+    let check = check_stl(&read_stl(&bytes).map_err(StlPrepareError::Serialization)?);
     if !check.closed || !check.oriented || !check.volume.is_finite() || check.volume <= 0. {
-        return Err("STL requires a closed, oriented mesh with positive volume. Combine touching bodies with Union or export them separately.".into());
+        return Err(StlPrepareError::CombinedSurface);
     }
     Ok((bytes, check))
 }
