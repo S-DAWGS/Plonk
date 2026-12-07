@@ -316,6 +316,19 @@ impl Modeling {
                     self.commit(doc, kernel);
                 }
             }
+            Tool::OffsetSolidPick | Tool::OffsetSolid { .. } => {
+                let Some((id, _)) = camera::pick(display, pos) else { return };
+                if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+                    self.error = Some("Pick a visible, unlocked body.".into());
+                    return;
+                }
+                let distance = match self.tool {
+                    Tool::OffsetSolid { distance, .. } => distance,
+                    _ => 1.,
+                };
+                self.tool = Tool::OffsetSolid { id, distance };
+                self.committed = Some(id);
+            }
             Tool::OffsetOutline { .. } => match profile_under(pos, view, doc) {
                 Some(profile) => {
                     self.outline = Some(profile);
@@ -825,6 +838,9 @@ impl Modeling {
             self.grip_drag = None;
             return;
         }
+        if let Tool::OffsetOutline { picked: true } = self.tool {
+            return self.commit_outline(doc);
+        }
         if let Tool::Move { .. } | Tool::Rotate { .. } = self.tool {
             return self.commit_motion(doc, kernel);
         }
@@ -957,6 +973,10 @@ impl Modeling {
             match result {
                 Ok(()) => {
                     self.committed = Some(id);
+                    if let Tool::OffsetSolid { distance, .. } = self.tool {
+                        self.status = Some(format!("Offset {} by {:+} mm per side",
+                            doc.body_info(id).name, distance));
+                    }
                     if matches!(self.tool, Tool::Hole(_)) {
                         if let Some(status) = self.hole_status() {
                             self.status = Some(status);

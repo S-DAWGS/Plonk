@@ -21,6 +21,8 @@ impl Modeling {
             Tool::Fillet { .. } if self.chamfer => "Drag the handle or press Tab to type the distance  ·  Shift-click more edges  ·  Enter to apply",
             Tool::Fillet { .. } => "Drag the handle or press Tab to type the radius  ·  Shift-click more edges  ·  Enter to apply",
             Tool::PushFace { .. } => "Release to apply  ·  Hold Shift to move freely  ·  Tab to type",
+            Tool::OffsetSolidPick => "Click a plain box or cylinder",
+            Tool::OffsetSolid { .. } => "Tab to type the offset  ·  Enter to apply  ·  Esc cancels",
             Tool::OffsetOutline { picked: false } => "Click inside a closed sketch shape",
             Tool::OffsetOutline { picked: true } => "Set the distance (+ outside, − inside)  ·  Enter to add  ·  Click another shape to change",
             Tool::FacePointPick { offset: false } => "Click the face to delete (fillets, holes, bosses…)",
@@ -262,6 +264,7 @@ impl Modeling {
             Tool::SketchSpline { .. } => A::Spline,
             Tool::Trim { .. } => A::Trim,
             Tool::RoundCorner => A::Corner,
+            Tool::OffsetSolidPick | Tool::OffsetSolid { .. } => A::OffsetSolid,
             Tool::OffsetOutline { .. } => A::OffsetOutline,
             Tool::ExtrudePick | Tool::SketchExtrude { .. } => A::Extrude,
             Tool::Rectangle | Tool::Corner { .. } | Tool::FaceCorner { .. } | Tool::Extrude { .. } => A::Rectangle,
@@ -660,6 +663,31 @@ impl Modeling {
                     }
                 }
             }
+            Tool::OffsetSolidPick => {
+                ui.label("Click a plain box or cylinder to offset it.");
+            }
+            Tool::OffsetSolid { id, distance } => {
+                ui.label(doc.body_info(*id).name);
+                ui.weak("Same distance on every side. + grows, − shrinks.");
+                numeric(ui, "Offset per side", distance, false);
+                match self.candidate(doc) {
+                    Some((_, Ok(body))) => {
+                        match kernel.evaluate(&body).as_ref() {
+                            Ok(evaluated) => {
+                                let f = &evaluated.facts;
+                                let [x, y, z] = std::array::from_fn(|i| round(f.upper[i] - f.lower[i]));
+                                ui.weak(format!("{x} × {y} × {z} mm"));
+                                if ui.button("Apply offset").clicked() || (enter && !self.typing()) {
+                                    self.commit(doc, kernel);
+                                }
+                            }
+                            Err(error) => { ui.colored_label(Color32::LIGHT_RED, error); }
+                        }
+                    }
+                    Some((_, Err(message))) => { ui.colored_label(Color32::LIGHT_RED, message); }
+                    _ => {}
+                }
+            }
             Tool::OffsetOutline { picked } => {
                 let picked = *picked;
                 ui.label(if picked {
@@ -671,7 +699,12 @@ impl Modeling {
                 if picked {
                     match self.outline_result() {
                         Some(Ok(curves)) => {
-                            ui.label(format!("{} curves, corners rounded outside", curves.len()));
+                            let description = if matches!(curves.as_slice(), [Curve::Circle { .. }]) {
+                                "Circle stays centred".to_owned()
+                            } else {
+                                format!("{} curves, corners rounded outside", curves.len())
+                            };
+                            ui.label(description);
                         }
                         Some(Err(e)) => {
                             ui.colored_label(Color32::LIGHT_RED, e.clone());
@@ -679,7 +712,7 @@ impl Modeling {
                         None => {}
                     }
                     if ui.button("Add outline   Enter").clicked() || enter {
-                        self.commit_outline(doc);
+                        self.commit(doc, kernel);
                     }
                 }
             }

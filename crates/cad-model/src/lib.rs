@@ -2,6 +2,7 @@
 mod animation;
 mod bore;
 mod motion;
+mod offset;
 mod mesh_body;
 pub use mesh_body::{Facets, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
 mod profile_solid;
@@ -446,6 +447,12 @@ impl Body {
             distance,
             features: Vec::new(),
         })
+    }
+
+    /// Move every face of a plain box or cylinder by the same signed distance.
+    /// The centre is fixed, and the box's corners stay sharp.
+    pub fn offset_solid(&self, distance: f64) -> Result<Self, &'static str> {
+        offset::offset(self, distance)
     }
 
     /// A solid from STEP text, with its bounding box (measured by the kernel).

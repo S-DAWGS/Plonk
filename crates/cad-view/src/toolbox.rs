@@ -90,6 +90,7 @@ pub const ENTRIES: &[Entry] = &[
     entry("shell", "Shell", Edit, Action::Shell, "Hollow a body, leaving one face open"),
     entry("draft", "Draft", Edit, Action::Draft, "Tilt a side face so a part comes out of a mold"),
     entry("offset-face", "Offset face", Edit, Action::OffsetFace, "Move a face; its neighbours stretch to follow"),
+    entry("offset-solid", "Offset Solid", Edit, Action::OffsetSolid, "Grow or shrink every face of a plain box or cylinder"),
     entry("delete-face", "Delete face", Edit, Action::DeleteFace, "Remove a face and heal the solid"),
     entry("split", "Split", Edit, Action::Split, "Cut a body in two along a plane"),
     entry("combine", "Combine", Edit, Action::Combine, "Union, subtract or intersect two bodies"),
@@ -560,7 +561,7 @@ mod tests {
             Action::Polygon, Action::Pattern, Action::Pull, Action::Hole, Action::Thread,
             Action::Fillet, Action::Chamfer, Action::Shell, Action::Move, Action::Rotate,
             Action::Combine, Action::Measure, Action::Spline, Action::DeleteFace,
-            Action::OffsetFace, Action::OffsetOutline, Action::Trim, Action::Corner,
+            Action::OffsetFace, Action::OffsetSolid, Action::OffsetOutline, Action::Trim, Action::Corner,
             Action::Split, Action::Draft, Action::Text, Action::Mold,
         ] {
             assert!(for_action(action).is_some(), "{action:?} isn't on the shelf");

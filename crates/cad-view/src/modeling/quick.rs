@@ -61,7 +61,8 @@ impl Modeling {
             | Tool::Corner { .. }
             | Tool::OffsetFace { .. }
             | Tool::PushFace { .. }
-            | Tool::OffsetOutline { .. }
+            | Tool::OffsetOutline { picked: true }
+            | Tool::OffsetSolid { .. }
             | Tool::RoundCorner
             | Tool::Pattern { .. }
             | Tool::Split { .. }
@@ -439,6 +440,9 @@ impl Modeling {
                             Tool::OffsetFace { offset, .. } | Tool::PushFace { offset, .. } => {
                                 field(ui, "Distance", offset, " mm", false)
                             }
+                            Tool::OffsetSolid { distance, .. } => {
+                                field(ui, "Offset per side", distance, " mm", false)
+                            }
                             Tool::OffsetOutline { .. } => {
                                 field(ui, "Distance", &mut self.outline_distance, " mm", false)
                             }
@@ -709,6 +713,27 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
             |ctx| model.quick_box(ctx, doc, kernel, screen),
         );
+    }
+
+    #[test]
+    fn typing_a_negative_offset_changes_each_side_on_enter() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [12., 8., 6.]).unwrap()]);
+        let mut model = Modeling::default();
+        model.offset_solid_tool(doc.id_at(0));
+        let ctx = egui::Context::default();
+        for key in ["-", "0", ".", "7", "5"] {
+            assert!(model.start_typing(key));
+        }
+        for _ in 0..3 {
+            run(&ctx, &mut model, &mut doc, &kernel, vec![]);
+        }
+        assert!(model.typing());
+        run(&ctx, &mut model, &mut doc, &kernel, vec![key(egui::Key::Enter)]);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        assert_eq!(doc.history_depth(), 1);
+        assert_eq!(doc.bodies()[0].size(), [10.5, 6.5, 4.5]);
+        assert_eq!(doc.bodies()[0].centre(), [6., 4., 3.]);
     }
 
     #[test]

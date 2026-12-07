@@ -1665,3 +1665,91 @@ fn offset_rectangle_extrusion_gpu_renders_previously_clipped_faces() {
         "fixed render shows {full} pixels; clipped shows {clipped}"
     );
 }
+
+#[test]
+fn offset_solid_previews_commits_and_round_trips_the_same_body() {
+    let kernel = OcctKernel::default();
+    let original = Body::extrude_rectangle([2., 3., 4.], 12., 8., 6.).unwrap();
+    let mut doc = Document::from_bodies(vec![original.clone()]);
+    let id = doc.id_at(0).unwrap();
+    let mut info = doc.body_info(id);
+    info.name = "Enclosure blank".into();
+    doc.set_body_info(id, info.clone());
+    let mut model = Modeling::default();
+    model.offset_solid_tool(Some(id));
+    let preview = &model.preview(&doc, &kernel)[0].1;
+    assert_eq!(preview.size(), [14., 10., 8.]);
+    assert_eq!(doc.bodies(), [original.clone()]);
+    assert_eq!(doc.history_depth(), 0);
+    model.apply_typed(&mut doc, &kernel);
+    assert_eq!(doc.bodies(), [preview.clone()]);
+    assert_eq!(doc.id_at(0), Some(id));
+    assert_eq!(doc.body_info(id), info);
+    assert_eq!(doc.history_depth(), 1);
+    assert_eq!(doc.steps().0, ["Offset Enclosure blank by +1 mm per side"]);
+    assert!(doc.undo());
+    assert_eq!(doc.bodies(), [original]);
+    assert!(doc.redo());
+
+    let mut saved = Vec::new();
+    cad_io::encode(&doc, &mut saved).unwrap();
+    let loaded = cad_io::decode(std::str::from_utf8(&saved).unwrap()).unwrap();
+    assert_eq!(loaded.bodies(), doc.bodies());
+    assert_eq!(loaded.body_info(loaded.id_at(0).unwrap()), info);
+}
+
+#[test]
+fn offset_solid_preserves_cylinder_geometry_and_refuses_featured_parts() {
+    let kernel = OcctKernel::default();
+    let circle = Curve::Circle { centre: [4., 2., 3.], normal: [0., 0., 1.], radius: 5. };
+    let cylinder = Body::extrude_profile(
+        Profile { normal: [0., 0., 1.], curves: vec![circle] }, 8.,
+    ).unwrap();
+    let cut = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap()
+        .with_feature(Feature::Hole {
+            centre: [10., 5., 8.], direction: [0., 0., -1.], diameter: 4.,
+        }).unwrap();
+    let mut doc = Document::from_bodies(vec![cylinder, cut.clone()]);
+    let mut model = Modeling::default();
+    model.offset_solid_tool(doc.id_at(1));
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("holes"));
+    assert_eq!(doc.bodies()[1], cut);
+    assert_eq!(doc.history_depth(), 0);
+
+    let id = doc.id_at(0).unwrap();
+    model.offset_solid_tool(Some(id));
+    let Tool::OffsetSolid { distance, .. } = &mut model.tool else { panic!("Offset Solid not active") };
+    *distance = -1.;
+    model.commit(&mut doc, &kernel);
+    let actual = kernel.evaluate(&doc.bodies()[0]);
+    let facts = &actual.as_ref().as_ref().unwrap().facts;
+    let wanted = 96. * std::f64::consts::PI;
+    assert!((facts.volume - wanted).abs() < 1e-7);
+    assert!((facts.lower[2] - 4.).abs() < 1e-7 && (facts.upper[2] - 10.).abs() < 1e-7);
+    assert!((facts.cylinders[0].radius - 4.).abs() < 1e-7);
+}
+
+#[test]
+fn offset_outline_can_apply_typed_circle_offset_without_moving_the_centre() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let centre = [2., 3., 4.];
+    let normal = [0., 0., 1.];
+    let circle = Curve::Circle { centre, normal, radius: 6. };
+    doc.sketch(vec![circle]).unwrap();
+    let original = closed_loops(&doc.visible_curves()).into_iter().next().unwrap();
+    let mut model = Modeling::default();
+    model.outline_tool();
+    model.outline = Some(original.clone());
+    model.tool = Tool::OffsetOutline { picked: true };
+    model.outline_distance = -6.;
+    assert!(matches!(model.outline_result(), Some(Err(_))));
+    model.apply_typed(&mut doc, &kernel);
+    assert_eq!(doc.curves(), [circle]);
+    model.outline_distance = 1.25;
+    model.apply_typed(&mut doc, &kernel);
+    assert_eq!(doc.curves(), [circle, Curve::Circle { centre, normal, radius: 7.25 }]);
+    assert!(doc.undo());
+    assert_eq!(doc.curves(), [circle]);
+}

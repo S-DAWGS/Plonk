@@ -2313,6 +2313,14 @@ fn execute_action(
             inspector.select(doc, None);
             modeling.face_tool(false);
         }
+        Action::OffsetSolid => {
+            let selected = inspector.all(doc);
+            let one = match selected.as_slice() {
+                [id] if doc.is_body_shown(*id) && !doc.is_body_locked(*id) => Some(*id),
+                _ => None,
+            };
+            modeling.offset_solid_tool(one);
+        }
         Action::OffsetOutline => {
             inspector.select(doc, None);
             modeling.outline_tool();

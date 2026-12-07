@@ -42,6 +42,7 @@ pub enum Action {
     Spline,
     DeleteFace,
     OffsetFace,
+    OffsetSolid,
     OffsetOutline,
     Trim,
     Corner,
@@ -94,6 +95,7 @@ impl Action {
                 | Spline
                 | DeleteFace
                 | OffsetFace
+                | OffsetSolid
                 | OffsetOutline
                 | Trim
                 | Corner
@@ -174,11 +176,12 @@ const COMMANDS: &[Command] = &[
         "⇧O",
         "move face neighbours follow",
     ),
+    command(OffsetSolid, "Offset Solid", "", "expand grow shrink all sides box cylinder"),
     command(
         OffsetOutline,
         "Offset outline",
         "⇧L",
-        "sketch grow shrink inset outset wall",
+        "sketch expand grow shrink circle profile inset outset wall",
     ),
     command(Trim, "Trim curve", "⇧T", "sketch cut remove piece"),
     command(

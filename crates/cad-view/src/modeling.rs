@@ -360,6 +360,8 @@ enum Tool {
         first: Option<Point>,
         second: Option<Point>,
     },
+    OffsetSolidPick,
+    OffsetSolid { id: BodyId, distance: f64 },
     /// Offset outline: click a closed sketch shape (`picked` once one is chosen;
     /// the shape itself is kept in `Modeling::outline`).
     OffsetOutline {
@@ -757,6 +759,15 @@ impl Modeling {
             start: None,
         };
     }
+    pub fn offset_solid_tool(&mut self, selected: Option<BodyId>) {
+        self.cancel();
+        self.status = None;
+        self.tool = match selected {
+            Some(id) => Tool::OffsetSolid { id, distance: 1. },
+            None => Tool::OffsetSolidPick,
+        };
+    }
+
     /// Offset outline: a closed sketch shape grown or shrunk into a new sketch.
     pub fn outline_tool(&mut self) {
         self.cancel();
@@ -771,8 +782,13 @@ impl Modeling {
         let profile = self.outline.as_ref()?;
         let d = self.outline_distance;
         if self.outline_preview.as_ref().is_none_or(|(at, _)| *at != d) {
-            let result = if d == 0. {
-                Err("Set a distance other than 0".to_string())
+            let result = if !d.is_finite() || d == 0. {
+                Err("Enter a finite, nonzero offset.".into())
+            } else if let [Curve::Circle { centre, normal, radius }] = profile.curves.as_slice() {
+                let circle = Curve::Circle { centre: *centre, normal: *normal, radius: radius + d };
+                circle.validate()
+                    .map(|_| vec![circle])
+                    .map_err(|_| "That offset makes the circle too small.".into())
             } else {
                 cad_occt::offset_outline(profile, d).and_then(|b| {
                     b.exact_loops()
@@ -1164,6 +1180,16 @@ impl Modeling {
 
     /// The body that would replace a committed one if the current tool were applied.
     fn candidate(&self, doc: &Document) -> Option<(BodyId, Result<Body, String>)> {
+        if let Tool::OffsetSolid { id, distance } = self.tool {
+            let candidate = if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+                Err("Pick a visible, unlocked body.".into())
+            } else if let Some(body) = doc.index_of(id).and_then(|i| doc.bodies().get(i)) {
+                body.offset_solid(distance).map_err(str::to_owned)
+            } else {
+                Err("That body is no longer in the scene.".into())
+            };
+            return Some((id, candidate));
+        }
         if let Tool::Draft { id, point, normal } = self.tool {
             let body = &doc.bodies()[doc.index_of(id)?];
             let mut direction = [0.; 3];
@@ -1419,7 +1445,9 @@ impl Modeling {
         shown: &[(BodyId, Body)],
         kernel: &OcctKernel,
     ) -> View {
-        if !matches!(self.tool, Tool::SketchExtrude { .. } | Tool::Extrude { .. }) {
+        if !matches!(
+            self.tool, Tool::SketchExtrude { .. } | Tool::Extrude { .. } | Tool::OffsetSolid { .. }
+        ) {
             return view;
         }
         shown.iter().fold(view, |view, (_, body)| {
