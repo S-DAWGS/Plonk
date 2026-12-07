@@ -942,6 +942,8 @@ fn map_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String
 }
 
 pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
+    doc.check_mesh_budget(0)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let mut text = Vec::new();
     encode_lines(doc, &mut text)?;
     // Splines, edges with middle points and drafts need version 13; it reads every
@@ -1336,6 +1338,24 @@ mod tests {
         // Tabs and trailing spaces survive: the board is kept verbatim.
         assert_eq!(back.pcb(), board);
         assert_eq!(back.bodies().len(), 1);
+    }
+
+    #[test]
+    fn oversized_mesh_scene_is_rejected_before_writing_any_bytes() {
+        let facet = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let mesh = Body::imported_mesh(std::iter::repeat_n(facet, cad_model::MAX_MESH_TRIANGLES))
+            .unwrap();
+        let mut doc = Document::from_bodies(vec![mesh; 3]);
+        let id = doc.id_at(2).unwrap();
+        let mut info = doc.body_info(id);
+        info.visible = false;
+        doc.set_body_info(id, info);
+
+        let mut bytes = Vec::from(b"unchanged".as_slice());
+        let error = encode(&doc, &mut bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("500,000 STL triangles"));
+        assert_eq!(bytes, b"unchanged");
     }
 
     #[test]

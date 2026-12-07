@@ -841,6 +841,25 @@ mod dxf_import_tests {
     }
 
     #[test]
+    fn an_over_budget_mesh_scene_cannot_replace_the_last_good_save() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Scene.cadscene");
+        let original = Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap()]);
+        let mut files = Files::new(None, scratch.path().to_owned(), &original);
+        files.root = scratch.path().join("app-data");
+        files.recent = Recent::new(&files.root);
+        files.save_to(&original, &path, "Saved").unwrap();
+        let last_good = fs::read(&path).unwrap();
+
+        let oversized = Document::from_bodies(vec![crate::mesh_budget_fixture(); 6]);
+        let error = files.save_to(&oversized, &path, "Saved").unwrap_err();
+        assert!(error.to_string().contains("500,000 STL triangles"));
+        assert_eq!(fs::read(&path).unwrap(), last_good);
+        assert_eq!(cad_io::read_scene(&path).unwrap().bodies(), original.bodies());
+        assert!(files.unsaved(&oversized));
+    }
+
+    #[test]
     fn electronics_recovery_notifies_once_and_keeps_the_copy() {
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
         let doc = Document::default();

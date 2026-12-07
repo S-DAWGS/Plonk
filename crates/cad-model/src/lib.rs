@@ -449,6 +449,14 @@ impl Body {
         })
     }
 
+    /// The number of facets this body contributes to a saved scene.
+    pub fn mesh_triangle_count(&self) -> usize {
+        match self {
+            Self::ImportedMesh { facets, .. } => facets.triangles().len(),
+            _ => 0,
+        }
+    }
+
     /// Move every face of a plain box or cylinder by the same signed distance.
     /// The centre is fixed, and the box's corners stay sharp.
     pub fn offset_solid(&self, distance: f64) -> Result<Self, &'static str> {
@@ -1052,6 +1060,19 @@ impl Document {
 
     pub fn bodies(&self) -> &[Body] {
         &self.bodies
+    }
+
+    /// Check the saved-scene limit, counting all meshes including hidden bodies
+    /// and each placed copy even when they share the same source facets.
+    pub fn check_mesh_budget(&self, extra_triangles: usize) -> Result<(), &'static str> {
+        let budget = MAX_SCENE_MESH_TRIANGLES.checked_sub(extra_triangles).and_then(|remaining| {
+            self.bodies.iter().try_fold(remaining, |left, body| {
+                left.checked_sub(body.mesh_triangle_count())
+            })
+        });
+        budget.map(|_| ()).ok_or(
+            "A scene can hold up to 500,000 STL triangles. Remove or simplify some meshes first.",
+        )
     }
     pub fn id_at(&self, index: usize) -> Option<BodyId> {
         self.ids.get(index).copied()

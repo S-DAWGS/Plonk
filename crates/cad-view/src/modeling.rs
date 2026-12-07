@@ -964,6 +964,20 @@ impl Modeling {
         };
         let body = &doc.bodies()[doc.index_of(id)?];
         let p = self.pattern;
+        if body.is_mesh() {
+            if p.join {
+                return Some((id, Err("STL meshes can be copied but not joined as CAD solids.".into())));
+            }
+            let count = match p.kind {
+                PatternKind::Mirror => 1,
+                PatternKind::Row | PatternKind::Circle => p.count.saturating_sub(1),
+                PatternKind::Grid => p.count.max(1).saturating_mul(p.count2.max(1)) - 1,
+            };
+            let additional = body.mesh_triangle_count().saturating_mul(count);
+            if let Err(error) = doc.check_mesh_budget(additional) {
+                return Some((id, Err(error.into())));
+            }
+        }
         let motions: Vec<Motion> = match p.kind {
             PatternKind::Mirror => vec![Motion::mirror(p.axis, p.at)],
             PatternKind::Row => (1..p.count.max(1))

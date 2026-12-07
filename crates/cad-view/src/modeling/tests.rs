@@ -1667,6 +1667,26 @@ fn offset_rectangle_extrusion_gpu_renders_previously_clipped_faces() {
 }
 
 #[test]
+fn mesh_pattern_budget_counts_copies_before_creating_them() {
+    let mesh = crate::mesh_budget_fixture();
+    let doc = Document::from_bodies(vec![mesh; 2]);
+    let id = doc.id_at(0).unwrap();
+    let mut model = Modeling::default();
+    model.pattern(&doc, Some(id));
+    model.pattern.kind = PatternKind::Row;
+    model.pattern.count = 4;
+    assert_eq!(model.pattern_copies(&doc).unwrap().unwrap().len(), 3);
+    model.pattern.kind = PatternKind::Grid;
+    model.pattern.count = 3;
+    model.pattern.count2 = 2;
+    assert!(model.pattern_copies(&doc).unwrap().unwrap_err().contains("500,000 STL triangles"));
+    model.pattern.join = true;
+    assert!(model.pattern_joined(&doc).unwrap().1.unwrap_err().contains("not joined"));
+    assert_eq!(doc.bodies().len(), 2);
+    assert_eq!(doc.history_depth(), 0);
+}
+
+#[test]
 fn offset_solid_previews_commits_and_round_trips_the_same_body() {
     let kernel = OcctKernel::default();
     let original = Body::extrude_rectangle([2., 3., 4.], 12., 8., 6.).unwrap();

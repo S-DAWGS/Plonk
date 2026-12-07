@@ -2152,10 +2152,15 @@ fn duplicate(
     let Some(id) = inspector.selected().filter(|&id| doc.is_body_shown(id)) else {
         return "Select a body to duplicate it.".into();
     };
-    let Some(body) = doc.index_of(id).map(|i| doc.bodies()[i].clone()) else {
+    let Some(body) = doc.index_of(id).map(|i| &doc.bodies()[i]) else {
         return "Select a body to duplicate it.".into();
     };
-    let copy = doc.add_all(vec![body])[0];
+    if body.is_mesh() {
+        if let Err(error) = doc.check_mesh_budget(body.mesh_triangle_count()) {
+            return format!("Could not duplicate: {error}");
+        }
+    }
+    let copy = doc.add_all(vec![body.clone()])[0];
     let mut info = doc.body_info(id);
     let name = info.name.clone();
     info.name = format!("{name} copy");
@@ -2495,6 +2500,13 @@ fn center_body(
 }
 
 #[cfg(test)]
+pub(crate) fn mesh_budget_fixture() -> Body {
+    let face = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    Body::imported_mesh(std::iter::repeat_n(face, cad_model::MAX_SCENE_MESH_TRIANGLES / 5))
+        .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2523,6 +2535,23 @@ mod tests {
         // One Undo takes the copy away again.
         doc.undo();
         assert_eq!(doc.bodies().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_stops_at_the_mesh_scene_limit_without_changing_selection() {
+        let mesh = mesh_budget_fixture();
+        let mut doc = Document::from_bodies(vec![mesh; 4]);
+        let mut inspector = inspector::Inspector::default();
+        let mut modeling = modeling::Modeling::default();
+        inspector.select_body(&doc, doc.id_at(0).unwrap());
+        // A copy that uses exactly the remaining budget is fine.
+        assert!(duplicate(&mut doc, &mut inspector, &mut modeling).starts_with("Duplicated"));
+        let selected = inspector.selected();
+        let history = doc.history_depth();
+        assert!(duplicate(&mut doc, &mut inspector, &mut modeling).contains("500,000 STL triangles"));
+        assert_eq!(doc.history_depth(), history);
+        assert_eq!(doc.bodies().len(), 5);
+        assert_eq!(inspector.selected(), selected);
     }
 
     #[test]
