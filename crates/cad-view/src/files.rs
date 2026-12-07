@@ -2,7 +2,7 @@
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::document_save::{self, Revision};
 use crate::recovery::{self, Backup, Recent, AUTOSAVE_INTERVAL};
-use cad_model::{Body, Curve, Document, ItemInfo, Layer, Workplane};
+use cad_model::{Body, BodyId, Curve, Document, ItemInfo, Layer, Workplane};
 use cad_occt::OcctKernel;
 use std::{
     fs,
@@ -446,26 +446,13 @@ impl Files {
         self.export_path("Save sliced G-code", "G-code", &["gcode"])
     }
 
-    /// Binary STL of every body, read back and checked against the kernel.
+    /// Binary STL of visible bodies, read back and checked against the kernel.
     pub fn export_stl(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
-        if doc.bodies().is_empty() {
-            return Some("Nothing to export: the model is empty.".into());
-        }
-        let mut kernel_volume = 0.;
-        for (index, body) in doc.bodies().iter().enumerate() {
-            let evaluated = kernel.evaluate(body);
-            match evaluated.as_ref() {
-                Ok(solid) => kernel_volume += solid.facts.volume,
-                Err(error) => {
-                    return Some(format!("STL export failed on body {}: {error}", index + 1))
-                }
-            }
-        }
-        let (bytes, check) = match cad_io::prepare_stl(doc, kernel) {
+        let (bytes, check, kernel_volume) = match prepare_visible_stl(doc, kernel) {
             Ok(result) => result,
             Err(error) => return Some(format!("STL export failed: {error}")),
         };
-        let path = self.export_path("Export STL for 3D printing", "STL mesh", &["stl"])?;
+        let path = self.export_path("Export visible bodies as STL", "STL mesh", &["stl"])?;
         Some(match fs::write(&path, bytes) {
             Ok(()) => {
                 format!(
@@ -479,14 +466,9 @@ impl Files {
 
     /// Every shown body as its own object in a 3MF file.
     pub fn export_3mf(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
-        for (index, body) in doc.bodies().iter().enumerate() {
-            if let Err(error) = kernel.evaluate(body).as_ref() {
-                return Some(format!("3MF export failed on body {}: {error}", index + 1));
-            }
-        }
-        let file = match cad_io::write_3mf(doc, kernel) {
+        let file = match prepare_visible_3mf(doc, kernel) {
             Ok(file) => file,
-            Err(error) => return Some(error),
+            Err(error) => return Some(format!("3MF export failed: {error}")),
         };
         let path = self.export_path("Export 3MF for 3D printing", "3MF", &["3mf"])?;
         Some(match fs::write(&path, &file.bytes) {
@@ -695,12 +677,7 @@ impl Files {
 
     /// Exact STEP solids of the visible bodies, for other CAD programs.
     pub fn export_step(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
-        let shown: Vec<_> = doc
-            .ids()
-            .zip(doc.bodies())
-            .filter(|(id, _)| doc.is_body_shown(*id))
-            .map(|(_, body)| body)
-            .collect();
+        let shown: Vec<_> = visible_export_bodies(doc).map(|(_, body)| body).collect();
         if shown.is_empty() {
             return Some("Nothing to export: no visible bodies.".into());
         }
@@ -714,6 +691,54 @@ impl Files {
             Err(error) => format!("STEP export failed: {error}"),
         })
     }
+}
+
+fn visible_export_bodies(doc: &Document) -> impl Iterator<Item = (BodyId, &Body)> {
+    doc.ids()
+        .zip(doc.bodies())
+        .filter(|(id, _)| doc.is_body_shown(*id))
+}
+
+fn visible_export_volume(doc: &Document, kernel: &OcctKernel) -> Result<f64, String> {
+    let mut total = 0.;
+    let mut count = 0;
+    for (id, body) in visible_export_bodies(doc) {
+        let evaluated = kernel.evaluate(body);
+        let solid = evaluated
+            .as_ref()
+            .as_ref()
+            .map_err(|error| format!("{}: {error}", doc.body_info(id).name))?;
+        total += solid.facts.volume;
+        count += 1;
+    }
+    if count == 0 {
+        Err("Show at least one body to export.".into())
+    } else {
+        Ok(total)
+    }
+}
+
+fn prepare_visible_stl(
+    doc: &Document,
+    kernel: &OcctKernel,
+) -> Result<(Vec<u8>, cad_io::StlCheck, f64), String> {
+    let volume = visible_export_volume(doc, kernel)?;
+    let set = Document::from_bodies(
+        visible_export_bodies(doc).map(|(_, body)| body.clone()).collect(),
+    );
+    let (bytes, check) = cad_io::prepare_stl(&set, kernel).map_err(|error| {
+        if set.bodies().len() > 1 && error.starts_with("STL requires a closed") {
+            format!("{error} Use File → Export 3MF to keep the bodies separate.")
+        } else {
+            error
+        }
+    })?;
+    Ok((bytes, check, volume))
+}
+
+fn prepare_visible_3mf(doc: &Document, kernel: &OcctKernel) -> Result<cad_io::ThreeMf, String> {
+    visible_export_volume(doc, kernel)?;
+    cad_io::write_3mf(doc, kernel)
 }
 
 /// Add the extension when the name typed in the dialog has none.
@@ -776,6 +801,36 @@ fn import_dxf_text(
 #[cfg(test)]
 mod dxf_import_tests {
     use super::*;
+
+    #[test]
+    fn file_mesh_exports_exclude_hidden_and_hidden_layer_bodies() {
+        let body = Body::new([0.; 3], [2., 3., 4.]).unwrap();
+        // If included, coincident copies make one combined STL fail its edge check.
+        let mut doc = Document::from_bodies(vec![body; 3]);
+        let ids: Vec<_> = doc.ids().collect();
+        let layer = doc.add_layer("Alternatives");
+        doc.layer_mut(layer).unwrap().visible = false;
+        for (id, hidden_layer) in [(ids[1], false), (ids[2], true)] {
+            let mut info = doc.body_info(id);
+            if hidden_layer {
+                info.layer = layer;
+            } else {
+                info.visible = false;
+            }
+            doc.set_body_info(id, info);
+        }
+        let kernel = OcctKernel::default();
+        let (_, mesh, volume) = prepare_visible_stl(&doc, &kernel).unwrap();
+        assert_eq!(mesh.triangles, 12);
+        assert!((mesh.volume - 24.).abs() < 1e-8 && (volume - 24.).abs() < 1e-8);
+        assert_eq!(prepare_visible_3mf(&doc, &kernel).unwrap().objects, 1);
+
+        let mut hidden = doc.body_info(ids[0]);
+        hidden.visible = false;
+        doc.set_body_info(ids[0], hidden);
+        assert!(prepare_visible_stl(&doc, &kernel).unwrap_err().contains("Show at least one"));
+        assert!(prepare_visible_3mf(&doc, &kernel).unwrap_err().contains("Show at least one"));
+    }
 
     #[test]
     fn electronics_recovery_notifies_once_and_keeps_the_copy() {
