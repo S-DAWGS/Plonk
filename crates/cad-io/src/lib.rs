@@ -15,7 +15,7 @@ pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
 mod stl;
 mod stl_import;
-pub use stl_import::import_stl;
+pub use stl_import::{import_stl, import_stl_with_budget};
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};

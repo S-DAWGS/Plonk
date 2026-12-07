@@ -3,7 +3,7 @@
 use crate::{Body, Curve, Point, Profile};
 
 const NO_DISTANCE: &str = "Enter a finite, nonzero offset.";
-const COLLAPSED: &str = "That offset makes a dimension zero or smaller.";
+const COLLAPSED: &str = "That offset makes a dimension too small or too large.";
 const UNSUPPORTED: &str = "Offset Solid works on plain boxes and straight circular extrusions. It cannot keep holes, fillets, or imported geometry yet.";
 
 pub(crate) fn offset(body: &Body, d: f64) -> Result<Body, &'static str> {

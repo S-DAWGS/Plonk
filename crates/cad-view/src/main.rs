@@ -85,6 +85,35 @@ enum AppEvent {
     File(recent_menu::FileCommand),
     #[cfg(target_os = "macos")]
     Scan(Vec<PathBuf>),
+    StlLoaded(u64, mesh_import::LoadedBatch),
+}
+
+fn start_stl_import(
+    paths: Vec<PathBuf>,
+    doc: &cad_model::Document,
+    scene: u64,
+    busy: &mut bool,
+    events: &winit::event_loop::EventLoopProxy<AppEvent>,
+) -> String {
+    if *busy {
+        return "An STL import is already running.".into();
+    }
+    if paths.len() > mesh_import::MAX_FILES {
+        return "Choose no more than 16 STL files at a time.".into();
+    }
+    let events = events.clone();
+    let room = mesh_import::remaining(doc);
+    match std::thread::Builder::new().name("stl-import".into()).spawn(move || {
+        let result = std::panic::catch_unwind(|| mesh_import::load(paths, room))
+            .unwrap_or_else(|_| mesh_import::LoadedBatch::failed("The STL import stopped unexpectedly. Try again with a different STL."));
+        let _ = events.send_event(AppEvent::StlLoaded(scene, result));
+    }) {
+        Ok(_) => {
+            *busy = true;
+            "Importing STL…".into()
+        }
+        Err(error) => format!("Couldn't start STL import: {error}"),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -158,7 +187,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         event_builder.with_default_menu(false);
     }
     let events = event_builder.build()?;
-    #[cfg(target_os = "macos")]
     let native_events = events.create_proxy();
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
@@ -244,6 +272,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor: Option<(f64, f64)> = None;
     let mut drop_hover = None;
     let mut dropped: Vec<_> = smoke_drop.into_iter().collect();
+    let mut scene_generation = 0u64;
+    let mut stl_loading = false;
     let mut gesture = None;
     // Right- or middle-button drag pans; Shift-drag in Body mode draws a selection box.
     let mut panning: Option<(f64, f64)> = None;
@@ -451,6 +481,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window.request_redraw();
             return;
         }
+        if let Event::UserEvent(AppEvent::StlLoaded(scene, batch)) = event {
+            stl_loading = false;
+            if scene != scene_generation || !recovery.is_empty() || electronics.tab.is_some() {
+                let message = "Import cancelled because the active workspace changed.".to_string();
+                if electronics.tab.is_some() {
+                    electronics.set_status(message);
+                } else {
+                    modeling.status = Some(message);
+                }
+            } else {
+                let (ids, status) = mesh_import::apply(batch, &mut doc, &mut camera);
+                if let Some(&id) = ids.first() {
+                    modeling.cancel();
+                    inspector.select_body(&doc, id);
+                    inspector.add_bodies(&doc, &ids[1..]);
+                    hovered = None;
+                    hovered_edge = None;
+                }
+                modeling.status = Some(status);
+            }
+            window.request_redraw();
+            return;
+        }
         if let Event::NewEvents(StartCause::ResumeTimeReached { .. }) = event {
             target.set_control_flow(ControlFlow::Wait);
             window.request_redraw();
@@ -512,7 +565,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             WindowEvent::DroppedFile(path) => {
                 drop_hover = None;
-                if electronics.tab.is_none() && recovery.is_empty() && dropped.len() <= mesh_import::MAX_FILES {
+                if electronics.tab.is_some() {
+                    electronics.set_status("Switch to the 3D workspace to import STL.".into());
+                } else if !recovery.is_empty() {
+                    if recovery_error.is_none() {
+                        recovery_error = Some("Finish or defer recovery before importing STL.".into());
+                    }
+                } else if dropped.len() <= mesh_import::MAX_FILES {
+                    // Keep one overflow entry so a too-large batch gets a clear error.
                     dropped.push(path.clone());
                 }
                 window.request_redraw();
@@ -1109,15 +1169,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !dropped.is_empty() {
                     let paths = std::mem::take(&mut dropped);
                     if recovery.is_empty() && electronics.tab.is_none() {
-                        let (ids, status) = mesh_import::import(paths, &mut doc, &mut camera);
-                        if let Some(&id) = ids.first() {
-                            modeling.cancel();
-                            inspector.select_body(&doc, id);
-                            inspector.add_bodies(&doc, &ids[1..]);
-                            hovered = None;
-                            hovered_edge = None;
-                        }
-                        modeling.status = Some(status);
+                        modeling.status = Some(start_stl_import(
+                            paths, &doc, scene_generation, &mut stl_loading, &native_events,
+                        ));
                     }
                 }
                 kernel.forget_unused();
@@ -1482,6 +1536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
+                    scene_generation = scene_generation.wrapping_add(1);
                     electronics.reset_scene_board(&doc);
                     reload_study = true;
                     new_scene = true;
@@ -1575,6 +1630,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::Open => {
                             let (opened, message) = files.open(&mut doc);
                             if opened {
+                                scene_generation = scene_generation.wrapping_add(1);
                                 electronics.reset_scene_board(&doc);
                                 reload_study = true;
                                 new_scene = true;
@@ -1695,17 +1751,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message
                         }
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
-                        Request::ImportStl => files.choose_stl().map(|paths| {
-                            let (ids, status) = mesh_import::import(paths, &mut doc, &mut camera);
-                            if let Some(&id) = ids.first() {
-                                modeling.cancel();
-                                inspector.select_body(&doc, id);
-                                inspector.add_bodies(&doc, &ids[1..]);
-                                hovered = None;
-                                hovered_edge = None;
-                            }
-                            status
-                        }),
+                        Request::ImportStl if stl_loading =>
+                            Some("An STL import is already running.".into()),
+                        Request::ImportStl => files.choose_stl().map(|paths| start_stl_import(
+                            paths, &doc, scene_generation, &mut stl_loading, &native_events,
+                        )),
                         Request::ImportDxf => files.import_dxf(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),
@@ -1957,7 +2007,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
                     frame_start, &frame, doc.bodies().len(), points.triangle_count());
                 match frame {
-                    Ok(()) if smoke => {
+                    Ok(()) if smoke && !stl_loading => {
                         println!(
                             "Presented {} triangles from {} bodies",
                             points.triangle_count(),

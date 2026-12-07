@@ -10,27 +10,40 @@ pub fn is_stl(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
 }
 
-pub fn import(
-    paths: Vec<PathBuf>,
-    doc: &mut Document,
-    camera: &mut Camera,
-) -> (Vec<BodyId>, String) {
-    if paths.len() > MAX_FILES {
-        return (
-            Vec::new(),
-            "Import no more than 16 STL files at a time.".into(),
-        );
+#[derive(Default)]
+pub struct LoadedBatch {
+    meshes: Vec<(Body, String)>,
+    errors: Vec<String>,
+}
+
+impl LoadedBatch {
+    pub fn failed(message: &str) -> Self {
+        Self {
+            meshes: Vec::new(),
+            errors: vec![message.to_string()],
+        }
     }
-    let count = |body: &Body| match body {
+}
+
+fn triangle_count(body: &Body) -> usize {
+    match body {
         Body::ImportedMesh { facets, .. } => facets.triangles().len(),
         _ => 0,
-    };
-    let mut remaining =
-        MAX_SCENE_MESH_TRIANGLES.saturating_sub(doc.bodies().iter().map(count).sum());
-    let mut errors = Vec::new();
-    let mut bodies = Vec::new();
-    let mut names = Vec::new();
-    let mut open_meshes = 0;
+    }
+}
+
+pub fn remaining(doc: &Document) -> usize {
+    MAX_SCENE_MESH_TRIANGLES.saturating_sub(doc.bodies().iter().map(triangle_count).sum())
+}
+
+pub fn load(paths: Vec<PathBuf>, mut room: usize) -> LoadedBatch {
+    let mut batch = LoadedBatch::default();
+    if paths.len() > MAX_FILES {
+        batch
+            .errors
+            .push("Choose no more than 16 STL files at a time.".into());
+        return batch;
+    }
     for path in paths {
         let name: String = path
             .file_stem()
@@ -46,23 +59,43 @@ pub fn import(
             name.trim().to_owned()
         };
         if !is_stl(&path) {
-            errors.push(format!("{name}: choose an STL file"));
+            batch.errors.push(format!("{name}: choose an STL file"));
             continue;
         }
-        match cad_io::import_stl(&path) {
-            Ok(body) if count(&body) <= remaining => {
-                remaining -= count(&body);
-                if matches!(&body, Body::ImportedMesh { facets, .. } if !facets.printable()) {
-                    open_meshes += 1;
-                }
-                bodies.push(body);
-                names.push(name);
+        match cad_io::import_stl_with_budget(&path, room) {
+            Ok(body) if triangle_count(&body) <= room => {
+                room -= triangle_count(&body);
+                batch.meshes.push((body, name));
             }
-            Ok(_) => errors.push(format!(
+            Ok(_) => batch.errors.push(format!(
                 "{name}: scene mesh limit reached (500,000 triangles)"
             )),
-            Err(e) => errors.push(format!("{name}: {e}")),
+            Err(e) => batch.errors.push(format!("{name}: {e}")),
         }
+    }
+    batch
+}
+
+pub fn apply(batch: LoadedBatch, doc: &mut Document, camera: &mut Camera) -> (Vec<BodyId>, String) {
+    let mut room = remaining(doc);
+    let mut errors = batch.errors;
+    let mut bodies = Vec::new();
+    let mut names = Vec::new();
+    let mut open_meshes = 0;
+    for (body, name) in batch.meshes {
+        let count = triangle_count(&body);
+        if count > room {
+            errors.push(format!(
+                "{name}: the scene reached its STL limit while importing. Remove a mesh and try again"
+            ));
+            continue;
+        }
+        room -= count;
+        if matches!(&body, Body::ImportedMesh { facets, .. } if !facets.printable()) {
+            open_meshes += 1;
+        }
+        bodies.push(body);
+        names.push(name);
     }
     if bodies.is_empty() {
         return (
@@ -147,11 +180,11 @@ mod tests {
         let kernel = cad_occt::OcctKernel::default();
         let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
         std::fs::write(&path, bytes).unwrap();
-        let (ids, status) = import(
+        let batch = load(
             vec![path.clone(), path.with_extension("ufp"), path.clone()],
-            &mut doc,
-            &mut Camera::default(),
+            remaining(&doc),
         );
+        let (ids, status) = apply(batch, &mut doc, &mut Camera::default());
         std::fs::remove_file(path).unwrap();
         assert_eq!(ids.len(), 2, "{status}");
         assert_eq!(doc.bodies().len(), 3);

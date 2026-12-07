@@ -10,6 +10,18 @@ const HEX_TRIANGLE: usize = 72;
 
 /// Load a binary or text STL, interpreting its unitless coordinates as mm.
 pub fn import_stl(path: &Path) -> Result<Body, String> {
+    import_stl_with_budget(path, MAX_MESH_TRIANGLES)
+}
+
+/// A caller may set a smaller remaining scene budget before reading STL facets.
+pub fn import_stl_with_budget(path: &Path, remaining: usize) -> Result<Body, String> {
+    if remaining == 0 {
+        return Err("Scene STL triangle limit reached.".into());
+    }
+    let candidate = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !candidate.is_file() || candidate.len() > MAX_BYTES {
+        return Err("Choose a regular STL file no larger than 32 MB.".into());
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -22,20 +34,37 @@ pub fn import_stl(path: &Path) -> Result<Body, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err("This STL is larger than 32 MB.".into());
     }
-    parse(&bytes)
+    parse_with_budget(&bytes, remaining)
 }
 
-fn parse(bytes: &[u8]) -> Result<Body, String> {
+fn parse_with_budget(bytes: &[u8], remaining: usize) -> Result<Body, String> {
+    let limit = remaining.min(MAX_MESH_TRIANGLES);
+    let over_budget = || {
+        if remaining < MAX_MESH_TRIANGLES {
+            "This STL would exceed the scene triangle limit.".to_string()
+        } else {
+            "Simplify this STL to 200,000 triangles or fewer.".to_string()
+        }
+    };
     if let Some(count) = bytes
         .get(80..84)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
     {
-        // A binary STL can also start with the text "solid". The length wins.
-        if count.checked_mul(50).and_then(|n| n.checked_add(84)) == Some(bytes.len()) {
-            if count > MAX_MESH_TRIANGLES {
-                return Err("Simplify this STL to 200,000 triangles or fewer.".into());
+        // Binary headers can start with "solid". Trust an exact length or
+        // a short, known padding suffix, never infer a corrected facet count.
+        if let Some(expected) = count.checked_mul(50).and_then(|n| n.checked_add(84)) {
+            if bytes.get(expected..).is_some_and(|tail| {
+                tail.is_empty()
+                    || (count > 0
+                        && tail.len() <= 512
+                        && tail.iter().all(|b| *b == 0 || b.is_ascii_whitespace()))
+            }) {
+                if count > limit {
+                    return Err(over_budget());
+                }
+                return Body::imported_mesh(crate::read_stl(&bytes[..expected])?)
+                    .map_err(str::to_owned);
             }
-            return Body::imported_mesh(crate::read_stl(bytes)?).map_err(str::to_owned);
         }
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "Invalid or truncated binary STL.")?;
@@ -44,7 +73,11 @@ fn parse(bytes: &[u8]) -> Result<Body, String> {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    if lines.next().and_then(|l| l.split_ascii_whitespace().next()) != Some("solid") {
+    let keyword =
+        |word: Option<&str>, expected: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(expected));
+    let first =
+        |line: &str, expected: &str| keyword(line.split_ascii_whitespace().next(), expected);
+    if !lines.next().is_some_and(|l| first(l, "solid")) {
         return Err("Invalid STL header.".into());
     }
     let mut tris: Vec<StlTriangle> = Vec::new();
@@ -52,28 +85,32 @@ fn parse(bytes: &[u8]) -> Result<Body, String> {
     while let Some(line) = lines.next() {
         let mut fields = line.split_ascii_whitespace();
         let kind = fields.next();
-        if kind == Some("endsolid") {
-            if lines.next().is_some() {
-                return Err(bad());
+        if keyword(kind, "endsolid") {
+            match lines.next() {
+                None => return Body::imported_mesh(tris).map_err(str::to_owned),
+                Some(next) if first(next, "solid") => continue,
+                Some(_) => return Err(bad()),
             }
-            return Body::imported_mesh(tris).map_err(str::to_owned);
         }
-        if kind != Some("facet")
-            || fields.next() != Some("normal")
+        if !keyword(kind, "facet")
+            || !keyword(fields.next(), "normal")
             || fields.count() != 3
-            || !lines
-                .next()
-                .is_some_and(|l| l.split_ascii_whitespace().eq(["outer", "loop"]))
+            || !lines.next().is_some_and(|l| {
+                let mut parts = l.split_ascii_whitespace();
+                keyword(parts.next(), "outer")
+                    && keyword(parts.next(), "loop")
+                    && parts.next().is_none()
+            })
         {
             return Err(bad());
         }
-        if tris.len() == MAX_MESH_TRIANGLES {
-            return Err("Simplify this STL to 200,000 triangles or fewer.".into());
+        if tris.len() == limit {
+            return Err(over_budget());
         }
         let mut tri = [[0.; 3]; 3];
         for p in &mut tri {
             let mut v = lines.next().ok_or_else(bad)?.split_ascii_whitespace();
-            if v.next() != Some("vertex") {
+            if !keyword(v.next(), "vertex") {
                 return Err(bad());
             }
             for x in p {
@@ -83,7 +120,7 @@ fn parse(bytes: &[u8]) -> Result<Body, String> {
                 return Err(bad());
             }
         }
-        if lines.next() != Some("endloop") || lines.next() != Some("endfacet") {
+        if !keyword(lines.next(), "endloop") || !keyword(lines.next(), "endfacet") {
             return Err(bad());
         }
         tris.push(tri);
@@ -148,6 +185,9 @@ pub(crate) fn write_scene_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(bytes: &[u8]) -> Result<Body, String> {
+        parse_with_budget(bytes, MAX_MESH_TRIANGLES)
+    }
     #[test]
     fn binary_header_starting_with_solid_and_text_both_import() {
         let mut binary = vec![0; 84];
@@ -161,6 +201,17 @@ mod tests {
         let text = b"solid part\n facet normal 0 0 1\n outer loop\n vertex 0 0 0\n vertex 2 0 0\n vertex 0 3 0\n endloop\n endfacet\n endsolid part";
         let body = parse(&binary).unwrap();
         assert_eq!(body, parse(text).unwrap());
+        let mut padded = binary.clone();
+        padded.extend([0, 0, b' ', b'\n']);
+        assert_eq!(body, parse(&padded).unwrap());
+        let uppercase = std::str::from_utf8(text).unwrap().to_ascii_uppercase();
+        let two_blocks = format!("{uppercase}\n{uppercase}");
+        assert!(parse(two_blocks.as_bytes()).is_ok());
+        assert!(parse_with_budget(two_blocks.as_bytes(), 1).is_err());
+        assert!(parse(format!("{uppercase}\nnot-a-solid").as_bytes()).is_err());
+        let mut wrong_count = binary.clone();
+        wrong_count[80] = 2;
+        assert!(parse(&wrong_count).is_err());
         assert_eq!(body.size(), [2., 3., 0.]);
         assert!(parse(&binary[..100]).is_err());
         assert!(parse(&text[..text.len() - 13]).is_err());

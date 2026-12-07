@@ -1,7 +1,7 @@
 //! Faceted imports are printable geometry, not editable CAD solids.
 use crate::{Block, Body, Motion, Placement, Point};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
@@ -36,6 +36,7 @@ impl Facets {
         let mut ids = HashMap::new();
         let mut points: Vec<Point> = Vec::new();
         let mut triangles = Vec::new();
+        let mut collinear = Vec::new();
         let mut edges = HashMap::<(usize, usize), (u32, i32)>::new();
         let mut hash = DefaultHasher::new();
         let mut volume = 0.0;
@@ -60,6 +61,9 @@ impl Facets {
             }
             let p = tri.map(|p| p.map(|x| f64::from(x) + 0.0));
             if cross(sub(p[1], p[0]), sub(p[2], p[0])) == [0.; 3] {
+                if p[0] != p[1] && p[1] != p[2] && p[0] != p[2] {
+                    collinear.push(p);
+                }
                 continue;
             }
             let idx = p.map(|p| {
@@ -84,6 +88,62 @@ impl Facets {
         }
         if triangles.is_empty() {
             return Err("STL has no usable triangles.");
+        }
+        if !collinear.is_empty() {
+            let key = |a: usize, b: usize| (a.min(b), a.max(b));
+            let sense = |a, b| if a < b { 1 } else { -1 };
+            let mut mids = HashMap::<(usize, usize), Option<usize>>::new();
+            for p in collinear {
+                let [Some(a), Some(b), Some(c)] = p.map(|p| ids.get(&p.map(f64::to_bits)).copied())
+                else {
+                    continue;
+                };
+                let [a, b, mid] = [[a, b, c], [a, c, b], [b, c, a]]
+                    .into_iter()
+                    .max_by(|[a, b, _], [c, d, _]| {
+                        let square =
+                            |a, b| sub(points[a], points[b]).iter().map(|x| x * x).sum::<f64>();
+                        square(*a, *b).total_cmp(&square(*c, *d))
+                    })
+                    .unwrap();
+                mids.entry(key(a, b))
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(mid));
+            }
+            // A zero-area facet can mark one long boundary edge facing two short
+            // ones. Split the real face instead of exporting a degenerate facet.
+            let mut changed = Vec::new();
+            let mut used = HashSet::new();
+            for tri in &mut triangles {
+                for i in 0..3 {
+                    let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
+                    let Some(&Some(mid)) = mids.get(&key(a, b)) else {
+                        continue;
+                    };
+                    let group = [key(a, b), key(a, mid), key(mid, b), key(mid, c)];
+                    if [a, b, c].contains(&mid)
+                        || group.iter().any(|edge| used.contains(edge))
+                        || edges.get(&group[0]) != Some(&(1, sense(a, b)))
+                        || edges.get(&group[1]) != Some(&(1, -sense(a, mid)))
+                        || edges.get(&group[2]) != Some(&(1, -sense(mid, b)))
+                        || edges.contains_key(&group[3])
+                    {
+                        continue;
+                    }
+                    used.extend(group);
+                    *tri = [a, mid, c];
+                    changed.push([mid, b, c]);
+                    break;
+                }
+            }
+            if !changed.is_empty() {
+                triangles.extend(changed);
+                let rebuilt: Vec<StlTriangle> = triangles
+                    .into_iter()
+                    .map(|tri| tri.map(|i| points[i].map(|x| x as f32)))
+                    .collect();
+                return Self::new(rebuilt);
+            }
         }
         Ok(Self {
             points,
@@ -152,5 +212,44 @@ impl Body {
 
     pub fn is_mesh(&self) -> bool {
         matches!(self, Self::ImportedMesh { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_a_boundary_sliver_with_real_faces_without_hiding_open_meshes() {
+        let (a, b, c, d, m) = (
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        );
+        let faces = [
+            [a, c, b],
+            [a, m, d],
+            [m, b, d],
+            [a, d, c],
+            [b, c, d],
+            [a, b, m],
+        ];
+        let repaired = Facets::new(faces).unwrap();
+        assert!(repaired.printable());
+        assert_eq!(repaired.triangles().len(), 6);
+        assert!((repaired.volume - 8. / 6.).abs() < 1e-12);
+        assert!(repaired.triangles().iter().all(|t| ![a, b, m]
+            .into_iter()
+            .all(|p| { t.iter().any(|&i| repaired.points()[i] == p.map(f64::from)) })));
+        let unsealed = Facets::new(
+            faces
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, t)| (i != 3).then_some(t)),
+        )
+        .unwrap();
+        assert!(!unsealed.printable());
     }
 }
