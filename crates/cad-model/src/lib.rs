@@ -713,6 +713,7 @@ pub struct Document {
     workplanes: Vec<Workplane>,
     active_workplane: Option<usize>,
     bodies: Vec<Body>,
+    // Kept in ID order: additions use the next ID and undo restores the original slot.
     ids: Vec<BodyId>,
     next_id: usize,
     /// Sketch curves, in drawing order, and the sketch each belongs to.
@@ -864,7 +865,8 @@ impl Document {
 
     /// The live body with this [`BodyId::number`].
     pub fn body_numbered(&self, number: usize) -> Option<BodyId> {
-        self.ids.iter().copied().find(|id| id.0 == number)
+        let id = BodyId(number);
+        self.index_of(id).map(|_| id)
     }
 
     pub fn animation(&self) -> &Animation {
@@ -970,16 +972,19 @@ impl Document {
 
     /// Drawn: the body itself and its layer are both visible.
     pub fn is_body_shown(&self, id: BodyId) -> bool {
-        let info = self.body_info(id);
-        info.visible && self.layer_of(info.layer).visible
+        let info = self.body_info.get(&id);
+        info.is_none_or(|item| item.visible)
+            && self.layer_of(info.map_or(PARTS_LAYER, |item| item.layer)).visible
     }
     /// On a locked layer: drawn, but not selectable or editable.
     pub fn is_body_locked(&self, id: BodyId) -> bool {
-        self.layer_of(self.body_info(id).layer).locked
+        let layer = self.body_info.get(&id).map_or(PARTS_LAYER, |item| item.layer);
+        self.layer_of(layer).locked
     }
     pub fn is_sketch_shown(&self, id: SketchId) -> bool {
-        let info = self.sketch_info(id);
-        info.visible && self.layer_of(info.layer).visible
+        let info = self.sketch_info.get(&id);
+        let layer = info.map_or(SKETCH_LAYER.min(self.layers.len() - 1), |item| item.layer);
+        info.is_none_or(|item| item.visible) && self.layer_of(layer).visible
     }
 
     /// True when layers, names and visibility are all as a new document has them.
@@ -1034,7 +1039,9 @@ impl Document {
         self.ids.get(index).copied()
     }
     pub fn index_of(&self, id: BodyId) -> Option<usize> {
-        self.ids.iter().position(|&item| item == id)
+        self.ids
+            .binary_search_by_key(&id.0, |item| item.0)
+            .ok()
     }
 
     /// The id the next added body will get, for previews of new bodies.
@@ -1049,7 +1056,11 @@ impl Document {
 
     /// Sketches on a locked layer can't be selected or edited.
     pub fn is_sketch_locked(&self, id: SketchId) -> bool {
-        self.layer_of(self.sketch_info(id).layer).locked
+        let layer = self.sketch_info.get(&id).map_or(
+            SKETCH_LAYER.min(self.layers.len() - 1),
+            |item| item.layer,
+        );
+        self.layer_of(layer).locked
     }
 
     pub fn add(&mut self, body: Body) {
@@ -1609,6 +1620,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn body_lookup_keeps_stable_ids_through_delete_undo_redo_and_add() {
+        let body = Body::new([0.; 3], [2.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![body.clone(); 32]);
+        let a = doc.id_at(3).unwrap();
+        let b = doc.id_at(4).unwrap();
+        let check = |doc: &Document| {
+            for (index, id) in doc.ids().enumerate() {
+                assert_eq!(doc.index_of(id), Some(index));
+                assert_eq!(doc.body_numbered(id.number()), Some(id));
+            }
+        };
+        check(&doc);
+        assert!(doc.delete(a));
+        assert_eq!(doc.index_of(a), None);
+        assert_eq!(doc.body_numbered(a.number()), None);
+        assert_eq!(doc.index_of(b), Some(3));
+        check(&doc);
+        assert!(doc.undo());
+        assert_eq!(doc.index_of(b), Some(4));
+        check(&doc);
+        assert!(doc.redo());
+        doc.add(body);
+        check(&doc);
+    }
+
+    #[test]
+    fn visibility_and_lock_respect_default_and_explicit_layers() {
+        let body = Body::new([0.; 3], [2.; 3]).unwrap();
+        let mut doc = Document::from_parts(
+            vec![body; 2],
+            vec![Curve::Line { a: [0.; 3], b: [1., 0., 0.] }],
+        );
+        let a = doc.id_at(0).unwrap();
+        let b = doc.id_at(1).unwrap();
+        let sketch = doc.sketches()[0].0;
+        let layer = doc.add_layer("Hardware");
+        let info = ItemInfo { name: "Plate".into(), visible: true, layer };
+        doc.set_body_info(b, info.clone());
+        doc.set_sketch_info(sketch, info);
+        doc.layer_mut(PARTS_LAYER).unwrap().visible = false;
+        doc.layer_mut(layer).unwrap().locked = true;
+        assert!(!doc.is_body_shown(a));
+        assert!(doc.is_body_shown(b));
+        assert!(!doc.is_body_locked(a));
+        assert!(doc.is_body_locked(b));
+        assert!(doc.is_sketch_shown(sketch));
+        assert!(doc.is_sketch_locked(sketch));
+        doc.layer_mut(layer).unwrap().visible = false;
+        assert!(!doc.is_body_shown(b));
+        assert!(!doc.is_sketch_shown(sketch));
+        doc.set_body_info(a, ItemInfo { name: "Hidden plate".into(), visible: false, layer });
+        doc.layer_mut(layer).unwrap().visible = true;
+        assert!(!doc.is_body_shown(a));
+    }
 
     #[test]
     fn steps_have_names_and_jumping_walks_the_history() {
