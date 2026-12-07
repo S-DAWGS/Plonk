@@ -446,6 +446,10 @@ name = "cad-pcb"
 version = "0.1.2+3"
 
 [[package]]
+name = "cad-plop"
+version = "0.1.2+3"
+
+[[package]]
 name = "cad-sch"
 version = "0.1.2+3"
 dependencies = [

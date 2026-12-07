@@ -1,0 +1,5 @@
+[package]
+name = "cad-plop"
+version.workspace = true
+edition.workspace = true
+description = "Plop, Plonk's own engine: geometry jobs rewritten in Rust, one piece at a time"
