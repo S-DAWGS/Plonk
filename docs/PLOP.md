@@ -4,7 +4,25 @@ Plop is Plonk's own engine. It starts as a layer in front of Open CASCADE
 (OCCT) and takes over jobs from it one at a time, so Plonk keeps working at
 every step.
 
-Status: planning only. No code yet.
+Status: piece 1 of 4 done. Plop lives on the `plop` branch until it is a good
+replacement for `main`. Releases are merged into `plop` to keep it current.
+
+## Pieces
+
+Each piece is rewritten in Rust in `crates/cad-plop`. It must give the same
+answers as the code it replaces, checked against OCCT on every example scene.
+OCCT's own source is never copied: Plonk is MIT and OCCT is LGPL.
+
+1. **Mesh weld and edge check** (done). OCCT still makes the triangles for each
+   face. Plop joins corners within 1e-8 mm into shared vertices and counts open,
+   overused and collapsed edges. This moved from C++ (`occt.cpp`) to
+   `cad_plop::weld`. On all 31 example scenes the meshes are byte-identical to
+   before, and welding takes about half the time. A triangle with a NaN or
+   infinite corner is now dropped, and the mesh counts as not manifold.
+2. **The seam.** A `Plop` trait around `OcctKernel::evaluate`, so the UI stops
+   naming OCCT. See Step 1 below.
+3. **Straight-sided extrudes** in pure Rust, checked against OCCT.
+4. **2D outline offset**, checked against OCCT.
 
 ## Why
 

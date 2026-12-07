@@ -71,17 +71,13 @@ pub(crate) mod bridge {
         upper: [f64; 3],
     }
 
-    /// A welded triangle mesh. Nodes closer than 1e-8 mm share one vertex.
+    /// Loose triangles, face by face. Plop welds them into a shared mesh.
     struct MeshData {
         faces: Vec<FaceData>,
         triangle_faces: Vec<u32>,
-        positions: Vec<f64>,
-        triangles: Vec<u32>,
-        /// Every edge has exactly two triangles, one in each direction.
-        manifold: bool,
-        unmatched_edges: u32,
-        overused_edges: u32,
-        collapsed_edges: u32,
+        /// Nine numbers per triangle: three x, y, z corners, outward
+        /// counter-clockwise. Corners are not shared between triangles.
+        corners: Vec<f64>,
     }
 
     unsafe extern "C++" {

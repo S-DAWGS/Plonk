@@ -256,16 +256,12 @@ impl Solid {
     pub fn tessellate(&self, tolerance: Tolerance) -> Result<TriMesh, String> {
         let data = bridge::tessellate(&self.0, tolerance.linear, tolerance.angular)
             .map_err(|e| e.to_string())?;
-        let vertices = data
-            .positions
-            .chunks_exact(3)
-            .map(|p| [p[0], p[1], p[2]])
+        let loose: Vec<[Point; 3]> = data
+            .corners
+            .chunks_exact(9)
+            .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
             .collect();
-        let triangles = data
-            .triangles
-            .chunks_exact(3)
-            .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
-            .collect();
+        let welded = cad_plop::weld::weld(&loose);
         let planes = data
             .faces
             .iter()
@@ -290,18 +286,18 @@ impl Solid {
                         _ => Surface::Other,
                     })
                     .collect(),
-                triangle_faces: data
-                    .triangle_faces
+                triangle_faces: welded
+                    .source
                     .iter()
-                    .map(|&id| FaceId(id as usize))
+                    .map(|&t| FaceId(data.triangle_faces[t] as usize))
                     .collect(),
-                vertices,
-                triangles,
+                vertices: welded.vertices,
+                triangles: welded.triangles,
             }),
-            manifold: data.manifold,
-            unmatched_edges: data.unmatched_edges as usize,
-            overused_edges: data.overused_edges as usize,
-            collapsed_edges: data.collapsed_edges as usize,
+            manifold: welded.manifold,
+            unmatched_edges: welded.unmatched_edges,
+            overused_edges: welded.overused_edges,
+            collapsed_edges: welded.collapsed_edges,
         })
     }
 
