@@ -30,12 +30,12 @@ fn units_scale(code: i64) -> f64 {
 }
 
 /// One entity: its name and group codes in order.
-struct Entity {
-    kind: String,
-    codes: Vec<(i32, String)>,
+struct Entity<'a> {
+    kind: &'a str,
+    codes: Vec<(i32, &'a str)>,
 }
 
-impl Entity {
+impl Entity<'_> {
     fn number(&self, code: i32) -> Option<f64> {
         self.codes
             .iter()
@@ -51,23 +51,18 @@ impl Entity {
     }
 }
 
-fn pairs(text: &str) -> Result<Vec<(i32, String)>, String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    if lines.len() % 2 == 1 && !lines.last().is_some_and(|l| l.is_empty()) {
-        return Err("This doesn't look like a DXF text file".into());
-    }
-    lines
-        .chunks(2)
-        .filter(|pair| pair.len() == 2)
-        .map(|pair| {
-            pair[0]
-                .parse::<i32>()
-                .map(|code| (code, pair[1].to_string()))
-                .map_err(|_| {
-                    "This doesn't look like a DXF text file (binary DXF isn't supported)".into()
-                })
-        })
-        .collect()
+fn pairs(text: &str) -> impl Iterator<Item = Result<(i32, &str), &'static str>> {
+    let mut lines = text.lines().map(str::trim);
+    std::iter::from_fn(move || {
+        let code = lines.next()?;
+        match lines.next() {
+            Some(value) => Some(code.parse::<i32>().map(|code| (code, value)).map_err(|_| {
+                "This doesn't look like a DXF text file (binary DXF isn't supported)"
+            })),
+            None if code.is_empty() => None,
+            None => Some(Err("This doesn't look like a DXF text file")),
+        }
+    })
 }
 
 /// Points (x, y, bulge) to lines and arcs; `closed` joins the last back to the first.
@@ -111,39 +106,37 @@ fn polyline(vertices: &[(f64, f64, f64)], closed: bool, scale: f64, mirror: bool
 
 /// Read the drawing's entities (outside blocks) as curves on the XY plane.
 pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
-    let pairs = pairs(text)?;
+    let mut groups = pairs(text).peekable();
     let mut scale = 1.;
-    let mut section = String::new();
-    let mut entities: Vec<Entity> = Vec::new();
-    let mut i = 0;
-    while i < pairs.len() {
-        let (code, value) = (&pairs[i].0, pairs[i].1.as_str());
-        if *code == 0 && value == "SECTION" {
-            section = pairs.get(i + 1).map(|p| p.1.clone()).unwrap_or_default();
-            i += 2;
+    let mut section = "";
+    let mut entities: Vec<Entity<'_>> = Vec::new();
+    while let Some(pair) = groups.next() {
+        let (code, value) = pair?;
+        if code == 0 && value == "SECTION" {
+            section = groups.next().transpose()?.map_or("", |(_, value)| value);
             continue;
         }
-        if *code == 0 && value == "ENDSEC" {
-            section.clear();
-            i += 1;
+        if code == 0 && value == "ENDSEC" {
+            section = "";
             continue;
         }
-        if section == "HEADER" && *code == 9 && value == "$INSUNITS" {
-            if let Some(units) = pairs.get(i + 1).and_then(|p| p.1.parse::<i64>().ok()) {
-                scale = units_scale(units);
+        if section == "HEADER" && code == 9 && value == "$INSUNITS" {
+            if let Some(Ok((_, units))) = groups.peek() {
+                if let Ok(units) = units.parse::<i64>() {
+                    scale = units_scale(units);
+                }
             }
         }
-        if section == "ENTITIES" && *code == 0 && value != "ENDSEC" {
+        if section == "ENTITIES" && code == 0 {
             entities.push(Entity {
-                kind: value.to_string(),
+                kind: value,
                 codes: Vec::new(),
             });
-        } else if section == "ENTITIES" && *code != 0 {
+        } else if section == "ENTITIES" {
             if let Some(entity) = entities.last_mut() {
-                entity.codes.push((*code, value.to_string()));
+                entity.codes.push((code, value));
             }
         }
-        i += 1;
     }
 
     let mut curves = Vec::new();
@@ -158,7 +151,7 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
         index += 1;
         let m = if e.mirrored() { -1. } else { 1. };
         let xy = |x: f64, y: f64| [m * x * scale, y * scale, 0.];
-        match e.kind.as_str() {
+        match e.kind {
             "LINE" => {
                 let a = xy(e.get(10, 0.), e.get(20, 0.));
                 let b = xy(e.get(11, 0.), e.get(21, 0.));

@@ -110,17 +110,9 @@ impl Scans {
             BufReader::new(File::open(path).map_err(|e| e.to_string())?),
             path.extension().and_then(|s| s.to_str()).unwrap_or(""),
         )?;
-        let (declared, warning) = match std::fs::read_to_string(sidecar) {
-            Ok(text) => match declared_size(&text) {
-                Ok(size) => (Some(size), None),
-                Err(e) => (None, Some(e.into())),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied) => (
-                None,
-                Some("Select the OBJ or PLY and its JSON together to check scale.".into()),
-            ),
-            Err(e) => (None, Some(format!("Couldn't read scan JSON: {e}"))),
+        let (declared, warning) = match read_scan_sidecar(sidecar, 64 * 1024) {
+            Ok(size) => (size, None),
+            Err(error) => (None, Some(error)),
         };
         *camera = crate::camera::Camera {
             focus: Some((
@@ -436,6 +428,19 @@ fn dimensions_text(p: Point) -> String {
     )
 }
 
+fn read_scan_sidecar(path: &Path, max_bytes: u64) -> Result<Option<Point>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => cad_io::read_text_limited(path, max_bytes)
+            .map_err(|error| format!("Couldn't read scan JSON: {error}"))
+            .and_then(|text| declared_size(&text).map(Some).map_err(str::to_owned)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err("Select the OBJ or PLY and its JSON together to check scale.".into())
+        }
+        Err(error) => Err(format!("Couldn't read scan JSON: {error}")),
+    }
+}
+
 /// The documented scanner sidecar has one size_mm array. Other fields are
 /// optional and may be extended without changing desktop import.
 fn declared_size(text: &str) -> Result<Point, &'static str> {
@@ -446,15 +451,20 @@ fn declared_size(text: &str) -> Result<Point, &'static str> {
         .and_then(|body| body.split_once(']'))
         .map(|(size, _)| size)
         .ok_or("Scan JSON has no size_mm array")?;
-    let p: Vec<f64> = raw
-        .split(',')
-        .map(|part| part.trim().parse())
-        .collect::<Result<_, _>>()
-        .map_err(|_| "Scan JSON has an invalid size")?;
-    match p.as_slice() {
-        [x, y, z] if p.iter().all(|v| v.is_finite() && *v >= 0.) => Ok([*x, *y, *z]),
-        _ => Err("Scan JSON needs three finite, nonnegative dimensions in mm"),
+    let problem = "Scan JSON needs three finite, nonnegative dimensions in mm";
+    let mut numbers = raw.split(',');
+    let mut size = [0.; 3];
+    for dimension in &mut size {
+        *dimension = numbers
+            .next()
+            .and_then(|part| part.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.)
+            .ok_or(problem)?;
     }
+    if numbers.next().is_some() {
+        return Err(problem);
+    }
+    Ok(size)
 }
 
 const CABLE_SIDES: [&str; 4] = ["Front", "Back", "Left", "Right"];
@@ -580,6 +590,20 @@ mod tests {
         // Too big a hole for the wall is refused.
         let huge = CaseOptions { cable_d: 40., ..options };
         assert!(case_around(low, high, 1., 2., huge, 0.2).is_err());
+    }
+
+    #[test]
+    fn optional_scan_sidecar_respects_its_byte_budget() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("scan.json");
+        let json = r#"{"device":"iPhone","size_mm":[82,50,18]}"#;
+        let limit = json.len() as u64;
+        assert_eq!(read_scan_sidecar(&path, limit), Ok(None));
+        std::fs::write(&path, json).unwrap();
+        assert_eq!(read_scan_sidecar(&path, limit), Ok(Some([82., 50., 18.])));
+        let error = read_scan_sidecar(&path, limit - 1).unwrap_err();
+        assert!(error.starts_with("Couldn't read scan JSON:"));
+        assert!(error.contains("larger than"));
     }
 
     #[test]

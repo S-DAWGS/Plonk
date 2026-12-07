@@ -10,6 +10,9 @@ use std::{
     time::Instant,
 };
 
+const MAX_DXF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_KICAD_BYTES: u64 = 32 * 1024 * 1024;
+
 pub struct Files {
     /// The scene file being edited, once it has one.
     pub path: Option<PathBuf>,
@@ -535,8 +538,7 @@ impl Files {
             .file_name()
             .map_or("board".into(), |n| n.to_string_lossy().to_string());
         Some(
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
+            match cad_io::read_text_limited(&path, MAX_KICAD_BYTES)
                 .and_then(|text| crate::board::import(doc, kernel, &text, &name))
             {
                 Ok(message) => message,
@@ -569,7 +571,7 @@ impl Files {
             .pick_file()?;
         Some(import_dxf_text(
             doc,
-            &std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+            &cad_io::read_text_limited(&path, MAX_DXF_BYTES),
             &path,
         ))
     }

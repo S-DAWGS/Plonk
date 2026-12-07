@@ -10,7 +10,7 @@ Fixes go to the `main` branch. There are no older supported releases yet.
 
 ## What Plonk protects against
 
-- **Large or deeply nested files.** Scene files over 256 MB, more than 128 MB of imported STEP text, or Booleans nested more than 64 deep are refused before any geometry work starts. KiCad board files have their own nesting limit.
+- **Large or deeply nested files.** Scene files over 256 MB, more than 128 MB of imported STEP text, or Booleans nested more than 64 deep are refused before any geometry work starts. Standalone DXF and schematic files are capped at 16 MiB, KiCad boards at 32 MiB (with a separate nesting limit), and optional scan metadata at 64 KiB.
 - **Lost work.** Saves write to a temporary file first and swap it in, so a crash never leaves a half-written scene. Autosaves are kept for recovery, and another Plonk window can't recover or delete work that's still open.
 - **Stuck slicing.** CuraEngine runs from your own Cura install, on your Mac, with time limits. A slice that runs too long is stopped.
 
@@ -21,5 +21,5 @@ Fixes go to the `main` branch. There are no older supported releases yet.
 
 ## Good habits
 
-- Open files from people you trust, as with any app.
+- Open files from people you trust. In particular, STEP import passes files to the native Open CASCADE parser in the app process; the scene-file limits do not isolate that parser.
 - Keep macOS and Cura up to date.

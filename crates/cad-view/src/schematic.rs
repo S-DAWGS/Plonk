@@ -9,7 +9,6 @@ use cad_sch::{
 use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Vec2};
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -178,7 +177,8 @@ impl Editor {
     pub(crate) fn use_file(&mut self, path: PathBuf) {
         let result = document_save::destination(&path).map_err(|e| e.to_string()).and_then(|path| {
             document_save::open(&path, |path| {
-                fs::read_to_string(path).map_err(|e| e.to_string())
+                const MAX_SCHEMATIC_BYTES: u64 = 16 * 1024 * 1024;
+                cad_io::read_text_limited(path, MAX_SCHEMATIC_BYTES)
                     .and_then(|data| cad_sch::decode(&data))
             }).map(|(design, revision)| (path, design, revision))
         });
@@ -854,6 +854,7 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
 
     #[test]
