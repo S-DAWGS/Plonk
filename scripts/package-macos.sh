@@ -33,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Plonk</string>
 <key>CFBundleName</key><string>Plonk</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleVersion</key><string>14</string>
 <key>CFBundleShortVersionString</key><string>0.1.2</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

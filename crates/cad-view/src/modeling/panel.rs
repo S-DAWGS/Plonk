@@ -21,7 +21,7 @@ impl Modeling {
             Tool::Fillet { .. } if self.chamfer => "Drag the handle or press Tab to type the distance  ·  Shift-click more edges  ·  Enter to apply",
             Tool::Fillet { .. } => "Drag the handle or press Tab to type the radius  ·  Shift-click more edges  ·  Enter to apply",
             Tool::PushFace { .. } => "Release to apply  ·  Hold Shift to move freely  ·  Tab to type",
-            Tool::OffsetSolidPick => "Click a plain box or cylinder",
+            Tool::OffsetSolidPick => "Click a box or cylinder (pulled sides are fine)",
             Tool::OffsetSolid { .. } => "Tab to type the offset  ·  Enter to apply  ·  Esc cancels",
             Tool::OffsetOutline { picked: false } => "Click inside a closed sketch shape",
             Tool::OffsetOutline { picked: true } => "Set the distance (+ outside, − inside)  ·  Enter to add  ·  Click another shape to change",
@@ -664,7 +664,7 @@ impl Modeling {
                 }
             }
             Tool::OffsetSolidPick => {
-                ui.label("Click a plain box or cylinder to offset it.");
+                ui.label("Click a box or cylinder to offset it. Pulled sides are fine.");
             }
             Tool::OffsetSolid { id, distance } => {
                 ui.label(doc.body_info(*id).name);

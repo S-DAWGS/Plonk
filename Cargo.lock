@@ -397,7 +397,7 @@ checksum = "b35204fbdc0b3f4446b89fc1ac2cf84a8a68971995d0bf2e925ec7cd960f9cb3"
 
 [[package]]
 name = "cad-cli"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "cad-io",
  "cad-model",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "cad-fit"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "cad-model",
  "cad-occt",
@@ -415,25 +415,25 @@ dependencies = [
 
 [[package]]
 name = "cad-io"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "cad-model",
 ]
 
 [[package]]
 name = "cad-model"
-version = "0.1.2+1"
+version = "0.1.2+3"
 
 [[package]]
 name = "cad-motion"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "cad-occt"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "cad-model",
  "cxx",
@@ -443,22 +443,22 @@ dependencies = [
 
 [[package]]
 name = "cad-pcb"
-version = "0.1.2+1"
+version = "0.1.2+3"
 
 [[package]]
 name = "cad-sch"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "cad-pcb",
 ]
 
 [[package]]
 name = "cad-sim"
-version = "0.1.2+1"
+version = "0.1.2+3"
 
 [[package]]
 name = "cad-view"
-version = "0.1.2+1"
+version = "0.1.2+3"
 dependencies = [
  "bytemuck",
  "cad-fit",

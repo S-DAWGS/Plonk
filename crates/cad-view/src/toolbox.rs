@@ -90,7 +90,7 @@ pub const ENTRIES: &[Entry] = &[
     entry("shell", "Shell", Edit, Action::Shell, "Hollow a body, leaving one face open"),
     entry("draft", "Draft", Edit, Action::Draft, "Tilt a side face so a part comes out of a mold"),
     entry("offset-face", "Offset face", Edit, Action::OffsetFace, "Move a face; its neighbours stretch to follow"),
-    entry("offset-solid", "Offset Solid", Edit, Action::OffsetSolid, "Grow or shrink every face of a plain box or cylinder"),
+    entry("offset-solid", "Offset Solid", Edit, Action::OffsetSolid, "Grow or shrink every face of a box or cylinder, pulled sides too"),
     entry("delete-face", "Delete face", Edit, Action::DeleteFace, "Remove a face and heal the solid"),
     entry("split", "Split", Edit, Action::Split, "Cut a body in two along a plane"),
     entry("combine", "Combine", Edit, Action::Combine, "Union, subtract or intersect two bodies"),
@@ -116,17 +116,57 @@ pub const ENTRIES: &[Entry] = &[
     entry("cura", "Open in Cura", Print, Action::Request(File::OpenCura), "Send the part to Cura"),
 ];
 
-/// The drawn icon for the tools that have one.
+/// The drawn icon for each tool.
 fn icon(id: &str) -> Option<crate::theme::Icon> {
     use crate::theme::Icon;
     Some(match id {
         "select" => Icon::Select,
+        "line" => Icon::Line,
+        "sketch-rect" => Icon::SketchRectangle,
+        "polygon" => Icon::Polygon,
+        "circle" => Icon::Circle,
+        "arc" => Icon::Arc,
+        "spline" => Icon::Spline,
+        "trim" => Icon::Trim,
+        "round-corner" => Icon::RoundCorner,
+        "offset-outline" => Icon::OffsetOutline,
+        "block" => Icon::Block,
         "extrude" => Icon::Extrude,
+        "revolve" => Icon::Revolve,
+        "loft" => Icon::Loft,
+        "sweep" => Icon::Sweep,
+        "pipe" => Icon::Pipe,
         "pull" => Icon::Pull,
         "hole" => Icon::Hole,
         "fillet" => Icon::Fillet,
         "chamfer" => Icon::Chamfer,
+        "shell" => Icon::Shell,
+        "draft" => Icon::Draft,
+        "offset-face" => Icon::OffsetFace,
+        "offset-solid" => Icon::OffsetSolid,
+        "delete-face" => Icon::DeleteFace,
+        "split" => Icon::Split,
+        "combine" => Icon::Combine,
+        "move" => Icon::Move,
+        "rotate" => Icon::Rotate,
+        "pattern" => Icon::Pattern,
+        "duplicate" => Icon::Duplicate,
+        "center" => Icon::Centre,
+        "thread" => Icon::Thread,
+        "text" => Icon::Text,
+        "mold" => Icon::Mold,
+        "enclosure" => Icon::Enclosure,
         "measure" => Icon::Measure,
+        "section" => Icon::Section,
+        "fit-check" => Icon::FitCheck,
+        "motion" => Icon::Motion,
+        "simulate" => Icon::Simulate,
+        "slice" => Icon::Slice,
+        "test-kit" => Icon::TestKit,
+        "export-3mf" => Icon::Export3mf,
+        "export-stl" => Icon::ExportStl,
+        "export-step" => Icon::ExportStep,
+        "cura" => Icon::Cura,
         _ => return None,
     })
 }
@@ -154,6 +194,17 @@ pub enum Place {
     Bottom,
 }
 
+/// How each tool shows on the shelf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Labels {
+    /// Just the drawing; the name shows on hover.
+    Icons,
+    /// The drawing with the name under it.
+    Both,
+    /// Just the name.
+    Names,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Pinned tools, in order.
@@ -164,6 +215,7 @@ pub struct Settings {
     pub length: usize,
     /// Show tools that fit what's picked.
     pub smart: bool,
+    pub labels: Labels,
 }
 
 pub const DEFAULT_PINNED: [&str; 9] =
@@ -177,6 +229,7 @@ impl Default for Settings {
             place: Place::Top,
             length: 9,
             smart: true,
+            labels: Labels::Icons,
         }
     }
 }
@@ -211,6 +264,13 @@ impl Settings {
                     }
                 }
                 "smart" => s.smart = value != "off",
+                "labels" => {
+                    s.labels = match value {
+                        "both" => Labels::Both,
+                        "names" => Labels::Names,
+                        _ => Labels::Icons,
+                    }
+                }
                 _ => {}
             }
         }
@@ -219,7 +279,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\n",
+            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\n",
             self.pinned.join(","),
             match self.size {
                 Size::Small => "small",
@@ -232,7 +292,12 @@ impl Settings {
                 Place::Bottom => "bottom",
             },
             self.length,
-            if self.smart { "on" } else { "off" }
+            if self.smart { "on" } else { "off" },
+            match self.labels {
+                Labels::Icons => "icons",
+                Labels::Both => "both",
+                Labels::Names => "names",
+            }
         )
     }
 
@@ -257,6 +322,36 @@ impl Settings {
             Size::Small => 24.,
             Size::Medium => 30.,
             Size::Large => 40.,
+        }
+    }
+
+    /// How much bigger than 16 points the icons are drawn.
+    fn icon_scale(&self) -> f32 {
+        match self.size {
+            Size::Small => 0.85,
+            Size::Medium => 1.,
+            Size::Large => 1.4,
+        }
+    }
+
+    /// A tool button's size: icon-only buttons are square, and names sit
+    /// under the icon. Names-only buttons size to their text.
+    fn icon_button(&self) -> egui::Vec2 {
+        let icon = 16. * self.icon_scale();
+        match self.labels {
+            Labels::Both => egui::vec2((icon + 30.).max(52.), icon + 22.),
+            _ => egui::vec2(icon + 12., icon + 12.),
+        }
+    }
+
+    /// Room one button takes along the shelf, to work out how many fit.
+    fn slot(&self, vertical: bool) -> f32 {
+        let gap = 4.;
+        match (self.labels, vertical) {
+            (Labels::Names, true) => self.button_height() + 6.,
+            (Labels::Names, false) => self.button_height() * 2.6,
+            (_, true) => self.icon_button().y + gap,
+            (_, false) => self.icon_button().x + gap,
         }
     }
 }
@@ -318,8 +413,7 @@ impl Shelf {
         let height = s.button_height();
         // Room along the shelf, and roughly how many buttons fit in it.
         let room = if vertical { viewport.height() - 120. } else { viewport.width() - 40. };
-        let slot = if vertical { height + 6. } else { height * 2.6 };
-        let fits = ((room / slot).floor() as usize).saturating_sub(3).max(2);
+        let fits = ((room / s.slot(vertical)).floor() as usize).saturating_sub(3).max(2);
         let shown = s.length.min(fits);
         let pinned: Vec<&Entry> = s.pinned.iter().filter_map(|id| find(id)).collect();
         let (on_shelf, overflow) = pinned.split_at(shown.min(pinned.len()));
@@ -343,7 +437,7 @@ impl Shelf {
             Size::Medium => 13.5,
             Size::Large => 16.,
         };
-        let (small, large) = (s.size == Size::Small, s.size == Size::Large);
+        let (labels, scale, size) = (s.labels, s.icon_scale(), s.icon_button());
         let mut customise = false;
         egui::Area::new(egui::Id::new("tool-shelf"))
             .order(egui::Order::Middle)
@@ -360,9 +454,10 @@ impl Shelf {
                             format!("{} · {}\n{}", e.name, crate::commands::shortcut_label(keys), e.tip)
                         };
                         let selected = active == Some(e.action);
-                        // Medium and large buttons use the drawn icon when there is one.
-                        if let (Some(icon), false) = (icon(e.id), small) {
-                            return icon.button(ui, e.name, selected, large).on_hover_text(tip).clicked();
+                        if let (Some(icon), false) = (icon(e.id), labels == Labels::Names) {
+                            return icon_button(ui, icon, e.name, selected, highlight, labels, scale, size)
+                                .on_hover_text(tip)
+                                .clicked();
                         }
                         let label = egui::RichText::new(e.name).size(text);
                         let label = if highlight { label.color(ui.visuals().selection.bg_fill) } else { label };
@@ -374,6 +469,18 @@ impl Shelf {
                         .on_hover_text(tip)
                         .clicked()
                     };
+                    let separator = |ui: &mut egui::Ui| {
+                        if vertical {
+                            // A horizontal divider otherwise takes the remaining canvas width.
+                            let width = ui.min_rect().width();
+                            ui.scope(|ui| {
+                                ui.set_max_width(width);
+                                ui.separator();
+                            });
+                        } else {
+                            ui.separator();
+                        }
+                    };
                     let mut body = |ui: &mut egui::Ui| {
                         for e in on_shelf {
                             if button(ui, e, false) {
@@ -381,18 +488,14 @@ impl Shelf {
                             }
                         }
                         if !smart.is_empty() {
-                            if vertical {
-                                ui.separator();
-                            } else {
-                                ui.separator();
-                            }
+                            separator(ui);
                             for e in &smart {
                                 if button(ui, e, true) {
                                     chosen = Some(e.action);
                                 }
                             }
                         }
-                        ui.separator();
+                        separator(ui);
                         let menu = ui.menu_button(egui::RichText::new("All tools ▾").size(text), |ui| {
                             ui.set_min_width(200.);
                             if !overflow.is_empty() {
@@ -467,6 +570,12 @@ impl Shelf {
                     ui.add(egui::Slider::new(&mut s.length, 1..=20).suffix(" tools"))
                         .on_hover_text("How many pinned tools show; the rest go into All tools");
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Show tools as");
+                    ui.selectable_value(&mut s.labels, Labels::Icons, "Icons");
+                    ui.selectable_value(&mut s.labels, Labels::Both, "Icons and names");
+                    ui.selectable_value(&mut s.labels, Labels::Names, "Names");
+                });
                 ui.checkbox(&mut s.smart, "Smart tools: show what fits what I picked");
                 ui.separator();
                 ui.strong("On the toolbar (in order)");
@@ -534,14 +643,61 @@ impl Shelf {
     }
 }
 
+/// A shelf button that shows a tool's icon, with its name under it for
+/// `Labels::Both`. Smart-row suggestions get the accent outline.
+#[allow(clippy::too_many_arguments)]
+fn icon_button(
+    ui: &mut egui::Ui,
+    icon: crate::theme::Icon,
+    name: &str,
+    selected: bool,
+    highlight: bool,
+    labels: Labels,
+    scale: f32,
+    size: egui::Vec2,
+) -> egui::Response {
+    let mut button = egui::Button::new("").min_size(size).selected(selected);
+    if highlight && !selected {
+        button = button.stroke(egui::Stroke::new(1., ui.visuals().selection.bg_fill));
+    }
+    let response = ui.add(button);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, selected, name));
+    let (colour, accent) = crate::theme::Icon::colours(ui, selected);
+    let accent = accent.then(|| icon.accent(crate::theme::colours::active().light())).flatten();
+    let rect = response.rect;
+    let side = 16. * scale;
+    let top = if labels == Labels::Both { rect.top() + 5. } else { rect.center().y - side / 2. };
+    icon.paint(ui.painter(), egui::pos2(rect.center().x - side / 2., top), scale, colour, accent);
+    if labels == Labels::Both {
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.bottom() - 4.),
+            egui::Align2::CENTER_BOTTOM,
+            name,
+            egui::FontId::proportional(11.),
+            colour,
+        );
+    }
+    response
+}
+
 fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>) -> bool {
-    ui.add(
-        egui::Button::new(e.name)
-            .selected(active == Some(e.action))
-            .shortcut_text(crate::commands::shortcut_label(e.action.keys())),
-    )
-    .on_hover_text(e.tip)
-    .clicked()
+    let selected = active == Some(e.action);
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
+        if let Some(icon) = icon(e.id) {
+            let (colour, accent) = crate::theme::Icon::colours(ui, false);
+            let accent = accent.then(|| icon.accent(crate::theme::colours::active().light())).flatten();
+            icon.paint(ui.painter(), rect.min, 1., colour, accent);
+        }
+        ui.add(
+            egui::Button::new(e.name)
+                .selected(selected)
+                .shortcut_text(crate::commands::shortcut_label(e.action.keys())),
+        )
+        .on_hover_text(e.tip)
+        .clicked()
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -579,12 +735,70 @@ mod tests {
             place: Place::Left,
             length: 5,
             smart: false,
+            labels: Labels::Names,
         };
         assert_eq!(Settings::parse(&s.format()), s);
         let odd = Settings::parse("pinned hole,laser-cannon,move\nlength 999\nsize huge\n");
         assert_eq!(odd.pinned, vec!["hole", "move"]);
         assert_eq!(odd.length, ENTRIES.len());
         assert_eq!(odd.size, Size::Medium);
+    }
+
+    #[test]
+    fn left_shelf_stays_compact_on_a_wide_canvas() {
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 800.));
+        let mut shelf = Shelf {
+            settings: Settings { place: Place::Left, ..Settings::default() },
+            customising: false,
+        };
+        for frame in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                time: Some(f64::from(frame) / 60.),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                shelf.show(ctx, viewport, Some(Action::Hole), Picked::default());
+            });
+        }
+        let rect = ctx.memory(|memory| memory.area_rect(egui::Id::new("tool-shelf"))).unwrap();
+        assert!(rect.width() < rect.height(), "left shelf spans the canvas: {rect:?}");
+    }
+
+    #[test]
+    fn every_tool_has_its_own_icon() {
+        let mut seen = Vec::new();
+        for e in ENTRIES {
+            let drawn = icon(e.id).unwrap_or_else(|| panic!("{} has no icon", e.id));
+            assert!(!seen.contains(&drawn), "{} shares {drawn:?}", e.id);
+            seen.push(drawn);
+        }
+    }
+
+    #[test]
+    fn tool_labels_are_saved_and_old_files_still_load() {
+        for labels in [Labels::Icons, Labels::Both, Labels::Names] {
+            let s = Settings { labels, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.format()), s);
+        }
+        assert_eq!(Settings::default().labels, Labels::Icons);
+        // A toolbar.txt from before this setting keeps everything and shows icons.
+        let old = Settings::parse("pinned hole,move\nsize large\nplace left\nlength 5\nsmart off\n");
+        assert_eq!(old.pinned, vec!["hole", "move"]);
+        assert_eq!((old.size, old.place, old.length, old.smart), (Size::Large, Place::Left, 5, false));
+        assert_eq!(old.labels, Labels::Icons);
+        assert_eq!(Settings::parse("labels sideways\n").labels, Labels::Icons);
+    }
+
+    #[test]
+    fn wider_buttons_leave_fewer_on_the_shelf() {
+        let fits = |labels, size| Settings { labels, size, ..Settings::default() }.slot(false);
+        for size in [Size::Small, Size::Medium, Size::Large] {
+            assert!(fits(Labels::Icons, size) < fits(Labels::Both, size));
+            assert!(fits(Labels::Icons, size) < fits(Labels::Names, size));
+        }
+        assert!(fits(Labels::Icons, Size::Small) < fits(Labels::Icons, Size::Large));
     }
 
     #[test]
