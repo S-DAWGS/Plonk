@@ -317,6 +317,16 @@ impl Panel {
         Ok(set)
     }
 
+    /// The print set for slicing. Slicing hands bare bodies to CuraEngine,
+    /// so name an open STL mesh here, while the names are still known.
+    fn sliceable_set(&self, doc: &Document, selected: &[BodyId]) -> Result<Document, String> {
+        let set = self.print_set(doc, selected)?;
+        match cad_io::open_mesh_name(&set) {
+            Some(name) => Err(cad_io::StlPrepareError::ImportedMesh(name).to_string()),
+            None => Ok(set),
+        }
+    }
+
     /// What the viewport draws in the 3D Print workspace: the shown parts
     /// tilted as they'll print. Outside it, unchanged.
     pub fn displayed(&self, shown: Vec<(BodyId, Body)>) -> Vec<(BodyId, Body)> {
@@ -346,7 +356,7 @@ impl Panel {
         kernel: &OcctKernel,
     ) -> Result<String, String> {
         let app = cura_app()?;
-        let set = self.print_set(doc, selected)?;
+        let set = self.sliceable_set(doc, selected)?;
         let (stl, _) = prepared(set.bodies().to_vec(), kernel)?;
         let dir = Scratch::new(&std::env::temp_dir()).map_err(show)?;
         let path = dir.path().join("Plonk model.stl");
@@ -366,7 +376,7 @@ impl Panel {
             return Err(format!("The previous preview is still {state}. Try again in a moment."));
         }
         self.preview_worker = None;
-        let bodies = self.print_set(doc, selected)?.bodies().to_vec();
+        let bodies = self.sliceable_set(doc, selected)?.bodies().to_vec();
         let app = cura_app()?;
         let profile = self.profile;
         // Only one preview slices at a time: an older one stops here.
@@ -1054,7 +1064,7 @@ impl Panel {
         if !self.direct_slicing_available() {
             return Err("Plonk only makes G-code for the tested Ender-3. Export a 3MF or STL for this printer.".into());
         }
-        let bodies = self.print_set(doc, selected)?.bodies().to_vec();
+        let bodies = self.sliceable_set(doc, selected)?.bodies().to_vec();
         let app = cura_app()?;
         let profile = self.profile;
         let (send, receive) = mpsc::channel();
@@ -1751,6 +1761,22 @@ mod tests {
         for name in ["Switch housing", "Snap insert"] {
             assert!(output.bytes.windows(name.len()).any(|w| w == name.as_bytes()));
         }
+    }
+
+    #[test]
+    fn slicing_names_an_open_stl_mesh_and_skips_it_when_hidden() {
+        let open = Body::imported_mesh([[[10., 0., 0.], [11., 0., 0.], [10., 1., 0.]]]).unwrap();
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [5.; 3]).unwrap(), open]);
+        let id = doc.id_at(1).unwrap();
+        let mut info = doc.body_info(id);
+        info.name = "Lid".into();
+        doc.set_body_info(id, info.clone());
+        let panel = Panel::default();
+        let error = panel.sliceable_set(&doc, &[]).unwrap_err();
+        assert!(error.contains("‘Lid’") && error.contains("hide it"), "{error}");
+        info.visible = false;
+        doc.set_body_info(id, info);
+        assert_eq!(panel.sliceable_set(&doc, &[]).unwrap().bodies().len(), 1);
     }
 
     #[test]

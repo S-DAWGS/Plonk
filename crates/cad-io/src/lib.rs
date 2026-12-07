@@ -21,7 +21,8 @@ pub use threemf::{write_3mf, ThreeMf};
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
 mod workplane;
 pub use stl::{
-    check_stl, prepare_stl, prepare_stl_checked, read_stl, write_stl, StlCheck, StlPrepareError,
+    check_stl, open_mesh_name, prepare_stl, prepare_stl_checked, read_stl, write_stl, StlCheck,
+    StlPrepareError,
 };
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");

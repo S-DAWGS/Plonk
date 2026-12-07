@@ -429,7 +429,9 @@ fn dimensions_text(p: Point) -> String {
 }
 
 fn read_scan_sidecar(path: &Path, max_bytes: u64) -> Result<Option<Point>, String> {
-    match std::fs::metadata(path) {
+    // Open first: a sandbox can allow looking at the file but refuse reading it,
+    // and the limited reader below no longer says which error it was.
+    match File::open(path) {
         Ok(_) => cad_io::read_text_limited(path, max_bytes)
             .map_err(|error| format!("Couldn't read scan JSON: {error}"))
             .and_then(|text| declared_size(&text).map(Some).map_err(str::to_owned)),
@@ -590,6 +592,25 @@ mod tests {
         // Too big a hole for the wall is refused.
         let huge = CaseOptions { cable_d: 40., ..options };
         assert!(case_around(low, high, 1., 2., huge, 0.2).is_err());
+    }
+
+    #[test]
+    fn unreadable_scan_sidecar_suggests_selecting_it_with_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("scan.json");
+        std::fs::write(&path, r#"{"size_mm":[82,50,18]}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads mode-000 files anyway, so only check when the OS refuses.
+        let refused = File::open(&path).is_err();
+        let result = read_scan_sidecar(&path, 1024);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if refused {
+            assert_eq!(
+                result,
+                Err("Select the OBJ or PLY and its JSON together to check scale.".into())
+            );
+        }
     }
 
     #[test]

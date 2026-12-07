@@ -89,61 +89,21 @@ impl Facets {
         if triangles.is_empty() {
             return Err("STL has no usable triangles.");
         }
-        if !collinear.is_empty() {
-            let key = |a: usize, b: usize| (a.min(b), a.max(b));
-            let sense = |a, b| if a < b { 1 } else { -1 };
-            let mut mids = HashMap::<(usize, usize), Option<usize>>::new();
-            for p in collinear {
-                let [Some(a), Some(b), Some(c)] = p.map(|p| ids.get(&p.map(f64::to_bits)).copied())
-                else {
-                    continue;
-                };
-                let [a, b, mid] = [[a, b, c], [a, c, b], [b, c, a]]
-                    .into_iter()
-                    .max_by(|[a, b, _], [c, d, _]| {
-                        let square =
-                            |a, b| sub(points[a], points[b]).iter().map(|x| x * x).sum::<f64>();
-                        square(*a, *b).total_cmp(&square(*c, *d))
-                    })
-                    .unwrap();
-                mids.entry(key(a, b))
-                    .and_modify(|value| *value = None)
-                    .or_insert(Some(mid));
-            }
-            // A zero-area facet can mark one long boundary edge facing two short
-            // ones. Split the real face instead of exporting a degenerate facet.
-            let mut changed = Vec::new();
-            let mut used = HashSet::new();
-            for tri in &mut triangles {
-                for i in 0..3 {
-                    let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
-                    let Some(&Some(mid)) = mids.get(&key(a, b)) else {
-                        continue;
-                    };
-                    let group = [key(a, b), key(a, mid), key(mid, b), key(mid, c)];
-                    if [a, b, c].contains(&mid)
-                        || group.iter().any(|edge| used.contains(edge))
-                        || edges.get(&group[0]) != Some(&(1, sense(a, b)))
-                        || edges.get(&group[1]) != Some(&(1, -sense(a, mid)))
-                        || edges.get(&group[2]) != Some(&(1, -sense(mid, b)))
-                        || edges.contains_key(&group[3])
-                    {
-                        continue;
-                    }
-                    used.extend(group);
-                    *tri = [a, mid, c];
-                    changed.push([mid, b, c]);
-                    break;
-                }
-            }
-            if !changed.is_empty() {
-                triangles.extend(changed);
-                let rebuilt: Vec<StlTriangle> = triangles
-                    .into_iter()
-                    .map(|tri| tri.map(|i| points[i].map(|x| x as f32)))
-                    .collect();
-                return Self::new(rebuilt);
-            }
+        // Zero-area facets whose corners all belong to real faces.
+        let slivers: Vec<[usize; 3]> = collinear
+            .iter()
+            .filter_map(|p| {
+                let [a, b, c] = p.map(|p| ids.get(&p.map(f64::to_bits)).copied());
+                Some([a?, b?, c?])
+            })
+            .collect();
+        if split_t_junctions(&points, &mut triangles, &edges, &slivers) {
+            // The rebuilt mesh has no slivers left, so this recurses once.
+            let rebuilt: Vec<StlTriangle> = triangles
+                .into_iter()
+                .map(|tri| tri.map(|i| points[i].map(|x| x as f32)))
+                .collect();
+            return Self::new(rebuilt);
         }
         Ok(Self {
             points,
@@ -159,6 +119,124 @@ impl Facets {
     pub fn printable(&self) -> bool {
         self.unmatched_edges == 0 && self.overused_edges == 0 && self.oriented && self.volume > 0.
     }
+}
+
+/// The most points one patch of zero-area facets may join. Real T-junctions
+/// have a handful; larger patches are left alone rather than searched.
+const MAX_JUNCTION_POINTS: usize = 64;
+
+/// Zero-area facets often seal a T-junction: one long boundary edge facing a
+/// chain of shorter edges that meet it at points along its length. Split the
+/// long edge's face into a fan across those points, so real faces close the
+/// mesh. Only a chain that exactly matches the other side is repaired, so a
+/// mesh that is really open stays open. Returns whether anything changed.
+fn split_t_junctions(
+    points: &[Point],
+    triangles: &mut Vec<[usize; 3]>,
+    edges: &HashMap<(usize, usize), (u32, i32)>,
+    slivers: &[[usize; 3]],
+) -> bool {
+    if slivers.is_empty() {
+        return false;
+    }
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let sense = |a: usize, b: usize| if a < b { 1 } else { -1 };
+    // Used by exactly one face, which runs from `a` to `b`.
+    let boundary = |a: usize, b: usize| edges.get(&key(a, b)) == Some(&(1, sense(a, b)));
+    let sub = |a: Point, b: Point| -> Point { std::array::from_fn(|i| a[i] - b[i]) };
+    let dot = |a: Point, b: Point| (0..3).map(|i| a[i] * b[i]).sum::<f64>();
+
+    // Group sliver corners into patches: points joined through zero-area facets.
+    let mut links = HashMap::<usize, Vec<usize>>::new();
+    for &[a, b, c] in slivers {
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            links.entry(x).or_default().push(y);
+            links.entry(y).or_default().push(x);
+        }
+    }
+    let mut patch_of = HashMap::<usize, usize>::new();
+    let mut patches: Vec<Vec<usize>> = Vec::new();
+    for &start in links.keys() {
+        if patch_of.contains_key(&start) {
+            continue;
+        }
+        let id = patches.len();
+        patch_of.insert(start, id);
+        let mut members = vec![start];
+        let mut next = 0;
+        while let Some(&p) = members.get(next) {
+            next += 1;
+            for &q in &links[&p] {
+                if let std::collections::hash_map::Entry::Vacant(slot) = patch_of.entry(q) {
+                    slot.insert(id);
+                    members.push(q);
+                }
+            }
+        }
+        patches.push(members);
+    }
+
+    let mut used = HashSet::new();
+    let mut fans = Vec::new();
+    for face in triangles.iter_mut() {
+        let tri = *face;
+        for i in 0..3 {
+            let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
+            let (Some(&patch), Some(&other)) = (patch_of.get(&a), patch_of.get(&b)) else {
+                continue;
+            };
+            let members = &patches[patch];
+            if patch != other
+                || members.len() > MAX_JUNCTION_POINTS
+                || !boundary(a, b)
+                || used.contains(&key(a, b))
+            {
+                continue;
+            }
+            // Patch points strictly inside the edge, in order from `a` to `b`.
+            let u = sub(points[b], points[a]);
+            let length = dot(u, u);
+            let mut mids: Vec<(f64, usize)> = members
+                .iter()
+                .filter(|&&p| p != a && p != b)
+                .filter_map(|&p| {
+                    let v = sub(points[p], points[a]);
+                    let along = dot(u, v) / length;
+                    let off = sub(v, u.map(|x| x * along));
+                    (along > 0. && along < 1. && dot(off, off) <= 1e-12 * length)
+                        .then_some((along, p))
+                })
+                .collect();
+            if mids.is_empty() {
+                continue;
+            }
+            mids.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let chain: Vec<usize> = std::iter::once(a)
+                .chain(mids.iter().map(|&(_, p)| p))
+                .chain(std::iter::once(b))
+                .collect();
+            // The other side must run back along every piece of the chain.
+            let sealed = chain
+                .windows(2)
+                .all(|w| boundary(w[1], w[0]) && !used.contains(&key(w[0], w[1])))
+                && mids
+                    .iter()
+                    .all(|&(_, m)| m != c && !edges.contains_key(&key(m, c)));
+            if !sealed {
+                continue;
+            }
+            used.insert(key(a, b));
+            used.extend(chain.windows(2).map(|w| key(w[0], w[1])));
+            used.extend(mids.iter().map(|&(_, m)| key(m, c)));
+            let mut fan = chain.windows(2).map(|w| [w[0], w[1], c]);
+            *face = fan.next().expect("a chain with a midpoint has two pieces");
+            fans.extend(fan);
+            break;
+        }
+    }
+    let changed = !fans.is_empty();
+    triangles.extend(fans);
+    changed
 }
 
 impl Body {
@@ -251,5 +329,30 @@ mod tests {
         )
         .unwrap();
         assert!(!unsealed.printable());
+    }
+
+    #[test]
+    fn repairs_an_edge_with_two_t_junctions_sealed_by_several_slivers() {
+        let (a, b, c, d) = ([0., 0., 0.], [3., 0., 0.], [0., 3., 0.], [0., 0., 3.]);
+        let (m1, m2) = ([1., 0., 0.], [2., 0., 0.]);
+        // The front face meets edge a–b at m1 and m2; the bottom face doesn't.
+        let real = [
+            [a, c, b],
+            [a, m1, d],
+            [m1, m2, d],
+            [m2, b, d],
+            [a, d, c],
+            [b, c, d],
+        ];
+        // Two zero-area facets in a fan from `a` seal the gap between them.
+        let slivers = [[a, b, m2], [a, m2, m1]];
+        let repaired = Facets::new(real.into_iter().chain(slivers)).unwrap();
+        assert!(repaired.printable(), "{repaired:?}");
+        assert_eq!(repaired.triangles().len(), 8);
+        assert!((repaired.volume - 27. / 6.).abs() < 1e-12);
+
+        // Same chain but one sliver missing: still open, never hidden.
+        let open = Facets::new(real.into_iter().chain([slivers[0]])).unwrap();
+        assert!(!open.printable());
     }
 }

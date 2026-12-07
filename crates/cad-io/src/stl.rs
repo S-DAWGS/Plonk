@@ -92,14 +92,21 @@ pub fn prepare_stl(
     prepare_stl_checked(doc, kernel).map_err(|error| error.to_string())
 }
 
+/// The name of the first imported mesh in `doc` that isn't a closed solid.
+/// Check a set that still has its users' names before handing it on as bare bodies.
+pub fn open_mesh_name(doc: &Document) -> Option<String> {
+    doc.ids()
+        .zip(doc.bodies())
+        .find(|(_, body)| matches!(body, Body::ImportedMesh { facets, .. } if !facets.printable()))
+        .map(|(id, _)| doc.body_info(id).name)
+}
+
 pub fn prepare_stl_checked(
     doc: &Document,
     kernel: &impl Tessellator,
 ) -> Result<(Vec<u8>, StlCheck), StlPrepareError> {
-    for (id, body) in doc.ids().zip(doc.bodies()) {
-        if matches!(body, Body::ImportedMesh { facets, .. } if !facets.printable()) {
-            return Err(StlPrepareError::ImportedMesh(doc.body_info(id).name));
-        }
+    if let Some(name) = open_mesh_name(doc) {
+        return Err(StlPrepareError::ImportedMesh(name));
     }
     let mut bytes = Vec::new();
     write_stl(doc, kernel, &mut bytes)
