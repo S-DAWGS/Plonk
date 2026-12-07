@@ -1751,6 +1751,45 @@ fn offset_solid_preserves_cylinder_geometry_and_refuses_featured_parts() {
 }
 
 #[test]
+fn pull_then_offset_solid_is_one_undoable_step_that_saves() {
+    let kernel = OcctKernel::default();
+    let circle = Curve::Circle { centre: [0.; 3], normal: [0., 0., 1.], radius: 5. };
+    let cylinder = Body::extrude_profile(
+        Profile { normal: [0., 0., 1.], curves: vec![circle] }, 8.,
+    ).unwrap();
+    let mut doc = Document::from_bodies(vec![cylinder]);
+    // Pulling a cylinder's top adds a Push step rather than resizing it.
+    pull_face(&mut doc, &kernel, &Camera::default(), [0., 0., 8.], [0., 0., 10.]);
+    let pulled = doc.bodies()[0].clone();
+    assert!(matches!(pulled.features(), [Feature::Push { .. }]), "{:?}", pulled.features());
+    assert_eq!(doc.history_depth(), 1);
+
+    let mut model = Modeling::default();
+    model.offset_solid_tool(doc.id_at(0));
+    let Tool::OffsetSolid { distance, .. } = &mut model.tool else { panic!("Offset Solid not active") };
+    *distance = 1.;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(doc.history_depth(), 2);
+    let actual = kernel.evaluate(&doc.bodies()[0]);
+    let facts = &actual.as_ref().as_ref().unwrap().facts;
+    // The pulled cylinder is 10 tall; offsetting by 1 gives radius 6, height 12.
+    let pulled_height = 10.;
+    let wanted = 36. * std::f64::consts::PI * (pulled_height + 2.);
+    assert!((facts.volume - wanted).abs() < 1e-6, "{}", facts.volume);
+    assert!((facts.lower[2] + 1.).abs() < 1e-6 && (facts.upper[2] - 11.).abs() < 1e-6);
+    assert!((facts.cylinders[0].radius - 6.).abs() < 1e-7);
+
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(reopened.bodies(), doc.bodies());
+
+    assert!(doc.undo());
+    assert_eq!(doc.bodies()[0], pulled);
+}
+
+#[test]
 fn offset_outline_can_apply_typed_circle_offset_without_moving_the_centre() {
     let kernel = OcctKernel::default();
     let mut doc = Document::default();
