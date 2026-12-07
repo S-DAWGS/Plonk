@@ -374,6 +374,18 @@ impl Shelf {
                         .on_hover_text(tip)
                         .clicked()
                     };
+                    let separator = |ui: &mut egui::Ui| {
+                        if vertical {
+                            // A horizontal divider otherwise takes the remaining canvas width.
+                            let width = ui.min_rect().width();
+                            ui.scope(|ui| {
+                                ui.set_max_width(width);
+                                ui.separator();
+                            });
+                        } else {
+                            ui.separator();
+                        }
+                    };
                     let mut body = |ui: &mut egui::Ui| {
                         for e in on_shelf {
                             if button(ui, e, false) {
@@ -381,18 +393,14 @@ impl Shelf {
                             }
                         }
                         if !smart.is_empty() {
-                            if vertical {
-                                ui.separator();
-                            } else {
-                                ui.separator();
-                            }
+                            separator(ui);
                             for e in &smart {
                                 if button(ui, e, true) {
                                     chosen = Some(e.action);
                                 }
                             }
                         }
-                        ui.separator();
+                        separator(ui);
                         let menu = ui.menu_button(egui::RichText::new("All tools ▾").size(text), |ui| {
                             ui.set_min_width(200.);
                             if !overflow.is_empty() {
@@ -585,6 +593,28 @@ mod tests {
         assert_eq!(odd.pinned, vec!["hole", "move"]);
         assert_eq!(odd.length, ENTRIES.len());
         assert_eq!(odd.size, Size::Medium);
+    }
+
+    #[test]
+    fn left_shelf_stays_compact_on_a_wide_canvas() {
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 800.));
+        let mut shelf = Shelf {
+            settings: Settings { place: Place::Left, ..Settings::default() },
+            customising: false,
+        };
+        for frame in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                time: Some(f64::from(frame) / 60.),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                shelf.show(ctx, viewport, Some(Action::Hole), Picked::default());
+            });
+        }
+        let rect = ctx.memory(|memory| memory.area_rect(egui::Id::new("tool-shelf"))).unwrap();
+        assert!(rect.width() < rect.height(), "left shelf spans the canvas: {rect:?}");
     }
 
     #[test]

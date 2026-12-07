@@ -18,6 +18,8 @@ Use **4** to select a whole body, **3** for a face or **2** for an edge. The ins
 
 ## Tools and shortcuts
 
+Choose **All tools → Customise toolbar → Left** to dock the toolbar as a compact column along the left edge of the canvas.
+
 Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
 
 | Tool | Key | How to use it |
