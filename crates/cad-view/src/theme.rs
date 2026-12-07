@@ -297,9 +297,62 @@ pub enum Icon {
     Fillet,
     Chamfer,
     Measure,
+    Line,
+    SketchRectangle,
+    Polygon,
+    Circle,
+    Arc,
+    Spline,
+    Trim,
+    RoundCorner,
+    OffsetOutline,
+    Block,
+    Revolve,
+    Loft,
+    Sweep,
+    Pipe,
+    Shell,
+    Draft,
+    OffsetFace,
+    OffsetSolid,
+    DeleteFace,
+    Split,
+    Combine,
+    Move,
+    Rotate,
+    Pattern,
+    Duplicate,
+    Centre,
+    Thread,
+    Text,
+    Mold,
+    Enclosure,
+    Section,
+    FitCheck,
+    Motion,
+    Simulate,
+    Slice,
+    TestKit,
+    Export3mf,
+    ExportStl,
+    ExportStep,
+    Cura,
 }
 
 impl Icon {
+    /// The second colour some icons use so they're told apart at a glance:
+    /// Fillet's round corner and Chamfer's flat bevel. `light` is the theme's
+    /// base, so the colour stays readable on it.
+    pub fn accent(self, light: bool) -> Option<Color32> {
+        match (self, light) {
+            (Self::Fillet, false) => Some(Color32::from_rgb(64, 200, 255)),
+            (Self::Fillet, true) => Some(Color32::from_rgb(0, 106, 168)),
+            (Self::Chamfer, false) => Some(Color32::from_rgb(255, 160, 64)),
+            (Self::Chamfer, true) => Some(Color32::from_rgb(178, 74, 0)),
+            _ => None,
+        }
+    }
+
     pub fn button(
         self,
         ui: &mut egui::Ui,
@@ -331,24 +384,119 @@ impl Icon {
                 response.rect.center().y - 8.
             },
         );
-        let colour = if !ui.is_enabled() {
-            Color32::from_gray(112)
-        } else if selected {
-            ui.visuals().selection.stroke.color
-        } else {
-            ui.visuals().text_color()
-        };
+        let (colour, accent) = Self::colours(ui, selected);
         let painter = ui.painter();
-        let stroke = Stroke::new(1.25, colour);
-        let point = |[x, y]: [f32; 2]| origin + egui::vec2(x, y);
-        let path = |points: &[[f32; 2]]| {
+        self.paint(painter, origin, 1., colour, accent.then(|| self.accent(colours::active().light())).flatten());
+        if show_text {
+            painter.text(
+                egui::pos2(response.rect.center().x, response.rect.bottom() - 4.),
+                egui::Align2::CENTER_BOTTOM,
+                label,
+                egui::FontId::proportional(11.),
+                colour,
+            );
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                response.rect.shrink(1.),
+                7.,
+                Stroke::new(1., Color32::from_rgb(151, 201, 255)),
+            );
+        }
+        response
+    }
+
+    /// The line colour for an icon on a button, and whether its accent shows
+    /// (not on a selected or disabled button, where one colour reads best).
+    pub fn colours(ui: &egui::Ui, selected: bool) -> (Color32, bool) {
+        if !ui.is_enabled() {
+            (Color32::from_gray(112), false)
+        } else if selected {
+            (ui.visuals().selection.stroke.color, false)
+        } else {
+            (ui.visuals().text_color(), true)
+        }
+    }
+
+    /// Draw the icon in a 16 × 16 square at `origin`, `scale` times that size.
+    pub fn paint(
+        self,
+        painter: &egui::Painter,
+        origin: egui::Pos2,
+        scale: f32,
+        colour: Color32,
+        accent: Option<Color32>,
+    ) {
+        let stroke = Stroke::new(1.25 * scale.max(0.8), colour);
+        let point = |[x, y]: [f32; 2]| origin + egui::vec2(x, y) * scale;
+        let line = |points: &[[f32; 2]], stroke: Stroke| {
             painter.add(egui::Shape::line(
                 points.iter().copied().map(point).collect(),
                 stroke,
             ))
         };
-        let marker = |centre, radius| painter.circle_stroke(point(centre), radius, stroke);
+        let path = |points: &[[f32; 2]]| line(points, stroke);
+        let dashed = |points: &[[f32; 2]]| {
+            painter.extend(egui::Shape::dashed_line(
+                &points.iter().copied().map(point).collect::<Vec<_>>(),
+                stroke,
+                2. * scale,
+                1.6 * scale,
+            ))
+        };
+        let marker = |centre, radius: f32| painter.circle_stroke(point(centre), radius * scale, stroke);
+        let dot = |centre, radius: f32| painter.circle_filled(point(centre), radius * scale, colour);
+        // Points round an ellipse, angles in degrees, clockwise on screen.
+        let ellipse = |[cx, cy]: [f32; 2], [rx, ry]: [f32; 2], from: f32, to: f32| -> Vec<[f32; 2]> {
+            (0..=24)
+                .map(|k| {
+                    let a = (from + (to - from) * k as f32 / 24.).to_radians();
+                    [cx + rx * a.cos(), cy + ry * a.sin()]
+                })
+                .collect()
+        };
+        let arc = |centre, radius: f32, from, to| ellipse(centre, [radius; 2], from, to);
+        let wave = |y: f32, height: f32| -> Vec<[f32; 2]> {
+            (0..=20)
+                .map(|k| {
+                    let t = k as f32 / 20.;
+                    [1.5 + 13. * t, y - height * (t * std::f32::consts::TAU).sin()]
+                })
+                .collect()
+        };
+        let head = |tip: [f32; 2], [dx, dy]: [f32; 2]| {
+            // Two short strokes back from `tip`, opposite the unit direction.
+            let (bx, by) = (tip[0] - 2.6 * dx, tip[1] - 2.6 * dy);
+            path(&[[bx - 1.8 * dy, by + 1.8 * dx], tip, [bx + 1.8 * dy, by - 1.8 * dx]]);
+        };
+        let rect = |[x0, y0]: [f32; 2], [x1, y1]: [f32; 2]| {
+            path(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]])
+        };
+        let cube = || {
+            path(&[[2., 5.], [8., 2.], [14., 5.], [8., 8.], [2., 5.]]);
+            path(&[[2., 5.], [2., 11.], [8., 14.], [14., 11.], [14., 5.]]);
+            path(&[[8., 8.], [8., 14.]]);
+        };
+        let tag = |text: &str| {
+            painter.text(
+                point([8., 12.]),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(5.6 * scale),
+                colour,
+            );
+        };
+        let export = |text: &str| {
+            path(&[[2., 8.], [2., 15.], [14., 15.], [14., 8.]]);
+            path(&[[8., 7.], [8., 1.]]);
+            head([8., 1.], [0., -1.]);
+            tag(text);
+        };
         let up = || path(&[[8., 11.], [8., 2.], [5., 5.], [8., 2.], [11., 5.]]);
+        let highlight = |points: &[[f32; 2]]| match accent {
+            Some(accent) => line(points, Stroke::new(stroke.width * 1.6, accent)),
+            None => path(points),
+        };
         match self {
             Self::Sidebar | Self::Inspector => {
                 path(&[[1., 3.], [15., 3.], [15., 13.], [1., 13.], [1., 3.]]);
@@ -447,26 +595,12 @@ impl Icon {
                 marker([8., 8.], 2.1);
             }
             Self::Fillet => {
-                path(&[
-                    [2., 14.],
-                    [2., 3.],
-                    [9., 3.],
-                    [11.3, 3.6],
-                    [13., 5.2],
-                    [14., 7.8],
-                    [14., 14.],
-                    [2., 14.],
-                ]);
+                path(&[[9., 3.], [2., 3.], [2., 14.], [14., 14.], [14., 7.8]]);
+                highlight(&[[9., 3.], [11.3, 3.6], [13., 5.2], [14., 7.8]]);
             }
             Self::Chamfer => {
-                path(&[
-                    [2., 14.],
-                    [2., 3.],
-                    [9., 3.],
-                    [14., 8.],
-                    [14., 14.],
-                    [2., 14.],
-                ]);
+                path(&[[9., 3.], [2., 3.], [2., 14.], [14., 14.], [14., 8.]]);
+                highlight(&[[9., 3.], [14., 8.]]);
             }
             Self::Measure => {
                 path(&[[1., 9.], [10., 1.], [15., 6.], [6., 14.], [1., 9.]]);
@@ -474,24 +608,208 @@ impl Icon {
                     path(&[[x, 10. - x * 0.7], [x + 2., 12. - x * 0.7]]);
                 }
             }
+            Self::Line => {
+                path(&[[2.5, 13.5], [13.5, 2.5]]);
+                dot([2.5, 13.5], 1.4);
+                dot([13.5, 2.5], 1.4);
+            }
+            Self::SketchRectangle => {
+                rect([2., 4.], [14., 12.]);
+                dot([2., 4.], 1.4);
+                dot([14., 12.], 1.4);
+            }
+            Self::Polygon => {
+                path(&ellipse([8., 8.], [6.5, 6.5], -90., 270.).iter().step_by(4).copied().collect::<Vec<_>>());
+            }
+            Self::Circle => {
+                marker([8., 8.], 6.);
+                dot([8., 8.], 1.);
+            }
+            Self::Arc => {
+                path(&arc([8., 11.], 6., 180., 360.));
+                dot([2., 11.], 1.3);
+                dot([14., 11.], 1.3);
+                dot([8., 11.], 0.9);
+            }
+            Self::Spline => {
+                path(&wave(8., 4.5));
+                dot([1.5, 8.], 1.3);
+                dot([14.5, 8.], 1.3);
+            }
+            Self::Trim => {
+                path(&[[1., 8.], [5., 8.]]);
+                path(&[[11., 8.], [15., 8.]]);
+                dashed(&[[5., 8.], [11., 8.]]);
+                path(&[[5., 2.], [5., 14.]]);
+                path(&[[11., 2.], [11., 14.]]);
+            }
+            Self::RoundCorner => {
+                path(&[[3., 14.], [3., 9.]]);
+                path(&arc([9., 9.], 6., 180., 270.));
+                path(&[[9., 3.], [14., 3.]]);
+            }
+            Self::OffsetOutline => {
+                path(&[[2., 10.], [6., 3.], [10., 9.], [14., 3.]]);
+                dashed(&[[2., 14.], [6., 7.], [10., 13.], [14., 7.]]);
+            }
+            Self::Block => cube(),
+            Self::Revolve => {
+                dashed(&[[5., 1.], [5., 15.]]);
+                path(&[[7., 3.], [12., 3.], [12., 10.], [7., 10.], [7., 3.]]);
+                let turn = ellipse([5., 13.], [8., 1.8], 200., 520.);
+                path(&turn);
+                head(turn[turn.len() - 1], [-1., 0.]);
+            }
+            Self::Loft => {
+                path(&ellipse([8., 12.5], [6., 2.], 0., 360.));
+                path(&ellipse([8., 3.5], [3., 1.2], 0., 360.));
+                path(&[[2., 12.5], [5., 3.5]]);
+                path(&[[14., 12.5], [11., 3.5]]);
+            }
+            Self::Sweep => {
+                let curve: Vec<[f32; 2]> = (0..=16)
+                    .map(|k| {
+                        let t = k as f32 / 16.;
+                        let s = 1. - t;
+                        [s * s * 3. + 2. * s * t * 3. + t * t * 13.5, s * s * 13. + 2. * s * t * 2.5 + t * t * 2.5]
+                    })
+                    .collect();
+                dashed(&curve);
+                marker([3., 13.], 2.4);
+                path(&ellipse([13.5, 2.5], [1., 2.2], 0., 360.));
+            }
+            Self::Pipe => {
+                path(&arc([2., 14.], 7., 270., 360.));
+                path(&arc([2., 14.], 11., 270., 360.));
+                path(&[[2., 3.], [2., 7.]]);
+                path(&[[9., 14.], [13., 14.]]);
+            }
+            Self::Shell => {
+                cube();
+                path(&[[5., 5.], [8., 3.5], [11., 5.], [8., 6.5], [5., 5.]]);
+            }
+            Self::Draft => {
+                path(&[[5., 3.], [11., 3.], [14., 14.], [2., 14.], [5., 3.]]);
+                dashed(&[[11., 3.], [11., 14.]]);
+            }
+            Self::OffsetFace => {
+                rect([2., 4.], [8., 13.]);
+                path(&[[8.5, 8.5], [15., 8.5]]);
+                head([15., 8.5], [1., 0.]);
+            }
+            Self::OffsetSolid => {
+                rect([5., 5.], [11., 11.]);
+                dashed(&[[2., 2.], [14., 2.], [14., 14.], [2., 14.], [2., 2.]]);
+            }
+            Self::DeleteFace => {
+                cube();
+                path(&[[6., 3.8], [10., 6.2]]);
+                path(&[[10., 3.8], [6., 6.2]]);
+            }
+            Self::Split => {
+                rect([1.5, 4.], [7., 14.]);
+                rect([9., 2.], [14.5, 12.]);
+            }
+            Self::Combine => {
+                marker([6., 8.], 4.5);
+                marker([10., 8.], 4.5);
+            }
+            Self::Move => {
+                path(&[[8., 1.], [8., 15.]]);
+                path(&[[1., 8.], [15., 8.]]);
+                head([8., 1.], [0., -1.]);
+                head([8., 15.], [0., 1.]);
+                head([1., 8.], [-1., 0.]);
+                head([15., 8.], [1., 0.]);
+            }
+            Self::Rotate => {
+                let turn = arc([8., 8.], 5.5, -60., 240.);
+                path(&turn);
+                head(turn[turn.len() - 1], [0.87, -0.5]);
+            }
+            Self::Pattern => {
+                for [x, y] in [[2., 2.], [9.5, 2.], [2., 9.5], [9.5, 9.5]] {
+                    rect([x, y], [x + 4.5, y + 4.5]);
+                }
+            }
+            Self::Duplicate => {
+                rect([2., 5.], [10., 14.]);
+                path(&[[6., 5.], [6., 2.], [14., 2.], [14., 10.], [10., 10.]]);
+            }
+            Self::Centre => {
+                marker([8., 8.], 5.);
+                for [a, b] in [[[8., 1.], [8., 5.]], [[8., 11.], [8., 15.]], [[1., 8.], [5., 8.]], [[11., 8.], [15., 8.]]] {
+                    path(&[a, b]);
+                }
+                dot([8., 8.], 1.);
+            }
+            Self::Thread => {
+                rect([5., 1.5], [11., 14.5]);
+                for y in [5., 8., 11., 14.] {
+                    path(&[[5., y], [11., y - 2.5]]);
+                }
+            }
+            Self::Text => {
+                path(&[[3., 4.], [3., 2.5], [13., 2.5], [13., 4.]]);
+                path(&[[8., 2.5], [8., 14.]]);
+                path(&[[6., 14.], [10., 14.]]);
+            }
+            Self::Mold => {
+                rect([2., 3.], [14., 13.]);
+                path(&[[2., 8.], [14., 8.]]);
+                marker([8., 8.], 2.5);
+                path(&[[8., 3.], [8., 5.5]]);
+            }
+            Self::Enclosure => {
+                path(&[[2., 8.], [2., 14.], [14., 14.], [14., 8.]]);
+                rect([1.5, 3.5], [14.5, 6.]);
+                dot([4.5, 11.], 1.);
+                dot([11.5, 11.], 1.);
+            }
+            Self::Section => {
+                rect([2., 2.], [14., 14.]);
+                path(&[[2., 14.], [14., 2.]]);
+                path(&[[6., 14.], [14., 6.]]);
+                path(&[[10., 14.], [14., 10.]]);
+            }
+            Self::FitCheck => {
+                rect([1., 4.], [5.5, 12.]);
+                rect([10.5, 4.], [15., 12.]);
+                path(&[[6.5, 8.], [9.5, 8.]]);
+                head([6.5, 8.], [-1., 0.]);
+                head([9.5, 8.], [1., 0.]);
+            }
+            Self::Motion => {
+                path(&[[2., 13.], [8., 13.]]);
+                path(&[[8., 13.], [12., 3.5]]);
+                dashed(&[[8., 13.], [14.5, 8.]]);
+                marker([8., 13.], 1.6);
+            }
+            Self::Simulate => {
+                for y in [3.5, 8., 12.5] {
+                    path(&wave(y, 1.6));
+                }
+            }
+            Self::Slice => {
+                for (y, inset) in [(14., 1.), (11., 2.5), (8., 4.), (5., 5.5)] {
+                    path(&[[inset, y], [16. - inset, y]]);
+                }
+                path(&[[7., 1.], [9., 1.], [8., 3.], [7., 1.]]);
+            }
+            Self::TestKit => {
+                rect([2., 2.], [14., 14.]);
+                marker([6., 6.], 2.);
+                path(&[[7., 11.], [9., 13.], [13., 8.5]]);
+            }
+            Self::Export3mf => export("3MF"),
+            Self::ExportStl => export("STL"),
+            Self::ExportStep => export("STEP"),
+            Self::Cura => {
+                path(&[[5., 1.5], [11., 1.5], [11., 5.], [9., 8.], [7., 8.], [5., 5.], [5., 1.5]]);
+                path(&[[2., 14.5], [14., 14.5]]);
+                path(&[[4.5, 12.], [11.5, 12.]]);
+            }
         }
-        if show_text {
-            painter.text(
-                egui::pos2(response.rect.center().x, response.rect.bottom() - 4.),
-                egui::Align2::CENTER_BOTTOM,
-                label,
-                egui::FontId::proportional(11.),
-                colour,
-            );
-        }
-        if response.has_focus() {
-            painter.rect_stroke(
-                response.rect.shrink(1.),
-                7.,
-                Stroke::new(1., Color32::from_rgb(151, 201, 255)),
-            );
-        }
-        response
     }
 }
 

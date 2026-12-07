@@ -236,6 +236,35 @@ mod tests {
     }
 
     #[test]
+    fn fillet_and_chamfer_colours_stand_apart_in_every_preset() {
+        use crate::theme::Icon;
+        let contrast = |a: Color32, b: Color32| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (i, name) in NAMES.into_iter().enumerate() {
+            let p = preset(i);
+            let v = super::super::visuals(p);
+            let fillet = Icon::Fillet.accent(p.light()).unwrap();
+            let chamfer = Icon::Chamfer.accent(p.light()).unwrap();
+            for bg in [
+                v.window_fill,
+                v.widgets.inactive.weak_bg_fill,
+                v.widgets.hovered.weak_bg_fill,
+            ] {
+                for colour in [fillet, chamfer] {
+                    assert!(contrast(colour, bg) >= 3., "{name}: {colour:?} on {bg:?}");
+                }
+            }
+            // Two different hues, not two shades of one.
+            let [a, b] = [fillet, chamfer].map(|c| egui::ecolor::Hsva::from(c).h * 360.);
+            let apart = (a - b).abs().min(360. - (a - b).abs());
+            assert!(apart >= 120., "{name}: hues {a} and {b}");
+        }
+        assert_eq!(Icon::Pull.accent(true), None);
+    }
+
+    #[test]
     fn readable_text_in_every_preset() {
         for i in 0..6 {
             let p = preset(i);
