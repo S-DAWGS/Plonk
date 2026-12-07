@@ -301,6 +301,7 @@ const COMMANDS: &[Command] = &[
         "augmented reality apple quick look 1:1",
     ),
     command(Request(File::ExportStep), "Export STEP…", "⇧E", "CAD solid"),
+    command(Request(File::ImportStl), "Import STL…", "", "mesh print"),
     command(Request(File::ImportStep), "Import STEP…", "⇧I", "CAD solid"),
     command(
         Request(File::MotionStudio),

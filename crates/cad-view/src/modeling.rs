@@ -521,6 +521,7 @@ pub enum Request {
     /// Turn the 3D Print workspace on or off.
     PrintWorkspace,
     ImportStep,
+    ImportStl,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
     /// Add a KiCad `.kicad_pcb` board in 3D and keep its file with the scene.

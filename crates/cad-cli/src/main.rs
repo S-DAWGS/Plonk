@@ -116,7 +116,7 @@ fn export_face_dxf(
     let face = evaluated
         .face_facing(direction)
         .ok_or("no flat face points that way")?;
-    let boundary = evaluated.solid.face_boundary(face)?;
+    let boundary = evaluated.solid()?.face_boundary(face)?;
     let Some(loops) = boundary.exact_loops() else {
         let list: Vec<String> = boundary
             .unsupported()

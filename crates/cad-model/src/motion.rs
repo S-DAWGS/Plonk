@@ -309,6 +309,9 @@ impl Body {
     /// The same body, moved. Shifts keep the body's kind (a moved block can still be
     /// pulled); rotations rebuild it from its outline.
     pub fn moved(&self, m: &Motion) -> Result<Self, &'static str> {
+        if let Self::ImportedMesh { facets, placement, .. } = self {
+            return Self::placed_mesh(facets.clone(), Motion::from_placement(*placement).then(m).placement());
+        }
         if let Self::ProfileSolid {
             recipe, features, ..
         } = self
@@ -388,7 +391,7 @@ impl Body {
                         .map(|f| f.moved(m))
                         .collect::<Result<_, _>>()?,
                 },
-                Self::Imported { .. } => unreachable!("handled above"),
+                Self::Imported { .. } | Self::ImportedMesh { .. } => unreachable!("handled above"),
             });
         }
         let Self::Extruded {

@@ -9,7 +9,7 @@ fn export(scene: &str, direction: [f64; 3]) -> (String, cad_io::DxfSummary) {
     let evaluated = kernel.evaluate(&doc.bodies()[0]);
     let evaluated = evaluated.as_ref().as_ref().unwrap();
     let face = evaluated.face_facing(direction).unwrap();
-    let boundary = evaluated.solid.face_boundary(face).unwrap();
+    let boundary = evaluated.solid().unwrap().face_boundary(face).unwrap();
     let loops = boundary.exact_loops().unwrap();
     let normal = evaluated.mesh.planes[face].unwrap().normal;
     cad_io::write_face_dxf(&loops, normal)
@@ -118,7 +118,7 @@ fn spline_edges_are_refused_with_their_kind() {
     let evaluated = kernel.evaluate(&body);
     let evaluated = evaluated.as_ref().as_ref().unwrap();
     let face = evaluated.face_facing([0., 0., 1.]).unwrap();
-    let boundary = evaluated.solid.face_boundary(face).unwrap();
+    let boundary = evaluated.solid().unwrap().face_boundary(face).unwrap();
     assert!(boundary.exact_loops().is_none());
     let bad = boundary.unsupported();
     assert_eq!(bad.len(), 4);

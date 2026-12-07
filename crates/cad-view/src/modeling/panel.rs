@@ -121,6 +121,7 @@ impl Modeling {
                                 ("Save", Request::Save),
                                 ("Save As…", Request::SaveAs),
                                 ("Import STEP…", Request::ImportStep),
+                                ("Import STL…", Request::ImportStl),
                                 ("Export STL…", Request::ExportStl),
                                 ("Export 3MF…", Request::Export3mf),
                                 ("Export STEP…", Request::ExportStep),

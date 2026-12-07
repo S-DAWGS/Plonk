@@ -484,6 +484,14 @@ impl Files {
     }
 
     /// Add every solid of a chosen STEP file as a body, as one undo step.
+    pub fn choose_stl(&self) -> Option<Vec<PathBuf>> {
+        rfd::FileDialog::new()
+            .set_title("Import STL")
+            .set_directory(self.start())
+            .add_filter("STL mesh", &["stl", "STL"])
+            .pick_files()
+    }
+
     pub fn import_step(&self, doc: &mut Document, kernel: &OcctKernel) -> Option<String> {
         let path = rfd::FileDialog::new()
             .set_title("Import a STEP part")
@@ -597,7 +605,7 @@ impl Files {
                 Vec::new(),
             );
         };
-        let boundary = match evaluated.solid.face_boundary(face.0) {
+        let boundary = match evaluated.solid().and_then(|s| s.face_boundary(face.0)) {
             Ok(boundary) => boundary,
             Err(error) => return (Some(format!("Couldn't read the face: {error}")), Vec::new()),
         };

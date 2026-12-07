@@ -434,10 +434,16 @@ pub struct Edge {
 
 /// A body evaluated by Open CASCADE: the retained solid, its facts, mesh and edges.
 pub struct Evaluated {
-    pub solid: Solid,
+    solid: Option<Solid>,
     pub facts: ShapeFacts,
     pub mesh: TriMesh,
     pub edges: Vec<Edge>,
+}
+
+impl Evaluated {
+    pub fn solid(&self) -> Result<&Solid, String> {
+        self.solid.as_ref().ok_or_else(|| "STL meshes have no editable CAD solid.".into())
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -506,6 +512,10 @@ fn recipe(body: &Body) -> RecipeKey {
             step, placement, ..
         } => std::iter::once(step_hash(step))
             .chain(placement.iter().map(|v| v.to_bits()))
+            .collect(),
+        Body::ImportedMesh { facets, placement, .. } => std::iter::once(facets.fingerprint())
+            .chain(placement.iter().map(|v| v.to_bits()))
+            .chain(std::iter::once(u64::MAX))
             .collect(),
         _ => Vec::new(),
     };
@@ -868,7 +878,7 @@ impl OcctKernel {
         for body in bodies {
             let evaluated = self.evaluate(body);
             let evaluated = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
-            bridge::compound_add(compound.pin_mut(), &evaluated.solid.0)
+            bridge::compound_add(compound.pin_mut(), &evaluated.solid()?.0)
                 .map_err(|e| e.to_string())?;
             count += 1;
         }
@@ -904,7 +914,7 @@ impl OcctKernel {
         failed: f64,
     ) -> Option<f64> {
         let evaluated = self.evaluate(base);
-        let solid = &evaluated.as_ref().as_ref().ok()?.solid;
+        let solid = evaluated.as_ref().as_ref().ok()?.solid().ok()?;
         let works = |radius: f64| {
             self.fillets.set(self.fillets.get() + 1);
             solid
@@ -1023,6 +1033,34 @@ impl OcctKernel {
     }
 
     fn build(&self, body: &Body) -> Result<Evaluated, String> {
+        if let Body::ImportedMesh { facets, placement, .. } = body {
+            let motion = cad_model::Motion::from_placement(*placement);
+            let reflected = motion.reflects();
+            let vertices = facets.points().iter().map(|&p| motion.point(p)).collect();
+            let triangles: Vec<_> = facets.triangles().iter().map(|&[a, b, c]| {
+                if reflected { [a, c, b] } else { [a, b, c] }
+            }).collect();
+            let count = triangles.len();
+            let (lower, upper) = body.bounds();
+            let closed = facets.unmatched_edges == 0 && facets.overused_edges == 0;
+            return Ok(Evaluated {
+                solid: None,
+                facts: ShapeFacts {
+                    version: "STL".into(), valid: facets.printable(),
+                    solids: 0, shells: 0, closed_shells: 0,
+                    faces: 1, planar_faces: 0, cylindrical_faces: 0, other_faces: 1,
+                    line_edges: 0, circle_edges: 0, other_edges: 0, seam_edges: 0,
+                    volume: if closed && facets.oriented { facets.volume } else { 0. },
+                    lower, upper, cylinders: Vec::new(),
+                },
+                mesh: TriMesh {
+                    mesh: Rc::new(Mesh { faces: vec![Surface::Other], triangle_faces: vec![FaceId(0); count], vertices, triangles }),
+                    planes: vec![None], manifold: closed && facets.oriented,
+                    unmatched_edges: facets.unmatched_edges, overused_edges: facets.overused_edges, collapsed_edges: 0,
+                },
+                edges: Vec::new(),
+            });
+        }
         // Reuse the cached solid of everything before the last feature, so each
         // committed or previewed step runs exactly one new OCCT operation.
         let solid = if let (Some(feature), Some(prefix)) =
@@ -1030,7 +1068,7 @@ impl OcctKernel {
         {
             let earlier = self.evaluate(&prefix);
             let earlier = earlier.as_ref().as_ref().map_err(Clone::clone)?;
-            self.apply(&earlier.solid, earlier.facts.volume, body, feature)?
+            self.apply(earlier.solid()?, earlier.facts.volume, body, feature)?
         } else {
             let stock = if let Body::Imported {
                 step, placement, ..
@@ -1071,7 +1109,7 @@ impl OcctKernel {
         let mesh = solid.tessellate(self.tolerance)?;
         let edges = solid.edges()?;
         Ok(Evaluated {
-            solid,
+            solid: Some(solid),
             facts,
             mesh,
             edges,
@@ -1261,9 +1299,9 @@ impl OcctKernel {
                     .map_err(|e| format!("The other body can't be built: {e}"))?;
                 self.booleans.set(self.booleans.get() + 1);
                 let result = match op {
-                    BooleanOp::Union => solid.fuse(&built.solid),
-                    BooleanOp::Subtract => solid.cut(&built.solid),
-                    BooleanOp::Intersect => solid.common(&built.solid),
+                    BooleanOp::Union => solid.fuse(built.solid()?),
+                    BooleanOp::Subtract => solid.cut(built.solid()?),
+                    BooleanOp::Intersect => solid.common(built.solid()?),
                 }
                 .and_then(|s| s.unified())
                 .map_err(|e| format!("{} (step {step}) failed: {e}", op.label()))?;

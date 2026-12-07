@@ -2,6 +2,8 @@
 mod animation;
 mod bore;
 mod motion;
+mod mesh_body;
+pub use mesh_body::{Facets, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
 mod profile_solid;
 mod sketch;
 mod thread;
@@ -53,6 +55,11 @@ pub enum Body {
         step: std::sync::Arc<String>,
         placement: Placement,
         features: Vec<Feature>,
+    },
+    ImportedMesh {
+        block: Block,
+        facets: std::sync::Arc<Facets>,
+        placement: Placement,
     },
 }
 
@@ -521,6 +528,9 @@ impl Body {
 
     /// This body with one more feature appended. The input is unchanged.
     pub fn with_feature(&self, feature: Feature) -> Result<Self, &'static str> {
+        if self.is_mesh() || matches!(&feature, Feature::Boolean { body, .. } if body.is_mesh()) {
+            return Err("Solid editing tools don’t work on STL meshes. Import a STEP solid to edit its faces.");
+        }
         feature.validate()?;
         let mut features = self.features().to_vec();
         features.push(feature);
@@ -605,7 +615,8 @@ impl Body {
             | Self::DrilledBox { block, .. }
             | Self::Extruded { block, .. }
             | Self::ProfileSolid { block, .. }
-            | Self::Imported { block, .. } => block,
+            | Self::Imported { block, .. }
+            | Self::ImportedMesh { block, .. } => block,
         }
     }
     pub fn origin(&self) -> Point {

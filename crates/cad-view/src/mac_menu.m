@@ -42,6 +42,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuViewIso = 36,
     PlonkMenuOrthographic = 37,
     PlonkMenuPerspective = 38,
+    PlonkMenuImportStl = 39,
     PlonkMenuThemeDark = 40,
     PlonkMenuThemeLight = 41,
     PlonkMenuThemeMidnight = 42,
@@ -111,6 +112,7 @@ void cascade_install_menu(void) {
     command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, PlonkMenuSaveVersion);
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"Import STEP…", @"", 0, PlonkMenuImportStep);
+    command(file, @"Import STL…", @"", 0, PlonkMenuImportStl);
     command(file, @"Import Scan…", @"", 0, PlonkMenuImportScan);
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, PlonkMenuExportStl);

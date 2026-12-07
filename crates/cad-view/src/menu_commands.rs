@@ -63,6 +63,7 @@ menu_commands! {
     ViewIso = 36,
     Orthographic = 37,
     Perspective = 38,
+    ImportStl = 39,
     ThemeDark = 40,
     ThemeLight = 41,
     ThemeMidnight = 42,
@@ -152,7 +153,7 @@ mod tests {
         for &(_, tag) in MenuCommand::TAGS {
             assert_eq!(MenuCommand::from_tag(tag).unwrap().tag(), tag);
         }
-        for unused in [0, 39, 47, 79, 84, 91] {
+        for unused in [0, 47, 79, 84, 91] {
             assert!(MenuCommand::from_tag(unused).is_none(), "{unused}");
         }
     }

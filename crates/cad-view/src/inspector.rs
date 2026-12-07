@@ -235,7 +235,7 @@ impl Inspector {
         // from an outline, turned, combined or hollowed show their overall size.
         let sized = body.profile().is_none()
             && body.profile_solid().is_none()
-            && !matches!(body, Body::Imported { .. })
+            && !matches!(body, Body::Imported { .. } | Body::ImportedMesh { .. })
             && !body.features().iter().any(|f| {
                 matches!(
                     f,
@@ -342,6 +342,13 @@ impl Inspector {
 
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.
 pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
+    if let Body::ImportedMesh { facets, .. } = body {
+        return vec![
+            format!("Imported STL mesh: {} triangles", facets.triangles().len()),
+            if facets.printable() { "Closed mesh for printing".into() }
+            else { "Repair this mesh before printing".into() },
+        ];
+    }
     let yes_no = |flag: bool| if flag { "yes" } else { "no" };
     match kernel.evaluate(body).as_ref() {
         Err(error) => vec![format!("Open CASCADE error: {error}")],

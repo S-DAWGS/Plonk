@@ -74,6 +74,8 @@ fn base(body: &Body) -> String {
         format!("Extruded outline, {} mm", round(distance))
     } else if body.profile_solid().is_some() {
         "Revolve / loft / sweep".into()
+    } else if body.is_mesh() {
+        "Imported STL mesh (no editable faces)".into()
     } else if let Body::Imported { .. } = body {
         "Imported STEP solid".into()
     } else {

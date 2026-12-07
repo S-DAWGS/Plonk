@@ -132,7 +132,7 @@ impl Panel {
                 (
                     (id, face),
                     body,
-                    self.open.then(|| solid.solid.thread_site(face)),
+                    self.open.then(|| solid.solid().and_then(|s| s.thread_site(face))),
                 )
             })
         });
@@ -292,7 +292,7 @@ mod tests {
             .iter()
             .position(|face| matches!(face, Surface::Cylinder { .. }))
             .unwrap();
-        let site = evaluated.solid.thread_site(FaceId(face)).unwrap();
+        let site = evaluated.solid().unwrap().thread_site(FaceId(face)).unwrap();
         assert!(!site.internal);
         assert!((site.radius - 3.15).abs() < 1e-8 && (site.length - 6.2).abs() < 1e-8);
         let mut doc = Document::default();
@@ -406,8 +406,8 @@ mod tests {
             clearance = clearance.min(cad_fit::clearance(&part, &moving).unwrap().mm);
         }
         let overlap = bolt
-            .solid
-            .common(&nut.solid)
+            .solid().unwrap()
+            .common(nut.solid().unwrap())
             .unwrap()
             .facts()
             .unwrap()

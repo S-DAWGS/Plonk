@@ -82,6 +82,7 @@ impl Body {
                 })
             }
             Self::DrilledBox { hole, .. } => stock.drill_through(hole.centre, hole.radius),
+            Self::ImportedMesh { .. } => Err("STL meshes cannot be resized by their faces"),
             Self::Extruded { .. } | Self::ProfileSolid { .. } | Self::Imported { .. } => {
                 Err("Use Pull to change a flat face on this body")
             }

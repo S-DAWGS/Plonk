@@ -18,6 +18,7 @@ mod inspector;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod menu_commands;
+mod mesh_import;
 mod modeling;
 mod mold;
 mod render_studio;
@@ -107,8 +108,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         electronics.open_schematic(opened.take().unwrap());
     }
     if args.next().is_some() {
-        return Err("usage: cad-view [--smoke] [SCENE|SCHEMATIC.cassch]".into());
+        return Err("usage: cad-view [--smoke] [SCENE|SCHEMATIC.cassch] (accepts an STL in smoke mode)".into());
     }
+    let smoke_drop = if smoke && opened.as_deref().is_some_and(mesh_import::is_stl) {
+        opened.take()
+    } else {
+        None
+    };
     let diagnostics = if smoke {
         Diagnostics::default()
     } else {
@@ -125,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (doc, revision) = loaded?;
             (doc, Some((path, revision)))
         }
-        None if smoke => (cad_io::decode(cad_io::DEMO)?, None),
+        None if smoke && smoke_drop.is_none() => (cad_io::decode(cad_io::DEMO)?, None),
         None => (Document::default(), None),
     };
     let snapshot_dir = if env::current_exe()?
@@ -236,6 +242,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Each shown shape's triangles and edges, kept between frames for the GPU.
     let mut display_meshes = display_mesh::DisplayMeshes::default();
     let mut cursor: Option<(f64, f64)> = None;
+    let mut drop_hover = None;
+    let mut dropped: Vec<_> = smoke_drop.into_iter().collect();
     let mut gesture = None;
     // Right- or middle-button drag pans; Shift-drag in Body mode draws a selection box.
     let mut panning: Option<(f64, f64)> = None;
@@ -382,6 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Save => Some(Request::Save),
                 Menu::SaveAs => Some(Request::SaveAs),
                 Menu::ImportStep => Some(Request::ImportStep),
+                Menu::ImportStl => Some(Request::ImportStl),
                 Menu::ExportStl => Some(Request::ExportStl),
                 Menu::Export3mf => Some(Request::Export3mf),
                 Menu::ExportStep => Some(Request::ExportStep),
@@ -489,6 +498,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(menu) = native_menu.as_mut() {
                 menu.update(files.recent());
             }
+        }
+        // Native file drags report paths, not pointer coordinates. Highlight the
+        // design canvas as the drop target, without stealing clicks from controls.
+        match &event {
+            WindowEvent::HoveredFile(path) if electronics.tab.is_none() && recovery.is_empty() => {
+                drop_hover = Some(drop_hover.unwrap_or(false) || mesh_import::is_stl(path));
+                window.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                drop_hover = None;
+                window.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                drop_hover = None;
+                if electronics.tab.is_none() && recovery.is_empty() && dropped.len() <= mesh_import::MAX_FILES {
+                    dropped.push(path.clone());
+                }
+                window.request_redraw();
+            }
+            _ => {}
         }
         let response = ui.on_window_event(&window, &event);
         if matches!(&event, WindowEvent::KeyboardInput { event, .. }
@@ -1077,6 +1106,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
+                if !dropped.is_empty() {
+                    let paths = std::mem::take(&mut dropped);
+                    if recovery.is_empty() && electronics.tab.is_none() {
+                        let (ids, status) = mesh_import::import(paths, &mut doc, &mut camera);
+                        if let Some(&id) = ids.first() {
+                            modeling.cancel();
+                            inspector.select_body(&doc, id);
+                            inspector.add_bodies(&doc, &ids[1..]);
+                            hovered = None;
+                            hovered_edge = None;
+                        }
+                        modeling.status = Some(status);
+                    }
+                }
                 kernel.forget_unused();
                 let mut render_view = view;
                 let mut selected_command = None;
@@ -1310,6 +1353,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx.request_repaint();
                     }
                     workspace = ctx.available_rect();
+                    if let Some(supported) = drop_hover {
+                        mesh_import::drop_hint(ctx, workspace, supported);
+                    }
                     if !simulation.open && !animator.open && !print_panel.workspace {
                         let picked = toolbox::Picked {
                             body: inspector.selected().is_some(),
@@ -1649,6 +1695,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message
                         }
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
+                        Request::ImportStl => files.choose_stl().map(|paths| {
+                            let (ids, status) = mesh_import::import(paths, &mut doc, &mut camera);
+                            if let Some(&id) = ids.first() {
+                                modeling.cancel();
+                                inspector.select_body(&doc, id);
+                                inspector.add_bodies(&doc, &ids[1..]);
+                                hovered = None;
+                                hovered_edge = None;
+                            }
+                            status
+                        }),
                         Request::ImportDxf => files.import_dxf(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),

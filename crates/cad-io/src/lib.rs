@@ -14,6 +14,8 @@ mod dxf_read;
 pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
 mod stl;
+mod stl_import;
+pub use stl_import::import_stl;
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
@@ -30,6 +32,7 @@ const PCB: &str = "cadscene 17 mm";
 /// Version 18 adds `thread` steps, and `param` lines: named sizes, what they
 /// drive, and sketch constraints.
 const V18: &str = "cadscene 18 mm";
+const V19: &str = "cadscene 19 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -57,6 +60,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     }
     // STEP text across every imported body so far.
     let mut step_bytes = 0usize;
+    let mut mesh_triangles = 0usize;
     let mut lines = text.lines();
     let version = match lines.next() {
         Some(HEADER) => 1,
@@ -77,9 +81,10 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         Some(ANIMATION) => 16,
         Some(PCB) => 17,
         Some(V18) => 18,
+        Some(V19) => 19,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB} or {V18}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18} or {V19}"
             ));
         }
     };
@@ -156,6 +161,15 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         }
         if let Some((v, start, text)) = importing.take() {
             bodies.push(imported_body(v, start, text)?);
+        }
+        if version >= 19 && kind == Some("mesh") {
+            if !nested.is_empty() { return Err(format!("line {lineno}: STL meshes cannot be used in solid operations.")); }
+            finish(&mut pending, &mut bodies)?;
+            let (body, count) = stl_import::read_scene_mesh(line.strip_prefix("mesh").unwrap_or(""), cad_model::MAX_SCENE_MESH_TRIANGLES - mesh_triangles)
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            mesh_triangles += count;
+            bodies.push(body);
+            continue;
         }
         if version >= 9 && kind == Some("import") {
             finish(&mut pending, &mut bodies)?;
@@ -891,6 +905,8 @@ fn write_body(out: &mut impl Write, body: &Body) -> io::Result<()> {
         let [u, v] = hole.centre();
         let radius = hole.radius();
         writeln!(out, "drilled-box {x} {y} {z} {w} {d} {h} {u} {v} {radius}")?;
+    } else if let Body::ImportedMesh { facets, placement, .. } = body {
+        stl_import::write_scene_mesh(out, facets, placement)?;
     } else if let Body::Imported {
         step, placement, ..
     } = body
@@ -944,7 +960,9 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if !doc.params().is_empty() || rest.lines().any(|line| line.starts_with("thread ")) {
+    let header = if doc.bodies().iter().any(Body::is_mesh) {
+        V19
+    } else if !doc.params().is_empty() || rest.lines().any(|line| line.starts_with("thread ")) {
         V18
     } else if !doc.pcb().is_empty() {
         PCB
@@ -1179,7 +1197,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 19 mm").is_err());
+        assert!(decode("cadscene 20 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());

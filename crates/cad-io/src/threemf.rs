@@ -106,6 +106,9 @@ pub fn write_3mf(doc: &Document, kernel: &impl Tessellator) -> Result<ThreeMf, S
         if !doc.is_body_shown(id) {
             continue;
         }
+        if matches!(body, cad_model::Body::ImportedMesh { facets, .. } if !facets.printable()) {
+            return Err(format!("Repair the STL mesh ‘{}’ before exporting for printing.", doc.body_info(id).name));
+        }
         let mesh = kernel.tessellate(body);
         if mesh.triangles.is_empty() {
             continue;
