@@ -276,6 +276,43 @@ impl Rectangle {
 /// The low and high pieces of a body split by a plane.
 type SplitPieces = Result<(Body, Body), String>;
 
+/// What a finished extrusion does. Auto keeps the usual rule: on a body's face,
+/// out joins and in cuts; anywhere else it makes a new body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExtrudeOp {
+    #[default]
+    Auto,
+    New,
+    Join,
+    Cut,
+    /// Keep only where the extrusion and the body overlap.
+    Intersect,
+}
+
+impl ExtrudeOp {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::New, Self::Join, Self::Cut, Self::Intersect];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::New => "New body",
+            Self::Join => "Join",
+            Self::Cut => "Cut",
+            Self::Intersect => "Intersect",
+        }
+    }
+
+    /// The Boolean step for the operations that change another body.
+    fn boolean(self) -> Option<BooleanOp> {
+        match self {
+            Self::Join => Some(BooleanOp::Union),
+            Self::Cut => Some(BooleanOp::Subtract),
+            Self::Intersect => Some(BooleanOp::Intersect),
+            Self::Auto | Self::New => None,
+        }
+    }
+}
+
 // Edge picks carry a short drawing path; the tool stays a small Copy value anyway.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Default)]
@@ -609,6 +646,10 @@ pub struct Modeling {
     more_edges: Vec<EdgePick>,
     /// Closed sketch shapes inside the one being extruded: they become holes.
     extrude_holes: Vec<Profile>,
+    /// What the extrusion being set up will do, and the body picked for a
+    /// Join, Cut or Intersect (otherwise the one it starts on or runs into).
+    extrude_op: ExtrudeOp,
+    extrude_target: Option<BodyId>,
     /// Sides of the next sketch polygon.
     polygon_sides: usize,
     /// Typed sizes for the tools that draw by two clicks: a rectangle's width
@@ -693,6 +734,8 @@ impl Default for Modeling {
             request: None,
             more_edges: Vec::new(),
             extrude_holes: Vec::new(),
+            extrude_op: ExtrudeOp::Auto,
+            extrude_target: None,
             polygon_sides: 6,
             typed_size: [20., 10.],
             line_length: 10.,
@@ -1194,6 +1237,14 @@ impl Modeling {
 
     /// The body that would replace a committed one if the current tool were applied.
     fn candidate(&self, doc: &Document) -> Option<(BodyId, Result<Body, String>)> {
+        if matches!(self.tool, Tool::SketchExtrude { .. } | Tool::Extrude { .. })
+            && self.extrude_op != ExtrudeOp::Auto
+        {
+            return match self.extrude_operation(doc)? {
+                Ok((id, body)) => Some((id, Ok(body))),
+                Err(_) => None,
+            };
+        }
         if let Tool::OffsetSolid { id, distance } = self.tool {
             let candidate = if !doc.is_body_shown(id) || doc.is_body_locked(id) {
                 Err("Pick a visible, unlocked body.".into())
@@ -1477,26 +1528,85 @@ impl Modeling {
         if let Some(tool) = &self.shape_tool {
             return tool.candidate(doc);
         }
-        let Tool::SketchExtrude { distance, .. } = self.tool else {
+        let Tool::SketchExtrude { .. } = self.tool else {
             return None;
         };
-        if distance == 0. {
-            return None;
+        let hosted = matches!(self.extrude, Some((_, Some(_))));
+        match self.extrude_op {
+            ExtrudeOp::Auto if hosted => None,
+            ExtrudeOp::Auto | ExtrudeOp::New => Some(self.swept()?.map_err(str::to_owned)),
+            ExtrudeOp::Join | ExtrudeOp::Cut | ExtrudeOp::Intersect => None,
         }
-        let (profile, None) = self.extrude.clone()? else {
-            return None;
+    }
+
+    /// The solid the current extrusion sweeps out on its own, holes included.
+    fn swept(&self) -> Option<Result<Body, &'static str>> {
+        match self.tool {
+            Tool::SketchExtrude { distance, .. } if distance != 0. => {
+                let (profile, _) = self.extrude.clone()?;
+                let mut body = Body::extrude_profile(profile, distance);
+                for hole in &self.extrude_holes {
+                    body = body.and_then(|b| {
+                        let prism = Body::extrude_profile(hole.clone(), distance)?;
+                        b.with_feature(Feature::Boolean {
+                            op: BooleanOp::Subtract,
+                            body: Box::new(prism),
+                        })
+                    });
+                }
+                Some(body)
+            }
+            Tool::Extrude { profile, height, .. } if height != 0. => Some(Body::extrude_rectangle(
+                profile.base,
+                profile.width,
+                profile.depth,
+                height,
+            )),
+            _ => None,
+        }
+    }
+
+    /// The body a Join, Cut or Intersect works on: the one picked, else the
+    /// body the sketch was drawn on, else the first body the extrusion reaches.
+    pub(super) fn extrude_target(&self, doc: &Document) -> Option<BodyId> {
+        let usable = |id: BodyId| {
+            doc.index_of(id).is_some() && doc.is_body_shown(id) && !doc.is_body_locked(id)
         };
-        let mut body = Body::extrude_profile(profile, distance);
-        for hole in &self.extrude_holes {
-            body = body.and_then(|b| {
-                let prism = Body::extrude_profile(hole.clone(), distance)?;
-                b.with_feature(Feature::Boolean {
-                    op: BooleanOp::Subtract,
-                    body: Box::new(prism),
-                })
-            });
+        if let Some(id) = self.extrude_target.filter(|&id| usable(id)) {
+            return Some(id);
         }
-        Some(body.map_err(str::to_owned))
+        if let Tool::SketchExtrude { .. } = self.tool {
+            let host = self.extrude.as_ref().and_then(|(_, host)| *host);
+            let face = self.sketch_face.map(|area| area.owner.0);
+            if let Some(id) = host.or(face).filter(|&id| usable(id)) {
+                return Some(id);
+            }
+        }
+        let (low, high) = self.swept()?.ok()?.bounds();
+        doc.ids().zip(doc.bodies()).find_map(|(id, body)| {
+            let (l, h) = body.bounds();
+            let overlaps = (0..3).all(|i| l[i] < high[i] - 1e-9 && low[i] < h[i] - 1e-9);
+            (overlaps && usable(id)).then_some(id)
+        })
+    }
+
+    /// A Join, Cut or Intersect of the current extrusion with its target body.
+    /// None when the operation doesn't change another body or there is nothing
+    /// to extrude yet.
+    fn extrude_operation(&self, doc: &Document) -> Option<Result<(BodyId, Body), String>> {
+        let op = self.extrude_op.boolean()?;
+        let swept = self.swept()?;
+        let Some(id) = self.extrude_target(doc) else {
+            return Some(Err(format!(
+                "The extrusion doesn't reach a body to {}. Make it longer, or pick a body.",
+                self.extrude_op.label().to_lowercase()
+            )));
+        };
+        let target = &doc.bodies()[doc.index_of(id)?];
+        let result = swept.and_then(|swept| {
+            target.drawn().with_feature(Feature::Boolean { op, body: Box::new(swept) })
+        });
+        Some(result.map(|body| (id, body)).map_err(str::to_owned))
     }
 
     /// New bodies from the pattern tool when its copies stay separate.
@@ -1710,6 +1820,8 @@ impl Modeling {
         self.grip_drag = None;
         self.more_edges.clear();
         self.extrude_holes.clear();
+        self.extrude_op = ExtrudeOp::Auto;
+        self.extrude_target = None;
         self.selected_curve = None;
         self.box_rect = None;
         self.dxf_problems.clear();

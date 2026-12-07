@@ -379,7 +379,11 @@ impl Modeling {
                                 field(ui, "Distance", offset, " mm", false)
                             }
                             Tool::SketchExtrude { distance, .. } => {
-                                field(ui, "Distance", distance, " mm", false)
+                                field(ui, "Distance", distance, " mm", false);
+                                // Chosen in the side panel; shown here so Enter's effect is clear.
+                                ui.label("Result");
+                                ui.label(self.extrude_op.label());
+                                ui.end_row();
                             }
                             Tool::Move { offset, .. } => {
                                 for (k, value) in offset.iter_mut().enumerate() {

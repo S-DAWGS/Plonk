@@ -2,6 +2,42 @@
 use super::*;
 
 impl Modeling {
+    /// The extrusion's operation picker, and for Join, Cut or Intersect the body
+    /// it works on. The preview and Apply below the tool cover the result.
+    fn extrude_op_ui(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        ui.horizontal_wrapped(|ui| {
+            for op in ExtrudeOp::ALL {
+                ui.selectable_value(&mut self.extrude_op, op, op.label());
+            }
+        });
+        if self.extrude_op.boolean().is_none() {
+            return;
+        }
+        let name = |id: BodyId| {
+            let name = doc.body_info(id).name;
+            // Bodies can share a name: number the repeats so each can be told apart.
+            let same = doc.ids().filter(|&other| doc.body_info(other).name == name).count();
+            match doc.index_of(id) {
+                Some(index) if same > 1 => format!("{name} · #{}", index + 1),
+                _ => name,
+            }
+        };
+        let chosen = self.extrude_target(doc);
+        egui::ComboBox::from_label("Body")
+            .selected_text(chosen.map_or_else(|| "None in the way".to_string(), name))
+            .show_ui(ui, |ui| {
+                for id in doc.ids() {
+                    if doc.is_body_shown(id) && !doc.is_body_locked(id) {
+                        ui.selectable_value(&mut self.extrude_target, Some(id), name(id));
+                    }
+                }
+            });
+        // No body to work on, or the shape can't be set up: the preview can't say why.
+        if let Some(Err(e)) = self.extrude_operation(doc) {
+            ui.colored_label(Color32::LIGHT_RED, e);
+        }
+    }
+
     pub(super) fn hint_text(&self) -> &'static str {
         if self.typing() {
             return "Type exact values  ·  Tab next value  ·  Enter or click to apply  ·  Esc cancels";
@@ -366,7 +402,9 @@ impl Modeling {
                 numeric(ui, "Width", &mut profile.width, true);
                 numeric(ui, "Depth", &mut profile.depth, true);
                 numeric(ui, "Height", height, false);
-                if ui.button("Extrude").clicked() || enter {
+                self.extrude_op_ui(ui, doc);
+                // Join, Cut and Intersect change a body: Apply below covers those.
+                if self.extrude_op.boolean().is_none() && (ui.button("Extrude").clicked() || enter) {
                     self.commit(doc, kernel);
                 }
             }
@@ -732,13 +770,16 @@ impl Modeling {
             }
             Tool::SketchExtrude { distance, .. } => {
                 let hosted = matches!(self.extrude, Some((_, Some(_))));
-                ui.label(if hosted {
-                    "+ adds material, − cuts"
-                } else {
-                    "Makes a new body"
+                ui.label(match (self.extrude_op, hosted) {
+                    (ExtrudeOp::Auto, true) => "+ adds material, − cuts",
+                    (ExtrudeOp::Auto | ExtrudeOp::New, _) => "Makes a new body",
+                    (ExtrudeOp::Join, _) => "Adds to the body",
+                    (ExtrudeOp::Cut, _) => "Cuts from the body",
+                    (ExtrudeOp::Intersect, _) => "Keeps only the overlap",
                 });
                 numeric(ui, "Distance", distance, false);
-                if !hosted {
+                self.extrude_op_ui(ui, doc);
+                {
                     match self.new_body(doc) {
                         Some(Ok(body)) => match kernel.evaluate(&body).as_ref() {
                             Ok(e) => {
