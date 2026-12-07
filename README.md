@@ -67,6 +67,10 @@ Open any file in [`examples/`](examples): a mounting plate, threaded fits, a swi
 
 More guides: [Threads](docs/THREADS.md) · [Print strength](docs/PRINT_STRENGTH.md) · [Motion and fit](docs/MOTION_AND_FIT.md) · [Simulation](docs/SIMULATION.md) · [Stress](docs/STRESS_ANALYSIS.md) · [Airflow](docs/AIRFLOW_ANALYSIS.md) · [Heat](docs/THERMAL.md)
 
+### View a part straight on
+
+Open **View plane** beside the viewport axes and choose **+X**, **−X**, **+Y**, **−Y**, **+Z**, or **−Z**. Plonk switches to a flat orthographic view and keeps your framing. Choose **Return to orbit** or drag on empty space to restore your previous projection. The sketch workplane stays where it is.
+
 ## Privacy
 
 Plonk works offline and keeps everything on your Mac.

@@ -160,11 +160,21 @@ pub struct PlaneView {
 }
 
 impl PlaneView {
-    pub fn apply(&mut self, camera: &mut crate::camera::Camera, choice: PlaneChoice) {
+    pub fn apply(
+        &mut self,
+        camera: &mut crate::camera::Camera,
+        choice: PlaneChoice,
+        request_redraw: impl FnOnce(),
+    ) -> &'static str {
         match choice {
             PlaneChoice::Select(action) => self.select(camera, action),
-            PlaneChoice::Orbit => self.leave(camera),
+            PlaneChoice::Orbit => {
+                self.leave(camera);
+            }
         }
+        // The current frame has already projected with the previous camera.
+        request_redraw();
+        projection_status(camera)
     }
 
     fn select(&mut self, camera: &mut crate::camera::Camera, action: Action) {
@@ -183,11 +193,10 @@ impl PlaneView {
     }
 
     /// Restore only projection when orbiting: the user keeps their current view.
-    pub fn leave(&mut self, camera: &mut crate::camera::Camera) {
-        if let Some(previous) = self.previous_perspective.take() {
-            camera.perspective = previous;
-        }
+    pub fn leave(&mut self, camera: &mut crate::camera::Camera) -> Option<&'static str> {
         self.active = None;
+        camera.perspective = self.previous_perspective.take()?;
+        Some(projection_status(camera))
     }
 
     fn reconcile(&mut self, camera: &crate::camera::Camera) {
@@ -206,6 +215,14 @@ impl PlaneView {
             .filter(|_| !camera.perspective)
             .and_then(|a| PLANE_VIEWS.iter().find(|(b, _)| *b == a).map(|(_, n)| *n))
             .unwrap_or("View plane")
+    }
+}
+
+pub fn projection_status(camera: &crate::camera::Camera) -> &'static str {
+    if camera.perspective {
+        "Perspective view"
+    } else {
+        "Flat (orthographic) view"
     }
 }
 
@@ -261,11 +278,18 @@ mod tests {
     fn signed_plane_views_are_flat_and_preserve_framing() {
         use glam::{Quat, Vec3};
         let expected = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        let zoom = 2.25;
+        let pan = [0.3, -0.4];
+        let centre = [4., 5., 6.];
+        let focus = Some((centre, 9.));
+        let aspect = 1.;
+        let depth_step = 3.;
+        let tolerance = 1e-5;
         let mut camera = Camera {
             perspective: true,
-            zoom: 2.25,
-            pan: [0.3, -0.4],
-            focus: Some(([4., 5., 6.], 9.)),
+            zoom,
+            pan,
+            focus,
             ..Camera::default()
         };
         let mut plane = PlaneView::default();
@@ -273,42 +297,58 @@ mod tests {
             plane.select(&mut camera, action);
             assert!(!camera.perspective);
             assert_eq!(plane.label(&camera), label);
-            assert_eq!(camera.zoom, 2.25);
-            assert_eq!(camera.pan, [0.3, -0.4]);
-            assert_eq!(camera.focus, Some(([4., 5., 6.], 9.)));
+            assert_eq!(camera.zoom, zoom);
+            assert_eq!(camera.pan, pan);
+            assert_eq!(camera.focus, focus);
             let rotation = Quat::from_rotation_x(camera.pitch - std::f32::consts::FRAC_PI_2)
                 * Quat::from_rotation_z(camera.yaw);
             let eye = rotation.conjugate() * Vec3::Z;
-            assert!((eye - direction).length() < 1e-5, "{label}: {eye:?}");
-            let view = crate::camera::View::new(&[], &camera, 1.0);
-            let p = view.project([4., 5., 6.]);
-            let q = view.project([4. + direction.x as f64 * 3., 5. + direction.y as f64 * 3., 6. + direction.z as f64 * 3.]);
-            assert!((p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5, "{label}: depth must not change apparent size");
+            assert!((eye - direction).length() < tolerance, "{label}: {eye:?}");
+            let view = crate::camera::View::new(&[], &camera, aspect);
+            let p = view.project(centre);
+            let deeper = glam::DVec3::from_array(centre) + direction.as_dvec3() * depth_step;
+            let q = view.project(deeper.to_array());
+            assert!(
+                (p[0] - q[0]).abs() < tolerance && (p[1] - q[1]).abs() < tolerance,
+                "{label}: depth must not change screen position"
+            );
             assert!(!view.is_perspective());
         }
-        plane.leave(&mut camera);
+        assert_eq!(plane.leave(&mut camera), Some("Perspective view"));
         assert!(camera.perspective);
         assert_eq!(plane.label(&camera), "View plane");
-        assert_eq!(camera.zoom, 2.25);
+        assert_eq!(camera.zoom, zoom);
     }
 
     #[test]
-    fn toolbar_choices_change_the_next_view_in_both_directions() {
+    fn toolbar_choices_request_a_new_frame_and_report_its_projection() {
         use crate::camera::View;
 
-        let mut camera = Camera { perspective: true, ..Camera::default() };
+        let mut camera = Camera {
+            perspective: true,
+            ..Camera::default()
+        };
         let mut plane = PlaneView::default();
-        let first = View::new(&[], &camera, 1.);
-        plane.apply(&mut camera, PlaneChoice::Select(Action::ViewRight));
-        let flat = View::new(&[], &camera, 1.);
+        let aspect = 1.;
+        let sample = [0., 10., 0.];
+        let first = View::new(&[], &camera, aspect);
+
+        let mut redraw = false;
+        let status = plane.apply(&mut camera, PlaneChoice::Select(Action::ViewRight), || {
+            redraw = true;
+        });
+        assert!(redraw, "selecting a plane must schedule a fresh frame");
+        assert_eq!(status, "Flat (orthographic) view");
+        let flat = View::new(&[], &camera, aspect);
         assert!(first.is_perspective());
         assert!(!flat.is_perspective());
-        assert_ne!(first.project([0., 10., 0.]), flat.project([0., 10., 0.]));
+        assert_ne!(first.project(sample), flat.project(sample));
 
-        plane.apply(&mut camera, PlaneChoice::Orbit);
-        let orbit = View::new(&[], &camera, 1.);
-        assert!(!flat.is_perspective());
-        assert!(orbit.is_perspective());
+        redraw = false;
+        let status = plane.apply(&mut camera, PlaneChoice::Orbit, || redraw = true);
+        assert!(redraw, "leaving the plane must schedule a fresh frame");
+        assert_eq!(status, "Perspective view");
+        assert!(View::new(&[], &camera, aspect).is_perspective());
     }
 
     #[test]
@@ -318,7 +358,7 @@ mod tests {
         plane.select(&mut camera, Action::ViewTop);
         camera.perspective = true;
         plane.reconcile(&camera);
-        plane.leave(&mut camera);
+        assert_eq!(plane.leave(&mut camera), None);
         assert!(camera.perspective);
         assert_eq!(plane.label(&camera), "View plane");
     }

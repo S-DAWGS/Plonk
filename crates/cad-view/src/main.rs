@@ -951,7 +951,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if *dragged || distance >= 4.0 {
                             let from = if *dragged { previous } else { *start };
                             *dragged = true;
-                            plane_view.leave(&mut camera);
+                            if let Some(status) = plane_view.leave(&mut camera) {
+                                modeling.status = Some(status.into());
+                            }
                             camera.yaw += ((new.0 - from.0) / scale) as f32 * 0.01;
                             camera.pitch = (camera.pitch
                                 + ((new.1 - from.1) / scale) as f32 * 0.01)
@@ -1496,9 +1498,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                 if let Some(choice) = plane_choice {
-                    plane_view.apply(&mut camera, choice);
-                    // This frame already projected with the old camera.
-                    window.request_redraw();
+                    let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
+                    modeling.status = Some(status.into());
                 }
                 let recovered_or_opened = if let Some(restore) = recovery_choice {
                     let backup = recovery
@@ -2304,14 +2305,7 @@ fn execute_action(
         }
         Action::Perspective => {
             camera.perspective = !camera.perspective;
-            modeling.status = Some(
-                if camera.perspective {
-                    "Perspective view"
-                } else {
-                    "Flat (orthographic) view"
-                }
-                .into(),
-            );
+            modeling.status = Some(display::projection_status(camera).into());
         }
         Action::ZoomSelection => {
             let ids = inspector.all(doc);
