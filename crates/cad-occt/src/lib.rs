@@ -842,25 +842,19 @@ impl OcctKernel {
 
     /// Read a STEP file as one imported body per solid, each with its bounding box.
     pub fn import_step(&self, path: &std::path::Path) -> Result<Vec<Body>, String> {
-        let texts = bridge::step_solids(&path.to_string_lossy()).map_err(|e| e.to_string())?;
-        let mut bodies = Vec::new();
-        for text in texts {
-            let text = text.to_string();
-            let mesh = Solid::from_step_text(&text)?.tessellate(self.tolerance)?;
-            let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for p in &mesh.mesh.vertices {
-                for i in 0..3 {
-                    low[i] = low[i].min(p[i]);
-                    high[i] = high[i].max(p[i]);
+        let solids = bridge::step_solids(&path.to_string_lossy()).map_err(|e| e.to_string())?;
+        solids
+            .into_iter()
+            .map(|solid| {
+                let size = [0, 1, 2].map(|i| solid.upper[i] - solid.lower[i]);
+                if !solid.lower.into_iter().all(f64::is_finite)
+                    || size.into_iter().any(|n| !n.is_finite() || n <= 0.)
+                {
+                    return Err("an imported solid has invalid bounds".into());
                 }
-            }
-            if !low[0].is_finite() {
-                return Err("an imported solid has no surface".into());
-            }
-            let size = [0, 1, 2].map(|i| high[i] - low[i]);
-            bodies.push(Body::imported(text, low, size));
-        }
-        Ok(bodies)
+                Ok(Body::imported(solid.text, solid.lower, size))
+            })
+            .collect()
     }
 
     /// Write every given body to one STEP file in millimetres, for other CAD apps.
@@ -1926,6 +1920,37 @@ mod tests {
         assert!((volume(&moved).unwrap() - volume(body).unwrap()).abs() < 1e-6);
         assert!(moved.bounds().0[0] > 50.);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn imported_cylinder_bounds_do_not_depend_on_display_tessellation() {
+        let folder = std::env::temp_dir().join(format!(
+            "cad-occt-curved-import-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("curved.step");
+        let solid = Solid::z_cylinder([3.1, -1.7, 4.2], 9.73, 2.4).unwrap();
+        let turned = solid
+            .placed(&cad_model::Motion::rotation(2, 17., [3.1, -1.7, 4.2]).placement())
+            .unwrap();
+        bridge::write_step(&turned.0, &path.to_string_lossy()).unwrap();
+        let coarse = OcctKernel::with_tolerance(Tolerance { linear: 1., angular: 1. });
+        let coarse_import = coarse.import_step(&path).unwrap();
+        let fine_import = OcctKernel::default().import_step(&path).unwrap();
+        assert_eq!(coarse_import.len(), 1);
+        assert_eq!(fine_import.len(), 1);
+        let (low, high) = coarse_import[0].bounds();
+        assert_eq!((low, high), fine_import[0].bounds());
+        let expected = ([3.1 - 9.73, -1.7 - 9.73, 4.2], [3.1 + 9.73, -1.7 + 9.73, 6.6]);
+        for i in 0..3 {
+            assert!((low[i] - expected.0[i]).abs() < 1e-7, "{low:?}");
+            assert!((high[i] - expected.1[i]).abs() < 1e-7, "{high:?}");
+        }
+        let exported_shape = coarse.evaluate(&coarse_import[0]);
+        let volume = exported_shape.as_ref().as_ref().unwrap().facts.volume;
+        assert!((volume - std::f64::consts::PI * 9.73_f64.powi(2) * 2.4).abs() < 1e-6);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

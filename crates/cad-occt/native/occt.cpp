@@ -595,8 +595,8 @@ std::unique_ptr<TopoDS_Shape> transform(const TopoDS_Shape& shape, rust::Slice<c
     });
 }
 
-// Each solid in a STEP file, written back out as its own STEP text (millimetres).
-rust::Vec<rust::String> step_solids(rust::Str path) {
+// Each solid in a STEP file, written back out with geometric bounds (millimetres).
+rust::Vec<StepSolid> step_solids(rust::Str path) {
     return guarded("import STEP", [&] {
         STEPControl_Controller::Init();
         Interface_Static::SetCVal("xstep.cascade.unit", "MM");
@@ -605,16 +605,26 @@ rust::Vec<rust::String> step_solids(rust::Str path) {
             throw std::runtime_error("could not read the STEP file");
         if (reader.TransferRoots() == 0) throw std::runtime_error("the STEP file holds no shapes");
         const TopoDS_Shape all = reader.OneShape();
-        rust::Vec<rust::String> out;
+        rust::Vec<StepSolid> out;
         Interface_Static::SetCVal("write.step.unit", "MM");
+        Interface_Static::SetCVal("write.step.schema", "AP214IS");
         for (TopExp_Explorer it(all, TopAbs_SOLID); it.More(); it.Next()) {
+            const auto& shape = it.Current();
+            Bnd_Box bounds;
+            BRepBndLib::AddOptimal(shape, bounds, Standard_False, Standard_False);
+            if (bounds.IsVoid() || bounds.IsOpen())
+                throw std::runtime_error("an imported solid has no finite bounds");
+            StepSolid result{};
+            bounds.Get(result.lower[0], result.lower[1], result.lower[2],
+                       result.upper[0], result.upper[1], result.upper[2]);
             STEPControl_Writer writer;
-            if (writer.Transfer(it.Current(), STEPControl_AsIs) != IFSelect_RetDone)
+            if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone)
                 throw std::runtime_error("could not convert a solid back to STEP");
             std::ostringstream text;
             if (writer.WriteStream(text) != IFSelect_RetDone)
                 throw std::runtime_error("could not write a solid as STEP text");
-            out.push_back(rust::String(text.str()));
+            result.text = rust::String(text.str());
+            out.push_back(std::move(result));
         }
         if (out.empty()) throw std::runtime_error("the STEP file holds no solids");
         return out;

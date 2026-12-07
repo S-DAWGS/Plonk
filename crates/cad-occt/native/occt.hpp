@@ -3,6 +3,7 @@
 #include <memory>
 
 struct ShapeFacts;
+struct StepSolid;
 struct MeshData;
 struct EdgeData;
 #include "rust/cxx.h"
@@ -33,7 +34,7 @@ std::unique_ptr<TopoDS_Shape> push_face(const TopoDS_Shape& shape, double px, do
 std::unique_ptr<TopoDS_Shape> round_edges(const TopoDS_Shape& shape, rust::Slice<const double> ends, double size, bool bevel);
 std::unique_ptr<TopoDS_Shape> draft_face(const TopoDS_Shape& shape, rust::Slice<const double> v, double degrees);
 std::unique_ptr<TopoDS_Shape> transform(const TopoDS_Shape& shape, rust::Slice<const double> m);
-rust::Vec<rust::String> step_solids(rust::Str path);
+rust::Vec<StepSolid> step_solids(rust::Str path);
 std::unique_ptr<TopoDS_Shape> step_text_shape(rust::Str text);
 std::unique_ptr<TopoDS_Shape> make_profile_prism(rust::Slice<const double> segments, double dx, double dy, double dz);
 

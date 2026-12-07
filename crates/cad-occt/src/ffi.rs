@@ -64,6 +64,13 @@ pub(crate) mod bridge {
         kind: EdgeType,
         points: Vec<f64>,
     }
+    /// One imported STEP solid and its geometry bounds in millimetres.
+    struct StepSolid {
+        text: String,
+        lower: [f64; 3],
+        upper: [f64; 3],
+    }
+
     /// A welded triangle mesh. Nodes closer than 1e-8 mm share one vertex.
     struct MeshData {
         faces: Vec<FaceData>,
@@ -186,8 +193,8 @@ pub(crate) mod bridge {
         ) -> Result<UniquePtr<TopoDS_Shape>>;
         /// A copy placed by a 3x3 matrix (rows) and a shift.
         fn transform(shape: &TopoDS_Shape, m: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;
-        /// Each solid of a STEP file as its own STEP text.
-        fn step_solids(path: &str) -> Result<Vec<String>>;
+        /// Each solid as STEP text with bounds measured before serialization.
+        fn step_solids(path: &str) -> Result<Vec<StepSolid>>;
         fn step_text_shape(text: &str) -> Result<UniquePtr<TopoDS_Shape>>;
         /// A closed outline (13 numbers per segment, see occt.cpp) swept by (dx, dy, dz).
         fn make_profile_prism(
