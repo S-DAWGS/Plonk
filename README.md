@@ -58,7 +58,7 @@ New here? The [user guide](docs/USER_GUIDE.md) walks you through your first part
 
 **Door button holder** · Dec 2026
 
-Designed in Plonk and printed at home. It holds an automatic door button and
+Designed in Plonk! It holds an automatic door button and
 mounts onto a modular hose clamp. The first print's connector came out the
 wrong size, so a bit of polymorph (mouldable plastic) fixed the fit. That's
 what sparked the idea for a universal scaling tool in Plonk.
