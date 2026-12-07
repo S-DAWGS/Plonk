@@ -457,7 +457,8 @@ impl Body {
         }
     }
 
-    /// Move every face of a plain box or cylinder by the same signed distance.
+    /// Move every face of a box or cylinder by the same signed distance.
+    /// Whole sides moved by Pull or Offset Face are folded in first.
     /// The centre is fixed, and the box's corners stay sharp.
     pub fn offset_solid(&self, distance: f64) -> Result<Self, &'static str> {
         offset::offset(self, distance)
