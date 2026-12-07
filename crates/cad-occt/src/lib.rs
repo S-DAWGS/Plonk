@@ -725,6 +725,20 @@ impl Solid {
     }
 }
 
+/// One imported STEP solid as a body, refused unless its bounds are usable and
+/// the STEP text Plonk will save for it reads back as a shape.
+fn checked_step_body(text: String, lower: Point, upper: Point) -> Result<Body, String> {
+    let size = [0, 1, 2].map(|i| upper[i] - lower[i]);
+    if !lower.into_iter().all(f64::is_finite)
+        || size.into_iter().any(|n| !n.is_finite() || n <= 0.)
+    {
+        return Err("an imported solid has invalid bounds".into());
+    }
+    Solid::from_step_text(&text)
+        .map_err(|error| format!("an imported solid can't be read back from STEP: {error}"))?;
+    Ok(Body::imported(text, lower, size))
+}
+
 /// A closed planar outline grown (`distance` > 0) or shrunk, corners rounded with
 /// arcs, read exactly. Lines and arcs stay lines and arcs.
 pub fn offset_outline(profile: &Profile, distance: f64) -> Result<FaceBoundary, String> {
@@ -855,15 +869,7 @@ impl OcctKernel {
         let solids = bridge::step_solids(&path.to_string_lossy()).map_err(|e| e.to_string())?;
         solids
             .into_iter()
-            .map(|solid| {
-                let size = [0, 1, 2].map(|i| solid.upper[i] - solid.lower[i]);
-                if !solid.lower.into_iter().all(f64::is_finite)
-                    || size.into_iter().any(|n| !n.is_finite() || n <= 0.)
-                {
-                    return Err("an imported solid has invalid bounds".into());
-                }
-                Ok(Body::imported(solid.text, solid.lower, size))
-            })
+            .map(|solid| checked_step_body(solid.text, solid.lower, solid.upper))
             .collect()
     }
 
@@ -1958,6 +1964,16 @@ mod tests {
         assert!((volume(&moved).unwrap() - volume(body).unwrap()).abs() < 1e-6);
         assert!(moved.bounds().0[0] > 50.);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn step_import_refuses_text_that_cannot_be_read_back() {
+        let (lower, upper) = ([0.; 3], [1.; 3]);
+        let error = checked_step_body("not STEP".into(), lower, upper).unwrap_err();
+        assert!(error.contains("can't be read back"), "{error}");
+        assert!(checked_step_body("not STEP".into(), lower, lower)
+            .unwrap_err()
+            .contains("invalid bounds"));
     }
 
     #[test]

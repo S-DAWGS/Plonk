@@ -1392,7 +1392,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         reload_study = true;
                     }
                     if let Some(version) = outliner.restore.take() {
-                        modeling.status = Some(restore_version(&mut doc, files.path.as_deref(), &version));
+                        let restored = restore_version(&mut doc, files.path.as_deref(), &version);
+                        if restored.is_ok() {
+                            // A different scene: drop any STL import still loading for the old one.
+                            scene_generation = scene_generation.wrapping_add(1);
+                        }
+                        modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
                         inspector.select(&doc, None);
                         reload_study = true;
@@ -2099,27 +2104,25 @@ fn movable(
 }
 
 /// Swap the scene for a saved version, keeping what was there as a version
-/// first so nothing is lost.
+/// first so nothing is lost. `Ok` means the scene was replaced.
 fn restore_version(
     doc: &mut cad_model::Document,
     scene: Option<&std::path::Path>,
     version: &versions::Version,
-) -> String {
-    let loaded = match versions::load(&version.path) {
-        Ok(loaded) => loaded,
-        Err(error) => return format!("Couldn't restore that version: {error}"),
-    };
+) -> Result<String, String> {
+    let loaded = versions::load(&version.path)
+        .map_err(|error| format!("Couldn't restore that version: {error}"))?;
     let title = if version.auto { "Saved".to_owned() } else { version.name.clone() };
     if let Some(scene) = scene {
         if let Err(error) = versions::save(scene, doc, &format!("Before restoring {title}"), false) {
-            return format!("Didn't restore: couldn't keep the current scene first ({error})");
+            return Err(format!("Didn't restore: couldn't keep the current scene first ({error})"));
         }
     }
     *doc = loaded;
-    format!(
+    Ok(format!(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
-    )
+    ))
 }
 
 /// Select every body that is shown and not locked.
@@ -2535,6 +2538,32 @@ mod tests {
         // One Undo takes the copy away again.
         doc.undo();
         assert_eq!(doc.bodies().len(), 1);
+    }
+
+    #[test]
+    fn restore_version_reports_whether_the_scene_was_replaced() {
+        // The event loop only cancels an in-flight STL import on `Ok`.
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let saved = Document::from_bodies(vec![Body::new([0.; 3], [4.; 3]).unwrap()]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        let path = scratch.path().join("Earlier.cadscene");
+        std::fs::write(&path, bytes).unwrap();
+        let version = |path| versions::Version {
+            path,
+            name: "Earlier".into(),
+            auto: false,
+            saved: std::time::SystemTime::now(),
+        };
+        let current = Body::new([0.; 3], [2.; 3]).unwrap();
+
+        let mut doc = Document::from_bodies(vec![current.clone()]);
+        let missing = version(scratch.path().join("missing.cadscene"));
+        assert!(restore_version(&mut doc, None, &missing).is_err());
+        assert_eq!(doc.bodies(), [current]);
+
+        assert!(restore_version(&mut doc, None, &version(path)).is_ok());
+        assert_eq!(doc.bodies(), saved.bodies());
     }
 
     #[test]
