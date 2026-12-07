@@ -52,6 +52,17 @@ New here? The [user guide](docs/USER_GUIDE.md) walks you through your first part
 * **Scan and share** — scan real objects with an iPhone's LiDAR ([`apps/ios-scan`](apps/ios-scan/README.md)), export USDZ for AR, and animate parts.
 * **Extras** — ⌘K command search, Touch mode, adjustable panel transparency, autosave with crash recovery, and STL, 3MF and STEP export.
 
+## Made with Plonk
+
+<img src="docs/made-with-plonk/door-button-holder.png" alt="Blue 3D-printed door button holder mounted on a black modular hose clamp" width="320">
+
+**Door button holder** · Dec 2026
+
+Designed in Plonk and printed at home. It holds an automatic door button and
+mounts onto a modular hose clamp. The first print's connector came out the
+wrong size, so a bit of polymorph (mouldable plastic) fixed the fit. That's
+what sparked the idea for a universal scaling tool in Plonk.
+
 ## Try it
 
 Open any file in [`examples/`](examples): a mounting plate, threaded fits, a switch enclosure, a USB LED board and more.
