@@ -940,6 +940,33 @@ impl Modeling {
             }
             return;
         }
+        if let Some(result) = self.extrude_operation(doc) {
+            let op = self.extrude_op;
+            let result = result.and_then(|(id, body)| {
+                kernel
+                    .evaluate(&body)
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                doc.modify(id, body).map_err(str::to_owned)?;
+                Ok(id)
+            });
+            // On failure the extrusion stays open, so the operation or body can change.
+            match result {
+                Ok(id) => {
+                    let name = doc.body_info(id).name;
+                    self.committed = Some(id);
+                    self.cancel();
+                    self.status = Some(match op {
+                        ExtrudeOp::Join => format!("Joined the extrusion into {name}"),
+                        ExtrudeOp::Cut => format!("Cut the extrusion out of {name}"),
+                        _ => format!("Kept where the extrusion overlaps {name}"),
+                    });
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
         if let Some(candidate) = self.new_body(doc) {
             let result = candidate.and_then(|body| {
                 kernel

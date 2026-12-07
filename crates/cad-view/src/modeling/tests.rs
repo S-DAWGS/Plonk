@@ -1812,3 +1812,285 @@ fn offset_outline_can_apply_typed_circle_offset_without_moving_the_centre() {
     assert!(doc.undo());
     assert_eq!(doc.curves(), [circle]);
 }
+
+/// A square profile on the plane z = `z`, from (x0, y0) to (x1, y1).
+fn square(x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> Profile {
+    let c = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+    Profile {
+        normal: [0., 0., 1.],
+        curves: (0..4).map(|i| Curve::Line { a: c[i], b: c[(i + 1) % 4] }).collect(),
+    }
+}
+
+/// A 20 x 20 x 10 block, and a 10 x 10 square 10 mm below it, ready to be
+/// extruded up by `distance`: at 20 mm the last 10 mm is inside the block.
+fn crossing(distance: f64) -> (Document, Modeling, Body) {
+    let block = Body::extrude_rectangle([0.; 3], 20., 20., 10.).unwrap();
+    let doc = Document::from_bodies(vec![block.clone()]);
+    let model = Modeling {
+        extrude: Some((square(5., 5., 15., 15., -10.), None)),
+        tool: Tool::SketchExtrude { anchor: [0.; 2], per_mm: [0., 0.01], distance },
+        ..Modeling::default()
+    };
+    (doc, model, block)
+}
+
+fn facts(kernel: &OcctKernel, body: &Body) -> cad_occt::ShapeFacts {
+    let evaluated = kernel.evaluate(body);
+    evaluated.as_ref().as_ref().unwrap().facts.clone()
+}
+
+#[test]
+fn extrude_operations_choose_what_happens_to_a_crossed_body() {
+    let kernel = OcctKernel::default();
+    // (operation, bodies after, volume of the changed or new body, its lowest z)
+    let cases = [
+        (ExtrudeOp::New, 2, 2000., -10.),
+        (ExtrudeOp::Join, 1, 5000., -10.),
+        (ExtrudeOp::Cut, 1, 3000., 0.),
+        (ExtrudeOp::Intersect, 1, 1000., 0.),
+    ];
+    for (op, count, volume, low) in cases {
+        let (mut doc, mut model, block) = crossing(20.);
+        model.extrude_op = op;
+        let preview = model.preview(&doc, &kernel);
+        assert_eq!(preview.len(), count, "{op:?}");
+        let shown = preview.last().unwrap().1.clone();
+        model.commit(&mut doc, &kernel);
+        assert_eq!(model.error, None, "{op:?}");
+        assert_eq!(doc.bodies().len(), count, "{op:?}");
+        assert_eq!(doc.history_depth(), 1, "{op:?}");
+        // Committing makes exactly what was previewed.
+        let made = doc.bodies().last().unwrap();
+        assert_eq!(made, &shown, "{op:?}");
+        let f = facts(&kernel, made);
+        assert!((f.volume - volume).abs() < 1e-6, "{op:?}: {}", f.volume);
+        assert!((f.lower[2] - low).abs() < 1e-6, "{op:?}: {:?}", f.lower);
+        if op == ExtrudeOp::New {
+            assert_eq!(doc.bodies()[0], block, "New body leaves the block alone");
+        }
+        if op == ExtrudeOp::Intersect {
+            assert!(f.lower[0] > 4.999 && f.upper[0] < 15.001 && f.upper[2] < 10.001);
+            assert_eq!(model.status.as_deref(), Some("Kept where the extrusion overlaps Body 1"));
+        }
+        // The next extrusion starts back on Auto.
+        assert_eq!(model.extrude_op, ExtrudeOp::Auto);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), [block]);
+    }
+}
+
+#[test]
+fn switching_operations_changes_only_the_preview() {
+    let kernel = OcctKernel::default();
+    let (mut doc, mut model, block) = crossing(20.);
+    assert_eq!(model.extrude_op, ExtrudeOp::Auto);
+    // Auto off a body's face makes a new body, as before.
+    assert_eq!(model.preview(&doc, &kernel).len(), 2);
+    model.extrude_op = ExtrudeOp::Intersect;
+    let preview = model.preview(&doc, &kernel);
+    assert_eq!(preview.len(), 1);
+    assert!((facts(&kernel, &preview[0].1).volume - 1000.).abs() < 1e-6);
+    model.extrude_op = ExtrudeOp::Cut;
+    assert!((facts(&kernel, &model.preview(&doc, &kernel)[0].1).volume - 3000.).abs() < 1e-6);
+    assert_eq!(doc.history_depth(), 0);
+    assert_eq!(doc.bodies(), std::slice::from_ref(&block));
+    model.cancel();
+    assert_eq!(model.extrude_op, ExtrudeOp::Auto);
+    model.commit(&mut doc, &kernel);
+    assert_eq!((doc.history_depth(), doc.bodies()), (0, &[block][..]));
+}
+
+#[test]
+fn intersect_with_no_overlap_explains_and_keeps_the_model() {
+    let kernel = OcctKernel::default();
+    // Only touches the block's bottom face.
+    let (mut doc, mut model, block) = crossing(10.);
+    model.extrude_op = ExtrudeOp::Intersect;
+    model.extrude_target = doc.id_at(0);
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("don't overlap"), "{:?}", model.error);
+    assert_eq!((doc.history_depth(), doc.bodies()), (0, &[block.clone()][..]));
+    // Still extruding, so the operation can be changed and tried again.
+    assert!(matches!(model.tool, Tool::SketchExtrude { .. }));
+    assert_eq!(model.extrude_op, ExtrudeOp::Intersect);
+    model.extrude_op = ExtrudeOp::New;
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!((doc.history_depth(), doc.bodies().len()), (1, 2));
+
+    // Far away and no body picked: nothing to work on.
+    let (mut doc, mut model, block) = crossing(20.);
+    model.extrude = Some((square(100., 100., 110., 110., -10.), None));
+    for op in [ExtrudeOp::Join, ExtrudeOp::Cut, ExtrudeOp::Intersect] {
+        model.extrude_op = op;
+        assert_eq!(model.preview(&doc, &kernel).len(), 1);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("doesn't reach a body"), "{:?}", model.error);
+        assert_eq!((doc.history_depth(), doc.bodies()), (0, &[block.clone()][..]));
+    }
+
+    // An empty scene: New still works, Intersect explains.
+    let mut doc = Document::default();
+    let (_, mut model, _) = crossing(20.);
+    model.extrude_op = ExtrudeOp::Intersect;
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("doesn't reach a body"));
+    assert_eq!(doc.history_depth(), 0);
+    model.extrude_op = ExtrudeOp::New;
+    model.commit(&mut doc, &kernel);
+    assert_eq!((model.error.as_deref(), doc.bodies().len()), (None, 1));
+}
+
+#[test]
+fn extrude_operations_handle_odd_distances_and_shapes() {
+    let kernel = OcctKernel::default();
+    // Zero and non-finite distances make no edit.
+    for distance in [0., f64::NAN, f64::INFINITY] {
+        let (mut doc, mut model, block) = crossing(distance);
+        model.extrude_op = ExtrudeOp::Intersect;
+        model.commit(&mut doc, &kernel);
+        assert_eq!((doc.history_depth(), doc.bodies()), (0, &[block][..]), "{distance}");
+    }
+    // Downwards from above, a very long sweep, and one wholly inside.
+    let above = (square(5., 5., 15., 15., 20.), -15., 500.);
+    let long = (square(5., 5., 15., 15., -10.), 1000., 1000.);
+    let inside = (square(5., 5., 15., 15., 2.), 5., 500.);
+    for (profile, distance, volume) in [above, long, inside] {
+        let (mut doc, mut model, _) = crossing(distance);
+        model.extrude = Some((profile, None));
+        model.extrude_op = ExtrudeOp::Intersect;
+        model.commit(&mut doc, &kernel);
+        assert_eq!(model.error, None, "{distance}");
+        assert!((facts(&kernel, &doc.bodies()[0]).volume - volume).abs() < 1e-6, "{distance}");
+    }
+    // A hole in the profile stays open in the overlap and in a new body.
+    for (op, volume) in [(ExtrudeOp::Intersect, 960.), (ExtrudeOp::New, 1920.)] {
+        let (mut doc, mut model, _) = crossing(20.);
+        model.extrude_holes = vec![square(9., 9., 11., 11., -10.)];
+        model.extrude_op = op;
+        model.commit(&mut doc, &kernel);
+        assert_eq!(model.error, None, "{op:?}");
+        let made = doc.bodies().last().unwrap();
+        assert!((facts(&kernel, made).volume - volume).abs() < 1e-6, "{op:?}");
+    }
+    // Overlapping a U in two places would leave two pieces: refused.
+    let u = Body::extrude_rectangle([0.; 3], 30., 20., 10.)
+        .unwrap()
+        .with_feature(Feature::Boolean {
+            op: BooleanOp::Subtract,
+            body: Box::new(Body::extrude_rectangle([10., -1., -1.], 10., 22., 12.).unwrap()),
+        })
+        .unwrap();
+    let (_, mut model, _) = crossing(20.);
+    let mut doc = Document::from_bodies(vec![u.clone()]);
+    model.extrude = Some((square(5., 5., 25., 15., -10.), None));
+    model.extrude_op = ExtrudeOp::Intersect;
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("separate pieces"), "{:?}", model.error);
+    assert_eq!((doc.history_depth(), doc.bodies()), (0, &[u][..]));
+}
+
+#[test]
+fn extrude_operation_uses_the_picked_body_only() {
+    let kernel = OcctKernel::default();
+    let a = Body::extrude_rectangle([0.; 3], 20., 20., 10.).unwrap();
+    let b = Body::extrude_rectangle([30., 0., 0.], 20., 20., 10.).unwrap();
+    let mut doc = Document::from_bodies(vec![a.clone(), b]);
+    let (first, second) = (doc.id_at(0).unwrap(), doc.id_at(1).unwrap());
+    // Same name on both, with punctuation and non-ASCII.
+    for id in [first, second] {
+        let mut info = doc.body_info(id);
+        info.name = "Bracket ✓ (v2)".into();
+        doc.set_body_info(id, info);
+    }
+    let mut model = Modeling {
+        extrude: Some((square(15., 5., 35., 15., -10.), None)),
+        tool: Tool::SketchExtrude { anchor: [0.; 2], per_mm: [0., 0.01], distance: 20. },
+        extrude_op: ExtrudeOp::Intersect,
+        ..Modeling::default()
+    };
+    // Crosses both; the first is used unless another is picked.
+    assert_eq!(model.extrude_target(&doc), Some(first));
+    model.extrude_target = Some(second);
+    assert_eq!(model.extrude_target(&doc), Some(second));
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(doc.bodies()[0], a, "the other body is untouched");
+    let f = facts(&kernel, &doc.bodies()[1]);
+    assert!((f.volume - 500.).abs() < 1e-6 && f.lower[0] > 29.999, "{f:?}");
+    assert_eq!(model.status.as_deref(), Some("Kept where the extrusion overlaps Bracket ✓ (v2)"));
+    // A second confirm adds nothing.
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.history_depth(), 1);
+}
+
+#[test]
+fn ground_rectangle_and_face_rectangle_take_the_operation() {
+    let kernel = OcctKernel::default();
+    // Ground rectangle up 20 mm through a block sitting 5 mm below the ground.
+    let block = Body::extrude_rectangle([0., 0., -5.], 20., 20., 10.).unwrap();
+    let profile = Rectangle { base: [5., 5., 0.], width: 10., depth: 10. };
+    for (op, count, volume) in [
+        (ExtrudeOp::Auto, 2, 2000.),
+        (ExtrudeOp::New, 2, 2000.),
+        (ExtrudeOp::Join, 1, 5500.),
+        (ExtrudeOp::Intersect, 1, 500.),
+    ] {
+        let mut doc = Document::from_bodies(vec![block.clone()]);
+        let mut model = Modeling {
+            tool: Tool::Extrude { profile, anchor: 0., height: 20. },
+            extrude_op: op,
+            ..Modeling::default()
+        };
+        model.commit(&mut doc, &kernel);
+        assert_eq!(model.error, None, "{op:?}");
+        assert_eq!((doc.bodies().len(), doc.history_depth()), (count, 1), "{op:?}");
+        let f = facts(&kernel, doc.bodies().last().unwrap());
+        assert!((f.volume - volume).abs() < 1e-6, "{op:?} {}", f.volume);
+    }
+    // A rectangle drawn on a face: Auto makes a new body; Cut uses that face's body.
+    let camera = Camera::default();
+    for (op, count, volume) in [(ExtrudeOp::Auto, 2, 300.), (ExtrudeOp::Cut, 1, 4000. - 300.)] {
+        let mut doc = Document::from_bodies(vec![Body::extrude_rectangle([0.; 3], 20., 20., 10.).unwrap()]);
+        let view = View::new(doc.bodies(), &camera, 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.rectangle();
+        for p in [[5., 5., 10.], [15., 15., 10.]] {
+            model.motion(cursor(view, p), view);
+            model.press(cursor(view, p), view, &shown, &mut doc, &kernel);
+        }
+        let Tool::SketchExtrude { distance, .. } = &mut model.tool else {
+            panic!("not extruding: {:?}", model.error)
+        };
+        *distance = if op == ExtrudeOp::Cut { -3. } else { 3. };
+        model.extrude_op = op;
+        model.commit(&mut doc, &kernel);
+        assert_eq!(model.error, None, "{op:?}");
+        assert_eq!(doc.bodies().len(), count, "{op:?}");
+        let f = facts(&kernel, doc.bodies().last().unwrap());
+        assert!((f.volume - volume).abs() < 1e-6, "{op:?} {}", f.volume);
+    }
+}
+
+#[test]
+fn extrude_operation_undoes_redoes_and_saves() {
+    let kernel = OcctKernel::default();
+    let (mut doc, mut model, block) = crossing(20.);
+    model.extrude_op = ExtrudeOp::Intersect;
+    model.commit(&mut doc, &kernel);
+    let overlap = doc.bodies()[0].clone();
+    let id = doc.id_at(0);
+    assert_eq!(doc.history_depth(), 1);
+    assert!(doc.undo());
+    assert_eq!(doc.bodies(), [block]);
+    assert!(doc.redo());
+    assert_eq!((doc.bodies(), doc.id_at(0)), (&[overlap.clone()][..], id));
+    let mut bytes = Vec::new();
+    cad_io::encode(&doc, &mut bytes).unwrap();
+    let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(reopened.bodies(), doc.bodies());
+    let (a, b) = (facts(&kernel, &reopened.bodies()[0]), facts(&kernel, &overlap));
+    assert!((a.volume - b.volume).abs() < 1e-9);
+}

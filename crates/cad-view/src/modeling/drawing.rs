@@ -398,10 +398,11 @@ impl Modeling {
         match self.tool {
             Tool::SketchExtrude { distance: 0.0, .. } => return Some("0 mm".into()),
             Tool::SketchExtrude { distance, .. } => {
-                let mode = match (&self.extrude, distance > 0.) {
-                    (Some((_, None)), _) => "new body",
-                    (_, true) => "join",
-                    (_, false) => "cut",
+                let mode = match (self.extrude_op, &self.extrude, distance > 0.) {
+                    (ExtrudeOp::Auto, Some((_, None)), _) | (ExtrudeOp::New, ..) => "new body",
+                    (ExtrudeOp::Auto, _, true) | (ExtrudeOp::Join, ..) => "join",
+                    (ExtrudeOp::Auto, _, false) | (ExtrudeOp::Cut, ..) => "cut",
+                    (ExtrudeOp::Intersect, ..) => "intersect",
                 };
                 return Some(format!("{} mm · {mode}", round(distance)));
             }
@@ -475,7 +476,10 @@ impl Modeling {
                 let r = Rectangle::between(start, end);
                 Some(format!("{} × {} mm", round(r.width), round(r.depth)))
             }
-            Tool::Extrude { height, .. } => Some(format!("Height {} mm", round(height))),
+            Tool::Extrude { height, .. } => Some(match self.extrude_op {
+                ExtrudeOp::Auto => format!("Height {} mm", round(height)),
+                op => format!("Height {} mm · {}", round(height), op.label().to_lowercase()),
+            }),
             Tool::DragFace {
                 id,
                 axis,
