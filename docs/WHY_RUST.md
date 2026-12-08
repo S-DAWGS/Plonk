@@ -40,12 +40,12 @@ Every exact shape has exactly one owner. When that owner is finished with it, Ru
 
 The airflow solver runs on its own thread so the viewport keeps moving. Before it starts, Plonk copies each part's triangles into plain points and *moves* them to the solver thread. That isn't a style choice: Open CASCADE shapes aren't marked safe to share between threads, so the compiler refuses to send them. The safe design is the only one that builds.
 
-If anyone is wondering why I added a win tunnel thing, I just thought it would be cool and I let LLM to take care of the logic part, do not rely on it heavily as it may be inconsistent/accurate. But eventually I will polish it and make it a fully functioning accurate simulation, for now it's just a "oh air goes woosh this side :)".
-
 - **C++ / Go / C# / Java:** sharing the shapes would compile, and a rare crash would show up later on someone else's Mac.
 - **Python:** the solver would need rewriting in NumPy to be fast. Because of the GIL, a second thread wouldn't run Python code alongside the app anyway.
 - **TypeScript:** a Web Worker can only exchange copied messages. That's safe, but you'd write all the copying yourself.
 - **Swift 6:** this is the one language that would also catch it at build time.
+
+If anyone is wondering why I added a wind tunnel, I just thought it would be cool. The simulation logic is a rough first pass, so don't rely on it heavily, as it may be inconsistent or inaccurate. Eventually I'll polish it into a fully working, accurate simulation. For now it's just "oh, air goes woosh this side :)".
 
 ### Closing a panel stops its work
 
