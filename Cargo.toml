@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-version = "0.1.2+3"
+version = "0.1.3"
 
 # Release: one codegen unit plus thin LTO lets the optimiser see across crates
 # (egui, wgpu, glam and our own). Slower to build, faster to run. Rust already
