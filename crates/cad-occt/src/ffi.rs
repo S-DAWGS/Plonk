@@ -80,6 +80,17 @@ pub(crate) mod bridge {
         corners: Vec<f64>,
     }
 
+    /// The C++ weld's result: corners within 1e-8 mm share one vertex.
+    struct WeldData {
+        positions: Vec<f64>,
+        triangles: Vec<u32>,
+        /// Every edge has exactly two triangles, one in each direction.
+        manifold: bool,
+        unmatched_edges: u32,
+        overused_edges: u32,
+        collapsed_edges: u32,
+    }
+
     unsafe extern "C++" {
         include!("occt.hpp");
 
@@ -243,5 +254,7 @@ pub(crate) mod bridge {
             radius: f64,
         ) -> Result<UniquePtr<TopoDS_Shape>>;
         fn tessellate(shape: &TopoDS_Shape, linear: f64, angular: f64) -> Result<MeshData>;
+        /// Welds loose corners, nine numbers per triangle: the Open CASCADE engine's weld.
+        fn weld_corners(corners: &[f64]) -> Result<WeldData>;
     }
 }

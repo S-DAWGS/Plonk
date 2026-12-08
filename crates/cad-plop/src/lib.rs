@@ -6,8 +6,13 @@
 //!
 //! Pieces so far:
 //! * [`weld`]: joins triangle corners into shared vertices and checks the edges.
+//! * [`engine`]: the [`Plop`] trait the UI asks for meshes, and the [`Engine`]
+//!   choice made once at start.
 
+pub mod engine;
 pub mod weld;
+
+pub use engine::{Engine, Plop, Shown};
 
 /// A point in millimetres: x, y, z.
 pub type Point = [f64; 3];

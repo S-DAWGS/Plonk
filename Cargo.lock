@@ -449,6 +449,9 @@ version = "0.1.2+3"
 [[package]]
 name = "cad-plop"
 version = "0.1.2+3"
+dependencies = [
+ "cad-model",
+]
 
 [[package]]
 name = "cad-sch"
@@ -472,6 +475,7 @@ dependencies = [
  "cad-motion",
  "cad-occt",
  "cad-pcb",
+ "cad-plop",
  "cad-sch",
  "cad-sim",
  "cc",

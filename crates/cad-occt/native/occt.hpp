@@ -5,6 +5,7 @@
 struct ShapeFacts;
 struct StepSolid;
 struct MeshData;
+struct WeldData;
 struct EdgeData;
 #include "rust/cxx.h"
 
@@ -14,6 +15,7 @@ std::unique_ptr<TopoDS_Shape> make_cylinder(double x, double y, double z, double
 std::unique_ptr<TopoDS_Shape> cut(const TopoDS_Shape& stock, const TopoDS_Shape& tool);
 ShapeFacts inspect(const TopoDS_Shape& shape);
 MeshData tessellate(const TopoDS_Shape& shape, double linear, double angular);
+WeldData weld_corners(rust::Slice<const double> corners);
 std::unique_ptr<TopoDS_Shape> make_axis_cylinder(double x, double y, double z, double dx, double dy, double dz, double radius, double length);
 rust::Vec<EdgeData> list_edges(const TopoDS_Shape& shape);
 std::unique_ptr<TopoDS_Shape> fillet_edge(const TopoDS_Shape& shape, double x1, double y1, double z1, double x2, double y2, double z2, double radius);

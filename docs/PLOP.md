@@ -4,7 +4,7 @@ Plop is Plonk's own engine. It starts as a layer in front of Open CASCADE
 (OCCT) and takes over jobs from it one at a time, so Plonk keeps working at
 every step.
 
-Status: piece 1 of 4 done. Plop lives on the `plop` branch until it is a good
+Status: piece 1 of 4 done, piece 2 started. Plop lives on the `plop` branch until it is a good
 replacement for `main`. Releases are merged into `plop` to keep it current.
 
 ## Pieces
@@ -17,10 +17,14 @@ OCCT's own source is never copied: Plonk is MIT and OCCT is LGPL.
    face. Plop joins corners within 1e-8 mm into shared vertices and counts open,
    overused and collapsed edges. This moved from C++ (`occt.cpp`) to
    `cad_plop::weld`. On all 31 example scenes the meshes are byte-identical to
-   before, and welding takes about half the time. A triangle with a NaN or
-   infinite corner is now dropped, and the mesh counts as not manifold.
-2. **The seam.** A `Plop` trait around `OcctKernel::evaluate`, so the UI stops
-   naming OCCT. See Step 1 below.
+   the C++ weld's: `every_example_scene_meshes_the_same_with_either_engine`
+   in `cad-view` checks this on every run. Weld speed has not been measured
+   in the repo.
+   One known difference: a triangle with a NaN or infinite corner is dropped by
+   Plop, and the mesh counts as not manifold. The C++ weld's behaviour for such
+   corners is undefined. Real shapes should never produce them.
+2. **The seam** (started). A `Plop` trait around `OcctKernel::evaluate`, so the
+   UI stops naming OCCT. See Step 1 below.
 3. **Straight-sided extrudes** in pure Rust, checked against OCCT.
 4. **2D outline offset**, checked against OCCT.
 
@@ -43,8 +47,22 @@ keeps doing those jobs until there is a strong reason to change.
 
 ### Step 1: the seam
 
-Today the UI calls OCCT directly. On 623ca81, 46 files in `cad-view`
-reference it, and there is no shared kernel interface.
+Before the seam, the UI called OCCT directly: on 623ca81, 46 files in
+`cad-view` referenced it, with no shared kernel interface.
+
+First slice (done):
+- `cad_plop::Plop` asks an engine for one body's mesh. `OcctKernel` is the
+  first engine behind it.
+- `cad_plop::Shown` lets drawing code use any `Plop` engine. A body the engine
+  can't build still shows its plain analytic shape, with the error logged, as
+  before.
+- `cad_plop::Engine` is chosen once when the app starts, in `main.rs`:
+  `Plop` (Rust weld, the default) or `Occt` (Open CASCADE's C++ weld). Both
+  run Open CASCADE for CAD solids. Imported STL meshes never use Open CASCADE
+  with either choice, so a label for `Occt` must say "Open CASCADE for CAD
+  solids", not "Open CASCADE only". There is no setting for it yet.
+- The main viewport draws through `Shown`. Every other caller still uses
+  `OcctKernel` directly.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already
