@@ -19,8 +19,17 @@ OCCT's own source is never copied: Plonk is MIT and OCCT is LGPL.
    overused and collapsed edges. `cad_plop::weld` is a Rust copy of the C++
    weld in `occt.cpp`, which stays the default. On all 31 example scenes the meshes are byte-identical to
    the C++ weld's: `every_example_scene_meshes_the_same_with_either_engine`
-   in `cad-view` checks this on every run. Weld speed has not been measured
-   in the repo.
+   in `cad-view` checks this on every run.
+   Speed (`weld_speed` in `cad-view/src/weld_speed_tests.rs`, skipped in normal
+   runs; three release runs on an Apple M4 on 8 Dec 2026, with another build
+   running):
+   - Weld alone, all 37 example bodies (67,356 triangles): C++ 36–37 ms, Plop
+     7.1–7.3 ms, so Plop is about 5× faster.
+   - Weld alone at 20× finer detail (813,020 triangles): C++ 595–647 ms, Plop
+     155–209 ms, about 3–4× faster.
+   - Full rebuild of all 31 scenes (shape, triangles and weld): C++ weld
+     1.95–2.01 s, Plop 1.90–1.95 s, about 3% faster. The weld is a small part
+     of a rebuild; Open CASCADE making the shapes and triangles is most of it.
    One known difference: a triangle with a NaN or infinite corner is dropped by
    Plop, and the mesh counts as not manifold. The C++ weld's behaviour for such
    corners is undefined. Real shapes should never produce them.

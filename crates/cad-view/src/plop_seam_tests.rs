@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Every `.cadscene` under `examples/`, sorted.
-fn example_scenes() -> Vec<PathBuf> {
+pub(crate) fn example_scenes() -> Vec<PathBuf> {
     let mut scenes = Vec::new();
     let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")];
     while let Some(dir) = dirs.pop() {
@@ -28,7 +28,7 @@ fn example_scenes() -> Vec<PathBuf> {
     scenes
 }
 
-fn open(path: &Path) -> Document {
+pub(crate) fn open(path: &Path) -> Document {
     let text = std::fs::read_to_string(path).unwrap();
     cad_io::decode(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }

@@ -263,6 +263,13 @@ impl Solid {
 
     /// Open CASCADE makes the triangles for each face; `engine` picks the weld
     /// that joins their corners: the C++ one or Plop's Rust one.
+    /// Open CASCADE's triangles before welding: nine numbers per triangle.
+    pub fn corners(&self, tolerance: Tolerance) -> Result<Vec<f64>, String> {
+        bridge::tessellate(&self.0, tolerance.linear, tolerance.angular)
+            .map(|data| data.corners)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn tessellate_with(&self, tolerance: Tolerance, engine: Engine) -> Result<TriMesh, String> {
         let data = bridge::tessellate(&self.0, tolerance.linear, tolerance.angular)
             .map_err(|e| e.to_string())?;
@@ -300,17 +307,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
             data.faces.len()
         ));
     }
-    let welded = match engine {
-        Engine::Occt => occt_weld_flat(&data.corners)?,
-        Engine::Plop => {
-            let loose: Vec<[Point; 3]> = data
-                .corners
-                .chunks_exact(9)
-                .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
-                .collect();
-            cad_plop::weld::weld(&loose)
-        }
-    };
+    let welded = weld_with(&data.corners, engine)?;
     let planes = data
         .faces
         .iter()
@@ -347,6 +344,21 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
         unmatched_edges: welded.unmatched_edges,
         overused_edges: welded.overused_edges,
         collapsed_edges: welded.collapsed_edges,
+    })
+}
+
+/// Welds loose triangles (nine numbers each: three corners of x, y, z) with
+/// the chosen engine's weld.
+pub fn weld_with(corners: &[f64], engine: Engine) -> Result<Welded, String> {
+    Ok(match engine {
+        Engine::Occt => occt_weld_flat(corners)?,
+        Engine::Plop => {
+            let loose: Vec<[Point; 3]> = corners
+                .chunks_exact(9)
+                .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+                .collect();
+            cad_plop::weld::weld(&loose)
+        }
     })
 }
 
