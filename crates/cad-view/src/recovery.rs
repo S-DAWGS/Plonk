@@ -1,4 +1,5 @@
 //! Scene backups and the recent-file list live in the user's application data.
+use crate::document_save::Revision;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -170,8 +171,15 @@ pub struct Backup {
     pub path: PathBuf,
     pub source: Option<PathBuf>,
     modified: SystemTime,
+    lease: Arc<Mutex<Access>>,
+}
+
+#[derive(Default)]
+struct Access {
     /// Held while this window autosaves here or has recovered it.
-    lease: Arc<Mutex<Option<Lease>>>,
+    lease: Option<Lease>,
+    /// The revision inspected when this copy was listed for recovery.
+    listed_revision: Option<Revision>,
 }
 
 /// A lock on `<autosave>.lock` while a running Plonk owns that autosave, so
@@ -235,16 +243,27 @@ fn held_elsewhere(backup: &Path) -> bool {
     matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
-/// Make sure this process holds the lease before changing a backup.
-fn claim(lease: &Mutex<Option<Lease>>, backup: &Path) -> io::Result<()> {
-    let mut lease = lease.lock().unwrap_or_else(PoisonError::into_inner);
-    if lease.is_some() || held_here().contains(&lock_path(backup)) {
-        return Ok(());
+/// Hold the lease before checking or changing this backup. A failed check
+/// must not keep a new lease and block the window that has the current copy.
+fn claim(access: &Mutex<Access>, backup: &Path, check_listed: bool) -> io::Result<()> {
+    let mut access = access.lock().unwrap_or_else(PoisonError::into_inner);
+    let taken = if access.lease.is_some() || held_here().contains(&lock_path(backup)) {
+        None
+    } else {
+        Some(Lease::take(backup)?.ok_or_else(|| io::Error::new(io::ErrorKind::ResourceBusy, ELSEWHERE))?)
+    };
+    if check_listed {
+        if let Some(listed) = access.listed_revision.as_ref() {
+            if Revision::at(backup)?.as_ref() != Some(listed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "This autosave changed or is no longer available. No recovery copy was changed.",
+                ));
+            }
+        }
     }
-    match Lease::take(backup) {
-        Ok(Some(taken)) => *lease = Some(taken),
-        Ok(None) => return Err(io::Error::new(io::ErrorKind::ResourceBusy, ELSEWHERE)),
-        Err(error) => return Err(error),
+    if let Some(taken) = taken {
+        access.lease = Some(taken);
     }
     Ok(())
 }
@@ -273,7 +292,7 @@ impl Backup {
                 }
             })
             .collect();
-        let (path, lease) = match existing {
+        let (path, access) = match existing {
             Some(backup) => (backup.path.clone(), backup.lease.clone()),
             None => (
                 root.join("autosave")
@@ -282,7 +301,7 @@ impl Backup {
             ),
         };
         // Before the file exists, so no other window ever sees it unheld.
-        claim(&lease, &path)?;
+        claim(&access, &path, false)?;
         if let Some(source) = source {
             // Place source metadata after the version header so ordinary readers ignore it.
             if let Some(header) = scene.iter().position(|&byte| byte == b'\n') {
@@ -291,24 +310,26 @@ impl Backup {
             }
         }
         atomic_write(&path, &scene)?;
+        // The active writer now owns this copy, not the earlier listing.
+        access.lock().unwrap_or_else(PoisonError::into_inner).listed_revision = None;
         Ok(Self {
             path,
             source: source.map(Path::to_owned),
             modified: SystemTime::now(),
-            lease,
+            lease: access,
         })
     }
 
     /// Read the autosave, and hold it for this window from now on.
     pub fn load(&self) -> Result<cad_model::Document, String> {
-        claim(&self.lease, &self.path).map_err(|error| error.to_string())?;
+        claim(&self.lease, &self.path, true).map_err(|error| error.to_string())?;
         cad_io::read_scene(&self.path)
     }
 
     pub fn discard(&self) -> io::Result<()> {
         // Do not just probe the lease: another process could acquire it between
         // a probe and the deletion. Hold it until after the backup is removed.
-        claim(&self.lease, &self.path)?;
+        claim(&self.lease, &self.path, true)?;
         let remove = |path: &Path| match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -329,8 +350,10 @@ impl Backup {
                 if path.extension()?.to_str()? != "cadscene" || held_elsewhere(&path) {
                     return None;
                 }
-                let modified = entry.metadata().ok()?.modified().ok()?;
-                let mut lines = io::BufReader::new(fs::File::open(&path).ok()?).lines();
+                let listed_revision = Revision::at(&path).ok()??;
+                let file = fs::File::open(&path).ok()?;
+                let modified = file.metadata().ok()?.modified().ok()?;
+                let mut lines = io::BufReader::new(file).lines();
                 if !lines.next()?.ok()?.starts_with("cadscene ") {
                     return None;
                 }
@@ -342,13 +365,19 @@ impl Backup {
                             .or_else(|| line.strip_prefix(OLD_SOURCE_PREFIX))
                             .map(decode_path)
                     });
+                if Revision::at(&path).ok()?.as_ref() != Some(&listed_revision) {
+                    return None;
+                }
                 // A newer save could belong to another window. Only the
                 // owning window can decide that its backup is obsolete.
                 Some(Self {
                     path,
                     source,
                     modified,
-                    lease: Arc::default(),
+                    lease: Arc::new(Mutex::new(Access {
+                        lease: None,
+                        listed_revision: Some(listed_revision),
+                    })),
                 })
             })
             .collect();
@@ -380,7 +409,13 @@ pub enum Choice {
     Later,
 }
 
-pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> Option<Choice> {
+pub(crate) fn prompt(
+    ctx: &egui::Context,
+    candidates: &[Backup],
+    selected: &mut usize,
+    error: Option<&str>,
+) -> Option<Choice> {
+    candidates.get(*selected)?;
     let mut choice = None;
     egui::Window::new("Recover unsaved work?")
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -388,9 +423,21 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_min_width(300.);
-            ui.label(candidate.title());
-            ui.weak("Plonk found an autosave from a previous session.");
-            if candidate.source_saved_at_or_after_backup() {
+            if candidates.len() > 1 {
+                let label = |index: usize| format!("{}. {}", index + 1, candidates[index].title());
+                egui::ComboBox::from_id_source("recovery_copy")
+                    .selected_text(label(*selected))
+                    .show_ui(ui, |ui| {
+                        for index in 0..candidates.len() {
+                            ui.selectable_value(selected, index, label(index));
+                        }
+                    });
+                ui.weak("Recovery copies, newest first.");
+            } else {
+                ui.label(candidates[*selected].title());
+                ui.weak("Plonk kept this local recovery copy.");
+            }
+            if candidates[*selected].source_saved_at_or_after_backup() {
                 ui.weak("The original was saved at or after this autosave. Recovery keeps both; use Save As.");
             }
             if let Some(error) = error {
@@ -400,7 +447,7 @@ pub fn prompt(ctx: &egui::Context, candidate: &Backup, error: Option<&str>) -> O
                 if ui.button("Recover").clicked() {
                     choice = Some(Choice::Recover);
                 }
-                if ui.button("Later").clicked() {
+                if ui.button("Later").on_hover_text("Close Recovery without removing any copies.").clicked() {
                     choice = Some(Choice::Later);
                 }
                 if ui.button("Discard").clicked() {
@@ -467,6 +514,59 @@ mod tests {
         let mut doc = cad_model::Document::default();
         doc.add(cad_model::Body::new([0.; 3], [3., 4., 5.]).unwrap());
         doc
+    }
+
+    fn newer_copy(root: &Path) -> (Backup, PathBuf, Vec<u8>) {
+        let original = Backup::write(root, None, None, &one_body()).unwrap();
+        let path = original.path.clone();
+        drop(original);
+        let stale = Backup::candidates(root).remove(0);
+
+        let current = Backup::candidates(root).remove(0);
+        let mut edited = one_body();
+        edited.add(cad_model::Body::new([5., 0., 0.], [2., 2., 2.]).unwrap());
+        let updated = Backup::write(root, Some(&current), None, &edited).unwrap();
+        drop(updated);
+        drop(current);
+        let newer_bytes = fs::read(&path).unwrap();
+        (stale, path, newer_bytes)
+    }
+
+    #[test]
+    fn a_listed_autosave_cannot_recover_a_newer_replacement_without_refreshing() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let (stale, path, newer_bytes) = newer_copy(scratch.path());
+
+        let result = stale.load();
+        assert_eq!(fs::read(&path).unwrap(), newer_bytes);
+        assert!(result.is_err(), "a stale prompt loaded a newer autosave");
+    }
+
+    #[test]
+    fn a_listed_autosave_cannot_discard_a_newer_replacement() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let (stale, path, newer_bytes) = newer_copy(scratch.path());
+
+        let result = stale.discard();
+        assert!(result.is_err(), "a stale prompt discarded a newer autosave");
+        assert_eq!(fs::read(&path).unwrap(), newer_bytes);
+    }
+
+    #[test]
+    fn a_listed_autosave_cannot_discard_a_copy_that_has_disappeared() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let original = Backup::write(scratch.path(), None, None, &one_body()).unwrap();
+        let path = original.path.clone();
+        drop(original);
+        let stale = Backup::candidates(scratch.path()).remove(0);
+        let current = Backup::candidates(scratch.path()).remove(0);
+        current.discard().unwrap();
+        drop(current);
+
+        assert!(!path.exists());
+        let result = stale.discard();
+        assert!(result.is_err(), "a stale prompt reported discarding a missing autosave");
+        assert!(!path.exists());
     }
 
     /// Another process's lock on `backup`, the way a second Plonk holds it.

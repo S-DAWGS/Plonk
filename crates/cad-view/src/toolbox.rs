@@ -216,6 +216,8 @@ pub struct Settings {
     /// Show tools that fit what's picked.
     pub smart: bool,
     pub labels: Labels,
+    /// Show tool names and hints on hover.
+    pub tooltips: bool,
 }
 
 pub const DEFAULT_PINNED: [&str; 9] =
@@ -230,6 +232,7 @@ impl Default for Settings {
             length: 9,
             smart: true,
             labels: Labels::Icons,
+            tooltips: true,
         }
     }
 }
@@ -264,6 +267,11 @@ impl Settings {
                     }
                 }
                 "smart" => s.smart = value != "off",
+                "tooltips" => match value {
+                    "on" => s.tooltips = true,
+                    "off" => s.tooltips = false,
+                    _ => {}
+                },
                 "labels" => {
                     s.labels = match value {
                         "both" => Labels::Both,
@@ -279,7 +287,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\n",
+            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\ntooltips {}\n",
             self.pinned.join(","),
             match self.size {
                 Size::Small => "small",
@@ -297,7 +305,8 @@ impl Settings {
                 Labels::Icons => "icons",
                 Labels::Both => "both",
                 Labels::Names => "names",
-            }
+            },
+            if self.tooltips { "on" } else { "off" }
         )
     }
 
@@ -447,27 +456,35 @@ impl Shelf {
                 egui::Frame::popup(ui.style()).inner_margin(5.).rounding(12.).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
                     let button = |ui: &mut egui::Ui, e: &Entry, highlight: bool| -> bool {
-                        let keys = e.action.keys();
-                        let tip = if keys.is_empty() {
-                            format!("{}\n{}", e.name, e.tip)
-                        } else {
-                            format!("{} · {}\n{}", e.name, crate::commands::shortcut_label(keys), e.tip)
+                        let tip = || {
+                            let keys = e.action.keys();
+                            if keys.is_empty() {
+                                format!("{}\n{}", e.name, e.tip)
+                            } else {
+                                format!("{} · {}\n{}", e.name, crate::commands::shortcut_label(keys), e.tip)
+                            }
                         };
                         let selected = active == Some(e.action);
                         if let (Some(icon), false) = (icon(e.id), labels == Labels::Names) {
-                            return icon_button(ui, icon, e.name, selected, highlight, labels, scale, size)
-                                .on_hover_text(tip)
-                                .clicked();
+                            let response = icon_button(ui, icon, e.name, selected, highlight, labels, scale, size);
+                            return tool_hover(response, s.tooltips, tip).clicked();
                         }
-                        let label = egui::RichText::new(e.name).size(text);
-                        let label = if highlight { label.color(ui.visuals().selection.bg_fill) } else { label };
-                        ui.add(
-                            egui::Button::new(label)
-                                .selected(selected)
-                                .min_size(egui::vec2(0., height)),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
+                        let label = egui::RichText::new(e.name).size(text).color(if selected {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            shelf_foreground(ui.visuals())
+                        });
+                        let button = egui::Button::new(label)
+                            .selected(selected)
+                            .min_size(egui::vec2(0., height));
+                        let button = if selected {
+                            button.rounding(ui.visuals().widgets.inactive.rounding)
+                        } else if highlight {
+                            button.stroke(egui::Stroke::new(1., ui.visuals().selection.bg_fill.gamma_multiply(0.42)))
+                        } else {
+                            button
+                        };
+                        tool_hover(ui.add(button), s.tooltips, tip).clicked()
                     };
                     let separator = |ui: &mut egui::Ui| {
                         if vertical {
@@ -496,12 +513,12 @@ impl Shelf {
                             }
                         }
                         separator(ui);
-                        let menu = ui.menu_button(egui::RichText::new("All tools ▾").size(text), |ui| {
+                        all_tools_button(ui, labels, text, scale, size, s.tooltips, |ui| {
                             ui.set_min_width(200.);
                             if !overflow.is_empty() {
                                 ui.label(egui::RichText::new("Pinned").small().weak());
                                 for e in overflow {
-                                    if menu_item(ui, e, active) {
+                                    if menu_item(ui, e, active, s.tooltips) {
                                         chosen = Some(e.action);
                                         ui.close_menu();
                                     }
@@ -512,7 +529,7 @@ impl Shelf {
                                 ui.menu_button(group.label(), |ui| {
                                     ui.set_min_width(190.);
                                     for e in ENTRIES.iter().filter(|e| e.group == group) {
-                                        if menu_item(ui, e, active) {
+                                        if menu_item(ui, e, active, s.tooltips) {
                                             chosen = Some(e.action);
                                             ui.close_menu();
                                         }
@@ -525,7 +542,6 @@ impl Shelf {
                                 ui.close_menu();
                             }
                         });
-                        menu.response.on_hover_text("Every tool, by group");
                     };
                     if vertical {
                         ui.vertical(|ui| body(ui));
@@ -577,6 +593,7 @@ impl Shelf {
                     ui.selectable_value(&mut s.labels, Labels::Names, "Names");
                 });
                 ui.checkbox(&mut s.smart, "Smart tools: show what fits what I picked");
+                ui.checkbox(&mut s.tooltips, "Show tooltips");
                 ui.separator();
                 ui.strong("On the toolbar (in order)");
                 let mut swap = None;
@@ -643,8 +660,69 @@ impl Shelf {
     }
 }
 
+/// Keep idle glyphs neutral: white in dark themes, readable ink in light themes.
+fn shelf_foreground(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode { egui::Color32::WHITE } else { visuals.text_color() }
+}
+
+fn tool_hover<T: Into<egui::WidgetText>>(
+    response: egui::Response,
+    show: bool,
+    text: impl FnOnce() -> T,
+) -> egui::Response {
+    if show { response.on_hover_text(text()) } else { response }
+}
+
+fn all_tools_button<R>(
+    ui: &mut egui::Ui,
+    labels: Labels,
+    text: f32,
+    scale: f32,
+    size: egui::Vec2,
+    tooltips: bool,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    if labels == Labels::Names {
+        let menu = ui.menu_button(egui::RichText::new("All tools ▾").size(text), contents);
+        return egui::InnerResponse::new(menu.inner, tool_hover(menu.response, tooltips, || "Every tool, by group"));
+    }
+    // Use the same menu state and dismissal behavior as the name-only
+    // control. This variant paints a grid instead of the button title.
+    let (interact_size, button_padding) = (ui.spacing().interact_size, ui.spacing().button_padding);
+    ui.spacing_mut().interact_size = size;
+    // This egui version uses interact_size only for a button's height.
+    // Horizontal padding gives this blank native menu button the full tile width.
+    ui.spacing_mut().button_padding = egui::vec2(size.x / 2., 0.);
+    let menu = ui.menu_button("", contents);
+    ui.spacing_mut().interact_size = interact_size;
+    ui.spacing_mut().button_padding = button_padding;
+    let response = menu.response;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, "All tools"));
+    let rect = response.rect;
+    let top = if labels == Labels::Both { rect.top() + 5. } else { rect.center().y - 8. * scale };
+    let origin = egui::pos2(rect.center().x - 8. * scale, top);
+    let colour = shelf_foreground(ui.visuals());
+    for y in [2., 9.] {
+        for x in [2., 9.] {
+            let corner = origin + egui::vec2(x, y) * scale;
+            let cell = egui::Rect::from_min_size(corner, egui::Vec2::splat(5. * scale));
+            ui.painter().rect_filled(cell, scale, colour);
+        }
+    }
+    if labels == Labels::Both {
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.bottom() - 4.),
+            egui::Align2::CENTER_BOTTOM,
+            "All tools",
+            egui::FontId::proportional(11.),
+            colour,
+        );
+    }
+    egui::InnerResponse::new(menu.inner, tool_hover(response, tooltips, || "All tools · Every tool, by group"))
+}
+
 /// A shelf button that shows a tool's icon, with its name under it for
-/// `Labels::Both`. Smart-row suggestions get the accent outline.
+/// `Labels::Both`. Smart-row suggestions get a quieter version of the accent outline.
 #[allow(clippy::too_many_arguments)]
 fn icon_button(
     ui: &mut egui::Ui,
@@ -657,12 +735,17 @@ fn icon_button(
     size: egui::Vec2,
 ) -> egui::Response {
     let mut button = egui::Button::new("").min_size(size).selected(selected);
-    if highlight && !selected {
-        button = button.stroke(egui::Stroke::new(1., ui.visuals().selection.bg_fill));
+    if selected {
+        // egui's selected state defaults to square corners, unlike the idle tile.
+        button = button.rounding(ui.visuals().widgets.inactive.rounding);
+    } else if highlight {
+        let accent = ui.visuals().selection.bg_fill.gamma_multiply(0.42);
+        button = button.stroke(egui::Stroke::new(1., accent));
     }
     let response = ui.add(button);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, selected, name));
     let (colour, accent) = crate::theme::Icon::colours(ui, selected);
+    let colour = if selected || !ui.is_enabled() { colour } else { shelf_foreground(ui.visuals()) };
     let accent = accent.then(|| icon.accent(crate::theme::colours::active().light())).flatten();
     let rect = response.rect;
     let side = 16. * scale;
@@ -680,7 +763,7 @@ fn icon_button(
     response
 }
 
-fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>) -> bool {
+fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>, tooltips: bool) -> bool {
     let selected = active == Some(e.action);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
@@ -689,13 +772,12 @@ fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>) -> bool {
             let accent = accent.then(|| icon.accent(crate::theme::colours::active().light())).flatten();
             icon.paint(ui.painter(), rect.min, 1., colour, accent);
         }
-        ui.add(
+        let response = ui.add(
             egui::Button::new(e.name)
                 .selected(selected)
                 .shortcut_text(crate::commands::shortcut_label(e.action.keys())),
-        )
-        .on_hover_text(e.tip)
-        .clicked()
+        );
+        tool_hover(response, tooltips, || e.tip).clicked()
     })
     .inner
 }
@@ -736,6 +818,7 @@ mod tests {
             length: 5,
             smart: false,
             labels: Labels::Names,
+            tooltips: false,
         };
         assert_eq!(Settings::parse(&s.format()), s);
         let odd = Settings::parse("pinned hole,laser-cannon,move\nlength 999\nsize huge\n");
@@ -764,6 +847,182 @@ mod tests {
         }
         let rect = ctx.memory(|memory| memory.area_rect(egui::Id::new("tool-shelf"))).unwrap();
         assert!(rect.width() < rect.height(), "left shelf spans the canvas: {rect:?}");
+    }
+
+    #[test]
+    fn all_tools_fits_an_icon_shelf_but_names_remain_available() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 800.));
+        for labels in [Labels::Icons, Labels::Both, Labels::Names] {
+            let ctx = egui::Context::default();
+            let settings = Settings { place: Place::Left, labels, ..Settings::default() };
+            let tile_width = settings.icon_button().x;
+            let mut shelf = Shelf { settings, customising: false };
+            for frame in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(viewport),
+                    time: Some(f64::from(frame) / 60.),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    shelf.show(ctx, viewport, Some(Action::Hole), Picked::default());
+                });
+            }
+            let rect = ctx.memory(|memory| memory.area_rect(egui::Id::new("tool-shelf"))).unwrap();
+            if labels == Labels::Names {
+                assert!(rect.width() > tile_width + 14., "names mode collapsed: {rect:?}");
+            } else {
+                assert!(rect.width() <= tile_width + 14., "{labels:?} shelf stretched: {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn icon_opens_all_tools_menu_with_a_primary_click() {
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 400.));
+        let mut button = egui::Rect::NOTHING;
+        let mut clicked = false;
+        let mut opened = false;
+        for frame in 0..6 {
+            let position = button.center();
+            let mut events = Vec::new();
+            if frame == 2 {
+                events.push(egui::Event::PointerMoved(position));
+            }
+            if frame == 3 || frame == 4 {
+                events.push(egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame == 3,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                time: Some(f64::from(frame) / 60.),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let menu = all_tools_button(ui, Labels::Icons, 13.5, 1., egui::Vec2::splat(28.), true, |ui| {
+                        opened = true;
+                        ui.label("Customise toolbar…");
+                    });
+                    button = menu.response.rect;
+                    clicked |= menu.response.clicked();
+                });
+            });
+        }
+        assert!((button.width() - 28.).abs() < 0.01, "grid hit area does not match its tool tile: {button:?}");
+        assert!(clicked, "the icon did not receive the primary click: {button:?}");
+        assert!(opened, "the icon did not open the tool menu");
+    }
+
+    #[test]
+    fn tooltips_preference_round_trips_and_defaults_to_on() {
+        assert!(Settings::parse("place left").format().lines().any(|line| line == "tooltips on"));
+        let off = Settings::parse("tooltips off");
+        assert!(off.format().lines().any(|line| line == "tooltips off"));
+        assert_eq!(Settings::parse(&off.format()), off);
+    }
+
+    #[test]
+    fn hovering_a_toolbar_icon_shows_its_name_only_when_tooltips_are_on() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 500.));
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            let state = if enabled { "on" } else { "off" };
+            let mut shelf = Shelf {
+                settings: Settings::parse(&format!("place left\npinned extrude\nsmart off\ntooltips {state}")),
+                customising: false,
+            };
+            let mut visible = false;
+            for (frame, time) in [0., 0.1, 0.2, 0.6, 1.0, 1.4].into_iter().enumerate() {
+                let events = if frame == 2 {
+                    let rect = ctx.memory(|m| m.area_rect(egui::Id::new("tool-shelf"))).unwrap();
+                    let centre = rect.min + egui::vec2(5., 5.) + shelf.settings.icon_button() / 2.;
+                    vec![egui::Event::PointerMoved(centre)]
+                } else {
+                    Vec::new()
+                };
+                let input = egui::RawInput { screen_rect: Some(viewport), time: Some(time), events, ..Default::default() };
+                let out = ctx.run(input, |ctx| { shelf.show(ctx, viewport, None, Picked::default()); });
+                visible |= out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().starts_with("Extrude"))
+                });
+            }
+            assert_eq!(visible, enabled, "hovered Extrude tooltip with tooltips {state}");
+        }
+    }
+
+    fn painted_icon_tile(
+        mut visuals: egui::Visuals,
+        selected: bool,
+        highlight: bool,
+        labels: Labels,
+    ) -> egui::epaint::RectShape {
+        visuals.widgets.inactive.rounding = egui::Rounding::same(7.);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        let idle_dark = visuals.dark_mode && !selected;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(visuals);
+        let mut tile = egui::Rect::NOTHING;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tile = icon_button(
+                        ui, crate::theme::Icon::Select, "Select", selected, highlight, labels, 1.,
+                        egui::vec2(36., 42.),
+                    ).rect;
+                });
+            },
+        );
+        if idle_dark {
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Path(path) if path.stroke.color == egui::Color32::WHITE)
+            }), "the idle icon did not paint a white glyph");
+        }
+        output.shapes.into_iter().find_map(|clipped| {
+            let egui::Shape::Rect(shape) = clipped.shape else { return None };
+            (shape.rect.center().distance(tile.center()) < 0.01
+                && (shape.rect.width() - tile.width()).abs() < 4.
+                && (shape.rect.height() - tile.height()).abs() < 4.)
+                .then_some(shape)
+        }).expect("the tile's background rectangle was not painted")
+    }
+
+    #[test]
+    fn selected_icon_tiles_paint_the_same_rounded_corners_as_idle_tiles() {
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let accent = visuals.selection.bg_fill;
+            for labels in [Labels::Icons, Labels::Both] {
+                let idle = painted_icon_tile(visuals.clone(), false, false, labels);
+                let active = painted_icon_tile(visuals.clone(), true, false, labels);
+                assert_ne!(active.rounding, egui::Rounding::ZERO, "active {labels:?} tile painted square corners");
+                assert_eq!(active.rounding, idle.rounding, "active and idle tile radii should match");
+                assert_eq!(active.fill, accent, "the current tool lost its selection fill");
+            }
+        }
+    }
+
+    #[test]
+    fn smart_icon_tiles_keep_a_visible_border_weaker_than_the_active_accent() {
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let accent = visuals.selection.bg_fill;
+            for labels in [Labels::Icons, Labels::Both] {
+                let pinned = painted_icon_tile(visuals.clone(), false, false, labels);
+                let smart = painted_icon_tile(visuals.clone(), false, true, labels);
+                assert_ne!(smart.stroke, pinned.stroke, "the Smart tile is indistinguishable from a pinned tile");
+                assert!(smart.stroke.width > 0. && smart.stroke.color.a() > 0, "the Smart border disappeared");
+                assert!(smart.stroke.color.a() < accent.a(), "Smart {labels:?} border uses the full active accent");
+                assert_ne!(smart.fill, accent, "the suggestion looks like the selected tool");
+            }
+        }
     }
 
     #[test]

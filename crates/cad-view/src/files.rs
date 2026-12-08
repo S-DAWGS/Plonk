@@ -1,13 +1,13 @@
 //! Open, save and export through the standard macOS file dialogs.
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
-use crate::document_save::{self, Revision};
+use crate::document_save::{self, SceneRevision};
 use crate::recovery::{self, Backup, Recent, AUTOSAVE_INTERVAL};
 use cad_model::{Body, BodyId, Curve, Document, ItemInfo, Layer, Workplane};
 use cad_occt::OcctKernel;
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_DXF_BYTES: u64 = 16 * 1024 * 1024;
@@ -19,13 +19,98 @@ pub struct Files {
     /// Where dialogs start when there is no file yet.
     folder: PathBuf,
     saved: SceneState,
-    revision: Option<Revision>,
+    revision: Option<SceneRevision>,
     diagnostics: Diagnostics,
     recovered: bool,
     root: PathBuf,
     recent: Recent,
     backup: Option<Backup>,
     autosave_at: Option<Instant>,
+    autosave_status: AutosaveStatus,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum AutosaveStatus {
+    Clean,
+    Pending,
+    Saved { at: Instant },
+    Failed { last_success: Option<Instant>, message: String },
+}
+
+impl AutosaveStatus {
+    fn last_success(&self) -> Option<Instant> {
+        match self {
+            Self::Saved { at } => Some(*at),
+            Self::Failed { last_success, .. } => *last_success,
+            _ => None,
+        }
+    }
+
+    /// Keep the visible relative timestamp up to date when the app is idle.
+    pub(crate) fn next_label_refresh(&self, now: Instant) -> Option<Instant> {
+        let at = self.last_success()?;
+        let elapsed_minutes = now.saturating_duration_since(at).as_secs() / 60;
+        at.checked_add(Duration::from_secs((elapsed_minutes + 1) * 60))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecoveryQueue {
+    candidates: Vec<Backup>,
+    selected: usize,
+}
+
+impl RecoveryQueue {
+    pub(crate) fn open(files: &Files) -> Self {
+        let mut candidates = files.recovery_candidates();
+        if let Some(live) = &files.backup {
+            candidates.retain(|backup| backup.path != live.path);
+        }
+        Self { candidates, selected: 0 }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    pub(crate) fn prompt(&mut self, ctx: &egui::Context, error: Option<&str>) -> Option<recovery::Choice> {
+        recovery::prompt(ctx, &self.candidates, &mut self.selected, error)
+    }
+
+    /// Report whether this action replaced the current scene.
+    pub(crate) fn act(
+        &mut self,
+        choice: recovery::Choice,
+        files: &mut Files,
+        doc: &mut Document,
+    ) -> Result<bool, String> {
+        let restore = match choice {
+            recovery::Choice::Recover => true,
+            recovery::Choice::Discard => false,
+            recovery::Choice::Later => {
+                *self = Self::default();
+                return Ok(false);
+            }
+        };
+        let Some(backup) = self.candidates.get(self.selected).cloned() else {
+            return Ok(false);
+        };
+        let result = if restore {
+            files.recover(doc, backup.clone()).map(|()| true)
+        } else {
+            backup.discard().map(|()| false).map_err(|error| error.to_string())
+        };
+        if matches!(result, Ok(true)) {
+            *self = Self::default();
+        } else {
+            // Refresh, but never act on the refreshed list until the user chooses again.
+            let path = backup.path.clone();
+            drop(backup);
+            *self = Self::open(files);
+            self.selected = self.candidates.iter().position(|backup| backup.path == path).unwrap_or(0);
+        }
+        result
+    }
 }
 
 /// Compare the data that cad_io saves, including changes outside the undo stack.
@@ -86,7 +171,7 @@ impl SceneState {
 }
 
 impl Files {
-    pub fn new(opened: Option<(PathBuf, Revision)>, folder: PathBuf, doc: &Document) -> Self {
+    pub fn new(opened: Option<(PathBuf, SceneRevision)>, folder: PathBuf, doc: &Document) -> Self {
         let root = recovery::application_data();
         let (path, revision) = match opened {
             Some((path, revision)) => (Some(path), Some(revision)),
@@ -107,6 +192,7 @@ impl Files {
             root,
             backup: None,
             autosave_at: None,
+            autosave_status: AutosaveStatus::Clean,
         }
     }
 
@@ -138,21 +224,33 @@ impl Files {
     }
 
     pub fn recover(&mut self, doc: &mut Document, backup: Backup) -> Result<(), String> {
+        if self.unsaved(doc) {
+            return Err("Save the current scene first. Choose Later, save your changes, then open Recovery again.".into());
+        }
         let restored = backup.load()?;
         self.path = backup.source.clone();
         self.revision = None;
         self.backup = Some(backup);
         self.autosave_at = None;
+        self.autosave_status = AutosaveStatus::Pending;
         self.recovered = true;
         *doc = restored;
         Ok(())
     }
 
+    pub(crate) fn autosave_status(&self) -> &AutosaveStatus {
+        &self.autosave_status
+    }
+
     pub fn autosave(&mut self, doc: &Document, dirty: bool, now: Instant) -> (Option<Instant>, Option<String>) {
         if !dirty {
             self.autosave_at = None;
+            self.autosave_status = AutosaveStatus::Clean;
             self.discard_backup();
             return (None, None);
+        }
+        if self.autosave_status == AutosaveStatus::Clean {
+            self.autosave_status = AutosaveStatus::Pending;
         }
         let next = self.autosave_at.get_or_insert(now + AUTOSAVE_INTERVAL);
         if now < *next {
@@ -166,9 +264,17 @@ impl Files {
         match result {
             Ok(backup) => {
                 self.backup = Some(backup);
+                self.autosave_status = AutosaveStatus::Saved { at: now };
                 (self.autosave_at, None)
             }
-            Err(error) => (self.autosave_at, Some(format!("Autosave failed: {error}"))),
+            Err(error) => {
+                let message = format!("Autosave failed: {error}");
+                self.autosave_status = AutosaveStatus::Failed {
+                    last_success: self.autosave_status.last_success(),
+                    message: message.clone(),
+                };
+                (self.autosave_at, Some(message))
+            }
         }
     }
 
@@ -317,7 +423,7 @@ impl Files {
         }
         let path = fs::canonicalize(&path).unwrap_or(path);
         let started = Instant::now();
-        let loaded = document_save::open(&path, cad_io::read_scene);
+        let loaded = document_save::open_scene(&path);
         self.diagnostics.record(Event::new(Operation::SceneOpen, if loaded.is_ok() { Outcome::Ok } else { Outcome::Error })
             .elapsed(started.elapsed()).operation_id(self.diagnostics.next_operation_id()));
         match loaded {
@@ -327,6 +433,7 @@ impl Files {
                 self.saved = SceneState::capture(doc);
                 self.recovered = false;
                 self.autosave_at = None;
+                self.autosave_status = AutosaveStatus::Clean;
                 self.discard_backup();
                 let _ = self.recent.record(&path);
                 let message = format!("Opened {}", path.display());
@@ -387,21 +494,22 @@ impl Files {
             self.revision.clone()
         } else {
             // The user deliberately selected a different name in Save As.
-            Revision::at(&path)?
+            SceneRevision::at(&path)?
         };
         let _writer = document_save::lock(&path)?;
-        document_save::verify(&path, expected.as_ref())?;
+        document_save::verify_scene(&path, expected.as_ref())?;
         let mut bytes = Vec::new();
         cad_io::encode(doc, &mut bytes)?;
-        document_save::verify(&path, expected.as_ref())?;
+        document_save::verify_scene(&path, expected.as_ref())?;
         recovery::replace_file(&path, &bytes)?;
         self.diagnostics.record(Event::new(Operation::SceneSave, Outcome::Ok)
             .elapsed(started.elapsed()).operation_id(op).bytes(bytes.len() as u64).bodies(doc.bodies().len() as u64));
         // After replacement, never treat an unreadable revision as permission to overwrite.
-        self.revision = Revision::at(&path).ok().flatten();
+        self.revision = SceneRevision::after_save(&path, &bytes).ok();
         self.saved = SceneState::capture(doc);
         self.recovered = false;
         self.autosave_at = None;
+        self.autosave_status = AutosaveStatus::Clean;
         self.discard_backup();
         let _ = self.recent.record(&path);
         let started = Instant::now();
@@ -969,6 +1077,193 @@ mod dxf_import_tests {
         assert_eq!(fs::read_to_string(path).unwrap(), bytes);
     }
 
+    fn files_for_autosave(root: &Path, doc: &Document) -> Files {
+        let mut files = Files::new(None, root.to_owned(), doc);
+        files.root = root.to_owned();
+        files.recent = Recent::new(root);
+        files
+    }
+
+    #[test]
+    fn autosave_status_reports_clean_pending_and_last_success() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let now = Instant::now();
+        let due = now + AUTOSAVE_INTERVAL;
+
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Clean));
+        assert_eq!(files.autosave(&doc, false, now), (None, None));
+        doc.add(Body::new([0.; 3], [2.; 3]).unwrap());
+
+        assert_eq!(files.autosave(&doc, files.unsaved(&doc), now), (Some(due), None));
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Pending));
+        assert_eq!(files.autosave(&doc, true, due - std::time::Duration::from_secs(1)), (Some(due), None));
+        assert!(files.backup.is_none());
+
+        assert_eq!(files.autosave(&doc, true, due), (Some(due + AUTOSAVE_INTERVAL), None));
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Saved { at } if *at == due));
+        assert_eq!(files.backup.as_ref().unwrap().load().unwrap().bodies(), doc.bodies());
+        assert!(files.unsaved(&doc), "a recovery copy is not a manual save");
+    }
+
+    #[test]
+    fn failed_autosave_keeps_previous_copy_and_timestamp_until_successful_retry() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let now = Instant::now();
+        let first_due = now + AUTOSAVE_INTERVAL;
+        let failed_due = first_due + AUTOSAVE_INTERVAL;
+        let retry_due = failed_due + AUTOSAVE_INTERVAL;
+        doc.add(Body::new([0.; 3], [2.; 3]).unwrap());
+        files.autosave(&doc, true, now);
+        assert_eq!(files.autosave(&doc, true, first_due).1, None);
+        let path = files.backup.as_ref().unwrap().path.clone();
+        let saved_bytes = fs::read(&path).unwrap();
+
+        let original_perms = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original_perms.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        doc.add(Body::new([4., 0., 0.], [2.; 3]).unwrap());
+        let (deadline, error) = files.autosave(&doc, true, failed_due);
+        fs::set_permissions(&path, original_perms).unwrap();
+
+        assert_eq!(deadline, Some(retry_due));
+        assert!(error.is_some());
+        assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
+        assert_eq!(files.autosave(&doc, true, retry_due - std::time::Duration::from_secs(1)).1, None);
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
+        assert_eq!(files.autosave(&doc, true, retry_due), (Some(retry_due + AUTOSAVE_INTERVAL), None));
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Saved { at } if *at == retry_due));
+        assert_ne!(fs::read(&path).unwrap(), saved_bytes);
+        assert_eq!(cad_io::read_scene(&path).unwrap().bodies(), doc.bodies());
+    }
+
+    #[test]
+    fn undo_to_the_saved_scene_resets_autosave_status_and_schedule() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let now = Instant::now();
+        let due = now + AUTOSAVE_INTERVAL;
+        doc.add(Body::new([0.; 3], [2.; 3]).unwrap());
+        files.autosave(&doc, true, now);
+        files.autosave(&doc, true, due);
+        let path = files.backup.as_ref().unwrap().path.clone();
+
+        assert!(doc.undo());
+        assert!(!files.unsaved(&doc));
+        assert_eq!(files.autosave(&doc, false, due), (None, None));
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Clean));
+        assert!(!path.exists());
+
+        assert!(doc.redo());
+        let next_edit = due + std::time::Duration::from_secs(1);
+        assert_eq!(files.autosave(&doc, files.unsaved(&doc), next_edit), (Some(next_edit + AUTOSAVE_INTERVAL), None));
+        assert!(matches!(files.autosave_status(), AutosaveStatus::Pending));
+    }
+
+    #[test]
+    fn later_dismisses_all_prompts_and_recovery_reopens_both_copies() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let backup_doc = Document::from_bodies(vec![Body::new([0.; 3], [3.; 3]).unwrap()]);
+        let named_source = scratch.path().join("Door button.cadscene");
+        let named = Backup::write(scratch.path(), None, Some(&named_source), &backup_doc).unwrap();
+        let untitled = Backup::write(scratch.path(), None, None, &backup_doc).unwrap();
+        let kept = [named.path.clone(), untitled.path.clone()]
+            .map(|path| (fs::read(&path).unwrap(), path));
+        drop(named);
+        drop(untitled);
+
+        let mut queue = RecoveryQueue::open(&files);
+        assert_eq!(queue.candidates.len(), 2);
+        assert!(!queue.act(recovery::Choice::Later, &mut files, &mut doc).unwrap());
+        assert!(queue.is_empty(), "Later must dismiss all startup prompts");
+        assert!(doc.bodies().is_empty());
+
+        let reopened = RecoveryQueue::open(&files);
+        assert_eq!(reopened.candidates.len(), 2);
+        assert!(reopened.candidates.iter().any(|backup| backup.source.as_ref() == Some(&named_source)));
+        assert!(reopened.candidates.iter().any(|backup| backup.source.is_none()));
+        for (before, path) in kept {
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn recovery_list_excludes_this_windows_live_backup_without_deleting_it() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let now = Instant::now();
+        let old = Backup::write(scratch.path(), None, None, &doc).unwrap();
+        let old_path = old.path.clone();
+        drop(old);
+        doc.add(Body::new([0.; 3], [2.; 3]).unwrap());
+        files.autosave(&doc, true, now);
+        assert_eq!(files.autosave(&doc, true, now + AUTOSAVE_INTERVAL).1, None);
+        let live = &files.backup.as_ref().unwrap().path;
+
+        let queue = RecoveryQueue::open(&files);
+        assert_eq!(queue.candidates.len(), 1);
+        assert_eq!(queue.candidates[0].path, old_path);
+        assert!(live.is_file());
+    }
+
+    #[test]
+    fn recovery_refuses_to_replace_a_dirty_scene_and_keeps_the_copy() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let saved = Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap()]);
+        let backup = Backup::write(scratch.path(), None, None, &saved).unwrap();
+        let path = backup.path.clone();
+        let bytes = fs::read(&path).unwrap();
+        drop(backup);
+        doc.add(Body::new([10., 0., 0.], [7.; 3]).unwrap());
+        let current = doc.bodies().to_vec();
+
+        let mut queue = RecoveryQueue::open(&files);
+        assert!(queue.act(recovery::Choice::Recover, &mut files, &mut doc).is_err());
+        assert_eq!(doc.bodies(), current);
+        assert!(doc.can_undo());
+        assert!(files.unsaved(&doc));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(queue.candidates.len(), 1);
+    }
+
+    #[test]
+    fn recovery_refreshes_a_stale_discard_without_touching_the_newer_copy() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(scratch.path(), &doc);
+        let older = Document::from_bodies(vec![Body::new([0.; 3], [2.; 3]).unwrap()]);
+        let original = Backup::write(scratch.path(), None, None, &older).unwrap();
+        let path = original.path.clone();
+        drop(original);
+        let mut queue = RecoveryQueue::open(&files);
+
+        let candidate = Backup::candidates(scratch.path()).remove(0);
+        let newer = Document::from_bodies(vec![Body::new([1., 0., 0.], [5.; 3]).unwrap()]);
+        let updated = Backup::write(scratch.path(), Some(&candidate), None, &newer).unwrap();
+        let newer_bytes = fs::read(&path).unwrap();
+        drop(updated);
+        drop(candidate);
+
+        assert!(queue.act(recovery::Choice::Discard, &mut files, &mut doc).is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer_bytes);
+        assert!(doc.bodies().is_empty());
+        assert_eq!(queue.candidates.len(), 1);
+        assert!(queue.act(recovery::Choice::Recover, &mut files, &mut doc).unwrap());
+        assert_eq!(doc.bodies(), newer.bodies());
+        assert_eq!(fs::read(path).unwrap(), newer_bytes);
+    }
+
     #[test]
     fn stale_editor_keeps_its_edits_without_overwriting_a_newer_save() {
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
@@ -1009,6 +1304,61 @@ mod dxf_import_tests {
         assert_eq!(fs::read(&path).unwrap(), committed);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_scene_editors_save_after_xattr_and_preserve_the_stale_edit_in_a_copy() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let shared = scratch.path().join("Shared.cadscene");
+        let copy = scratch.path().join("Second editor.cadscene");
+        let original = Document::from_bodies(vec![Body::new([0.; 3], [3.; 3]).unwrap()]);
+        let mut original_bytes = Vec::new();
+        cad_io::encode(&original, &mut original_bytes).unwrap();
+        fs::write(&shared, &original_bytes).unwrap();
+
+        let mut first_doc = Document::default();
+        let mut second_doc = Document::default();
+        let mut first = files_for_autosave(&scratch.path().join("first"), &first_doc);
+        let mut second = files_for_autosave(&scratch.path().join("second"), &second_doc);
+        let (opened, message) = first.open_path(&mut first_doc, shared.clone());
+        assert!(opened, "{message:?}");
+        let (opened, message) = second.open_path(&mut second_doc, shared.clone());
+        assert!(opened, "{message:?}");
+        assert_eq!(first_doc.bodies(), original.bodies());
+        assert_eq!(second_doc.bodies(), original.bodies());
+        assert!(!first.unsaved(&first_doc) && !second.unsaved(&second_doc));
+
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "local.plonk.files-revision-test", "metadata only"])
+            .arg(&shared)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read(&shared).unwrap(), original_bytes);
+
+        first_doc.add(Body::new([10., 0., 0.], [4., 5., 6.]).unwrap());
+        first.save_to(&first_doc, &shared, "Saved").unwrap();
+        assert!(!first.unsaved(&first_doc));
+        let first_bytes = fs::read(&shared).unwrap();
+        assert_ne!(first_bytes, original_bytes);
+
+        second_doc.add(Body::new([0., 10., 0.], [7., 8., 9.]).unwrap());
+        assert_eq!(
+            second.save_to(&second_doc, &shared, "Saved").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists,
+        );
+        assert!(second.unsaved(&second_doc));
+        assert_eq!(fs::read(&shared).unwrap(), first_bytes);
+
+        second.save_to(&second_doc, &copy, "Saved").unwrap();
+        assert!(!second.unsaved(&second_doc));
+        assert_eq!(fs::read(&shared).unwrap(), first_bytes);
+        let reopened_first = cad_io::read_scene(&shared).unwrap();
+        let reopened_second = cad_io::read_scene(&copy).unwrap();
+        assert_eq!(reopened_first.bodies(), first_doc.bodies());
+        assert_eq!(reopened_second.bodies(), second_doc.bodies());
+        assert_ne!(reopened_first.bodies(), reopened_second.bodies());
+    }
+
     #[test]
     fn same_document_lock_excludes_another_writer() {
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
@@ -1030,7 +1380,7 @@ mod dxf_import_tests {
         let mut files = Files::new(None, scratch.path().to_owned(), &doc);
         files.root = scratch.path().join("app-data");
         files.path = Some(fs::canonicalize(&path).unwrap());
-        files.revision = Revision::at(&path).unwrap();
+        files.revision = SceneRevision::at(&path).unwrap();
         assert!(!files.unsaved(&doc));
 
         let board = cad_pcb::Pcb::rectangle(40., 30.);
@@ -1057,7 +1407,7 @@ mod dxf_import_tests {
         let mut files = Files::new(None, dir.clone(), &doc);
         files.root = dir.join("app-data");
         files.path = Some(fs::canonicalize(&scene).unwrap());
-        files.revision = Revision::at(&scene).unwrap();
+        files.revision = SceneRevision::at(&scene).unwrap();
         assert_eq!(files.save_on_quit(&doc).unwrap(), None, "nothing to save");
         doc.add(cad_model::Body::new([0.; 3], [5.; 3]).unwrap());
         assert!(files.save_on_quit(&doc).unwrap().unwrap().contains("on quit"));

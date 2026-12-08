@@ -1,5 +1,15 @@
 //! The toolbar, the status bar hints and the tool options panel on the right.
 use super::*;
+use crate::files::AutosaveStatus;
+
+fn recovery_copy_age(at: std::time::Instant) -> String {
+    let minutes = at.elapsed().as_secs() / 60;
+    if minutes == 0 {
+        "<1 min ago".into()
+    } else {
+        format!("{minutes} min ago")
+    }
+}
 
 impl Modeling {
     /// The extrusion's operation picker, and for Join, Cut or Intersect the body
@@ -328,11 +338,38 @@ impl Modeling {
         })
     }
 
-    pub fn status_bar(&self, ctx: &egui::Context, preview_error: Option<&str>) {
+    pub(crate) fn status_bar(
+        &self,
+        ctx: &egui::Context,
+        preview_error: Option<&str>,
+        autosave: &AutosaveStatus,
+    ) -> bool {
+        let mut open_recovery = false;
         egui::TopBottomPanel::bottom("status")
             .show_separator_line(false)
             .frame(crate::theme::status_frame(ctx))
             .show(ctx, |ui| {
+                let (label, detail) = match autosave {
+                    AutosaveStatus::Clean => (
+                        "No unsaved changes".into(),
+                        "There are no unsaved changes to this scene.".into(),
+                    ),
+                    AutosaveStatus::Pending => (
+                        "Autosave pending".into(),
+                        "Plonk keeps a local recovery copy about every two minutes. Use Save to update your project file.".into(),
+                    ),
+                    AutosaveStatus::Saved { at } => (
+                        format!("Recovery copy · {}", recovery_copy_age(*at)),
+                        "A local recovery copy was written. Use Save to update your project file.".into(),
+                    ),
+                    AutosaveStatus::Failed { last_success, message } => (
+                        "Autosave failed · will retry".into(),
+                        match last_success {
+                            Some(at) => format!("{message}\nLast recovery copy: {}. Plonk will retry automatically.", recovery_copy_age(*at)),
+                            None => format!("{message}\nNo recovery copy was written this session. Plonk will retry automatically."),
+                        },
+                    ),
+                };
                 let error = self.error.as_deref().or(preview_error);
                 let message = error.or(self.status.as_deref()).unwrap_or(self.hint_text());
                 let colour = if error.is_some() {
@@ -340,14 +377,37 @@ impl Modeling {
                 } else {
                     ui.visuals().text_color()
                 };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(message.lines().next().unwrap_or("")).color(colour),
-                    )
-                    .truncate(true),
-                )
-                .on_hover_text(message);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    open_recovery = ui.small_button("Recovery…")
+                        .on_hover_text("Open local recovery copies without restarting Plonk.")
+                        .clicked();
+                    let width = (ui.available_width() * 0.42).min(225.);
+                    let height = ui.text_style_height(&egui::TextStyle::Body);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let text = egui::RichText::new(label);
+                            let text = if matches!(autosave, AutosaveStatus::Failed { .. }) {
+                                text.color(Color32::LIGHT_RED)
+                            } else {
+                                text.weak()
+                            };
+                            ui.add(egui::Label::new(text).truncate(true)).on_hover_text(detail);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(message.lines().next().unwrap_or("")).color(colour),
+                            )
+                            .truncate(true),
+                        )
+                        .on_hover_text(message);
+                    });
+                });
             });
+        open_recovery
     }
 
     pub fn controls(
