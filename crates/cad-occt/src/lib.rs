@@ -7,11 +7,14 @@
 //! picking, OBJ export and undo back to an earlier shape do not rerun the Boolean.
 //! Boxes also retain an exact shape and expose the six faces of their compact mesh.
 mod ffi;
+#[cfg(test)]
+mod weld_tests;
 
 use cad_model::{
     Body, BooleanOp, BoxKernel, Curve, FaceId, Feature, Mesh, Point, Profile, ProfileSolid,
     Surface, Tessellator,
 };
+use cad_plop::{weld::Welded, Engine};
 use cxx::UniquePtr;
 use ffi::bridge;
 use std::{
@@ -253,56 +256,17 @@ impl Solid {
         bridge::inspect(&self.0).map_err(|e| e.to_string())
     }
 
+    /// Meshes with Plop's weld, the default engine.
     pub fn tessellate(&self, tolerance: Tolerance) -> Result<TriMesh, String> {
+        self.tessellate_with(tolerance, Engine::default())
+    }
+
+    /// Open CASCADE makes the triangles for each face; `engine` picks the weld
+    /// that joins their corners: the C++ one or Plop's Rust one.
+    pub fn tessellate_with(&self, tolerance: Tolerance, engine: Engine) -> Result<TriMesh, String> {
         let data = bridge::tessellate(&self.0, tolerance.linear, tolerance.angular)
             .map_err(|e| e.to_string())?;
-        let vertices = data
-            .positions
-            .chunks_exact(3)
-            .map(|p| [p[0], p[1], p[2]])
-            .collect();
-        let triangles = data
-            .triangles
-            .chunks_exact(3)
-            .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
-            .collect();
-        let planes = data
-            .faces
-            .iter()
-            .map(|face| {
-                (face.kind == bridge::SurfaceType::Plane).then_some(Plane {
-                    origin: [face.px, face.py, face.pz],
-                    normal: [face.nx, face.ny, face.nz],
-                })
-            })
-            .collect();
-        Ok(TriMesh {
-            planes,
-            mesh: Rc::new(Mesh {
-                faces: data
-                    .faces
-                    .iter()
-                    .map(|face| match face.kind {
-                        bridge::SurfaceType::Plane => Surface::Plane,
-                        bridge::SurfaceType::Cylinder => Surface::Cylinder {
-                            radius: face.radius,
-                        },
-                        _ => Surface::Other,
-                    })
-                    .collect(),
-                triangle_faces: data
-                    .triangle_faces
-                    .iter()
-                    .map(|&id| FaceId(id as usize))
-                    .collect(),
-                vertices,
-                triangles,
-            }),
-            manifold: data.manifold,
-            unmatched_edges: data.unmatched_edges as usize,
-            overused_edges: data.overused_edges as usize,
-            collapsed_edges: data.collapsed_edges as usize,
-        })
+        mesh_from(data, engine)
     }
 
     fn wrap(
@@ -314,6 +278,107 @@ impl Solid {
             Err(error) => Err(error.to_string()),
         }
     }
+}
+
+/// Loose triangles from the bridge, welded by the chosen engine.
+fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> {
+    let triangles = data.corners.len() / 9;
+    if !data.corners.len().is_multiple_of(9) || data.triangle_faces.len() != triangles {
+        return Err(format!(
+            "tessellate: {} face numbers for {} corner values; expected one face number per triangle",
+            data.triangle_faces.len(),
+            data.corners.len()
+        ));
+    }
+    if let Some(&bad) = data
+        .triangle_faces
+        .iter()
+        .find(|&&f| f as usize >= data.faces.len())
+    {
+        return Err(format!(
+            "tessellate: face number {bad} is past the {} faces",
+            data.faces.len()
+        ));
+    }
+    let welded = match engine {
+        Engine::Occt => occt_weld_flat(&data.corners)?,
+        Engine::Plop => {
+            let loose: Vec<[Point; 3]> = data
+                .corners
+                .chunks_exact(9)
+                .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+                .collect();
+            cad_plop::weld::weld(&loose)
+        }
+    };
+    let planes = data
+        .faces
+        .iter()
+        .map(|face| {
+            (face.kind == bridge::SurfaceType::Plane).then_some(Plane {
+                origin: [face.px, face.py, face.pz],
+                normal: [face.nx, face.ny, face.nz],
+            })
+        })
+        .collect();
+    Ok(TriMesh {
+        planes,
+        mesh: Rc::new(Mesh {
+            faces: data
+                .faces
+                .iter()
+                .map(|face| match face.kind {
+                    bridge::SurfaceType::Plane => Surface::Plane,
+                    bridge::SurfaceType::Cylinder => Surface::Cylinder {
+                        radius: face.radius,
+                    },
+                    _ => Surface::Other,
+                })
+                .collect(),
+            triangle_faces: welded
+                .source
+                .iter()
+                .map(|&t| FaceId(data.triangle_faces[t] as usize))
+                .collect(),
+            vertices: welded.vertices,
+            triangles: welded.triangles,
+        }),
+        manifold: welded.manifold,
+        unmatched_edges: welded.unmatched_edges,
+        overused_edges: welded.overused_edges,
+        collapsed_edges: welded.collapsed_edges,
+    })
+}
+
+/// The C++ weld Plonk used before Plop, for the Open CASCADE engine: same 1e-8 mm
+/// grid and edge check. Corners that are not finite numbers are undefined here;
+/// Plop's weld drops their triangle.
+fn occt_weld_flat(corners: &[f64]) -> Result<Welded, String> {
+    let data = bridge::weld_corners(corners).map_err(|e| e.to_string())?;
+    Ok(Welded {
+        vertices: data
+            .positions
+            .chunks_exact(3)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        triangles: data
+            .triangles
+            .chunks_exact(3)
+            .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
+            .collect(),
+        source: (0..corners.len() / 9).collect(),
+        manifold: data.manifold,
+        unmatched_edges: data.unmatched_edges as usize,
+        overused_edges: data.overused_edges as usize,
+        collapsed_edges: data.collapsed_edges as usize,
+        dropped_triangles: 0,
+    })
+}
+
+#[cfg(test)]
+fn occt_weld(triangles: &[[Point; 3]]) -> Result<Welded, String> {
+    let flat: Vec<f64> = triangles.iter().flatten().flatten().copied().collect();
+    occt_weld_flat(&flat)
 }
 
 /// A profile as the bridge's segment list: 13 numbers per curve.
@@ -432,7 +497,8 @@ pub struct Edge {
     pub points: Vec<Point>,
 }
 
-/// A body evaluated by Open CASCADE: the retained solid, its facts, mesh and edges.
+/// An evaluated body: for CAD solids, the Open CASCADE solid with its facts,
+/// mesh and edges; for imported STL meshes, the mesh and facts only (no solid).
 pub struct Evaluated {
     solid: Option<Solid>,
     pub facts: ShapeFacts,
@@ -813,6 +879,9 @@ struct Cached {
 #[derive(Default)]
 pub struct OcctKernel {
     tolerance: Tolerance,
+    /// Which weld runs: set when the kernel is made, never changed after, so
+    /// cached meshes never mix the two.
+    engine: Engine,
     cache: RefCell<HashMap<RecipeKey, Cached>>,
     /// Counts calls to [`OcctKernel::forget_unused`], one per drawn frame.
     frame: Cell<u64>,
@@ -826,6 +895,18 @@ impl OcctKernel {
             tolerance,
             ..Self::default()
         }
+    }
+
+    /// A kernel whose meshes are welded by `engine`. Plonk picks it once at start.
+    pub fn with_engine(engine: Engine) -> Self {
+        Self {
+            engine,
+            ..Self::default()
+        }
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine
     }
 
     pub fn evaluate(&self, body: &Body) -> Rc<Result<Evaluated, String>> {
@@ -1112,7 +1193,7 @@ impl OcctKernel {
                 facts.solids, facts.valid
             ));
         }
-        let mesh = solid.tessellate(self.tolerance)?;
+        let mesh = solid.tessellate_with(self.tolerance, self.engine)?;
         let edges = solid.edges()?;
         Ok(Evaluated {
             solid: Some(solid),
@@ -1370,6 +1451,16 @@ impl Tessellator for OcctKernel {
         match self.evaluate(body).as_ref() {
             Ok(evaluated) => evaluated.mesh.mesh.clone(),
             Err(_) => Rc::new(self.tessellate(body)),
+        }
+    }
+}
+
+impl cad_plop::Plop for OcctKernel {
+    /// The cached mesh, or the cached error, unchanged.
+    fn mesh(&self, body: &Body) -> Result<Rc<Mesh>, String> {
+        match self.evaluate(body).as_ref() {
+            Ok(evaluated) => Ok(evaluated.mesh.mesh.clone()),
+            Err(error) => Err(error.clone()),
         }
     }
 }

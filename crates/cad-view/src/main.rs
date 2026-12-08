@@ -32,6 +32,8 @@ mod orient;
 mod text;
 mod motion_studio;
 mod outliner;
+#[cfg(test)]
+mod plop_seam_tests;
 mod part_tester;
 mod print;
 mod print_preview;
@@ -265,8 +267,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if doc.bodies().is_empty() {
         modeling.rectangle();
     }
-    // Evaluates drilled bodies with Open CASCADE and caches solid and mesh per shape.
-    let kernel = cad_occt::OcctKernel::default();
+    // Evaluates bodies with Open CASCADE and caches solid and mesh per shape.
+    // The engine is chosen here, once: Plop's Rust weld (the default) or
+    // Open CASCADE's C++ one. There is no setting for it yet.
+    let kernel = cad_occt::OcctKernel::with_engine(cad_plop::Engine::Plop);
     // Each shown shape's triangles and edges, kept between frames for the GPU.
     let mut display_meshes = display_mesh::DisplayMeshes::default();
     let mut cursor: Option<(f64, f64)> = None;
@@ -1860,9 +1864,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                 let hovered = hovered.filter(|_| mode == hover_mode);
                 let hovered_edge = hovered_edge.filter(|_| mode == hover_mode);
+                // The viewport asks Plop's engine interface for meshes.
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),
-                    &kernel,
+                    &cad_plop::Shown(&kernel),
                     &mut display_meshes,
                     |id| {
                         if animator.open {

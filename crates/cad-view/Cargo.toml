@@ -7,6 +7,7 @@ edition.workspace = true
 cad-model = { path = "../cad-model" }
 cad-io = { path = "../cad-io" }
 cad-occt = { path = "../cad-occt" }
+cad-plop = { path = "../cad-plop" }
 cad-sim = { path = "../cad-sim" }
 cad-motion = { path = "../cad-motion" }
 cad-fit = { path = "../cad-fit" }

@@ -210,10 +210,8 @@ MeshData tessellate(const TopoDS_Shape& shape, double linear, double angular) {
         BRepMesh_IncrementalMesh mesher(shape, linear, Standard_False, angular, Standard_False);
         if (!mesher.IsDone()) throw std::runtime_error("tessellate: mesher did not finish");
 
+        // Corners go out unshared, three per triangle; the chosen engine welds them.
         MeshData out{};
-        using Key = std::array<long long, 3>;
-        std::map<Key, uint32_t> welded;
-        std::map<std::pair<uint32_t, uint32_t>, int> directed;
         TopTools_IndexedMapOfShape faces;
         TopExp::MapShapes(shape, TopAbs_FACE, faces);
         for (int i = 1; i <= faces.Extent(); ++i) {
@@ -244,40 +242,58 @@ MeshData tessellate(const TopoDS_Shape& shape, double linear, double angular) {
                 int nodes[3];
                 poly->Triangle(t).Get(nodes[0], nodes[1], nodes[2]);
                 if (face.Orientation() == TopAbs_REVERSED) std::swap(nodes[1], nodes[2]);
-                uint32_t index[3];
                 for (int k = 0; k < 3; ++k) {
                     const gp_Pnt p = poly->Node(nodes[k]).Transformed(transform);
-                    const Key key{std::llround(p.X() * 1e8), std::llround(p.Y() * 1e8),
-                                  std::llround(p.Z() * 1e8)};
-                    auto [slot, inserted] = welded.try_emplace(key, uint32_t(welded.size()));
-                    if (inserted) {
-                        out.positions.push_back(p.X());
-                        out.positions.push_back(p.Y());
-                        out.positions.push_back(p.Z());
-                    }
-                    index[k] = slot->second;
-                }
-                for (int k = 0; k < 3; ++k) {
-                    out.triangles.push_back(index[k]);
-                    ++directed[{index[k], index[(k + 1) % 3]}];
+                    out.corners.push_back(p.X());
+                    out.corners.push_back(p.Y());
+                    out.corners.push_back(p.Z());
                 }
             }
         }
-
-        // Same rule as the kernel probe: each undirected edge has one triangle per direction.
-        out.manifold = !directed.empty();
-        for (const auto& [edge, forward] : directed) {
-            const auto opposite = directed.find({edge.second, edge.first});
-            const int reverse = opposite == directed.end() ? 0 : opposite->second;
-            if (reverse && edge.second < edge.first) continue;
-            if (edge.first != edge.second && forward == 1 && reverse == 1) continue;
-            out.manifold = false;
-            if (edge.first == edge.second) ++out.collapsed_edges;
-            else if (forward + reverse > 2) ++out.overused_edges;
-            else ++out.unmatched_edges;
-        }
         return out;
     });
+}
+
+// The weld Plonk used before Plop, kept for the Open CASCADE engine. Corners that
+// round to the same 1e-8 mm grid point share one vertex, numbered in first-seen
+// order. Behaviour for NaN or infinite corners is not defined (llround).
+WeldData weld_corners(rust::Slice<const double> corners) {
+    WeldData out{};
+    using Key = std::array<long long, 3>;
+    std::map<Key, uint32_t> welded;
+    std::map<std::pair<uint32_t, uint32_t>, int> directed;
+    for (size_t t = 0; t + 9 <= corners.size(); t += 9) {
+        uint32_t index[3];
+        for (int k = 0; k < 3; ++k) {
+            const double x = corners[t + 3 * k], y = corners[t + 3 * k + 1], z = corners[t + 3 * k + 2];
+            const Key key{std::llround(x * 1e8), std::llround(y * 1e8), std::llround(z * 1e8)};
+            auto [slot, inserted] = welded.try_emplace(key, uint32_t(welded.size()));
+            if (inserted) {
+                out.positions.push_back(x);
+                out.positions.push_back(y);
+                out.positions.push_back(z);
+            }
+            index[k] = slot->second;
+        }
+        for (int k = 0; k < 3; ++k) {
+            out.triangles.push_back(index[k]);
+            ++directed[{index[k], index[(k + 1) % 3]}];
+        }
+    }
+
+    // Same rule as the kernel probe: each undirected edge has one triangle per direction.
+    out.manifold = !directed.empty();
+    for (const auto& [edge, forward] : directed) {
+        const auto opposite = directed.find({edge.second, edge.first});
+        const int reverse = opposite == directed.end() ? 0 : opposite->second;
+        if (reverse && edge.second < edge.first) continue;
+        if (edge.first != edge.second && forward == 1 && reverse == 1) continue;
+        out.manifold = false;
+        if (edge.first == edge.second) ++out.collapsed_edges;
+        else if (forward + reverse > 2) ++out.overused_edges;
+        else ++out.unmatched_edges;
+    }
+    return out;
 }
 
 #include "thread.hxx"

@@ -6,6 +6,7 @@ description = "Open CASCADE adapter: exact solids, topology queries and tessella
 
 [dependencies]
 cad-model = { path = "../cad-model" }
+cad-plop = { path = "../cad-plop" }
 cxx = "=1.0.205"
 
 [build-dependencies]
