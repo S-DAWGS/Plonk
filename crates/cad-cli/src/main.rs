@@ -28,11 +28,7 @@ fn run() -> Result<(), String> {
         if cmd == "export-stl" {
             let doc = cad_io::read_scene(Path::new(path))?;
             let kernel = OcctKernel::default();
-            for (index, body) in doc.bodies().iter().enumerate() {
-                if let Err(error) = kernel.evaluate(body).as_ref() {
-                    return Err(format!("Body {}: {error}", index + 1));
-                }
-            }
+            evaluate_all(&doc, &kernel)?;
             let (bytes, check) = cad_io::prepare_stl(&doc, &kernel)?;
             let count = check.triangles;
             fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.to_string_lossy()))?;
@@ -86,10 +82,23 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Some("export-obj") => cad_io::write_obj(&doc, &kernel, out).map_err(|e| e.to_string()),
+        Some("export-obj") => {
+            evaluate_all(&doc, &kernel)?;
+            cad_io::write_obj(&doc, &kernel, out).map_err(|e| e.to_string())
+        }
         Some("normalize") => cad_io::encode(&doc, out).map_err(|e| e.to_string()),
         _ => Err(usage.into()),
     }
+}
+/// Fail on the first body Open CASCADE cannot build. Mesh exports would otherwise
+/// write the viewport's stand-in box as if it were the part.
+fn evaluate_all(doc: &cad_model::Document, kernel: &OcctKernel) -> Result<(), String> {
+    for (index, body) in doc.bodies().iter().enumerate() {
+        if let Err(error) = kernel.evaluate(body).as_ref() {
+            return Err(format!("Body {}: {error}", index + 1));
+        }
+    }
+    Ok(())
 }
 /// Write the flat face of body BODY (1-based) facing (NX, NY, NZ) as a 1:1 DXF in mm.
 fn export_face_dxf(
