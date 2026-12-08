@@ -2,6 +2,10 @@
 use egui::{Color32, Context};
 use std::cell::Cell;
 
+const LEGACY_DARK_ACCENT: [u8; 3] = [41, 105, 195];
+const CLAY_DARK_ACCENT: [u8; 3] = [171, 77, 46];
+const PALETTE_VERSION: &str = "palette-version=2";
+
 const NAMES: [&str; 6] = [
     "Dark",
     "Light",
@@ -68,7 +72,7 @@ const fn preset(index: usize) -> Palette {
             [255, 146, 117],
         ],
         _ => [
-            [41, 105, 195],
+            CLAY_DARK_ACCENT,
             [53, 57, 66],
             [142, 181, 215],
             [118, 189, 184],
@@ -117,7 +121,7 @@ impl Palette {
         self.colours[index].map(|v| egui::ecolor::linear_f32_from_gamma_u8(v))
     }
     fn encode(self) -> String {
-        let mut text = format!("preset={}\n", NAMES[self.preset]);
+        let mut text = format!("preset={}\n{PALETTE_VERSION}\n", NAMES[self.preset]);
         for (label, [r, g, b]) in LABELS.into_iter().zip(self.colours) {
             text.push_str(&format!("{label}={r:02x}{g:02x}{b:02x}\n"));
         }
@@ -137,6 +141,13 @@ impl Palette {
                     p.colours[i] = [bytes[1], bytes[2], bytes[3]];
                 }
             }
+        }
+        // Update the old stock Dark palette, not other presets or edited colours.
+        // A newly saved custom palette can still deliberately use the old blue.
+        let mut legacy_dark = preset(0);
+        legacy_dark.colours[0] = LEGACY_DARK_ACCENT;
+        if p == legacy_dark && !text.lines().any(|line| line == PALETTE_VERSION) {
+            return preset(0);
         }
         p
     }
@@ -211,6 +222,21 @@ pub fn editor(ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_dark_uses_clay_selection_and_white_foreground() {
+        let desired = Color32::from_rgb(171, 77, 46);
+        let saved_default = "preset=Dark\nAccent=2969c3\nViewport=353942\n";
+        let customized_dark = "preset=Dark\nAccent=2969c3\nViewport=121212\n";
+        assert_eq!(preset(0).accent(), desired);
+        assert_eq!(Palette::decode(saved_default).accent(), desired);
+        assert_eq!(Palette::decode(customized_dark).accent(), Color32::from_rgb(41, 105, 195));
+        let mut deliberately_blue = preset(0);
+        deliberately_blue.colours[0] = LEGACY_DARK_ACCENT;
+        assert_eq!(Palette::decode(&deliberately_blue.encode()), deliberately_blue);
+        assert_eq!(ink(desired), Color32::WHITE);
+        assert!((1.05 / (luminance(desired) + 0.05)) >= 4.5);
+    }
+
     #[test]
     fn custom_colours_round_trip_and_invalid_lines_are_ignored() {
         for i in 0..6 {

@@ -90,7 +90,45 @@ enum AppEvent {
     File(recent_menu::FileCommand),
     #[cfg(target_os = "macos")]
     Scan(Vec<PathBuf>),
+    #[cfg(target_os = "macos")]
+    FinderOpen(PathBuf),
     StlLoaded(u64, mesh_import::LoadedBatch),
+}
+
+#[cfg(target_os = "macos")]
+fn is_finder_scene_path(path: &std::path::Path) -> bool {
+    path.is_absolute() && path.extension().and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cadscene"))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct FinderOpenQueue {
+    pending: std::collections::VecDeque<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl FinderOpenQueue {
+    fn is_current(path: &std::path::Path, current: Option<&std::path::Path>) -> bool {
+        current.is_some_and(|open| open == path || fs::canonicalize(open).is_ok_and(|open| open == path))
+    }
+
+    fn enqueue(&mut self, path: PathBuf, current: Option<&std::path::Path>) -> bool {
+        if !is_finder_scene_path(&path) || fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return false;
+        }
+        // A moved or unreadable file still enters the normal Open path so it can report the error.
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        if !is_finder_scene_path(&path) || Self::is_current(&path, current) || self.pending.contains(&path) {
+            return false;
+        }
+        self.pending.push_back(path);
+        true
+    }
+
+    fn take_ready(&mut self, blocked: bool) -> Option<PathBuf> {
+        if blocked { None } else { self.pending.pop_front() }
+    }
 }
 
 fn start_stl_import(
@@ -159,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => {
             let path = document_save::destination(&path)?;
             let start = std::time::Instant::now();
-            let loaded = document_save::open(&path, cad_io::read_scene);
+            let loaded = document_save::open_scene(&path);
             diagnostics.record(Diagnostic::new(Operation::SceneOpen, if loaded.is_ok() { Outcome::Ok } else { Outcome::Error })
                 .elapsed(start.elapsed()).operation_id(diagnostics.next_operation_id()));
             let (doc, revision) = loaded?;
@@ -179,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut files = files::Files::new(opened, snapshot_dir.clone(), &doc);
     files.use_diagnostics(diagnostics.clone());
-    let mut recovery = files.recovery_candidates();
+    let mut recovery = files::RecoveryQueue::open(&files);
     let mut recovery_error = None;
     let mut display_mode = DisplayMode::default();
     let mut title = files.title(files.unsaved(&doc));
@@ -193,6 +231,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let events = event_builder.build()?;
     let native_events = events.create_proxy();
+    #[cfg(target_os = "macos")]
+    let finder_setup_error = mac_menu::install_open_documents(native_events.clone()).err();
+    #[cfg(target_os = "macos")]
+    let mut finder_opens = FinderOpenQueue::default();
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
@@ -267,6 +309,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut show_layers = true;
     let mut show_inspector = true;
     let mut modeling = modeling::Modeling::default();
+    #[cfg(target_os = "macos")]
+    if let Some(error) = finder_setup_error {
+        eprintln!("{error}");
+        modeling.status = Some(error.into());
+    }
     if doc.bodies().is_empty() {
         modeling.rectangle();
     }
@@ -354,7 +401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(target_os = "macos")]
         if matches!(event, Event::NewEvents(StartCause::Init)) {
-            mac_menu::install(native_events.clone());
+            mac_menu::install();
         }
         if !smoke && matches!(event, Event::NewEvents(StartCause::Init)) {
             if let Some(folder) = files.take_electronics_recovery_notice() {
@@ -494,6 +541,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
             window.request_redraw();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Event::UserEvent(AppEvent::FinderOpen(path)) = event {
+            if finder_opens.enqueue(path, files.path.as_deref()) {
+                if electronics.tab.is_some() {
+                    electronics.set_status("A Finder scene is waiting. Return to 3D Design to open it.".into());
+                }
+                window.request_redraw();
+            }
             return;
         }
         #[cfg(target_os = "macos")]
@@ -1205,14 +1262,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut plane_choice = None;
                 let mut shelf_pick = None;
                 let mut recovery_choice = None;
+                let mut reopen_recovery = false;
                 let mut start_slice = false;
                 // Sizes (wall, gap…) are understood in every number box.
                 params::publish(&doc);
+                let displayed_autosave = files.autosave_status().clone();
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
-                    if let Some(candidate) = recovery.first() {
+                    if !recovery.is_empty() {
                         workspace = ctx.screen_rect();
-                        recovery_choice =
-                            recovery::prompt(ctx, candidate, recovery_error.as_deref());
+                        recovery_choice = recovery.prompt(ctx, recovery_error.as_deref());
                         return;
                     }
                     theme::colours::editor(ctx);
@@ -1250,7 +1308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         simulation.open = false;
                         simulation.inlet.cancel_pick();
                     }
-                    modeling.status_bar(ctx, preview_error.as_deref());
+                    reopen_recovery = modeling.status_bar(ctx, preview_error.as_deref(), &displayed_autosave);
                     // Before the tool panel: Enter in the Tab box applies this frame.
                     modeling.quick_box(ctx, &mut doc, &kernel, workspace);
                     if animator.open {
@@ -1524,37 +1582,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
                     modeling.status = Some(status.into());
                 }
-                let recovered_or_opened = if let Some(restore) = recovery_choice {
-                    let backup = recovery
-                        .first()
-                        .expect("recovery choice has a candidate")
-                        .clone();
-                    if matches!(restore, recovery::Choice::Recover) {
-                        match files.recover(&mut doc, backup) {
-                            Ok(()) => {
-                                recovery.clear();
-                                recovery_error = None;
-                                true
-                            }
-                            Err(error) => {
-                                recovery_error = Some(error);
-                                false
-                            }
-                        }
-                    } else if matches!(restore, recovery::Choice::Later) {
-                        recovery.remove(0);
-                        recovery_error = None;
-                        false
+                let recovered_or_opened = if let Some(choice) = recovery_choice {
+                    // Recovery swaps the scene board, but leaves the separately saved schematic alone.
+                    let action = if matches!(choice, recovery::Choice::Recover)
+                        && electronics.pcb_recovery_contents().is_some()
+                    {
+                        Err("Save the current board first. Choose Later, save your changes, then open Recovery again.".into())
                     } else {
-                        match backup.discard() {
-                            Ok(()) => {
-                                recovery.remove(0);
-                                recovery_error = None;
-                            }
-                            Err(error) => recovery_error = Some(error.to_string()),
+                        recovery.act(choice, &mut files, &mut doc)
+                    };
+                    window.request_redraw();
+                    match action {
+                        Ok(restored) => {
+                            recovery_error = None;
+                            restored
                         }
-                        false
+                        Err(error) => {
+                            if recovery.is_empty() {
+                                modeling.status = Some(error);
+                                recovery_error = None;
+                            } else {
+                                recovery_error = Some(error);
+                            }
+                            false
+                        }
                     }
+                } else if reopen_recovery {
+                    recovery = files::RecoveryQueue::open(&files);
+                    recovery_error = None;
+                    if recovery.is_empty() {
+                        modeling.status = Some("No recovery copies are available.".into());
+                    }
+                    window.request_redraw();
+                    false
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
                     if status.is_some() {
@@ -1562,6 +1622,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     opened
                 } else {
+                    #[cfg(target_os = "macos")]
+                    if let Some(path) = finder_opens.take_ready(!recovery.is_empty() || electronics.tab.is_some()) {
+                        window.request_redraw();
+                        if FinderOpenQueue::is_current(&path, files.path.as_deref()) {
+                            false
+                        } else if electronics.pcb_recovery_contents().is_some() {
+                            modeling.status = Some("Save the current board before opening a scene from Finder.".into());
+                            false
+                        } else {
+                            let (opened, status) = files.open_path(&mut doc, path);
+                            if status.is_some() {
+                                modeling.status = status;
+                            }
+                            opened
+                        }
+                    } else {
+                        false
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     false
                 };
                 if recovered_or_opened {
@@ -2014,15 +2093,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     points.move_to_cpu(|_| true);
                 }
                 let now = std::time::Instant::now();
-                let (autosave_at, error) = if recovery.is_empty() {
-                    files.autosave(&doc, dirty, now)
+                let (autosave_at, autosave_label_at) = if recovery.is_empty() {
+                    let (next, _) = files.autosave(&doc, dirty, now);
+                    let status = files.autosave_status();
+                    if *status != displayed_autosave {
+                        window.request_redraw();
+                    }
+                    (next, status.next_label_refresh(now))
                 } else {
                     (None, None)
                 };
-                if let Some(error) = error {
-                    modeling.status = Some(error);
-                    window.request_redraw();
-                }
                 let animation_at =
                     (simulation.wants_redraw() || motion.animating() || animator.animating())
                         .then(|| now + std::time::Duration::from_millis(33));
@@ -2031,6 +2111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .then(|| now + std::time::Duration::from_millis(100));
                 let wake = autosave_at
                     .into_iter()
+                    .chain(autosave_label_at)
                     .chain(animation_at)
                     .chain(print_at)
                     .min();
@@ -2532,6 +2613,89 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packaged_macos_plist_registers_cadscene_as_an_editor() {
+        let script = include_str!("../../../scripts/package-macos.sh");
+        let (_, body) = script.split_once("<<'PLIST'\n").expect("packager's plist start");
+        let (body, _) = body.split_once("\nPLIST\n").expect("packager's plist end");
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let plist = scratch.path().join("Info.plist");
+        fs::write(&plist, body).unwrap();
+        let value = |key: &str| {
+            let value = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Print {key}")])
+                .arg(&plist)
+                .output()
+                .unwrap();
+            assert!(
+                value.status.success(),
+                "packaged plist is missing {key}: {}",
+                String::from_utf8_lossy(&value.stderr),
+            );
+            String::from_utf8(value.stdout).unwrap().trim().to_owned()
+        };
+        let document_type = value(":CFBundleDocumentTypes:0:LSItemContentTypes:0");
+        assert_eq!(value(":CFBundleDocumentTypes:0:CFBundleTypeRole"), "Editor");
+        assert_eq!(value(":CFBundleDocumentTypes:0:LSHandlerRank"), "Default");
+        assert_eq!(value(":UTExportedTypeDeclarations:0:UTTypeIdentifier"), document_type);
+        assert_eq!(value(":UTExportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0"), "cadscene");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_normalizes_and_coalesces_scene_requests() {
+        use std::os::unix::fs::symlink;
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let path = scratch.path().join("Mätte bracket #25%.CADSCENE");
+        fs::write(&path, b"cadscene 18 mm\n").unwrap();
+        let alias = scratch.path().join("Alias.cadscene");
+        symlink(&path, &alias).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let mut queue = FinderOpenQueue::default();
+
+        assert!(queue.enqueue(alias.clone(), None));
+        assert!(!queue.enqueue(path.clone(), None), "pending alias and path must coalesce");
+        assert_eq!(queue.take_ready(false), Some(canonical));
+        assert!(!queue.enqueue(alias, Some(&path)), "already open scene must not reopen");
+        assert_eq!(queue.take_ready(false), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_preserves_request_order_and_waits_for_recovery() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let first = scratch.path().join("First.cadscene");
+        let second = scratch.path().join("Second.cadscene");
+        fs::write(&first, b"cadscene 18 mm\n").unwrap();
+        fs::write(&second, b"cadscene 18 mm\n").unwrap();
+        let mut queue = FinderOpenQueue::default();
+        assert!(queue.enqueue(first.clone(), None));
+        assert!(queue.enqueue(second.clone(), None));
+
+        assert_eq!(queue.take_ready(true), None, "Finder must not interrupt the Recovery choice");
+        assert_eq!(queue.take_ready(true), None);
+        assert_eq!(queue.take_ready(false), Some(fs::canonicalize(first).unwrap()));
+        assert_eq!(queue.take_ready(false), Some(fs::canonicalize(second).unwrap()));
+        assert_eq!(queue.take_ready(false), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_rejects_unsupported_extensions_and_nonfiles() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let mut queue = FinderOpenQueue::default();
+        for filename in ["Geometry.stl", "Circuit.cassch", "No extension", "Decoy.cadscene.stl"] {
+            let path = scratch.path().join(filename);
+            fs::write(&path, b"cadscene 18 mm\n").unwrap();
+            assert!(!queue.enqueue(path, None), "{filename} must not open as a Finder scene");
+        }
+        let directory = scratch.path().join("Folder.cadscene");
+        fs::create_dir(&directory).unwrap();
+        assert!(!queue.enqueue(directory, None));
+        assert_eq!(queue.take_ready(false), None);
+    }
 
     #[test]
     fn duplicate_copies_in_place_and_starts_moving_the_copy() {

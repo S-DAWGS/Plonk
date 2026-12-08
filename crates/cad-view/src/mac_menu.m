@@ -1,6 +1,54 @@
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 
 extern void cascade_menu_action(int tag);
+extern bool cascade_open_scene_path(const char *path);
+
+static void cascade_open_files(id delegate, SEL selector, NSApplication *app, NSArray<NSString *> *files) {
+    (void)delegate;
+    (void)selector;
+    BOOL accepted = NO;
+    for (NSString *file in files) {
+        if (cascade_open_scene_path(file.fileSystemRepresentation)) {
+            accepted = YES;
+        }
+    }
+    [app replyToOpenOrPrint:accepted ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
+}
+
+static void cascade_open_urls(id delegate, SEL selector, NSApplication *app, NSArray<NSURL *> *urls) {
+    (void)delegate;
+    (void)selector;
+    (void)app;
+    for (NSURL *url in urls) {
+        NSString *host = url.host;
+        if (url.isFileURL && (host.length == 0 || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame)) {
+            cascade_open_scene_path(url.fileSystemRepresentation);
+        }
+    }
+}
+
+bool cascade_install_open_documents(void) {
+    id delegate = NSApp.delegate;
+    if (delegate == nil) {
+        return false;
+    }
+    Class cls = object_getClass(delegate);
+    SEL openFiles = @selector(application:openFiles:);
+    SEL openURLs = @selector(application:openURLs:);
+    if ([delegate respondsToSelector:openFiles] || [delegate respondsToSelector:openURLs]) {
+        return false;
+    }
+    if (!class_addMethod(cls, openFiles, (IMP)cascade_open_files, "v@:@@")
+        || !class_addMethod(cls, openURLs, (IMP)cascade_open_urls, "v@:@@")) {
+        return false;
+    }
+    // Refresh AppKit's optional-selector checks without replacing winit's delegate.
+    // This runs before the event loop, so cold Finder requests see the callbacks.
+    NSApp.delegate = nil;
+    NSApp.delegate = delegate;
+    return true;
+}
 
 // The matching Rust commands and these registrations are checked together.
 typedef NS_ENUM(int, PlonkMenuTag) {

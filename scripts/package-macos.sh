@@ -36,6 +36,20 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>14</string>
 <key>CFBundleShortVersionString</key><string>0.1.2</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Plonk Scene</string>
+<key>CFBundleTypeRole</key><string>Editor</string>
+<key>LSHandlerRank</key><string>Default</string>
+<key>LSItemContentTypes</key><array><string>local.cascade.modeler.cadscene</string></array>
+</dict></array>
+<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTTypeIdentifier</key><string>local.cascade.modeler.cadscene</string>
+<key>UTTypeDescription</key><string>Plonk Scene</string>
+<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+<key>UTTypeTagSpecification</key><dict>
+<key>public.filename-extension</key><array><string>cadscene</string></array>
+</dict>
+</dict></array>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"
