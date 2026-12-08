@@ -92,7 +92,7 @@ Plonk works offline and keeps everything on your Mac.
 
 ## Contributing
 
-Plonk is written in Rust, one crate per part of the app:
+Plonk is written in Rust ([why Rust?](docs/WHY_RUST.md)), one crate per part of the app:
 
 | Crate | What it does |
 |---|---|
