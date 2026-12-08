@@ -50,6 +50,8 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeMatcha = 44,
     PlonkMenuThemeHighContrast = 45,
     PlonkMenuThemeCustom = 46,
+    PlonkMenuEngineOcct = 50,
+    PlonkMenuEnginePlop = 51,
     PlonkMenuShowSchematic = 80,
     PlonkMenuShowBoard = 81,
     PlonkMenuShowDesign = 82,
@@ -65,7 +67,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
 @end
 
 static CascadeMenuTarget *target;
-static NSMenuItem *undo, *redo, *layers, *inspector, *grid, *snap, *opacity;
+static NSMenuItem *undo, *redo, *layers, *inspector, *grid, *snap, *opacity, *occt, *plop;
 
 static NSMenu *submenu(NSMenu *bar, NSString *title) {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
@@ -169,6 +171,9 @@ void cascade_install_menu(void) {
     command(theme, @"High contrast", @"", 0, PlonkMenuThemeHighContrast);
     command(theme, @"Custom…", @"", 0, PlonkMenuThemeCustom);
     opacity = command(view, @"Reduce Transparency", @"", 0, PlonkMenuToggleTransparency);
+    NSMenu *engine = submenu(view, @"Geometry Engine");
+    occt = command(engine, @"Open CASCADE for CAD Solids", @"", 0, PlonkMenuEngineOcct);
+    plop = command(engine, @"Plop (Experimental)", @"", 0, PlonkMenuEnginePlop);
     standard(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f")
         .keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;
 
@@ -195,8 +200,8 @@ void cascade_install_menu(void) {
 void cascade_update_menu(unsigned state) {
     undo.enabled = (state & 1) != 0;
     redo.enabled = (state & 2) != 0;
-    NSMenuItem *toggles[] = {layers, inspector, grid, snap, opacity};
-    for (unsigned i = 0; i < 5; i++) {
+    NSMenuItem *toggles[] = {layers, inspector, grid, snap, opacity, occt, plop};
+    for (unsigned i = 0; i < 7; i++) {
         toggles[i].state = state & (1u << (i + 2)) ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }

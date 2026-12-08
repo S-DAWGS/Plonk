@@ -29,7 +29,7 @@ pub fn install(events: EventLoopProxy<crate::AppEvent>) {
     }
 }
 
-pub fn update(flags: [bool; 7]) {
+pub fn update(flags: [bool; 9]) {
     let state = flags
         .into_iter()
         .enumerate()

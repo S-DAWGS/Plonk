@@ -71,6 +71,8 @@ menu_commands! {
     ThemeMatcha = 44,
     ThemeHighContrast = 45,
     ThemeCustom = 46,
+    EngineOcct = 50,
+    EnginePlop = 51,
     ShowSchematic = 80,
     ShowBoard = 81,
     ShowDesign = 82,

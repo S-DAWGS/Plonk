@@ -10,6 +10,7 @@ mod display;
 mod display_mesh;
 mod document_save;
 mod enclosure;
+mod engine_setting;
 mod files;
 mod fit_check;
 mod flow;
@@ -268,9 +269,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         modeling.rectangle();
     }
     // Evaluates bodies with Open CASCADE and caches solid and mesh per shape.
-    // The engine is chosen here, once: Plop's Rust weld (the default) or
-    // Open CASCADE's C++ one. There is no setting for it yet.
-    let kernel = cad_occt::OcctKernel::with_engine(cad_plop::Engine::Plop);
+    // The engine is the one saved last time: Open CASCADE (the default) or the
+    // experimental Plop. View > Geometry Engine makes a fresh kernel to switch.
+    let mut kernel = cad_occt::OcctKernel::with_engine(engine_setting::load());
     // Each shown shape's triangles and edges, kept between frames for the GPU.
     let mut display_meshes = display_mesh::DisplayMeshes::default();
     let mut cursor: Option<(f64, f64)> = None;
@@ -470,6 +471,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
                 Menu::CustomiseToolbar => shelf.customising = true,
                 Menu::ExportRender => render_panel.open = true,
+                Menu::EngineOcct | Menu::EnginePlop => {
+                    let engine = if command == Menu::EnginePlop {
+                        cad_plop::Engine::Plop
+                    } else {
+                        cad_plop::Engine::Occt
+                    };
+                    if engine_setting::choose(&mut kernel, engine) {
+                        modeling.status = Some(match engine_setting::save(engine) {
+                            Ok(()) => format!("Geometry engine: {}", engine_setting::label(engine)),
+                            Err(error) => format!(
+                                "Geometry engine: {} for now; couldn't save the choice: {error}",
+                                engine_setting::label(engine)
+                            ),
+                        });
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 Menu::ImportScan if recovery.is_empty() => scan::choose(&window, native_events.clone()),
                 _ => {}
@@ -1788,6 +1805,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modeling.grid,
                     modeling.snap.on,
                     theme::opaque_controls(&ctx),
+                    kernel.engine() == cad_plop::Engine::Occt,
+                    kernel.engine() == cad_plop::Engine::Plop,
                 ]);
                 #[cfg(target_os = "macos")]
                 if let Some(menu) = native_menu

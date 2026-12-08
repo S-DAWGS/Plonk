@@ -7,15 +7,16 @@
 use cad_model::{Body, BoxKernel, Mesh, Tessellator};
 use std::rc::Rc;
 
-/// Which engine does the jobs Plop has taken over. Chosen once, when the app
-/// starts, and fixed for the life of a kernel. Imported STL meshes never go
+/// Which engine does the jobs Plop has taken over. Fixed for the life of a
+/// kernel: the app makes a new kernel to switch. Imported STL meshes never go
 /// through Open CASCADE with either choice: Plonk's own Rust code handles them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Engine {
-    /// Open CASCADE for CAD solids, its C++ weld included.
+    /// Open CASCADE for CAD solids, its C++ weld included. The default.
+    #[default]
     Occt,
     /// Open CASCADE for CAD solids, with Plop's Rust jobs (today: the weld).
-    #[default]
+    /// Experimental.
     Plop,
 }
 
@@ -106,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn plop_is_the_default_engine() {
-        assert_eq!(Engine::default(), Engine::Plop);
+    fn open_cascade_is_the_default_engine() {
+        assert_eq!(Engine::default(), Engine::Occt);
     }
 }

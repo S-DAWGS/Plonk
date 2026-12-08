@@ -4,8 +4,9 @@ Plop is Plonk's own engine. It starts as a layer in front of Open CASCADE
 (OCCT) and takes over jobs from it one at a time, so Plonk keeps working at
 every step.
 
-Status: piece 1 of 4 done, piece 2 started. Plop lives on the `plop` branch until it is a good
-replacement for `main`. Releases are merged into `plop` to keep it current.
+Status: piece 1 of 4 done, piece 2 started. Plop is merged into `main` as an
+experimental choice: Open CASCADE stays the default, and View > Geometry Engine >
+Plop (Experimental) switches to it.
 
 ## Pieces
 
@@ -15,8 +16,8 @@ OCCT's own source is never copied: Plonk is MIT and OCCT is LGPL.
 
 1. **Mesh weld and edge check** (done). OCCT still makes the triangles for each
    face. Plop joins corners within 1e-8 mm into shared vertices and counts open,
-   overused and collapsed edges. This moved from C++ (`occt.cpp`) to
-   `cad_plop::weld`. On all 31 example scenes the meshes are byte-identical to
+   overused and collapsed edges. `cad_plop::weld` is a Rust copy of the C++
+   weld in `occt.cpp`, which stays the default. On all 31 example scenes the meshes are byte-identical to
    the C++ weld's: `every_example_scene_meshes_the_same_with_either_engine`
    in `cad-view` checks this on every run. Weld speed has not been measured
    in the repo.
@@ -56,11 +57,14 @@ First slice (done):
 - `cad_plop::Shown` lets drawing code use any `Plop` engine. A body the engine
   can't build still shows its plain analytic shape, with the error logged, as
   before.
-- `cad_plop::Engine` is chosen once when the app starts, in `main.rs`:
-  `Plop` (Rust weld, the default) or `Occt` (Open CASCADE's C++ weld). Both
-  run Open CASCADE for CAD solids. Imported STL meshes never use Open CASCADE
-  with either choice, so a label for `Occt` must say "Open CASCADE for CAD
-  solids", not "Open CASCADE only". There is no setting for it yet.
+- `cad_plop::Engine` is `Occt` (Open CASCADE's C++ weld, the default) or
+  `Plop` (Rust weld, experimental). Both run Open CASCADE for CAD solids.
+  Imported STL meshes never use Open CASCADE with either choice, so the menu
+  says "Open CASCADE for CAD Solids", not "Open CASCADE only".
+- View > Geometry Engine picks one. The choice is saved in `engine.txt` in
+  Plonk's application data folder (`cad-view/src/engine_setting.rs`); a
+  missing or unknown file means Open CASCADE. Switching makes a fresh kernel,
+  so no mesh from the other engine stays cached.
 - The main viewport draws through `Shown`. Every other caller still uses
   `OcctKernel` directly.
 

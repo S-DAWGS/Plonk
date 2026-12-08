@@ -256,7 +256,7 @@ impl Solid {
         bridge::inspect(&self.0).map_err(|e| e.to_string())
     }
 
-    /// Meshes with Plop's weld, the default engine.
+    /// Meshes with the default engine: Open CASCADE's own C++ weld.
     pub fn tessellate(&self, tolerance: Tolerance) -> Result<TriMesh, String> {
         self.tessellate_with(tolerance, Engine::default())
     }
@@ -350,7 +350,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
     })
 }
 
-/// The C++ weld Plonk used before Plop, for the Open CASCADE engine: same 1e-8 mm
+/// The C++ weld, for the Open CASCADE engine (the default): same 1e-8 mm
 /// grid and edge check. Corners that are not finite numbers are undefined here;
 /// Plop's weld drops their triangle.
 fn occt_weld_flat(corners: &[f64]) -> Result<Welded, String> {
