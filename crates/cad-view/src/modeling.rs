@@ -1490,6 +1490,34 @@ impl Modeling {
         (self.preview(doc, kernel), None)
     }
 
+    /// Keep a long Move preview inside the shared depth range without changing
+    /// the framing or rebuilding the mesh during a drag.
+    pub fn move_depth_view(
+        &self,
+        view: View,
+        shown: &[(BodyId, Body)],
+        translation: Option<(BodyId, Point)>,
+    ) -> View {
+        let Tool::Move { id, offset } = self.tool else {
+            return view;
+        };
+        if offset == [0.; 3] {
+            return view;
+        }
+        let Some((_, body)) = shown.iter().find(|(body, _)| *body == id) else {
+            return view;
+        };
+        let (low, high) = body.bounds();
+        match translation {
+            Some((moved, shift)) if moved == id => view.including_depth_bounds(
+                std::array::from_fn(|i| low[i] + shift[i]),
+                std::array::from_fn(|i| high[i] + shift[i]),
+            ),
+            // The exact preview is already in its translated position.
+            _ => view.including_depth_bounds(low, high),
+        }
+    }
+
     pub fn move_mesh_view(body: BodyId, view: View, translation: Option<(BodyId, Point)>) -> View {
         match translation {
             Some((id, offset)) if id == body => view.following(-glam::DVec3::from_array(offset)),

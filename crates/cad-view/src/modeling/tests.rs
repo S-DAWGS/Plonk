@@ -2145,3 +2145,51 @@ fn move_drag_reuses_committed_mesh_until_commit_under_both_engines() {
         assert_eq!(doc.bodies()[0].origin(), [0.; 3]);
     }
 }
+
+#[test]
+fn long_move_previews_share_depth_without_shifting_the_camera() {
+    let kernel = OcctKernel::default();
+    let doc = Document::from_bodies(vec![
+        Body::new([0.; 3], [2.; 3]).unwrap(),
+        Body::new([0.; 3], [2.; 3]).unwrap(),
+    ]);
+    let id = doc.id_at(0).unwrap();
+    let still = doc.id_at(1).unwrap();
+    for (perspective, z) in [(false, -60.), (false, 60.), (true, -60.), (true, 2.2)] {
+        let camera = Camera {
+            yaw: 0.,
+            pitch: std::f32::consts::FRAC_PI_2,
+            perspective,
+            ..Camera::default()
+        };
+        let view = View::new(doc.bodies(), &camera, 1.);
+        let mut model = Modeling::default();
+        model.tool = Tool::Move { id, offset: [0., 0., z] };
+        model.grip_drag = Some(GripDrag::Arrow {
+            axis: 2,
+            anchor: [0.; 2],
+            per_mm: [0.125, 0.],
+            start: 0.,
+        });
+        for fast in [true, false] {
+            let (shown, translation) = model.viewport_preview(&doc, &kernel, fast);
+            assert_eq!(translation.is_some(), fast);
+            let shared = model.move_depth_view(view, &shown, translation);
+            let moved = Modeling::move_mesh_view(id, shared, translation);
+            let stationary = Modeling::move_mesh_view(still, shared, translation);
+            assert_eq!(shared.ray([0.2, -0.1]), view.ray([0.2, -0.1]));
+            for at in [[0., 0., 0.], [2., 2., 2.]] {
+                let world = [at[0], at[1], at[2] + z];
+                let clip = moved.project(if fast { at } else { world });
+                let at_rest = stationary.project(at);
+                assert_eq!(clip[..2], view.project(world)[..2]);
+                assert_eq!(at_rest[..2], view.project(at)[..2]);
+                assert!((0.0..1.0).contains(&clip[2]), "perspective={perspective} z={z} fast={fast} {clip:?}");
+                assert!((0.0..1.0).contains(&at_rest[2]));
+                assert_eq!(moved.uniform().depth, stationary.uniform().depth);
+                assert_eq!(clip[2] < at_rest[2], z > 0.);
+            }
+        }
+    }
+    assert_eq!(doc.history_depth(), 0);
+}

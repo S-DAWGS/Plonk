@@ -2030,6 +2030,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 render_view = modeling.extrusion_view(render_view, &shown, &kernel);
+                render_view = modeling.move_depth_view(render_view, &shown, move_mesh);
                 let explosion = exploded.layout(&shown);
                 render_view = explosion.fit(render_view);
                 let chosen =
