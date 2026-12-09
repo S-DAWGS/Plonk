@@ -216,6 +216,12 @@ const COMMANDS: &[Command] = &[
     command(ShowAll, "Show all bodies", "⇧G", "unhide visibility"),
     command(Isolate, "Isolate selected", "⇧F", "solo visibility"),
     command(
+        Request(File::ExplodedView),
+        "Exploded View",
+        "",
+        "spread assembly parts separate collapse",
+    ),
+    command(
         Request(File::Animate),
         "Animate",
         "",
@@ -226,6 +232,12 @@ const COMMANDS: &[Command] = &[
         "Simulation preview",
         "",
         "fea cfd stress tension air fluid flow",
+    ),
+    command(
+        Request(File::BenchbrickPlumbing),
+        "Benchbrick Plumbing Preview",
+        "",
+        "film processor water pump rinse bottle tank",
     ),
     command(Grid, "Toggle grid", "G", "ground"),
     command(Snap, "Toggle snap", "", "step"),
@@ -544,6 +556,9 @@ mod tests {
                 .map(|command| command.action)
                 .collect::<Vec<_>>()
         };
+        assert_eq!(find("benchbrick plumbing"), [Request(File::BenchbrickPlumbing)]);
+        assert_eq!(find("film processor"), [Request(File::BenchbrickPlumbing)]);
+        assert_eq!(find("exploded view"), [Request(File::ExplodedView)]);
         assert_eq!(find("step export"), [Request(File::ExportStep)]);
         assert_eq!(find("step import"), [Request(File::ImportStep)]);
         assert_eq!(find("lathe"), [Revolve]);

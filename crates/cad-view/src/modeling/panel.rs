@@ -1005,7 +1005,9 @@ impl Modeling {
             self.commit(doc, kernel);
         }
         let mut error = None;
-        if let Some((id, candidate)) = self.candidate(doc) {
+        // Move is validated when the drag is committed, not at every cursor position.
+        let moving = matches!(self.tool, Tool::Move { .. }) && self.dragging();
+        if let Some((id, candidate)) = (!moving).then(|| self.candidate(doc)).flatten() {
             match candidate.and_then(|body| {
                 kernel
                     .evaluate(&body)

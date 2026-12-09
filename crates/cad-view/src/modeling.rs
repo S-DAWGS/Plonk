@@ -556,6 +556,8 @@ pub enum Request {
     ExportFaceDxf,
     CommandPalette,
     Simulation,
+    ExplodedView,
+    BenchbrickPlumbing,
     Animate,
     /// Turn the 3D Print workspace on or off.
     PrintWorkspace,
@@ -1462,6 +1464,37 @@ impl Modeling {
             id,
             body.drawn().with_feature(feature).map_err(str::to_owned),
         ))
+    }
+
+    /// A rigid drag can draw the original mesh at a translated position.
+    /// Exact previews are still needed before operations such as section cuts.
+    pub fn viewport_preview(
+        &self,
+        doc: &Document,
+        kernel: &OcctKernel,
+        allow_mesh_move: bool,
+    ) -> (Vec<(BodyId, Body)>, Option<(BodyId, Point)>) {
+        if let Tool::Move { id, offset } = self.tool {
+            if allow_mesh_move
+                && self.grip_drag.is_some()
+                && offset != [0.; 3]
+                && offset.iter().all(|value| value.is_finite())
+                && doc.index_of(id).is_some()
+            {
+                return (
+                    doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+                    Some((id, offset)),
+                );
+            }
+        }
+        (self.preview(doc, kernel), None)
+    }
+
+    pub fn move_mesh_view(body: BodyId, view: View, translation: Option<(BodyId, Point)>) -> View {
+        match translation {
+            Some((id, offset)) if id == body => view.following(-glam::DVec3::from_array(offset)),
+            _ => view,
+        }
     }
 
     /// Bodies to display: the committed ones, with a valid hole or fillet preview

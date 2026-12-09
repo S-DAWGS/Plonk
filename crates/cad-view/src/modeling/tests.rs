@@ -2094,3 +2094,54 @@ fn extrude_operation_undoes_redoes_and_saves() {
     let (a, b) = (facts(&kernel, &reopened.bodies()[0]), facts(&kernel, &overlap));
     assert!((a.volume - b.volume).abs() < 1e-9);
 }
+
+#[test]
+fn move_drag_reuses_committed_mesh_until_commit_under_both_engines() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [20., 14., 8.]).unwrap(),
+            Body::new([24., 0., 0.], [4., 6., 3.]).unwrap(),
+        ]);
+        let moving = doc.id_at(0).unwrap();
+        let stationary = doc.id_at(1).unwrap();
+        let mut model = Modeling::default();
+        model.tool = Tool::Move { id: moving, offset: [0.; 3] };
+        model.grip_drag = Some(GripDrag::Arrow {
+            axis: 0,
+            anchor: [0.; 2],
+            per_mm: [0.125, 0.],
+            start: 0.,
+        });
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let original = kernel.evaluate(&doc.bodies()[0]);
+        let cached = kernel.cached_shapes();
+        for x in [1., 2., 4.] {
+            assert!(model.drag_grip([x as f32 * 0.125, 0.], view));
+            let (shown, translation) = model.viewport_preview(&doc, &kernel, true);
+            assert_eq!(translation, Some((moving, [x, 0., 0.])));
+            assert_eq!(shown[0].1, doc.bodies()[0]);
+            assert!(std::rc::Rc::ptr_eq(&original, &kernel.evaluate(&shown[0].1)));
+            assert_eq!(kernel.cached_shapes(), cached);
+            assert_eq!(doc.history_depth(), 0);
+            let preview = Modeling::move_mesh_view(moving, view, translation);
+            assert_eq!(cursor(preview, [0.; 3]), cursor(view, [x, 0., 0.]));
+            let unchanged = Modeling::move_mesh_view(stationary, view, translation);
+            assert_eq!(cursor(unchanged, [0.; 3]), cursor(view, [0.; 3]));
+        }
+        let (exact, translation) = model.viewport_preview(&doc, &kernel, false);
+        assert!(translation.is_none());
+        assert_eq!(exact[0].1.origin(), [4., 0., 0.]);
+        model.cancel();
+        assert!(model.viewport_preview(&doc, &kernel, true).1.is_none());
+        assert_eq!(doc.bodies()[0].origin(), [0.; 3]);
+        assert_eq!(doc.history_depth(), 0);
+
+        model.tool = Tool::Move { id: moving, offset: [4., 0., 0.] };
+        model.commit(&mut doc, &kernel);
+        assert_eq!(doc.bodies()[0].origin(), [4., 0., 0.]);
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[0].origin(), [0.; 3]);
+    }
+}

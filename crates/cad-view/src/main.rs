@@ -1,6 +1,7 @@
 mod align;
 mod animation;
 mod ar_export;
+mod benchbrick_plumbing;
 mod board;
 mod board_editor;
 mod camera;
@@ -10,6 +11,7 @@ mod display;
 mod display_mesh;
 mod document_save;
 mod enclosure;
+mod exploded;
 mod engine_setting;
 mod files;
 mod fit_check;
@@ -299,6 +301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mode = Mode::default();
     let mut palette = commands::Palette::default();
     let mut simulation = simulation::Panel::default();
+    let mut plumbing = benchbrick_plumbing::Panel::default();
     let mut print_panel = print::Panel::default();
     print_panel.use_diagnostics(diagnostics.clone());
     // The material and quality chosen last time.
@@ -346,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A different scene was opened: forget panel positions and picks too.
     let mut new_scene = true;
     let mut animator = animation::Editor::default();
+    let mut exploded = exploded::Preview::default();
     let mut motion = motion_studio::MotionStudio::default();
     let mut fits = fit_check::FitCheckPanel::default();
     let mut enclosure_tools = enclosure::EnclosurePanel::default();
@@ -743,6 +747,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if palette.is_open() {
                     return;
                 }
+                if exploded.open {
+                    // Orbit is still available; scene picks and editing are not.
+                    gesture = if state == ElementState::Pressed && !response.consumed {
+                        cursor.map(|point| (point, false))
+                    } else {
+                        None
+                    };
+                    return;
+                }
                 if state == ElementState::Pressed
                     && !response.consumed
                     && !modeling.active()
@@ -981,7 +994,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let orbiting = gesture.is_some_and(|(_, dragged)| dragged);
                 let inside =
                     workspace.contains(egui::pos2(new.0 as f32 / pixels, new.1 as f32 / pixels));
-                let can_hover = !simulation.moving_preview()
+                let can_hover = !exploded.open
+                    && !simulation.moving_preview()
                     && inside
                     && !response.consumed
                     && !orbiting
@@ -1112,6 +1126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                 };
+                if key == "Esc" && exploded.open && !palette.is_open() {
+                    exploded = exploded::Preview::default();
+                    window.request_redraw();
+                    return;
+                }
                 if key == "Esc" {
                     scans.cancel_measure();
                 }
@@ -1511,6 +1530,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         shelf_pick = shelf.show(ctx, workspace, modeling.active_action(), picked);
                     }
+                    if modeling.active() || animator.open || simulation.open || print_panel.workspace {
+                        exploded = exploded::Preview::default();
+                    }
+                    let visible = doc.ids().filter(|&id| doc.is_body_shown(id)).count();
+                    exploded.show(ctx, visible);
+                    plumbing.show(ctx);
                     let timeline_visible = simulation.timeline(ctx, workspace);
 
                     render_view = camera::View::new(
@@ -1537,7 +1562,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (None, None)
                     } else {
                         display_mode.toolbar(ctx, workspace);
-                        if let Some(axis) = modeling.section {
+                        if let Some(axis) = modeling
+                            .section
+                            .filter(|_| !animator.open && !exploded.active(visible))
+                        {
                             let range = modeling::section_range(&doc, axis);
                             display::section_bar(
                                 ctx,
@@ -1753,6 +1781,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             message
                         }
+                        Request::ExplodedView => {
+                            modeling.cancel();
+                            animator.open = false;
+                            animator.stop();
+                            simulation.open = false;
+                            print_panel.workspace = false;
+                            print_panel.open = false;
+                            motion.open = false;
+                            gesture = None;
+                            boxing = None;
+                            modeling.box_rect = None;
+                            inspector.select(&doc, None);
+                            hovered = None;
+                            hovered_edge = None;
+                            exploded.toggle();
+                            window.request_redraw();
+                            None
+                        }
                         Request::Animate => {
                             if print_panel.workspace {
                                 print_panel.workspace = false;
@@ -1775,6 +1821,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     inspector.select_body(&doc, id);
                                 }
                             }
+                            None
+                        }
+                        Request::BenchbrickPlumbing => {
+                            plumbing.open = !plumbing.open;
                             None
                         }
                         Request::Simulation => {
@@ -1906,6 +1956,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // (not an undo step: nothing changed for the user).
                     doc.set_study(study.encode());
                     if new_scene {
+                        exploded = exploded::Preview::default();
                         animator.reset();
                         motion.reset();
                         fits.reset();
@@ -1929,12 +1980,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A new body being extruded has no id in the document yet; the
                 // preview gives it the next one.
-                let mut shown: Vec<(cad_model::BodyId, cad_model::Body)> = if modeling.active() {
-                    modeling.preview(&doc, &kernel)
+                let (mut shown, move_mesh) = if modeling.active() {
+                    // Section geometry and exploded offsets depend on the exact placement.
+                    modeling.viewport_preview(
+                        &doc,
+                        &kernel,
+                        modeling.section.is_none() && !print_panel.workspace && !exploded.open,
+                    )
                 } else if simulation.open || animator.open {
-                    doc.ids().zip(doc.bodies().iter().cloned()).collect()
+                    (doc.ids().zip(doc.bodies().iter().cloned()).collect(), None)
                 } else {
-                    doc.ids().zip(inspector.preview(&doc)).collect()
+                    (doc.ids().zip(inspector.preview(&doc)).collect(), None)
                 };
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
@@ -1946,7 +2002,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 // 3D Print: the parts as they'll print (tilted); the model isn't changed.
                 shown = print_panel.displayed(shown);
-                if let Some(axis) = modeling.section.filter(|_| !animator.open) {
+                if let Some(axis) = modeling
+                    .section
+                    .filter(|_| !animator.open && !exploded.active(shown.len()))
+                {
                     shown = modeling::sectioned(
                         shown,
                         axis,
@@ -1956,6 +2015,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 render_view = modeling.extrusion_view(render_view, &shown, &kernel);
+                let explosion = exploded.layout(&shown);
+                render_view = explosion.fit(render_view);
                 let chosen =
                     if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
                         inspector.all(&doc)
@@ -1970,11 +2031,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &cad_plop::Shown(&kernel),
                     &mut display_meshes,
                     |id| {
-                        if animator.open {
+                        if exploded.open {
+                            explosion.body_view(render_view, id)
+                        } else if animator.open {
                             animator.model_view(render_view, &doc, id)
                         } else {
                             let view = simulation.model_view(render_view, id);
-                            motion.model_view(modeling.placement_view(id, view), id, &study)
+                            let view = modeling.placement_view(id, view);
+                            motion.model_view(
+                                modeling::Modeling::move_mesh_view(id, view, move_mesh),
+                                id,
+                                &study,
+                            )
                         }
                     },
                     &chosen,
@@ -2114,6 +2182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chain(autosave_label_at)
                     .chain(animation_at)
                     .chain(print_at)
+                    .chain(recovery.is_empty().then(|| plumbing.next_tick()).flatten())
                     .min();
                 target.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
                 let frame = renderer.draw(&points, display_mode, workspace, &ctx, output);

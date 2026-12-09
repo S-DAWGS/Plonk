@@ -3,6 +3,7 @@ use cad_model::{
     closed_loops, sweep_start, Body, Curve, Document, Point, Profile, ProfileSolid, SketchId,
 };
 use cad_occt::OcctKernel;
+use glam::DVec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
@@ -144,10 +145,9 @@ impl ShapeTool {
                 path: self.path(doc)?,
             },
             ShapeKind::Pipe => {
-                return Some(
-                    Body::round_sweep(self.path(doc)?, self.diameter, self.wall)
-                        .map_err(str::to_owned),
-                )
+                return Some(pipe_path(self.path(doc)?, self.diameter).and_then(|path| {
+                    Body::round_sweep(path, self.diameter, self.wall).map_err(str::to_owned)
+                }))
             }
         };
         Some(Body::from_profile_solid(recipe).map_err(str::to_owned))
@@ -229,12 +229,26 @@ impl ShapeTool {
                     .filter(|(id, _)| doc.is_sketch_shown(*id) && !doc.is_sketch_locked(*id))
                     .filter(|(_, members)| {
                         let path: Vec<_> = members.iter().map(|&i| doc.curves()[i]).collect();
-                        sweep_start(&path).is_ok()
+                        if self.kind == ShapeKind::Pipe {
+                            let start = path.first().and_then(Curve::ends).map(|(a, _)| a);
+                            let end = path.last().and_then(Curve::ends).map(|(_, b)| b);
+                            start.zip(end).is_some_and(|(a, b)| {
+                                DVec3::from_array(a).distance_squared(DVec3::from_array(b)) > 1e-12
+                            })
+                        } else {
+                            sweep_start(&path).is_ok()
+                        }
                     })
                     .map(|(id, _)| (id, doc.sketch_info(id).name))
                     .collect();
+                if self.kind == ShapeKind::Pipe
+                    && paths.len() == 1
+                    && !paths.iter().any(|(id, _)| Some(*id) == self.path)
+                {
+                    self.path = Some(paths[0].0);
+                }
                 if paths.is_empty() {
-                    ui.label("Draw a line or arc to use as a path.");
+                    ui.label("Finish an open sketch line or arc to use as a path.");
                 } else {
                     let label = paths
                         .iter()
@@ -250,6 +264,7 @@ impl ShapeTool {
                     ui.checkbox(&mut self.reverse, "Reverse path");
                 }
                 if self.kind == ShapeKind::Pipe {
+                    ui.weak("Straight sketch segments become rounded elbows where they fit.");
                     for (name, value) in [
                         ("Outside diameter", &mut self.diameter),
                         ("Wall (0 = solid)", &mut self.wall),
@@ -299,7 +314,12 @@ impl ShapeTool {
             points.push(points[0]);
             painter.add(egui::Shape::line(points, stroke));
         }
-        if let Some(path) = self.path(doc) {
+        if let Some(mut path) = self.path(doc) {
+            if self.kind == ShapeKind::Pipe {
+                if let Ok(rounded) = pipe_path(path.clone(), self.diameter) {
+                    path = rounded;
+                }
+            }
             for curve in path {
                 painter.add(egui::Shape::line(
                     curve.samples().into_iter().map(screen).collect(),
@@ -313,5 +333,172 @@ impl ShapeTool {
         if let [Some(a), Some(b)] = self.axis {
             painter.line_segment([screen(a), screen(b)], stroke);
         }
+    }
+}
+
+/// Round an ordered polyline without changing its sketch. The centreline bend
+/// radius is one outside diameter, larger than the pipe's outside radius.
+fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
+    let original_error = match sweep_start(&path) {
+        Ok(_) => return Ok(path),
+        Err(e) => e,
+    };
+    if !diameter.is_finite() || diameter <= 0. {
+        return Err("Enter a positive outside diameter.".into());
+    }
+    let lines: Vec<_> = path
+        .iter()
+        .map(|curve| match *curve {
+            Curve::Line { a, b } => Some((DVec3::from_array(a), DVec3::from_array(b))),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or(original_error)?;
+    if lines.len() < 2 {
+        return Err(original_error.into());
+    }
+    if (lines[0].0 - lines.last().unwrap().1).length_squared() <= 1e-12 {
+        return Err("Pipe needs an open path. Leave its two ends apart.".into());
+    }
+    let mut bends = vec![None; lines.len() - 1];
+    for (i, pair) in lines.windows(2).enumerate() {
+        let [(a, corner), (next, b)] = pair else {
+            unreachable!()
+        };
+        if (*corner - *next).length_squared() > 1e-12 {
+            return Err(format!("The path has a gap after segment {}.", i + 1));
+        }
+        let Some(incoming) = (*corner - *a).try_normalize() else {
+            return Err(format!("Segment {} has no usable length.", i + 1));
+        };
+        let Some(outgoing) = (*b - *next).try_normalize() else {
+            return Err(format!("Segment {} has no usable length.", i + 2));
+        };
+        let cos = incoming.dot(outgoing).clamp(-1., 1.);
+        if cos >= 1. - 1e-8 {
+            continue;
+        }
+        if cos <= -1. + 1e-8 {
+            return Err(format!("Corner {} doubles back. Change the turn.", i + 1));
+        }
+        let normal = incoming.cross(outgoing).normalize();
+        let trim = diameter * ((1. - cos) / (1. + cos)).sqrt();
+        let start = *corner - trim * incoming;
+        let end = *corner + trim * outgoing;
+        let centre = start + normal.cross(incoming) * diameter;
+        bends[i] = Some((
+            trim,
+            Curve::Arc {
+                centre: centre.to_array(),
+                normal: normal.to_array(),
+                start: start.to_array(),
+                end: end.to_array(),
+            },
+        ));
+    }
+
+    let mut result = Vec::with_capacity(lines.len() + bends.len());
+    for (i, &(a, b)) in lines.iter().enumerate() {
+        let left = i.checked_sub(1).and_then(|j| bends[j]);
+        let right = bends.get(i).copied().flatten();
+        let trim = left.map_or(0., |(d, _)| d) + right.map_or(0., |(d, _)| d);
+        if !trim.is_finite() || (b - a).length() <= trim + 1e-6 {
+            let position = match (left, right) {
+                (Some(_), Some(_)) => format!("between corners {} and {}", i, i + 1),
+                (Some(_), None) => format!("after corner {i}"),
+                (None, Some(_)) => format!("before corner {}", i + 1),
+                (None, None) => format!("at segment {}", i + 1),
+            };
+            return Err(format!(
+                "Not enough straight length {position}. Use a smaller pipe or move the corner."
+            ));
+        }
+        let a = left
+            .and_then(|(_, arc)| arc.ends())
+            .map_or(a.to_array(), |(_, p)| p);
+        let b = right
+            .and_then(|(_, arc)| arc.ends())
+            .map_or(b.to_array(), |(p, _)| p);
+        result.push(Curve::Line { a, b });
+        if let Some((_, arc)) = right {
+            result.push(arc);
+        }
+    }
+    sweep_start(&result).map_err(str::to_owned)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    fn path(points: &[Point]) -> Vec<Curve> {
+        points
+            .windows(2)
+            .map(|p| Curve::Line { a: p[0], b: p[1] })
+            .collect()
+    }
+
+    #[test]
+    fn benchbrick_corner_sketch_builds_a_hollow_pipe_in_both_engines() {
+        let points = [[80., 80., 226.], [80., 160., 226.], [160., 160., 226.]];
+        let mut doc = Document::default();
+        let input = path(&points);
+        assert!(sweep_start(&input).is_err());
+        doc.sketch(input.clone()).unwrap();
+        let mut tool = ShapeTool::new(ShapeKind::Pipe);
+        tool.path = Some(doc.sketches()[0].0);
+        tool.diameter = 13.3;
+        tool.wall = 1.;
+        let curves = pipe_path(input.clone(), tool.diameter).unwrap();
+        assert_eq!(curves.len(), 3);
+        assert!(matches!(curves[1], Curve::Arc { .. }));
+        let body = tool.candidate(&doc).unwrap().unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let solid = kernel.evaluate(&body);
+            let facts = &solid.as_ref().as_ref().unwrap().facts;
+            let radius = tool.diameter / 2.;
+            let area = std::f64::consts::PI * (radius * radius - (radius - tool.wall).powi(2));
+            let length = 160. - 2. * tool.diameter + std::f64::consts::FRAC_PI_2 * tool.diameter;
+            assert!(
+                (facts.volume - area * length).abs() < 0.02,
+                "{:?} {}",
+                engine,
+                facts.volume
+            );
+            assert!(cad_plop::Plop::mesh(&kernel, &body).is_ok());
+        }
+        assert_eq!(
+            doc.curves(),
+            input.as_slice(),
+            "the sketch remains unchanged"
+        );
+    }
+
+    #[test]
+    fn pipe_rejects_overlapping_bend_allowance_and_doubling_back() {
+        let short = path(&[[0., 0., 0.], [20., 0., 0.], [20., 6., 0.], [40., 6., 0.]]);
+        assert!(pipe_path(short, 4.)
+            .unwrap_err()
+            .contains("between corners 1 and 2"));
+        let back = path(&[[0., 0., 0.], [20., 0., 0.], [10., 0., 0.]]);
+        assert!(pipe_path(back, 4.)
+            .unwrap_err()
+            .contains("Corner 1 doubles back"));
+    }
+
+    #[test]
+    fn pipe_preserves_a_straight_path_and_rejects_a_gap() {
+        let straight = path(&[[0., 0., 0.], [20., 0., 0.]]);
+        assert_eq!(pipe_path(straight.clone(), 4.).unwrap(), straight);
+        let mut broken = straight;
+        broken.push(Curve::Line {
+            a: [22., 0., 0.],
+            b: [30., 0., 0.],
+        });
+        assert!(pipe_path(broken, 4.)
+            .unwrap_err()
+            .contains("gap after segment 1"));
     }
 }
