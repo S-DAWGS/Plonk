@@ -32,6 +32,17 @@ impl Canvas {
         zoom: &mut f32,
         pan: &mut Vec2,
     ) -> Self {
+        Self::with_min_scale(ui, response, bounds, zoom, pan, 0.05)
+    }
+
+    fn with_min_scale(
+        ui: &egui::Ui,
+        response: &egui::Response,
+        bounds: ([f64; 2], [f64; 2]),
+        zoom: &mut f32,
+        pan: &mut Vec2,
+        min_scale: f32,
+    ) -> Self {
         let (low, high) = bounds;
         let rect = response.rect;
         let span = [
@@ -40,16 +51,13 @@ impl Canvas {
         ];
         let base = (rect.width() * 0.86 / span[0])
             .min(rect.height() * 0.84 / span[1])
-            .max(0.05);
+            .max(min_scale);
         if response.hovered() {
             let factor =
                 ui.input(|input| input.zoom_delta() * (input.smooth_scroll_delta.y * 0.002).exp());
             if factor != 1. {
-                let old = *zoom;
-                *zoom = (*zoom * factor).clamp(0.3, 16.);
-                if let Some(mouse) = response.hover_pos() {
-                    *pan += (mouse - rect.center() - *pan) * (1. - *zoom / old);
-                }
+                let anchor = response.hover_pos().unwrap_or(rect.center()) - rect.center();
+                zoom_at(zoom, pan, factor, anchor);
             }
         }
         if response.dragged_by(egui::PointerButton::Secondary)
@@ -82,7 +90,7 @@ impl Canvas {
         let step = [1., 2., 5., 10., 20., 50., 100., 250., 500., 1000., 5000.]
             .into_iter()
             .find(|&step| self.scale * step >= 10.)
-            .unwrap_or(10000.);
+            .unwrap_or_else(|| 10_f32.powf((10. / self.scale).log10().ceil()));
         let spacing = self.scale * step;
         let zero = self.screen([0., 0.]);
         let color = Color32::from_rgb(35, 49, 64);
@@ -99,8 +107,17 @@ impl Canvas {
     }
 }
 
+fn zoom_at(zoom: &mut f32, pan: &mut Vec2, factor: f32, anchor: Vec2) {
+    let old = *zoom;
+    *zoom = (*zoom * factor).clamp(0.3, 16.);
+    *pan += (anchor - *pan) * (1. - *zoom / old);
+}
+
+const EMPTY_FRAME: ([f64; 2], [f64; 2]) = ([-34., -23.], [34., 23.]);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
+    Pan,
     Place,
     Wire,
     Label,
@@ -127,6 +144,8 @@ pub(crate) struct Editor {
     tool: Tool,
     label: String,
     wire_from: Option<Point>,
+    repeat_placement: bool,
+    frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
     pan: Vec2,
     status: String,
@@ -155,9 +174,11 @@ impl Default for Editor {
             testing: false,
             pressed: BTreeSet::new(),
             test: None,
-            tool: Tool::Place,
+            tool: Tool::Inspect,
             label: "SIGNAL".into(),
             wire_from: None,
+            repeat_placement: false,
+            frame_bounds: EMPTY_FRAME,
             zoom: 1.,
             pan: Vec2::ZERO,
             status: String::new(),
@@ -191,19 +212,54 @@ impl Editor {
                 self.undo.clear();
                 self.selected = None;
                 self.wire_from = None;
-                self.zoom = 1.;
-                self.pan = Vec2::ZERO;
+                self.tool = Tool::Inspect;
+                self.fit_view();
                 self.status = "Schematic opened.".into();
             }
             Err(error) => self.status = format!("Could not open schematic. {error}"),
         }
     }
 
+    fn fit_view(&mut self) {
+        let points = self.design.symbols.iter()
+            .flat_map(|symbol| std::iter::once(symbol.at).chain(
+                symbol.pins().into_iter().map(|pin| symbol.pin_at(&pin))
+            ))
+            .chain(self.design.wires.iter().flatten().copied())
+            .chain(self.design.labels.keys().copied())
+            .chain(self.design.junctions.iter().copied());
+        let mut bounds = None;
+        for point in points {
+            let (low, high) = bounds.get_or_insert((point, point));
+            for i in 0..2 {
+                low[i] = low[i].min(point[i]);
+                high[i] = high[i].max(point[i]);
+            }
+        }
+        self.frame_bounds = bounds.map_or(EMPTY_FRAME, |(low, high)| {
+            let extent = |i: usize| {
+                let middle = (f64::from(low[i]) + f64::from(high[i])) / 2.;
+                let radius = ((f64::from(high[i]) - f64::from(low[i])) / 2. + 5.)
+                    .max(EMPTY_FRAME.1[i]);
+                (middle - radius, middle + radius)
+            };
+            let (left, right) = extent(0);
+            let (bottom, top) = extent(1);
+            ([left, bottom], [right, top])
+        });
+        self.zoom = 1.;
+        self.pan = Vec2::ZERO;
+    }
+
     fn checkpoint(&mut self) {
+        self.remember(self.design.clone());
+    }
+
+    fn remember(&mut self, design: Schematic) {
         if self.undo.len() == 40 {
             self.undo.remove(0);
         }
-        self.undo.push(self.design.clone());
+        self.undo.push(design);
     }
 
     pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) -> bool {
@@ -362,15 +418,34 @@ impl Editor {
                 }
                 ui.separator();
                 for (tool, name) in [
+                    (Tool::Inspect, "Select"),
+                    (Tool::Pan, "Pan"),
                     (Tool::Place, "Place"),
                     (Tool::Wire, "Wire"),
                     (Tool::Label, "Label"),
                     (Tool::Junction, "Junction"),
-                    (Tool::Inspect, "Inspect"),
                 ] {
-                    if ui.selectable_value(&mut self.tool, tool, name).changed() {
+                    let response = ui.selectable_value(&mut self.tool, tool, name);
+                    let response = match tool {
+                        Tool::Pan => response.on_hover_text("Drag with the left button to pan."),
+                        Tool::Place => response.on_hover_text("Place the selected library part."),
+                        _ => response,
+                    };
+                    if response.changed() {
                         self.wire_from = None;
                     }
+                }
+                ui.toggle_value(&mut self.repeat_placement, "Repeat placement")
+                    .on_hover_text("Keep placing the same part after each click.");
+                ui.separator();
+                if ui.button("−").on_hover_text("Zoom out").clicked() {
+                    zoom_at(&mut self.zoom, &mut self.pan, 1. / 1.25, Vec2::ZERO);
+                }
+                if ui.button("+").on_hover_text("Zoom in").clicked() {
+                    zoom_at(&mut self.zoom, &mut self.pan, 1.25, Vec2::ZERO);
+                }
+                if ui.button("Fit").on_hover_text("Show the whole schematic").clicked() {
+                    self.fit_view();
                 }
                 ui.separator();
                 ui.toggle_value(&mut self.testing, "⚡ Test circuit")
@@ -431,11 +506,15 @@ impl Editor {
                 });
             });
         egui::TopBottomPanel::bottom("schematic-status").show(ctx, |ui| {
-            ui.label(if self.testing && self.status.is_empty() {
+            ui.label(if self.tool == Tool::Pan {
+                "Drag to pan. Scroll or pinch to zoom."
+            } else if self.testing && self.status.is_empty() {
                 "Testing: blue tags are voltages. Click a button symbol to press it."
             } else if self.status.is_empty() {
                 match self.tool {
-                    Tool::Place => "Click the grid to place the selected symbol.",
+                    Tool::Pan => "Drag to pan. Scroll or pinch to zoom.",
+                    Tool::Place if self.repeat_placement => "Click to place copies of the selected symbol.",
+                    Tool::Place => "Click once to place the selected symbol.",
                     Tool::Wire => "Drag between pins, or click a start and end. Esc cancels.",
                     Tool::Label => "Click a pin or a wire to assign the label.",
                     Tool::Junction => "Click a wire crossing to connect it.",
@@ -443,7 +522,7 @@ impl Editor {
                 }
             } else {
                 &self.status
-            });
+            }).on_hover_text("Right- or middle-drag to pan in any tool. Scroll or pinch to zoom.");
         });
         egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, &issues));
         send
@@ -576,12 +655,22 @@ impl Editor {
             ui.available_size().max(Vec2::splat(2.)),
             Sense::click_and_drag(),
         );
-        let canvas = Canvas::new(
+        if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.wire_from = None;
+            if matches!(self.tool, Tool::Place | Tool::Pan) {
+                self.tool = Tool::Inspect;
+            }
+        }
+        if self.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary) {
+            self.pan += ui.input(|i| i.pointer.delta());
+        }
+        let canvas = Canvas::with_min_scale(
             ui,
             &response,
-            ([-34., -23.], [34., 23.]),
+            self.frame_bounds,
             &mut self.zoom,
             &mut self.pan,
+            0.00001,
         );
         canvas.grid(&painter, response.rect);
         let picked = |p: Pos2| {
@@ -602,9 +691,6 @@ impl Editor {
             .or_else(|| response.interact_pointer_pos())
             .map(picked);
         let down = ui.input(|i| i.pointer.press_origin()).map(picked);
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.wire_from = None;
-        }
         if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::T)) {
             self.testing = !self.testing;
         }
@@ -612,7 +698,8 @@ impl Editor {
             self.wire_from = down;
         }
         if let Some(at) = cursor.filter(|_| {
-            response.clicked() || response.drag_stopped_by(egui::PointerButton::Primary)
+            self.tool != Tool::Pan
+                && (response.clicked() || response.drag_stopped_by(egui::PointerButton::Primary))
         }) {
             match self.tool {
                 Tool::Wire => {
@@ -639,10 +726,18 @@ impl Editor {
                     }
                 }
                 Tool::Place if response.clicked() => {
-                    let part = self.placing.clone();
-                    self.checkpoint();
-                    if let Err(error) = self.design.place(&part, at) {
-                        self.status = error;
+                    let before = self.design.clone();
+                    match self.design.place(&self.placing, at) {
+                        Ok(_) => {
+                            let index = before.symbols.len();
+                            self.remember(before);
+                            self.status.clear();
+                            if !self.repeat_placement {
+                                self.tool = Tool::Inspect;
+                                self.selected = Some(index);
+                            }
+                        }
+                        Err(error) => self.status = error,
                     }
                 }
                 Tool::Label if response.clicked() && !self.label.trim().is_empty() => {
@@ -897,6 +992,123 @@ mod tests {
         assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert!(other.dirty());
         assert_eq!(cad_sch::decode(&fs::read_to_string(path).unwrap()).unwrap(), first.design);
+    }
+
+    fn editor_frame(
+        ctx: &egui::Context,
+        editor: &mut Editor,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| { editor.show(ctx, None); },
+        )
+    }
+
+    fn canvas_rect(output: &egui::FullOutput) -> Rect {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == BG => Some(rect.rect),
+            _ => None,
+        }).unwrap()
+    }
+
+    fn primary_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_canvas(ctx: &egui::Context, editor: &mut Editor, pos: Pos2) {
+        editor_frame(ctx, editor, vec![egui::Event::PointerMoved(pos), primary_button(pos, true)]);
+        editor_frame(ctx, editor, vec![primary_button(pos, false)]);
+    }
+
+    #[test]
+    fn placing_once_returns_to_select_and_does_not_place_again() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { tool: Tool::Place, ..Editor::default() };
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        click_canvas(&ctx, &mut editor, rect.center());
+        assert_eq!(editor.design.symbols.len(), 1);
+        assert!(editor.tool == Tool::Inspect);
+        click_canvas(&ctx, &mut editor, rect.center() + Vec2::new(100., 40.));
+        assert_eq!(editor.design.symbols.len(), 1);
+        assert_eq!(editor.undo.len(), 1);
+    }
+
+    fn toolbar_label(output: &egui::FullOutput, label: &str) -> Pos2 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| find(&shape.shape, label)).unwrap()
+    }
+
+    #[test]
+    fn repeat_placement_is_opt_in_and_can_be_turned_off() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&output);
+        let repeat = toolbar_label(&output, "Repeat placement");
+        click_canvas(&ctx, &mut editor, rect.center());
+        assert!(editor.design.symbols.is_empty());
+        click_canvas(&ctx, &mut editor, repeat);
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "Place"));
+        let centre = rect.center();
+        click_canvas(&ctx, &mut editor, centre);
+        click_canvas(&ctx, &mut editor, centre + Vec2::new(80., 0.));
+        assert_eq!(editor.design.symbols.len(), 2);
+        assert!(editor.tool == Tool::Place);
+        click_canvas(&ctx, &mut editor, repeat);
+        click_canvas(&ctx, &mut editor, centre + Vec2::new(160., 0.));
+        assert_eq!(editor.design.symbols.len(), 3);
+        assert!(editor.tool == Tool::Inspect);
+    }
+
+    #[test]
+    fn pan_and_fit_in_the_toolbar_do_not_edit_the_schematic() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { testing: true, ..Editor::default() };
+        editor.design.place("Button_6mm", [0, 0]).unwrap();
+        editor.design.labels.insert([85_000, -40_000], "FAR".into());
+        editor.saved = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&output);
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "Pan"));
+        let a = rect.center();
+        let delta = Vec2::new(90., 30.);
+        click_canvas(&ctx, &mut editor, a);
+        assert!(editor.pressed.is_empty());
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(a), primary_button(a, true)]);
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(a + delta)]);
+        editor_frame(&ctx, &mut editor, vec![primary_button(a + delta, false)]);
+        assert_eq!(editor.pan, delta);
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "+"));
+        assert!(editor.zoom > 1.);
+        let fit = toolbar_label(&output, "Fit");
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(fit), primary_button(fit, true)]);
+        let output = editor_frame(&ctx, &mut editor, vec![primary_button(fit, false)]);
+        assert_eq!(editor.pan, Vec2::ZERO);
+        assert_eq!(editor.zoom, 1.);
+        assert!(rect.contains(toolbar_label(&output, "FAR")));
+        assert!(!editor.dirty());
+        assert!(editor.undo.is_empty());
     }
 
     #[test]
