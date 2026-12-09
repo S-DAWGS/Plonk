@@ -1530,7 +1530,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         shelf_pick = shelf.show(ctx, workspace, modeling.active_action(), picked);
                     }
-                    if modeling.active() || animator.open || simulation.open || print_panel.workspace {
+                    if should_reset_exploded(
+                        modeling.active() || animator.open || simulation.open,
+                        print_panel.workspace,
+                        print_panel.open,
+                        motion.open,
+                    ) {
                         exploded = exploded::Preview::default();
                     }
                     let visible = doc.ids().filter(|&id| doc.is_body_shown(id)).count();
@@ -1853,6 +1858,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 _ => &mut enclosure_tools.open,
                             };
                             *panel = !*panel;
+                            if *panel && matches!(request, Request::MotionStudio) {
+                                exploded = exploded::Preview::default();
+                            }
                             None
                         }
                         Request::CommandPalette => {
@@ -1879,6 +1887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                         Request::SlicePrint => {
                             print_panel.open = true;
+                            exploded = exploded::Preview::default();
                             None
                         }
                         Request::PrintWorkspace => {
@@ -1981,11 +1990,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // A new body being extruded has no id in the document yet; the
                 // preview gives it the next one.
                 let (mut shown, move_mesh) = if modeling.active() {
-                    // Section geometry and exploded offsets depend on the exact placement.
+                    // Section/assembly previews need exact placement. For a posed
+                    // joint, the body must move before applying the joint transform.
                     modeling.viewport_preview(
                         &doc,
                         &kernel,
-                        modeling.section.is_none() && !print_panel.workspace && !exploded.open,
+                        allow_cached_move(
+                            modeling.section.is_some(),
+                            print_panel.workspace,
+                            exploded.open,
+                            motion.open,
+                        ),
                     )
                 } else if simulation.open || animator.open {
                     (doc.ids().zip(doc.bodies().iter().cloned()).collect(), None)
@@ -2672,6 +2687,19 @@ fn center_body(
     Ok(())
 }
 
+fn should_reset_exploded(
+    other_preview: bool,
+    print_workspace: bool,
+    print_panel: bool,
+    motion: bool,
+) -> bool {
+    other_preview || print_workspace || print_panel || motion
+}
+
+fn allow_cached_move(section: bool, print_workspace: bool, exploded: bool, motion: bool) -> bool {
+    !section && !print_workspace && !exploded && !motion
+}
+
 #[cfg(test)]
 pub(crate) fn mesh_budget_fixture() -> Body {
     let face = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
@@ -2682,6 +2710,32 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_preview_guards_exploded_yields_to_standalone_print() {
+        assert!(should_reset_exploded(false, false, true, false));
+    }
+
+    #[test]
+    fn viewport_preview_guards_exploded_yields_to_motion_studio() {
+        assert!(should_reset_exploded(false, false, false, true));
+    }
+
+    #[test]
+    fn viewport_preview_guards_move_stays_exact_during_motion_studio() {
+        assert!(!allow_cached_move(false, false, false, true));
+    }
+
+    #[test]
+    fn viewport_preview_guards_keep_normal_and_existing_behaviour() {
+        assert!(!should_reset_exploded(false, false, false, false));
+        assert!(should_reset_exploded(true, false, false, false));
+        assert!(should_reset_exploded(false, true, false, false));
+        assert!(allow_cached_move(false, false, false, false));
+        assert!(!allow_cached_move(true, false, false, false));
+        assert!(!allow_cached_move(false, true, false, false));
+        assert!(!allow_cached_move(false, false, true, false));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
