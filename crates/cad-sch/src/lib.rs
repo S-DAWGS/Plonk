@@ -33,11 +33,15 @@ pub fn rail(part: &str) -> bool {
 
 pub fn prefix(part: &str) -> &'static str {
     match part {
-        "R_0805" | "R_0603" => "R",
+        "R_0805" | "R_0603" | "R_Axial" => "R",
         "C_0805" | "C_0603" => "C",
         "LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA" => "D",
         "SOT-23" | "2N7002" => "Q",
         "Button_6mm" => "SW",
+        "Servo_MG90S" | "Motor_JGA25-370" | "Pump_R385" => "M",
+        "Heater_12V" => "HT",
+        "Fuse_Inline" => "F",
+        "LRS-200-12" => "PS",
         "MountingHole_M3" => "H",
         "PinHeader_1x04" | "PinHeader_1x06" | "USB_C_Power" | "BarrelJack" | "JST_PH_2"
         | "TerminalBlock_2" => "J",
@@ -102,7 +106,14 @@ impl Symbol {
                     ("XIAO_ESP32C3", "14") => ("5V", PinKind::Passive),
                     ("XIAO_ESP32C3", "13") => ("GND", PinKind::Passive),
                     ("XIAO_ESP32C3", "12") => ("3V3", PinKind::Output),
-                    _ => ("", PinKind::Passive),
+                    (part, number) => (
+                        library::pin_name(part, number).unwrap_or(""),
+                        if library::drives(part, number) {
+                            PinKind::Output
+                        } else {
+                            PinKind::Passive
+                        },
+                    ),
                 };
                 Pin {
                     number: pad.number,
@@ -715,5 +726,28 @@ mod tests {
                 .collect();
             assert_eq!(model, pads, "{name}");
         }
+    }
+
+    #[test]
+    fn film_developer_modules_show_their_pin_names() {
+        let mut s = Schematic::default();
+        assert_eq!(s.place("ESP32_DevKitC", [0, 0]).unwrap(), "U1");
+        assert_eq!(s.place("Servo_MG90S", [40, 0]).unwrap(), "M1");
+        assert_eq!(s.place("LRS-200-12", [80, 0]).unwrap(), "PS1");
+        assert_eq!(s.place("Fuse_Inline", [120, 0]).unwrap(), "F1");
+        let esp = s.symbols[0].pins();
+        assert_eq!(esp.len(), 38);
+        let named = |pins: &[Pin], number: &str| {
+            let p = pins.iter().find(|p| p.number == number).unwrap();
+            (p.name, p.kind)
+        };
+        assert_eq!(named(&esp, "1"), ("3V3", PinKind::Output));
+        assert_eq!(named(&esp, "34"), ("IO2", PinKind::Passive));
+        let servo = s.symbols[1].pins();
+        assert_eq!(named(&servo, "1").0, "PWM");
+        // Only one of the supply's three +V terminals counts as the output.
+        let psu = s.symbols[2].pins();
+        let outputs = psu.iter().filter(|p| p.kind == PinKind::Output).count();
+        assert_eq!(outputs, 1);
     }
 }
