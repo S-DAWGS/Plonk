@@ -1,0 +1,135 @@
+# Electronics
+
+Draw a circuit, test it, lay it out on a board and see the board in 3D,
+ready for a case. Open **Electronics → Schematic** (or press F8). **← 3D
+Design** goes back to modelling.
+
+## Adding parts
+
+Press **A** over the sheet, or click **+ Add part**. Type a part name
+("esp32"), an everyday word ("thermometer", "float", "buck") or a pin
+name ("SDA" finds the PCA9685). Pick with ↑ ↓ and press Enter: the part
+lands where the pointer was.
+
+The library on the right is sorted into shelves: resistors and
+capacitors, LEDs, diodes and transistors, chips and boards, sensors,
+motors/pumps/heaters, and connectors and power. Every part has its real
+pins and its real size, so it comes out the right size on the board and
+in 3D.
+
+The film developer parts are all in there too: ESP32-WROOM-32 DevKitC,
+PCA9685 servo driver, MG90S servo, JGA25-370 gear motor, Pololu TB6612FNG
+carrier, R385 pump, 12 V heater, 30 A and D4184 MOSFET modules, DS18B20
+probe, A3144 hall sensor, Mean Well LRS-200-12, XL4015 buck converter,
+inline fuse and a through-hole resistor.
+
+## Editing
+
+- **Drag** a part to move it. Its wires follow and bend around other
+  pins, so moving never joins nets by accident.
+- **R** turns the selected part, **F** flips it. If a turn would join
+  wires that aren't connected, the wires switch to net labels instead;
+  if that still can't work, Plonk refuses and says why.
+- **⌫** removes the selected part or wire, **⌘D** duplicates, **⌘Z** and
+  **⇧⌘Z** undo and redo.
+- **Arrow keys** nudge the selected part by one grid step, or five with
+  Shift.
+
+Click a part to see its card: what it is, its size, its ratings, whether
+**Test circuit** checks it, and every pin with the net it's on. Hover a
+pin in the list and it lights up on the sheet.
+
+### Used for
+
+Give any part a **Used for** name on its card, such as "Fixer pump" or
+"Dev tank valve". The name shows under the part on the sheet, in the parts
+list, in the board's KiCad file (as a "Used for" property) and on the part's
+3D block ("PS1 · 12 V supply (12V)").
+
+## Wires
+
+Press **W** for the wire tool.
+
+| Key | While drawing a wire |
+|---|---|
+| Click | Start, then add a bend |
+| Space | Swap which way the next corner goes |
+| ⌫ | Take back the last bend |
+| Enter or double-click | Finish (clicking a pin or a wire also finishes) |
+| Esc | Cancel the wire |
+
+You can still press on one pin and let go on another for a quick wire.
+
+Wires that cross without connecting hop over each other with a small
+bridge. Wherever wires do join there's a dot: at a T, where three or more
+wire ends meet, or where you placed a junction with **J**. A crossing with
+a dot is joined; a crossing with a bridge isn't.
+
+### Colours
+
+Click a wire and pick a colour on its card. The colour goes on the whole
+connection, so a net is never half one colour and half another, and wires
+you add to it later take its colour. **Clear** puts it back.
+
+**Auto colours** (toolbar, or **C**) colours everything else by name:
+ground grey, power warm (12 V red, 5 V orange, 3.3 V yellow, VCC and
+friends red), and each signal its own colour, the same one every time.
+Colours you picked yourself win.
+
+## Parts list
+
+The **Parts list** tab counts everything by part and value ("8× MG90S
+servo"), with each part's Used for name. **Copy as text** gives
+tab-separated text that pastes straight into Numbers, Excel or Google
+Sheets.
+
+## Test circuit
+
+**⚡ Test circuit** (or **T**) works out the DC voltage on every net and
+checks each part against its ratings. Click a button symbol to press it
+while testing. Parts the test can't model yet are listed on their card as
+"Test circuit leaves this part out for now".
+
+## Board and 3D
+
+**Send to board →** puts every part on the circuit board and wires up the
+pads. New parts go on biggest first, so the small ones fill the gaps. If
+the board is a plain rectangle and a part doesn't fit, the board grows to
+fit and the status line says the new size. A board with a shaped outline is
+left alone, and Plonk tells you which part has no room.
+
+**Show in 3D** does the same, then opens the 3D Design view with the board
+built: the board with its holes, and every part as a block at its real
+size on the **Circuit board** layer.
+
+From the **Board** tab you can route tracks and export Gerbers and
+assembly files for JLCPCB.
+
+## Shortcuts
+
+Press **?** on the sheet for this list.
+
+| Key | Does |
+|---|---|
+| A | Add a part |
+| V | Select and move |
+| W | Draw a wire |
+| L | Name a net with a label |
+| J | Add or remove a junction dot |
+| P | Place the library part |
+| H | Pan (right- or middle-drag pans in any tool) |
+| R / F | Turn / flip the selected part |
+| ⌫ | Remove the selected part or wire |
+| ← → ↑ ↓ | Nudge the selected part (Shift: 5×) |
+| T | Test the circuit |
+| C | Auto colours on or off |
+| + / − / 0 | Zoom in / out / fit |
+| Esc | Cancel, then deselect |
+| ⌘Z ⇧⌘Z ⌘D ⌘S ⌘O | Undo, redo, duplicate, save, open |
+
+## Files
+
+Schematics save as `.cassch` text files. Turned parts, Used for names and
+wire colours are written only when you use them, so a plain schematic
+still opens in older versions of Plonk. Older versions can't open a
+schematic that uses them.

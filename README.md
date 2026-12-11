@@ -48,7 +48,7 @@ New here? The [user guide](docs/USER_GUIDE.md) walks you through your first part
 * **3D printing** — slice with CuraEngine and watch the real toolpaths build layer by layer, with time, grams and cost in S$. Plonk finds the best way up and learns your printer from a test kit.
 * **Check before you print** — Fit Check, Motion Studio for hinges and sliders, section view, and stress, airflow and heat simulation.
 * **Strength check** — estimate how print-layer direction affects strength. Verify critical parts with physical tests.
-* **Electronics** — schematics with a circuit tester, board layout, KiCad export and Gerbers for JLCPCB. The board shows up in 3D, ready for a case.
+* **Electronics** — schematics with a circuit tester, board layout, KiCad export and Gerbers for JLCPCB. The board shows up in 3D, ready for a case. ([guide](docs/ELECTRONICS.md))
 * **Scan and share** — scan real objects with an iPhone's LiDAR ([`apps/ios-scan`](apps/ios-scan/README.md)), export USDZ for AR, and animate parts.
 * **Extras** — ⌘K command search, Touch mode, adjustable panel transparency, autosave with crash recovery, and STL, 3MF and STEP export.
 
@@ -76,7 +76,7 @@ Open any file in [`examples/`](examples): a mounting plate, threaded fits, a swi
 | 1 2 3 4 | Pick sketches, edges, faces, bodies | 5 6 7 8 | Top, front, right, iso |
 | ⌘D | Duplicate | ⌘Z / ⇧⌘Z | Undo / redo |
 
-More guides: [Threads](docs/THREADS.md) · [Print strength](docs/PRINT_STRENGTH.md) · [Motion and fit](docs/MOTION_AND_FIT.md) · [Simulation](docs/SIMULATION.md) · [Stress](docs/STRESS_ANALYSIS.md) · [Airflow](docs/AIRFLOW_ANALYSIS.md) · [Heat](docs/THERMAL.md)
+More guides: [Electronics](docs/ELECTRONICS.md) · [Threads](docs/THREADS.md) · [Print strength](docs/PRINT_STRENGTH.md) · [Motion and fit](docs/MOTION_AND_FIT.md) · [Simulation](docs/SIMULATION.md) · [Stress](docs/STRESS_ANALYSIS.md) · [Airflow](docs/AIRFLOW_ANALYSIS.md) · [Heat](docs/THERMAL.md)
 
 ### View a part straight on
 
