@@ -1552,7 +1552,7 @@ impl Editor {
         for (i, s) in self.design.symbols.iter().enumerate() {
             paint_symbol(&painter, canvas, s, self.selected == Some(i));
         }
-        for &j in &self.design.junctions {
+        for j in self.design.connection_dots() {
             let colour = self
                 .design
                 .wires

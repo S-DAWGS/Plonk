@@ -1,7 +1,11 @@
 //! Wires as drawn: their colours, the bridges where they cross without
 //! connecting, and paths drawn corner by corner.
 use super::{on_segment, rail, Point, Schematic};
-use std::{fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 /// A colour for a whole net. The names are what the file stores, so they
 /// never change once released.
@@ -299,6 +303,30 @@ impl Schematic {
         found
     }
 
+    /// Every point where wires join, for the sheet's dots: picked junctions,
+    /// wire ends that land partway along another wire (a T), and points where
+    /// three or more wire ends meet. Without these a join looks like a
+    /// crossing.
+    pub fn connection_dots(&self) -> BTreeSet<Point> {
+        let mut dots = self.junctions.clone();
+        let mut ends = BTreeMap::<Point, usize>::new();
+        for w in &self.wires {
+            for end in *w {
+                *ends.entry(end).or_default() += 1;
+            }
+        }
+        for (&end, &count) in &ends {
+            let tee = self
+                .wires
+                .iter()
+                .any(|w| on_segment(end, w[0], w[1]) && !w.contains(&end));
+            if tee || count >= 3 {
+                dots.insert(end);
+            }
+        }
+        dots
+    }
+
     /// Something to connect to at this point: a pin, a wire, a label or a dot.
     pub fn connects_at(&self, p: Point) -> bool {
         self.junctions.contains(&p)
@@ -415,6 +443,22 @@ mod tests {
         assert!(s.crossings().is_empty());
         let nets = s.wire_nets();
         assert_eq!(nets[0], nets[1]);
+    }
+
+    #[test]
+    fn every_join_gets_a_dot_but_crossings_and_corners_do_not() {
+        let mut s = Schematic::default();
+        s.wires.push([[0, 0], [20, 0]]);
+        // A T made without the wire tool (no junction stored).
+        s.wires.push([[10, 0], [10, 10]]);
+        // A crossing.
+        s.wires.push([[15, -5], [15, 5]]);
+        // A plain corner.
+        s.wires.push([[20, 0], [20, 10]]);
+        assert_eq!(s.connection_dots(), BTreeSet::from([[10, 0]]));
+        let nets = s.wire_nets();
+        assert_eq!(nets[0], nets[1], "the T is joined, so it must show a dot");
+        assert_ne!(nets[0], nets[2], "the crossing isn't, so it hops instead");
     }
 
     #[test]
