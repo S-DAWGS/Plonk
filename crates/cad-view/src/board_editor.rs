@@ -388,7 +388,7 @@ impl Editor {
                             self.tidy(pcb, cad_sch::Spacing::Compact);
                             ui.close_menu();
                         }
-                    }).response.on_hover_text("Lay the parts out neatly: spread out, or packed close");
+                    });
                 });
                 if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("Undo")).clicked(){
                     let undo = self.undo.pop().unwrap();

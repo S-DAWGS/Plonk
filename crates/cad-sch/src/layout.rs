@@ -109,9 +109,11 @@ pub fn tidy_board(pcb: &mut Pcb, spacing: Spacing) -> Result<Tidied, String> {
     let areas: Vec<f64> = sizes.iter().map(|s| (s[0] * s[1] * 100.).round()).collect();
     let order = connection_order(&areas, |a, b| nets[a].intersection(&nets[b]).count());
 
-    let (gap, margin) = match spacing {
-        Spacing::Spread => (3., 3.),
-        Spacing::Compact => (1.5, 2.),
+    // Rows sit further apart than parts in a row, leaving room for the
+    // name above each part and what it's for below.
+    let (gap, row_gap, margin) = match spacing {
+        Spacing::Spread => (3., 5., 3.),
+        Spacing::Compact => (1.5, 4., 2.),
     };
     let widest = sizes.iter().map(|s| s[0]).fold(0., f64::max);
     let mut grown = None;
@@ -126,7 +128,7 @@ pub fn tidy_board(pcb: &mut Pcb, spacing: Spacing) -> Result<Tidied, String> {
     };
     let rows = shelves(&order, &sizes, wrap, gap);
     let row_sizes: Vec<[f64; 2]> = rows.iter().map(|r| row_size(r, &sizes, gap)).collect();
-    let height = row_sizes.iter().map(|s| s[1]).sum::<f64>() + gap * (rows.len() - 1) as f64;
+    let height = row_sizes.iter().map(|s| s[1]).sum::<f64>() + row_gap * (rows.len() - 1) as f64;
     if height > room[1] + 1e-9 {
         if !plain {
             return place_one_by_one(pcb, &order);
@@ -154,7 +156,7 @@ pub fn tidy_board(pcb: &mut Pcb, spacing: Spacing) -> Result<Tidied, String> {
                     corners[i] = [x, y + (size[1] - sizes[i][1]) / 2.];
                     x += sizes[i][0] + gap + free;
                 }
-                y += size[1] + gap + spare;
+                y += size[1] + row_gap + spare;
             }
         }
         Spacing::Compact => {
@@ -168,7 +170,7 @@ pub fn tidy_board(pcb: &mut Pcb, spacing: Spacing) -> Result<Tidied, String> {
                     corners[i] = [x, y + (size[1] - sizes[i][1]) / 2.];
                     x += sizes[i][0] + gap;
                 }
-                y += size[1] + gap;
+                y += size[1] + row_gap;
             }
         }
     }

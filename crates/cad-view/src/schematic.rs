@@ -983,7 +983,7 @@ impl Editor {
                         self.tidy(cad_sch::Spacing::Compact);
                         ui.close_menu();
                     }
-                }).response.on_hover_text("Lay the parts out neatly. Every connection stays the same.");
+                });
                 if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
                     self.show_keys = !self.show_keys;
                 }
