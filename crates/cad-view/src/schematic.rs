@@ -814,6 +814,18 @@ impl Editor {
         self.design != self.saved
     }
 
+    /// The window title while the schematic shows: its file name, with a
+    /// dot while there are unsaved changes.
+    pub(crate) fn title(&self) -> String {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or("Untitled schematic".into(), |n| n.to_string_lossy().into_owned());
+        let dot = if self.dirty() { " •" } else { "" };
+        format!("{name}{dot} — Plonk")
+    }
+
     pub(crate) fn confirm_close(&mut self, scene: Option<&Path>) -> bool {
         use rfd::{MessageButtons, MessageDialogResult};
         if !self.dirty() {
@@ -1823,7 +1835,9 @@ mod tests {
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(editor.title(), "Untitled schematic — Plonk");
         editor.design.labels.insert([0, 0], "SIGNAL".into());
+        assert_eq!(editor.title(), "Untitled schematic • — Plonk");
         assert!(editor.save_to(path.clone()).is_err());
         assert!(editor.dirty());
         assert!(editor.recovery_contents().is_some());
@@ -1832,6 +1846,7 @@ mod tests {
         let new_path = scratch.path().join("New circuit.cassch");
         editor.save_to(new_path.clone()).unwrap();
         assert!(!editor.dirty());
+        assert_eq!(editor.title(), "New circuit.cassch — Plonk", "the title shows the saved name");
         assert_eq!(
             cad_sch::decode(&fs::read_to_string(new_path).unwrap()).unwrap(),
             editor.design

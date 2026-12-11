@@ -116,6 +116,11 @@ impl Workspace {
         Ok(Some(status))
     }
 
+    /// The window title in Electronics: the schematic you're working on.
+    pub(crate) fn title(&self) -> String {
+        self.schematic.title()
+    }
+
     pub(crate) fn set_status(&mut self, status: String) {
         self.status = status;
     }

@@ -240,6 +240,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
+    // Where each File → Open Autosave item points, in menu order.
+    #[cfg(target_os = "macos")]
+    let mut autosave_paths: Vec<std::path::PathBuf> = Vec::new();
     // Open where it was last time, or big on the main screen the first time.
     let screens: Vec<window_state::Screen> = events
         .primary_monitor()
@@ -598,6 +601,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             native_menu = recent_menu::RecentMenu::install(native_events.clone());
             if let Some(menu) = native_menu.as_mut() {
                 menu.update(files.recent());
+                autosave_paths = refresh_autosaves(menu, &files);
             }
         }
         #[cfg(target_os = "macos")]
@@ -613,6 +617,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
                     recent_to_open = files.recent().get(index).cloned();
+                    None
+                }
+                FileCommand::Autosave(index) => {
+                    if let Some(path) = autosave_paths.get(index) {
+                        recovery = files::RecoveryQueue::open_at(&files, path);
+                        recovery_error = None;
+                        if recovery.is_empty() {
+                            modeling.status = Some("That autosave is gone or open in another window.".into());
+                        }
+                    }
                     None
                 }
                 FileCommand::ClearRecent => {
@@ -635,6 +649,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(event, WindowEvent::Focused(true)) {
             if let Some(menu) = native_menu.as_mut() {
                 menu.update(files.recent());
+                autosave_paths = refresh_autosaves(menu, &files);
             }
         }
         // Native file drags report paths, not pointer coordinates. Highlight the
@@ -1245,6 +1260,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if electronics.tab.is_some() && recovery.is_empty() {
                     params::publish(&doc);
+                    let new_title = electronics.title();
+                    if new_title != title {
+                        title = new_title;
+                        window.set_title(&title);
+                    }
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
@@ -2371,6 +2391,14 @@ fn duplicate(
     inspector.select_body(doc, copy);
     modeling.move_body(Some(copy));
     format!("Duplicated {name}. Drag it away, or press Tab to type how far.")
+}
+
+/// Refill File → Open Autosave; returns where each item points.
+#[cfg(target_os = "macos")]
+fn refresh_autosaves(menu: &mut recent_menu::RecentMenu, files: &files::Files) -> Vec<std::path::PathBuf> {
+    let (paths, labels): (Vec<_>, Vec<_>) = files.autosaves().into_iter().unzip();
+    menu.update_autosaves(&labels);
+    paths
 }
 
 fn change_mode(

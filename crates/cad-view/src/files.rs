@@ -69,6 +69,23 @@ impl RecoveryQueue {
         Self { candidates, selected: 0 }
     }
 
+    /// The recovery dialog with one autosave already picked, from File →
+    /// Open Autosave.
+    pub(crate) fn open_at(files: &Files, path: &std::path::Path) -> Self {
+        let mut queue = Self::open(files);
+        queue.selected = queue
+            .candidates
+            .iter()
+            .position(|backup| backup.path == path)
+            .unwrap_or(0);
+        queue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_path(&self) -> Option<&std::path::Path> {
+        self.candidates.get(self.selected).map(|b| b.path.as_path())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
@@ -221,6 +238,20 @@ impl Files {
 
     pub fn recovery_candidates(&self) -> Vec<Backup> {
         Backup::candidates(&self.root)
+    }
+
+    /// Autosaves for File → Open Autosave, newest first: where each is,
+    /// and how it reads in the menu ("Box.cadscene · 5 min ago").
+    pub fn autosaves(&self) -> Vec<(PathBuf, String)> {
+        let live = self.backup.as_ref().map(|b| b.path.clone());
+        self.recovery_candidates()
+            .into_iter()
+            .filter(|b| Some(&b.path) != live.as_ref())
+            .map(|b| {
+                let label = format!("{} · {}", b.title(), recovery::age(b.modified()));
+                (b.path, label)
+            })
+            .collect()
     }
 
     pub fn recover(&mut self, doc: &mut Document, backup: Backup) -> Result<(), String> {
@@ -1164,6 +1195,30 @@ mod dxf_import_tests {
         let next_edit = due + std::time::Duration::from_secs(1);
         assert_eq!(files.autosave(&doc, files.unsaved(&doc), next_edit), (Some(next_edit + AUTOSAVE_INTERVAL), None));
         assert!(matches!(files.autosave_status(), AutosaveStatus::Pending));
+    }
+
+    #[test]
+    fn open_autosave_lists_autosaves_apart_and_picks_the_chosen_one() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let doc = Document::default();
+        let files = files_for_autosave(scratch.path(), &doc);
+        let backup_doc = Document::from_bodies(vec![Body::new([0.; 3], [3.; 3]).unwrap()]);
+        let source = scratch.path().join("Film developer.cadscene");
+        let named = Backup::write(scratch.path(), None, Some(&source), &backup_doc).unwrap();
+        let untitled = Backup::write(scratch.path(), None, None, &backup_doc).unwrap();
+        let (named_path, untitled_path) = (named.path.clone(), untitled.path.clone());
+        drop(named);
+        drop(untitled);
+        let autosaves = files.autosaves();
+        assert_eq!(autosaves.len(), 2);
+        assert!(autosaves.iter().any(|(p, label)| *p == named_path && label.starts_with("Film developer.cadscene · ")));
+        assert!(autosaves.iter().any(|(_, label)| label.starts_with("Untitled · ")));
+        // Autosaves never show up as recent files.
+        assert!(files.recent().iter().all(|p| *p != named_path && *p != untitled_path));
+        for path in [&named_path, &untitled_path] {
+            let queue = RecoveryQueue::open_at(&files, path);
+            assert_eq!(queue.selected_path(), Some(path.as_path()));
+        }
     }
 
     #[test]
