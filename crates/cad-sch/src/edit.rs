@@ -116,7 +116,9 @@ impl Schematic {
             self.wires.truncate(routed_from);
             let reference = self.symbols[i].reference.clone();
             for &(from, to) in &reroute {
-                let Some(number) = new_pins.get(&from) else { continue };
+                let Some(number) = new_pins.get(&from) else {
+                    continue;
+                };
                 let Some((name, _)) = nets_before
                     .nets
                     .iter()
@@ -175,7 +177,9 @@ impl Schematic {
             .find(|(_, s)| {
                 let (lo, hi) = s.extent();
                 (lo[0] + 1..=hi[0] - 1).contains(&at[0]) && (lo[1]..=hi[1]).contains(&at[1])
-                    || rail(&s.part) && (lo[0]..=hi[0]).contains(&at[0]) && (lo[1]..=hi[1]).contains(&at[1])
+                    || rail(&s.part)
+                        && (lo[0]..=hi[0]).contains(&at[0])
+                        && (lo[1]..=hi[1]).contains(&at[1])
             })
             .map(|(i, _)| i)
     }
@@ -201,7 +205,10 @@ impl Schematic {
         for s in self.symbols.iter().filter(|s| !rail(&s.part)) {
             let info = library::info_for(&s.part);
             let shelf = info.map_or(usize::MAX, |i| {
-                Category::ALL.iter().position(|c| *c == i.category).unwrap_or(0)
+                Category::ALL
+                    .iter()
+                    .position(|c| *c == i.category)
+                    .unwrap_or(0)
             });
             let line = lines
                 .entry((shelf, s.part.as_str(), s.value.as_str()))
@@ -227,7 +234,11 @@ impl Schematic {
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\n",
                 line.references.len(),
-                if line.title.is_empty() { &line.part } else { line.title },
+                if line.title.is_empty() {
+                    &line.part
+                } else {
+                    line.title
+                },
                 line.value,
                 line.references.join(", ")
             ));
@@ -300,7 +311,9 @@ fn keywords(id: &str) -> &'static str {
         "SOIC-8" => "chip ic op-amp eeprom timer 555",
         "RPi_Pico" => "microcontroller mcu rp2040 raspberry board",
         "XIAO_ESP32C3" => "microcontroller mcu wifi bluetooth esp32 board",
-        "ESP32_DevKitC" => "microcontroller mcu wifi bluetooth esp32 wroom devkit board arduino i2c spi uart",
+        "ESP32_DevKitC" => {
+            "microcontroller mcu wifi bluetooth esp32 wroom devkit board arduino i2c spi uart"
+        }
         "PCA9685_Servo" => "servo driver pwm i2c 16 channel led dimmer controller",
         "TB6612_Pololu" => "motor driver h-bridge dc motor dual controller",
         "MOSFET_30A" => "mosfet switch module heater load relay pwm high power",
@@ -341,12 +354,17 @@ pub fn search(query: &str) -> Vec<PartMatch> {
     for (order, (id, title, category)) in candidates.enumerate() {
         let pins = Symbol::new(id, "", "", [0, 0]).pins();
         let (lid, ltitle) = (id.to_lowercase(), title.to_lowercase());
-        let shelf = category.map_or("power symbols", |c| c.title()).to_lowercase();
+        let shelf = category
+            .map_or("power symbols", |c| c.title())
+            .to_lowercase();
         let mut score = 0;
         let mut why = None;
         let mut every = true;
         for &word in &words {
-            let starts = |text: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(word));
+            let starts = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.starts_with(word))
+            };
             let best = if starts(&ltitle) || starts(&lid) {
                 30
             } else if ltitle.contains(word) || lid.contains(word) {
@@ -382,7 +400,13 @@ pub fn search(query: &str) -> Vec<PartMatch> {
             },
         ));
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Ties go to the shorter, more specific title: "servo" lists the servo
+    // before the servo driver.
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.2.title.len().cmp(&b.2.title.len()))
+            .then(a.1.cmp(&b.1))
+    });
     found.into_iter().map(|(_, _, m)| m).collect()
 }
 
@@ -392,7 +416,11 @@ mod tests {
 
     fn pin(s: &Schematic, i: usize, number: &str) -> Point {
         let symbol = &s.symbols[i];
-        let pin = symbol.pins().into_iter().find(|p| p.number == number).unwrap();
+        let pin = symbol
+            .pins()
+            .into_iter()
+            .find(|p| p.number == number)
+            .unwrap();
         symbol.pin_at(&pin)
     }
 
@@ -495,7 +523,9 @@ mod tests {
         assert_eq!(servos.references.len(), 9);
         // Natural order: M9 before M10.
         assert_eq!(servos.references.last().unwrap(), "M9");
-        assert!(s.bom_text().contains("9\tTowerPro MG90S servo\tMG90S\tM1, M2"));
+        assert!(s
+            .bom_text()
+            .contains("9\tTowerPro MG90S servo\tMG90S\tM1, M2"));
         assert!(!s.bom_text().contains("GND"));
     }
 
@@ -507,6 +537,7 @@ mod tests {
         assert_eq!(first("float"), Some("A3144"));
         assert_eq!(first("buck"), Some("XL4015_Buck"));
         assert_eq!(first("ground"), Some("GND"));
+        assert_eq!(first("servo"), Some("Servo_MG90S"));
         // Every word must match: "servo driver" is the PCA9685, not the servo.
         assert_eq!(first("servo driver"), Some("PCA9685_Servo"));
         let sda = search("SDA");

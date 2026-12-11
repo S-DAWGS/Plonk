@@ -503,7 +503,7 @@ impl Editor {
         if self.selected_wire.is_some_and(|w| w < self.design.wires.len()) {
             ui.strong("Wire");
             ui.weak("Delete or Backspace removes it.");
-            if ui.button("🗑 Remove wire").clicked() {
+            if ui.button("Remove wire").clicked() {
                 self.delete_selected();
             }
             return;
@@ -551,16 +551,16 @@ impl Editor {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("⟲ Turn  R").clicked() {
+            if ui.button("Turn  R").clicked() {
                 self.turn_selected(false);
             }
-            if ui.button("⇋ Flip  F").clicked() {
+            if ui.button("Flip  F").clicked() {
                 self.turn_selected(true);
             }
-            if ui.button("⧉ Duplicate  ⌘D").clicked() {
+            if ui.button("Duplicate  ⌘D").clicked() {
                 self.duplicate_selected();
             }
-            if ui.button("🗑 Remove  ⌫").clicked() {
+            if ui.button("Remove  ⌫").clicked() {
                 self.delete_selected();
             }
         });
@@ -805,7 +805,7 @@ impl Editor {
                 }
                 ui.separator();
                 if ui
-                    .button(egui::RichText::new("＋ Add part").strong())
+                    .button(egui::RichText::new("+ Add part").strong())
                     .on_hover_text("Search every part by name, use or pin. Shortcut: A")
                     .clicked()
                 {
@@ -872,7 +872,7 @@ impl Editor {
                     if ui
                         .add_sized(
                             [ui.available_width(), 30.],
-                            egui::Button::new(egui::RichText::new("＋ Add part    A").strong()),
+                            egui::Button::new(egui::RichText::new("+ Add part    (A)").strong()),
                         )
                         .clicked()
                     {
@@ -906,10 +906,27 @@ impl Editor {
                         self.test_panel(ui);
                     }
                     ui.separator();
-                    ui.strong(format!("Electrical checks · {}", issues.len()));
+                    // Unwired pins are normal while drawing: one line per part.
+                    let mut unwired = std::collections::BTreeMap::<String, usize>::new();
+                    let mut problems = Vec::new();
+                    for issue in &issues {
+                        if issue.rule == cad_sch::Rule::UnconnectedPin {
+                            let part = issue.detail.split(' ').next().unwrap_or("").to_owned();
+                            *unwired.entry(part).or_default() += 1;
+                        } else {
+                            problems.push(&issue.detail);
+                        }
+                    }
+                    ui.strong(format!("Electrical checks · {}", problems.len()));
                     egui::ScrollArea::vertical().id_source("erc").max_height(200.).show(ui, |ui| {
-                        for issue in &issues {
-                            ui.colored_label(AMBER, &issue.detail);
+                        for detail in problems {
+                            ui.colored_label(AMBER, detail);
+                        }
+                        for (part, n) in &unwired {
+                            ui.weak(format!(
+                                "{part}: {n} pin{} not wired yet",
+                                if *n == 1 { "" } else { "s" }
+                            ));
                         }
                     });
                 });
@@ -1385,6 +1402,12 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
     };
     let (lo, hi) = s.extent();
     let middle = f64::from(lo[0] + hi[0]) / 2.;
+    if sideways {
+        // Pins run up and down, so the names go beside the part.
+        let right = canvas.screen([f64::from(hi[0]), f64::from(s.at[1])]) + Vec2::new(8., 0.);
+        p.text(right, egui::Align2::LEFT_BOTTOM, &s.reference, egui::FontId::proportional(13.), theme);
+        p.text(right + Vec2::new(0., 2.), egui::Align2::LEFT_TOP, &s.value, egui::FontId::proportional(11.), theme);
+    } else {
     p.text(
         canvas.screen([middle, f64::from(hi[1])]) + Vec2::new(0., -4.),
         egui::Align2::CENTER_BOTTOM,
@@ -1399,6 +1422,7 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
         egui::FontId::proportional(11.),
         theme,
     );
+    }
     for pin in pins {
         let [x, y] = pin.offset;
         let left = x < 0;
@@ -1416,23 +1440,26 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
             } else {
                 format!("{} {}", pin.number, pin.name)
             };
-            let at = point(if left { -3 } else { 3 }, y);
+            // Start at the body's edge and run outward along the lead, so
+            // long names never cover the body.
+            let edge = xy(if left { -2.3 } else { 2.3 }, f64::from(y));
+            let out = xy(if left { -4. } else { 4. }, f64::from(y)) - edge;
             if sideways {
-                // Up the lead, reading bottom to top.
+                // Up or down the lead, reading bottom to top.
                 let galley = p.layout_no_wrap(title, egui::FontId::monospace(8.), theme);
                 let size = galley.size();
+                let y = if out.y < 0. { edge.y - 1. } else { edge.y + size.x + 1. };
                 p.add(
-                    egui::epaint::TextShape::new(at + Vec2::new(-size.y - 1., size.x / 2.), galley, theme)
+                    egui::epaint::TextShape::new(Pos2::new(edge.x - size.y - 1., y), galley, theme)
                         .with_angle(-std::f32::consts::FRAC_PI_2),
                 );
             } else {
-                p.text(
-                    at + Vec2::new(0., -3.),
-                    egui::Align2::CENTER_BOTTOM,
-                    title,
-                    egui::FontId::monospace(8.),
-                    theme,
-                );
+                let (anchor, nudge) = if out.x < 0. {
+                    (egui::Align2::RIGHT_BOTTOM, Vec2::new(-1., -2.))
+                } else {
+                    (egui::Align2::LEFT_BOTTOM, Vec2::new(1., -2.))
+                };
+                p.text(edge + nudge, anchor, title, egui::FontId::monospace(8.), theme);
             }
         }
     }
