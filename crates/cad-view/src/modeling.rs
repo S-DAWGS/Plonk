@@ -1475,7 +1475,9 @@ impl Modeling {
         allow_mesh_move: bool,
     ) -> (Vec<(BodyId, Body)>, Option<(BodyId, Point)>) {
         if let Tool::Move { id, offset } = self.tool {
+            // A board's pieces all move, so it takes the exact preview.
             if allow_mesh_move
+                && !crate::board::is_board_piece(doc, id)
                 && self.grip_drag.is_some()
                 && offset != [0.; 3]
                 && offset.iter().all(|value| value.is_finite())
@@ -1535,6 +1537,20 @@ impl Modeling {
                 // The second body of a combine becomes part of the first.
                 if let Tool::Combine { tool, .. } = self.tool {
                     bodies.retain(|(id, _)| *id != tool);
+                }
+            }
+        }
+        // Moving or turning one piece of a circuit board shows the whole
+        // board going with it.
+        if let Some((id, motion)) = self
+            .tool_motion(doc)
+            .filter(|(id, _)| crate::board::is_board_piece(doc, *id))
+        {
+            for (other, body) in &mut bodies {
+                if *other != id && crate::board::is_board_piece(doc, *other) {
+                    if let Ok(moved) = body.moved(&motion) {
+                        *body = moved;
+                    }
                 }
             }
         }
@@ -1903,6 +1919,20 @@ impl Modeling {
         self.cancel();
         self.status = None;
         self.tool = Tool::CombinePick { first: selected };
+    }
+
+    /// The move or turn being previewed: which body, and how it moves.
+    pub(crate) fn tool_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
+        match self.tool {
+            Tool::Move { id, offset } if offset != [0.; 3] => {
+                Some((id, Motion::translation(offset)))
+            }
+            Tool::Rotate { id, axis, angle } if angle % 360. != 0. => {
+                let body = &doc.bodies()[doc.index_of(id)?];
+                Some((id, Motion::rotation(axis, angle, body.centre())))
+            }
+            _ => None,
+        }
     }
 
     /// Move tool. Starts on `selected` when given, otherwise asks for a body.

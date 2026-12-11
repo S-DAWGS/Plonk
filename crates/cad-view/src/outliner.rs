@@ -119,6 +119,20 @@ impl Outliner {
                         for layer in 0..doc.layers().len() {
                             let group = ui.vertical(|ui| {
                                 self.layer_row(ui, doc, layer);
+                                if crate::board::is_board_layer(doc, layer)
+                                    && ui
+                                        .small_button("Copy board as one part")
+                                        .on_hover_text("Adds the whole circuit board, parts and all, as one solid on the Parts layer. Use it to cut a pocket in a case, join it to a model, or export it.")
+                                        .clicked()
+                                {
+                                    self.status = Some(match crate::board::copy_as_one(doc, kernel) {
+                                        Ok((id, name)) => {
+                                            clicked = Some(id);
+                                            format!("Added {name} as one part. ⌘Z takes it away.")
+                                        }
+                                        Err(error) => format!("Couldn't copy the board: {error}"),
+                                    });
+                                }
                                 ui.indent(("layer items", layer), |ui| {
                                     let bodies: Vec<BodyId> = doc
                                         .ids()
