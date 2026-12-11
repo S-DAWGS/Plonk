@@ -456,6 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         electronics.file_command(command.tag(), files.path.as_deref());
                     }
                 }
+                MenuRoute::ElectronicsEdit => electronics.edit_command(command.tag()),
                 MenuRoute::Ignore => return,
                 MenuRoute::SelectText => {
                     // ⌘A while editing text must not select every body.

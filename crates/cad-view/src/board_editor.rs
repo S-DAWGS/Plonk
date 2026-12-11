@@ -13,7 +13,7 @@ const TOP: Color32 = Color32::from_rgb(243, 119, 104);
 const BOTTOM: Color32 = Color32::from_rgb(111, 160, 245);
 const OTHER: Color32 = Color32::from_rgb(66, 78, 97);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
     Schematic,
     Board,
@@ -50,6 +50,13 @@ impl Workspace {
     pub(crate) fn open_schematic(&mut self, path: PathBuf) {
         self.schematic.use_file(path);
         self.tab = Some(Tab::Schematic);
+    }
+
+    /// Edit menu commands (Undo, Redo, Duplicate) for the schematic.
+    pub(crate) fn edit_command(&mut self, tag: i32) {
+        if self.tab == Some(Tab::Schematic) {
+            self.schematic.edit_command(tag);
+        }
     }
 
     pub(crate) fn file_command(&mut self, tag: i32, scene: Option<&Path>) {
@@ -167,22 +174,23 @@ impl Workspace {
         });
         match self.tab {
             Some(Tab::Schematic) => {
-                if self.schematic.show(ctx, scene) {
+                let request = self.schematic.show(ctx, scene);
+                if request != schematic::Request::Nothing {
                     let before = self.pcb.clone();
                     let design = self.schematic.design();
                     match design.update_board_from(&mut self.pcb, self.synced.as_ref()) {
-                        Ok(removed) => {
+                        Ok(update) => {
                             if before != self.pcb {
                                 self.board.checkpoint_with_sync(before, self.synced.clone());
                             }
                             self.board.invalidate();
                             self.synced = Some(design.clone());
-                            self.status = if removed > 0 {
-                                format!("Board updated. {removed} changed tracks or vias need rerouting.")
-                            } else {
-                                "Board updated from the schematic.".into()
+                            self.status = board_status(update);
+                            // Leaving the electronics tabs builds the board in 3D.
+                            self.tab = match request {
+                                schematic::Request::ShowIn3D => None,
+                                _ => Some(Tab::Board),
                             };
-                            self.tab = Some(Tab::Board);
                             ctx.request_repaint();
                         }
                         Err(error) => self.status = error,
@@ -202,6 +210,18 @@ impl Workspace {
         }
         self.tester.show(ctx);
     }
+}
+
+/// What the board got from the schematic, in words.
+fn board_status(update: cad_sch::BoardUpdate) -> String {
+    let mut parts = vec!["Board updated from the schematic.".to_owned()];
+    if let Some([w, h]) = update.grown {
+        parts.push(format!("It grew to {w} × {h} mm so every part fits."));
+    }
+    if update.removed > 0 {
+        parts.push(format!("{} changed tracks or vias need rerouting.", update.removed));
+    }
+    parts.join(" ")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -899,5 +919,57 @@ mod tests {
         assert!(!editor.commit_route(&mut pcb, editor.anchor.unwrap(), [0., 0.], false));
         assert_eq!(pcb, before);
         assert!(route::drc(&pcb).is_empty());
+    }
+
+    #[test]
+    fn show_in_3d_grows_the_board_for_big_parts_and_leaves_for_3d() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace {
+            tab: Some(Tab::Schematic),
+            ..Workspace::default()
+        };
+        let design = workspace.schematic.design_mut();
+        design.place("LRS-200-12", [0, 0]).unwrap();
+        design.place("ESP32_DevKitC", [40, 0]).unwrap();
+        design.symbols[0].purpose = "12 V supply".into();
+        let frame = |workspace: &mut Workspace, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| workspace.show(ctx, None),
+            )
+        };
+        frame(&mut workspace, Vec::new());
+        let output = frame(&mut workspace, Vec::new());
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, "Show in 3D"))
+            .expect("a Show in 3D button");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: button,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut workspace, vec![egui::Event::PointerMoved(button), press(true)]);
+        frame(&mut workspace, vec![press(false)]);
+        assert_eq!(workspace.tab, None, "off to the 3D view");
+        assert!(workspace.status.contains("grew"), "{}", workspace.status);
+        assert_eq!(workspace.pcb.footprints.len(), 2);
+        assert_eq!(workspace.pcb.footprint("PS1").unwrap().purpose, "12 V supply");
+        assert!(workspace.board_dirty(), "so leaving builds the board in 3D");
     }
 }

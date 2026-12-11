@@ -201,7 +201,7 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
         let value = sym.value.as_str();
         let me = Some(i);
         match sym.part.as_str() {
-            "R_0805" | "R_0603" => match parse_si(value) {
+            "R_0805" | "R_0603" | "R_Axial" => match parse_si(value) {
                 Some(ohms) if ohms > 0. => {
                     let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                     c.add(me, Kind::Resistor { a, b, ohms });
@@ -336,6 +336,65 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 // About 80 mA with Wi-Fi on.
                 c.add(me, Kind::Resistor { a: out, b: gnd, ohms: 3.3 / 0.08 });
             }
+            "ESP32_DevKitC" => {
+                // The DevKitC's own AMS1117 makes 3V3 from the 5V pin.
+                let (five, gnd, out) = (pin(&mut c, r, "19"), pin(&mut c, r, "20"), pin(&mut c, r, "1"));
+                for other in ["14", "26"] {
+                    let a = pin(&mut c, r, other);
+                    c.add(None, Kind::Resistor { a, b: gnd, ohms: STRAP });
+                }
+                c.add(
+                    me,
+                    Kind::Regulator {
+                        input: five,
+                        output: out,
+                        ground: gnd,
+                        volts: 3.3,
+                        dropout: 1.1,
+                        boost: false,
+                    },
+                );
+                // About 150 mA with Wi-Fi on.
+                c.add(me, Kind::Resistor { a: out, b: gnd, ohms: 3.3 / 0.15 });
+            }
+            "LRS-200-12" => {
+                let volts = parse_volts(value).unwrap_or(12.);
+                let (p, m) = (pin(&mut c, r, "7"), pin(&mut c, r, "4"));
+                c.add(me, Kind::Source { p, m, volts });
+                // The other +V and −V terminals are joined inside.
+                for (other, to) in [("8", p), ("9", p), ("5", m), ("6", m)] {
+                    let a = pin(&mut c, r, other);
+                    c.add(None, Kind::Resistor { a, b: to, ohms: STRAP });
+                }
+            }
+            "XL4015_Buck" => {
+                // Tested like a regulator. A real buck draws less from its input
+                // than it gives out, so the supply's current here is on the safe side.
+                let (input, gnd, out) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"), pin(&mut c, r, "3"));
+                let out_minus = pin(&mut c, r, "4");
+                c.add(None, Kind::Resistor { a: out_minus, b: gnd, ohms: STRAP });
+                c.add(
+                    me,
+                    Kind::Regulator {
+                        input,
+                        output: out,
+                        ground: gnd,
+                        volts: regulator_volts(value).unwrap_or(5.),
+                        dropout: 1.5,
+                        boost: false,
+                    },
+                );
+            }
+            "Fuse_Inline" => {
+                let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
+                c.add(None, Kind::Resistor { a, b, ohms: STRAP });
+            }
+            "PCA9685_Servo" | "TB6612_Pololu" | "MOSFET_30A" | "MOSFET_D4184" | "DS18B20_Probe"
+            | "A3144" | "Servo_MG90S" | "Motor_JGA25-370" | "Pump_R385" | "Heater_12V" => c.note(
+                r,
+                Level::Note,
+                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
+            ),
             "USB_C_Power" => {
                 let (p, m) = (pin(&mut c, r, "A9"), pin(&mut c, r, "A12"));
                 c.add(me, Kind::Source { p, m, volts: 5. });
@@ -855,7 +914,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
             Kind::Regulator { input, output, ground: g, volts, dropout, .. } => {
                 let vin = v(input) - v(g);
                 let vout = v(output) - v(g);
-                let chip = matches!(sym.part.as_str(), "RPi_Pico" | "XIAO_ESP32C3");
+                let chip = matches!(sym.part.as_str(), "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC");
                 if let Some(max) = ratings.volts.filter(|&m| vin > m) {
                     say(Level::Bad, format!(
                         "{r} gets {} in, but takes at most {}. It'll be damaged.",
@@ -1133,15 +1192,48 @@ pub enum Setup {
     None,
 }
 
+/// Whether the circuit test models `part` (others are left out with a note).
+pub fn simulated(part: &str) -> bool {
+    matches!(
+        part,
+        "R_0805"
+            | "R_0603"
+            | "R_Axial"
+            | "C_0805"
+            | "C_0603"
+            | "LED_0805"
+            | "LED_0603"
+            | "LED_5mm"
+            | "D_SOD-123"
+            | "D_SMA"
+            | "2N7002"
+            | "AMS1117"
+            | "TO-220"
+            | "RPi_Pico"
+            | "XIAO_ESP32C3"
+            | "ESP32_DevKitC"
+            | "USB_C_Power"
+            | "BarrelJack"
+            | "JST_PH_2"
+            | "TerminalBlock_2"
+            | "Button_6mm"
+            | "LRS-200-12"
+            | "XL4015_Buck"
+            | "Fuse_Inline"
+    )
+}
+
 pub fn setup_for(part: &str) -> Setup {
     match part {
         "LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA" | "Button_6mm" => {
             Setup::Series
         }
-        "R_0805" | "R_0603" | "C_0805" | "C_0603" => Setup::Across,
-        "AMS1117" | "TO-220" | "RPi_Pico" | "XIAO_ESP32C3" => Setup::Regulator,
+        "R_0805" | "R_0603" | "R_Axial" | "C_0805" | "C_0603" => Setup::Across,
+        "AMS1117" | "TO-220" | "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" | "XL4015_Buck" => {
+            Setup::Regulator
+        }
         "2N7002" => Setup::Switch,
-        "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" => Setup::Supply,
+        "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12" => Setup::Supply,
         _ => Setup::None,
     }
 }
@@ -1238,12 +1330,18 @@ pub fn bench(part: &str, value: &str, b: Bench) -> Result<BenchReport, String> {
                 "AMS1117" => ("3", "1", "2"),
                 "TO-220" => ("1", "2", "3"),
                 "RPi_Pico" => ("40", "38", "36"),
+                "ESP32_DevKitC" => ("19", "20", "1"),
+                "XL4015_Buck" => ("1", "2", "3"),
                 _ => ("14", "13", "12"),
             };
             tie(&mut s, &dut, input, &plus);
             tie(&mut s, &dut, gnd, "GND");
             tie(&mut s, &dut, output, "OUT");
-            let vout = regulator_volts(value).unwrap_or(if part == "TO-220" { 5. } else { 3.3 });
+            if part == "XL4015_Buck" {
+                tie(&mut s, &dut, "4", "GND");
+            }
+            let vout = regulator_volts(value)
+                .unwrap_or(if matches!(part, "TO-220" | "XL4015_Buck") { 5. } else { 3.3 });
             if b.load_amps > 0. {
                 resistor(&mut s, vout / b.load_amps, 30, "OUT", "GND")?;
             }
@@ -1268,9 +1366,10 @@ pub fn bench(part: &str, value: &str, b: Bench) -> Result<BenchReport, String> {
         Setup::Supply => {
             let (p, m) = match part {
                 "USB_C_Power" => ("A9", "A12"),
+                "LRS-200-12" => ("7", "4"),
                 _ => ("1", "2"),
             };
-            if matches!(part, "JST_PH_2" | "TerminalBlock_2" | "BarrelJack") {
+            if matches!(part, "JST_PH_2" | "TerminalBlock_2" | "BarrelJack" | "LRS-200-12") {
                 s.symbols[0].value = format!("{}V", trim_num(supply));
             }
             let volts = if part == "USB_C_Power" { 5. } else { supply };
@@ -1721,5 +1820,53 @@ mod tests {
             let out = bench(info.id, &value, Bench::default());
             assert_eq!(out.is_err(), setup_for(info.id) == Setup::None, "{}: {out:?}", info.id);
         }
+    }
+
+    #[test]
+    fn film_developer_power_chain() {
+        // Mains supply → fuse → buck to 5 V → ESP32 DevKitC, plus a DS18B20
+        // on a 4.7k pull-up and a pump the test leaves out.
+        let mut s = Schematic::default();
+        for (part, x) in [
+            ("LRS-200-12", 0),
+            ("Fuse_Inline", 40),
+            ("XL4015_Buck", 80),
+            ("ESP32_DevKitC", 120),
+            ("R_Axial", 160),
+            ("DS18B20_Probe", 200),
+            ("Pump_R385", 240),
+        ] {
+            s.place(part, [x, 0]).unwrap();
+        }
+        for (r, n, net) in [
+            ("PS1", "7", "12V_RAW"),
+            ("PS1", "4", "GND"),
+            ("F1", "1", "12V_RAW"),
+            ("F1", "2", "VFUSED"),
+            ("U1", "1", "VFUSED"),
+            ("U1", "2", "GND"),
+            ("U1", "3", "5V_BUS"),
+            ("U2", "19", "5V_BUS"),
+            ("U2", "20", "GND"),
+            ("U2", "1", "3V3_BUS"),
+            ("R1", "1", "3V3_BUS"),
+            ("R1", "2", "DQ"),
+            ("U3", "3", "3V3_BUS"),
+            ("U3", "2", "DQ"),
+            ("U3", "1", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!((report.volts["VFUSED"] - 12.).abs() < 1e-2, "{report:?}");
+        assert!((report.volts["5V_BUS"] - 5.).abs() < 1e-6, "{report:?}");
+        assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6, "{report:?}");
+        assert_eq!(report.part("U2").unwrap().level, Level::Good, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.text.contains("M1") && f.text.contains("isn't simulated")));
+        // A buck set to 5 V on the bench.
+        let buck = bench("XL4015_Buck", "5V", Bench { supply: 12., load_amps: 1., ..Bench::default() }).unwrap();
+        assert!(buck.findings.iter().all(|f| f.level != Level::Bad), "{:?}", buck.findings);
+        let psu = bench("LRS-200-12", "12V", Bench { supply: 12., load_amps: 2., ..Bench::default() }).unwrap();
+        assert!(psu.findings.iter().all(|f| f.level != Level::Bad), "{:?}", psu.findings);
     }
 }

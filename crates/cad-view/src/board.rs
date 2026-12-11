@@ -238,10 +238,11 @@ pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
         match Body::extrude_profile(polygon(&corners, base), height) {
             Ok(body) => pieces.push(Piece {
                 body,
-                name: if fp.value.is_empty() {
-                    fp.reference.clone()
-                } else {
-                    format!("{} · {}", fp.reference, fp.value)
+                name: match (fp.purpose.is_empty(), fp.value.is_empty()) {
+                    (false, true) => format!("{} · {}", fp.reference, fp.purpose),
+                    (false, false) => format!("{} · {} ({})", fp.reference, fp.purpose, fp.value),
+                    (true, true) => fp.reference.clone(),
+                    (true, false) => format!("{} · {}", fp.reference, fp.value),
                 },
             }),
             Err(_) => flat += 1,

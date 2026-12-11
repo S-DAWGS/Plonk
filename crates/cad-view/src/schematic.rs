@@ -1,11 +1,15 @@
 //! The schematic canvas and .cassch file controls.
+mod keys;
+
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::document_save::{self, Revision};
-use crate::part_tester::{level_colour, picker};
+use crate::part_tester::{level_colour, picker, ratings_text};
+use cad_pcb::library;
 use cad_sch::{
     sim::{self, Level},
-    Point, Schematic, Symbol,
+    Paint, Point, Schematic, Symbol, WireColour,
 };
+use keys::{Action, WirePath};
 use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Vec2};
 use std::{
     collections::BTreeSet,
@@ -15,6 +19,8 @@ use std::{
 pub(crate) const INK: Color32 = Color32::from_rgb(219, 232, 244);
 pub(crate) const MINT: Color32 = Color32::from_rgb(99, 212, 183);
 pub(crate) const AMBER: Color32 = Color32::from_rgb(246, 188, 108);
+/// "Used for" names on the sheet: warm, so they read apart from values.
+pub(crate) const PURPOSE: Color32 = Color32::from_rgb(255, 205, 150);
 pub(crate) const BG: Color32 = Color32::from_rgb(17, 25, 38);
 
 #[derive(Clone, Copy)]
@@ -115,7 +121,17 @@ fn zoom_at(zoom: &mut f32, pan: &mut Vec2, factor: f32, anchor: Vec2) {
 
 const EMPTY_FRAME: ([f64; 2], [f64; 2]) = ([-34., -23.], [34., 23.]);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What the schematic asks the electronics workspace to do this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Nothing,
+    /// Update the board from the schematic and show it.
+    SendToBoard,
+    /// Update the board, then go to the 3D Design view to see it built.
+    ShowIn3D,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
     Pan,
     Place,
@@ -132,7 +148,22 @@ pub(crate) struct Editor {
     revision: Option<Revision>,
     diagnostics: Diagnostics,
     undo: Vec<Schematic>,
+    redo: Vec<Schematic>,
     selected: Option<usize>,
+    /// A selected wire (an index into the design's wires).
+    selected_wire: Option<usize>,
+    /// A symbol being dragged: which one, where the drag began, and the design before it.
+    drag: Option<(usize, Point, Schematic)>,
+    /// The "Add part" search, when open.
+    quick: Option<Quick>,
+    /// A pin to ring on the sheet (symbol, pin number), from the pin list.
+    hover_pin: Option<(usize, String)>,
+    /// Where the pointer is on the sheet, so A adds a part there.
+    last_cursor: Option<(Point, Pos2)>,
+    /// The middle of the visible sheet, for the Add part button.
+    view_centre: (Point, Pos2),
+    /// Show the parts list instead of the library.
+    parts_list: bool,
     placing: String,
     search: String,
     /// The circuit test is showing.
@@ -143,12 +174,29 @@ pub(crate) struct Editor {
     test: Option<Tested>,
     tool: Tool,
     label: String,
-    wire_from: Option<Point>,
+    /// The wire being drawn, corner by corner.
+    wire: Option<WirePath>,
+    /// The shortcuts cheat sheet is open.
+    show_keys: bool,
+    /// How the sheet was last drawn, so tests can aim at a pin.
+    #[cfg(test)]
+    last_canvas: Option<Canvas>,
+    /// The text field being typed in already saved an undo step.
+    typing_saved: bool,
     repeat_placement: bool,
     frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
     pan: Vec2,
     status: String,
+}
+
+/// The "Add part" search box: what's typed, where the part goes, which result is lit.
+struct Quick {
+    query: String,
+    at: Point,
+    screen: Pos2,
+    highlight: usize,
+    focus: bool,
 }
 
 struct Tested {
@@ -168,7 +216,15 @@ impl Default for Editor {
             revision: None,
             diagnostics: Diagnostics::default(),
             undo: Vec::new(),
+            redo: Vec::new(),
             selected: None,
+            selected_wire: None,
+            drag: None,
+            quick: None,
+            hover_pin: None,
+            last_cursor: None,
+            view_centre: ([0, 0], Pos2::ZERO),
+            parts_list: false,
             placing: "R_0805".into(),
             search: String::new(),
             testing: false,
@@ -176,7 +232,11 @@ impl Default for Editor {
             test: None,
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
-            wire_from: None,
+            wire: None,
+            show_keys: false,
+            #[cfg(test)]
+            last_canvas: None,
+            typing_saved: false,
             repeat_placement: false,
             frame_bounds: EMPTY_FRAME,
             zoom: 1.,
@@ -189,6 +249,11 @@ impl Default for Editor {
 impl Editor {
     pub(crate) fn use_diagnostics(&mut self, diagnostics: Diagnostics) {
         self.diagnostics = diagnostics;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn design_mut(&mut self) -> &mut Schematic {
+        &mut self.design
     }
 
     pub(crate) fn design(&self) -> &Schematic {
@@ -210,8 +275,8 @@ impl Editor {
                 self.design = design;
                 self.path = Some(path);
                 self.undo.clear();
-                self.selected = None;
-                self.wire_from = None;
+                self.redo.clear();
+                self.clear_selection();
                 self.tool = Tool::Inspect;
                 self.fit_view();
                 self.status = "Schematic opened.".into();
@@ -260,6 +325,427 @@ impl Editor {
             self.undo.remove(0);
         }
         self.undo.push(design);
+        self.redo.clear();
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_wire = None;
+        self.wire = None;
+        self.drag = None;
+        self.hover_pin = None;
+    }
+
+    fn undo(&mut self) {
+        if let Some(design) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.design, design));
+            self.clear_selection();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(design) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.design, design));
+            self.clear_selection();
+        }
+    }
+
+    /// Edit menu commands while the schematic is showing: Undo, Redo, Duplicate.
+    pub(crate) fn edit_command(&mut self, tag: i32) {
+        match tag {
+            7 => self.undo(),
+            8 => self.redo(),
+            23 => self.duplicate_selected(),
+            _ => {}
+        }
+    }
+
+    /// Add `id` at `at`, select it and say what to do next.
+    fn add_part(&mut self, id: &str, at: Point) {
+        let before = self.design.clone();
+        match self.design.place(id, at) {
+            Ok(name) => {
+                self.remember(before);
+                self.clear_selection();
+                self.selected = Some(self.design.symbols.len() - 1);
+                self.tool = Tool::Inspect;
+                self.status = format!("Added {name}. Drag it to move it; R turns it, F flips it.");
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            self.status = "Select a part to duplicate it.".into();
+            return;
+        };
+        let (lo, hi) = self.design.symbols[i].extent();
+        let at = self.design.symbols[i].at;
+        let before = self.design.clone();
+        match self.design.duplicate_symbol(i, [at[0] + hi[0] - lo[0] + 4, at[1]]) {
+            Ok(copy) => {
+                self.remember(before);
+                self.clear_selection();
+                self.selected = Some(copy);
+                self.status = format!(
+                    "Duplicated {} as {}.",
+                    self.design.symbols[i].reference, self.design.symbols[copy].reference
+                );
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) {
+            self.checkpoint();
+            let gone = self.design.remove_symbol(i).map(|s| s.reference).unwrap_or_default();
+            self.clear_selection();
+            self.status = format!("Removed {gone}. Undo brings it back.");
+        } else if let Some(w) = self.selected_wire.filter(|&w| w < self.design.wires.len()) {
+            self.checkpoint();
+            self.design.remove_wire(w);
+            self.clear_selection();
+            self.status = "Removed the wire.".into();
+        }
+    }
+
+    /// Turn the selected part a quarter turn, or flip it.
+    fn turn_selected(&mut self, flip: bool) {
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            self.status = "Select a part to turn or flip it.".into();
+            return;
+        };
+        let before = self.design.clone();
+        let result = if flip {
+            self.design.mirror_symbol(i)
+        } else {
+            self.design.rotate_symbol(i)
+        };
+        match result {
+            Ok(()) if self.design != before => {
+                self.remember(before);
+                self.status.clear();
+            }
+            Ok(()) => {}
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn open_quick(&mut self, at: Point, screen: Pos2) {
+        self.quick = Some(Quick {
+            query: String::new(),
+            at,
+            screen,
+            highlight: 0,
+            focus: true,
+        });
+        self.tool = Tool::Inspect;
+        self.wire = None;
+    }
+
+    /// The "Add part" search: type, pick with the arrows, Enter adds it.
+    fn quick_popup(&mut self, ctx: &egui::Context) {
+        let Some(mut quick) = self.quick.take() else {
+            return;
+        };
+        let results = cad_sch::search(&quick.query);
+        let (down, up, enter, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        let last = results.len().saturating_sub(1);
+        if down {
+            quick.highlight = (quick.highlight + 1).min(last);
+        }
+        if up {
+            quick.highlight = quick.highlight.saturating_sub(1);
+        }
+        quick.highlight = quick.highlight.min(last);
+        let mut chosen = enter.then(|| results.get(quick.highlight).map(|m| m.id)).flatten();
+        let screen = ctx.screen_rect();
+        let pos = quick
+            .screen
+            .min(screen.max - Vec2::new(380., 460.))
+            .max(screen.min + Vec2::splat(8.));
+        let area = egui::Area::new(egui::Id::new("schematic-add-part"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(360.);
+                    ui.strong("Add a part");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut quick.query)
+                            .hint_text("Name, what it does, or a pin (e.g. SDA)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if quick.focus {
+                        edit.request_focus();
+                        quick.focus = false;
+                    }
+                    if edit.changed() {
+                        quick.highlight = 0;
+                    }
+                    if results.is_empty() {
+                        ui.weak("Nothing matches. Try fewer or other words.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_source("add-part-results")
+                        .max_height(340.)
+                        .show(ui, |ui| {
+                            for (k, m) in results.iter().enumerate().take(60) {
+                                let shelf = m.category.map_or("Power symbol", |c| c.title());
+                                let pins = if m.pins == 1 { "1 pin".into() } else { format!("{} pins", m.pins) };
+                                let detail = match &m.why {
+                                    Some(why) => format!("{shelf} · {pins} · {why}"),
+                                    None => format!("{shelf} · {pins}"),
+                                };
+                                let lit = k == quick.highlight;
+                                let r = ui.selectable_label(lit, egui::RichText::new(m.title).strong());
+                                ui.label(egui::RichText::new(detail).small().weak());
+                                if lit && (up || down) {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    chosen = Some(m.id);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.weak("↑ ↓ pick  ·  Enter adds  ·  Esc closes");
+                });
+            });
+        let clicked_away = area.response.clicked_elsewhere();
+        if let Some(id) = chosen {
+            self.add_part(id, quick.at);
+        } else if !escape && !clicked_away {
+            self.quick = Some(quick);
+        }
+    }
+
+    /// Everything about the selected part: what it is, its pins and nets.
+    fn selection_card(&mut self, ui: &mut egui::Ui) {
+        self.hover_pin = None;
+        if let Some(w) = self.selected_wire.filter(|&w| w < self.design.wires.len()) {
+            self.wire_card(ui, w);
+            return;
+        }
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            ui.weak("Click a part to see its pins. Drag a part to move it. Press A to add one.");
+            return;
+        };
+        let symbol = self.design.symbols[i].clone();
+        let rail = cad_sch::rail(&symbol.part);
+        let info = library::info_for(&symbol.part);
+        ui.strong(info.map_or(symbol.part.as_str(), |i| i.title));
+        ui.weak(format!(
+            "{} · {}",
+            symbol.reference,
+            info.map_or("Power symbol", |i| i.category.title())
+        ));
+        if !rail {
+            egui::Grid::new("part-names").num_columns(2).show(ui, |ui| {
+                ui.label("Used for");
+                let mut purpose = symbol.purpose.clone();
+                if self.card_text(ui, &mut purpose, "e.g. Fixer pump") {
+                    self.design.symbols[i].purpose = purpose;
+                }
+                ui.end_row();
+                ui.label("Value");
+                let mut value = symbol.value.clone();
+                if self.card_text(ui, &mut value, "e.g. 10k") {
+                    self.design.symbols[i].value = value;
+                }
+                ui.end_row();
+            });
+            if let Some(fp) = library::part(&symbol.part, "", [0.; 2], 0.) {
+                if let Some((lo, hi)) = fp.courtyard {
+                    let mm = |v: f64| format!("{}", (v * 10.).round() / 10.);
+                    ui.label(format!(
+                        "Size {} × {} × {} mm",
+                        mm(hi[0] - lo[0]),
+                        mm(hi[1] - lo[1]),
+                        mm(fp.height_mm)
+                    ));
+                }
+            }
+            if let Some(info) = info.filter(|i| i.ratings != Default::default()) {
+                ui.label(ratings_text(info));
+            }
+            if sim::simulated(&symbol.part) {
+                ui.colored_label(MINT, "⚡ Test circuit checks this part");
+            } else {
+                ui.weak("Test circuit leaves this part out for now");
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Turn  R").clicked() {
+                self.turn_selected(false);
+            }
+            if ui.button("Flip  F").clicked() {
+                self.turn_selected(true);
+            }
+            if ui.button("Duplicate  ⌘D").clicked() {
+                self.duplicate_selected();
+            }
+            if ui.button("Remove  ⌫").clicked() {
+                self.delete_selected();
+            }
+        });
+        if rail {
+            return;
+        }
+        let pins = symbol.pins();
+        let nets = self.design.netlist();
+        ui.add_space(4.);
+        ui.strong(format!("Pins · {}", pins.len()));
+        egui::ScrollArea::vertical()
+            .id_source("pin-list")
+            .max_height(260.)
+            .show(ui, |ui| {
+                egui::Grid::new("pin-list-grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for pin in &pins {
+                            let net = nets.nets.iter().find(|(_, members)| {
+                                members.iter().any(|(r, n)| *r == symbol.reference && *n == pin.number)
+                            });
+                            let a = ui.monospace(&pin.number);
+                            let b = ui.label(if pin.name.is_empty() { "—" } else { pin.name });
+                            let c = match net {
+                                Some((name, _)) => ui.colored_label(MINT, name),
+                                None => ui.weak("not connected"),
+                            };
+                            ui.end_row();
+                            if a.hovered() || b.hovered() || c.hovered() {
+                                self.hover_pin = Some((i, pin.number.clone()));
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// A selected wire: its net, its colour, and removing it.
+    fn wire_card(&mut self, ui: &mut egui::Ui, w: usize) {
+        ui.strong("Wire");
+        let nets = self.design.wire_nets();
+        let joined = nets.iter().filter(|&&n| n == nets[w]).count();
+        ui.weak(if joined == 1 {
+            "On its own net.".to_owned()
+        } else {
+            format!("Part of a connection with {joined} wire pieces.")
+        });
+        let paint = self.design.wire_paint()[w];
+        ui.label(match paint {
+            Paint::Plain => "Colour: plain".to_owned(),
+            Paint::Picked(c) => format!("Colour: {c} (picked)"),
+            Paint::Auto(c) => format!("Colour: {c} (auto)"),
+        });
+        ui.weak("Pick a colour for the whole connection:");
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.);
+            for colour in WireColour::ALL {
+                let chosen = paint == Paint::Picked(colour);
+                let swatch = egui::Button::new("")
+                    .fill(colour32(colour))
+                    .min_size(Vec2::splat(20.))
+                    .stroke(if chosen {
+                        Stroke::new(2.5, Color32::WHITE)
+                    } else {
+                        Stroke::new(1., Color32::from_black_alpha(120))
+                    });
+                if ui.add(swatch).on_hover_text(colour.name()).clicked() {
+                    pick = Some(Some(colour));
+                }
+            }
+            if ui
+                .add_enabled(matches!(paint, Paint::Picked(_)), egui::Button::new("Clear"))
+                .on_hover_text("Back to plain, or the auto colour if that's on.")
+                .clicked()
+            {
+                pick = Some(None);
+            }
+        });
+        if let Some(colour) = pick {
+            self.checkpoint();
+            self.design.set_net_colour(w, colour);
+        }
+        ui.add_space(4.);
+        if ui.button("Remove wire  ⌫").clicked() {
+            self.delete_selected();
+        }
+    }
+
+    /// A text field on the card that saves one undo step per edit, not one
+    /// per letter.
+    fn card_text(&mut self, ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
+        let response = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY));
+        if response.changed() && !self.typing_saved {
+            self.checkpoint();
+            self.typing_saved = true;
+        }
+        if response.lost_focus() {
+            self.typing_saved = false;
+        }
+        response.changed()
+    }
+
+    /// The parts list: how many of each part, ready to copy.
+    fn parts_list_panel(&mut self, ui: &mut egui::Ui) {
+        let bom = self.design.bom();
+        if bom.is_empty() {
+            ui.weak("No parts yet. Press A to add one.");
+            return;
+        }
+        let total: usize = bom.iter().map(|l| l.references.len()).sum();
+        ui.horizontal(|ui| {
+            ui.label(format!("{total} parts · {} kinds", bom.len()));
+            if ui
+                .button("Copy as text")
+                .on_hover_text("Tab-separated, so it pastes into Numbers, Excel or Google Sheets.")
+                .clicked()
+            {
+                ui.output_mut(|o| o.copied_text = self.design.bom_text());
+                self.status = "Copied the parts list.".into();
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_source("parts-list")
+            .max_height(340.)
+            .show(ui, |ui| {
+                egui::Grid::new("parts-list-grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for line in &bom {
+                            ui.strong(format!("{}×", line.references.len()));
+                            let title = if line.title.is_empty() { line.part.as_str() } else { line.title };
+                            let r = ui
+                                .selectable_label(false, title)
+                                .on_hover_text(line.references.join(", "));
+                            ui.weak(&line.value);
+                            ui.end_row();
+                            if !line.uses.is_empty() {
+                                ui.label("");
+                                ui.label(egui::RichText::new(line.uses.join("\n")).small().color(PURPOSE));
+                                ui.end_row();
+                            }
+                            if r.clicked() {
+                                let first = &line.references[0];
+                                self.clear_selection();
+                                self.selected = self.design.symbols.iter().position(|s| s.reference == *first);
+                            }
+                        }
+                    });
+            });
     }
 
     pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) -> bool {
@@ -387,8 +873,8 @@ impl Editor {
         }
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context, scene: Option<&Path>) -> bool {
-        let mut send = false;
+    pub(crate) fn show(&mut self, ctx: &egui::Context, scene: Option<&Path>) -> Request {
+        let mut request = Request::Nothing;
         egui::TopBottomPanel::top("schematic-tools").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open…").clicked() {
@@ -410,11 +896,26 @@ impl Editor {
                 }
                 if ui
                     .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                    .on_hover_text("⌘Z")
                     .clicked()
                 {
-                    self.design = self.undo.pop().unwrap();
-                    self.selected = None;
-                    self.wire_from = None;
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                    .on_hover_text("⇧⌘Z")
+                    .clicked()
+                {
+                    self.redo();
+                }
+                ui.separator();
+                if ui
+                    .button(egui::RichText::new("+ Add part").strong())
+                    .on_hover_text("Search every part by name, use or pin. Shortcut: A")
+                    .clicked()
+                {
+                    let (at, screen) = self.view_centre;
+                    self.open_quick(at, screen);
                 }
                 ui.separator();
                 for (tool, name) in [
@@ -426,13 +927,18 @@ impl Editor {
                     (Tool::Junction, "Junction"),
                 ] {
                     let response = ui.selectable_value(&mut self.tool, tool, name);
-                    let response = match tool {
-                        Tool::Pan => response.on_hover_text("Drag with the left button to pan."),
-                        Tool::Place => response.on_hover_text("Place the selected library part."),
-                        _ => response,
+                    let what = match tool {
+                        Tool::Pan => "Drag with the left button to pan.",
+                        Tool::Place => "Place the selected library part.",
+                        Tool::Wire => "Click to start, click to bend, click a pin to finish.",
+                        Tool::Label => "Click a pin or wire to name its net.",
+                        Tool::Junction => "Click where wires cross to join them.",
+                        Tool::Inspect => "Select, drag to move.",
                     };
+                    let key = keys::label_for(Action::Use(tool)).unwrap_or_default();
+                    let response = response.on_hover_text(format!("{what} Shortcut: {key}"));
                     if response.changed() {
-                        self.wire_from = None;
+                        self.wire = None;
                     }
                 }
                 ui.toggle_value(&mut self.repeat_placement, "Repeat placement")
@@ -444,65 +950,120 @@ impl Editor {
                 if ui.button("+").on_hover_text("Zoom in").clicked() {
                     zoom_at(&mut self.zoom, &mut self.pan, 1.25, Vec2::ZERO);
                 }
-                if ui.button("Fit").on_hover_text("Show the whole schematic").clicked() {
+                if ui.button("Fit").on_hover_text("Show the whole schematic. Shortcut: 0").clicked() {
                     self.fit_view();
+                }
+                ui.separator();
+                let mut auto = self.design.auto_colour;
+                if ui
+                    .toggle_value(&mut auto, "Auto colours")
+                    .on_hover_text("Ground grey, power red and orange, each signal its own colour. Colours you pick win. Shortcut: C")
+                    .changed()
+                {
+                    self.set_auto_colour(auto);
+                }
+                if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                    self.show_keys = !self.show_keys;
                 }
                 ui.separator();
                 ui.toggle_value(&mut self.testing, "⚡ Test circuit")
                     .on_hover_text("Work out the voltage on every wire and check each part against its ratings. Shortcut: T");
                 ui.separator();
-                send = ui.button("Send to board →").clicked();
+                if ui
+                    .button("Send to board →")
+                    .on_hover_text("Put every part on the circuit board and wire up the pads.")
+                    .clicked()
+                {
+                    request = Request::SendToBoard;
+                }
+                if ui
+                    .button("Show in 3D")
+                    .on_hover_text("Send to the board, then build it in the 3D Design view with every part at its real size.")
+                    .clicked()
+                {
+                    request = Request::ShowIn3D;
+                }
             });
         });
         let issues = self.design.erc();
         egui::SidePanel::right("schematic-library")
-            .default_width(235.)
+            .resizable(true)
+            .default_width(300.)
+            .width_range(240.0..=560.)
             .show(ctx, |ui| {
-                ui.heading("Schematic");
-                ui.weak(
-                    self.path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map_or("Untitled schematic".into(), |p| {
-                            p.to_string_lossy().into_owned()
-                        }),
-                );
-                if self.design != self.saved {
-                    ui.weak("Unsaved edits");
-                }
-                ui.separator();
-                if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
-                    self.tool = Tool::Place;
-                    self.wire_from = None;
-                }
-                if self.tool == Tool::Label {
-                    ui.label("Net label");
-                    ui.text_edit_singleline(&mut self.label);
-                }
-                if let Some(i) = self.selected {
-                    let symbol = &self.design.symbols[i];
-                    ui.label(format!("{} · {}", symbol.reference, symbol.part));
-                    let mut value = symbol.value.clone();
-                    if ui.text_edit_singleline(&mut value).changed() {
-                        self.checkpoint();
-                        self.design.symbols[i].value = value;
+                egui::ScrollArea::vertical().id_source("schematic-side").show(ui, |ui| {
+                    ui.heading("Schematic");
+                    ui.weak(
+                        self.path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map_or("Untitled schematic".into(), |p| {
+                                p.to_string_lossy().into_owned()
+                            }),
+                    );
+                    if self.design != self.saved {
+                        ui.weak("Unsaved edits");
                     }
-                    if ui.button("Remove symbol").clicked() {
-                        self.checkpoint();
-                        self.design.symbols.remove(i);
-                        self.selected = None;
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.],
+                            egui::Button::new(egui::RichText::new("+ Add part    (A)").strong()),
+                        )
+                        .clicked()
+                    {
+                        let (at, screen) = self.view_centre;
+                        self.open_quick(at, screen);
                     }
-                }
-                if self.testing {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.parts_list, false, "Library");
+                        let count = self
+                            .design
+                            .symbols
+                            .iter()
+                            .filter(|s| !cad_sch::rail(&s.part))
+                            .count();
+                        ui.selectable_value(&mut self.parts_list, true, format!("Parts list ({count})"));
+                    });
+                    if self.parts_list {
+                        self.parts_list_panel(ui);
+                    } else if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
+                        self.tool = Tool::Place;
+                        self.wire = None;
+                    }
+                    if self.tool == Tool::Label {
+                        ui.label("Net label");
+                        ui.text_edit_singleline(&mut self.label);
+                    }
                     ui.separator();
-                    self.test_panel(ui);
-                }
-                ui.separator();
-                ui.strong(format!("Electrical checks · {}", issues.len()));
-                egui::ScrollArea::vertical().id_source("erc").show(ui, |ui| {
-                    for issue in &issues {
-                        ui.colored_label(AMBER, &issue.detail);
+                    self.selection_card(ui);
+                    if self.testing {
+                        ui.separator();
+                        self.test_panel(ui);
                     }
+                    ui.separator();
+                    // Unwired pins are normal while drawing: one line per part.
+                    let mut unwired = std::collections::BTreeMap::<String, usize>::new();
+                    let mut problems = Vec::new();
+                    for issue in &issues {
+                        if issue.rule == cad_sch::Rule::UnconnectedPin {
+                            let part = issue.detail.split(' ').next().unwrap_or("").to_owned();
+                            *unwired.entry(part).or_default() += 1;
+                        } else {
+                            problems.push(&issue.detail);
+                        }
+                    }
+                    ui.strong(format!("Electrical checks · {}", problems.len()));
+                    egui::ScrollArea::vertical().id_source("erc").max_height(200.).show(ui, |ui| {
+                        for detail in problems {
+                            ui.colored_label(AMBER, detail);
+                        }
+                        for (part, n) in &unwired {
+                            ui.weak(format!(
+                                "{part}: {n} pin{} not wired yet",
+                                if *n == 1 { "" } else { "s" }
+                            ));
+                        }
+                    });
                 });
             });
         egui::TopBottomPanel::bottom("schematic-status").show(ctx, |ui| {
@@ -515,17 +1076,156 @@ impl Editor {
                     Tool::Pan => "Drag to pan. Scroll or pinch to zoom.",
                     Tool::Place if self.repeat_placement => "Click to place copies of the selected symbol.",
                     Tool::Place => "Click once to place the selected symbol.",
-                    Tool::Wire => "Drag between pins, or click a start and end. Esc cancels.",
+                    Tool::Wire if self.wire.is_some() => "Click to bend · Space swaps the corner · ⌫ takes back a bend · Enter, double-click or a pin finishes · Esc cancels",
+                    Tool::Wire => "Click to start a wire (or drag from pin to pin). Press ? for all shortcuts.",
                     Tool::Label => "Click a pin or a wire to assign the label.",
                     Tool::Junction => "Click a wire crossing to connect it.",
-                    Tool::Inspect => "Click a symbol to edit its value.",
+                    Tool::Inspect => "A adds a part · W draws a wire · drag to move · R turns · F flips · ⌫ deletes · ? shows every key",
                 }
             } else {
                 &self.status
             }).on_hover_text("Right- or middle-drag to pan in any tool. Scroll or pinch to zoom.");
         });
         egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, &issues));
-        send
+        self.keys_window(ctx);
+        request
+    }
+
+    fn set_auto_colour(&mut self, on: bool) {
+        if self.design.auto_colour != on {
+            self.checkpoint();
+            self.design.auto_colour = on;
+            self.status = if on {
+                "Auto colours on: ground grey, power red and orange, signals each their own colour.".into()
+            } else {
+                "Auto colours off. Colours you picked stay.".into()
+            };
+        }
+    }
+
+    /// The cheat sheet, built from the same table the keys run from.
+    fn keys_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_keys;
+        egui::Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(ctx.screen_rect().center() - Vec2::new(180., 200.))
+            .show(ctx, |ui| {
+                let section = |ui: &mut egui::Ui, id: &str, rows: &mut dyn Iterator<Item = (&str, &str)>| {
+                    egui::Grid::new(id).num_columns(2).spacing([18., 4.]).show(ui, |ui| {
+                        for (key, what) in rows {
+                            ui.monospace(egui::RichText::new(key).strong());
+                            ui.label(what);
+                            ui.end_row();
+                        }
+                    });
+                };
+                ui.strong("On the sheet");
+                section(
+                    ui,
+                    "keys-sheet",
+                    &mut keys::SHORTCUTS
+                        .iter()
+                        .filter(|k| !k.label.is_empty())
+                        .map(|k| (k.label, k.what)),
+                );
+                ui.add_space(6.);
+                ui.strong("While drawing a wire");
+                section(ui, "keys-wire", &mut keys::WIRE_KEYS.iter().copied());
+                ui.add_space(6.);
+                ui.strong("Menu");
+                section(ui, "keys-menu", &mut keys::MENU_KEYS.iter().copied());
+            });
+        self.show_keys = open;
+    }
+
+    /// Run one shortcut. `pointer` is where the mouse is on the sheet.
+    fn run(&mut self, action: Action, shift: bool, pointer: (Point, Pos2)) {
+        match action {
+            Action::AddPart => self.open_quick(pointer.0, pointer.1),
+            Action::Use(tool) => {
+                self.tool = tool;
+                self.wire = None;
+                self.status.clear();
+            }
+            Action::Delete => self.delete_selected(),
+            Action::Turn => self.turn_selected(false),
+            Action::Flip => self.turn_selected(true),
+            Action::Nudge(dx, dy) => {
+                let step = if shift { 5 } else { 1 };
+                if let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) {
+                    let before = self.design.clone();
+                    match self.design.move_symbol(i, [dx * step, dy * step]) {
+                        Ok(()) if self.design != before => self.remember(before),
+                        Ok(()) => {}
+                        Err(error) => self.status = error,
+                    }
+                } else {
+                    // Nothing selected: the arrows pan the sheet instead.
+                    self.pan += Vec2::new(-dx as f32, dy as f32) * 40. * step as f32;
+                }
+            }
+            Action::Test => self.testing = !self.testing,
+            Action::AutoColour => self.set_auto_colour(!self.design.auto_colour),
+            Action::ZoomIn => zoom_at(&mut self.zoom, &mut self.pan, 1.25, Vec2::ZERO),
+            Action::ZoomOut => zoom_at(&mut self.zoom, &mut self.pan, 1. / 1.25, Vec2::ZERO),
+            Action::Fit => self.fit_view(),
+            Action::Help => self.show_keys = !self.show_keys,
+            Action::Escape => {
+                if self.show_keys {
+                    self.show_keys = false;
+                } else if self.wire.take().is_some() {
+                    self.status = "Wire cancelled.".into();
+                } else if matches!(self.tool, Tool::Place | Tool::Pan | Tool::Label | Tool::Junction | Tool::Wire) {
+                    self.tool = Tool::Inspect;
+                } else {
+                    self.clear_selection();
+                }
+            }
+        }
+    }
+
+    /// Commit the wire being drawn, if it goes anywhere.
+    fn finish_wire(&mut self) {
+        let Some(path) = self.wire.take() else {
+            return;
+        };
+        if path.points.len() < 2 {
+            return;
+        }
+        let before = self.design.clone();
+        match self.design.add_path(&path.points) {
+            Ok(()) => {
+                self.remember(before);
+                self.status = match path.bends() {
+                    0 | 1 => "Wire added.".into(),
+                    n => format!("Wire added with {n} clicks."),
+                };
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    /// Keys for the wire being drawn. They come before the usual shortcuts,
+    /// so ⌫ takes back a bend instead of deleting a part.
+    fn wire_keys(&mut self, input: &mut egui::InputState) {
+        let Some(path) = self.wire.as_mut() else {
+            return;
+        };
+        if keys::take(input, egui::Key::Space).is_some() {
+            path.vertical_first = !path.vertical_first;
+        }
+        let back = keys::take(input, egui::Key::Backspace).is_some()
+            || keys::take(input, egui::Key::Delete).is_some();
+        if back && !path.back() {
+            self.wire = None;
+            self.status = "Wire cancelled.".into();
+            return;
+        }
+        if keys::take(input, egui::Key::Enter).is_some() {
+            self.finish_wire();
+        }
     }
 
     /// Run the circuit test again if the design or the held buttons changed.
@@ -563,25 +1263,6 @@ impl Editor {
         let symbol = self.design.symbols.iter().find(|s| s.reference == reference)?;
         let pin = symbol.pins().into_iter().find(|p| p.number == number)?;
         Some(symbol.pin_at(&pin))
-    }
-
-    fn symbol_at(&self, at: Point) -> Option<usize> {
-        self.design
-            .symbols
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, s)| {
-                let half_y = s
-                    .pins()
-                    .iter()
-                    .map(|p| p.offset[1].abs())
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                (s.at[0] - at[0]).abs() <= 3 && (s.at[1] - at[1]).abs() <= half_y
-            })
-            .map(|(i, _)| i)
     }
 
     fn test_panel(&mut self, ui: &mut egui::Ui) {
@@ -655,11 +1336,10 @@ impl Editor {
             ui.available_size().max(Vec2::splat(2.)),
             Sense::click_and_drag(),
         );
-        if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.wire_from = None;
-            if matches!(self.tool, Tool::Place | Tool::Pan) {
-                self.tool = Tool::Inspect;
-            }
+        // Clicking the sheet takes the keyboard back from any text field, so
+        // the shortcuts work again straight away.
+        if response.clicked() || response.drag_started() {
+            ui.memory_mut(|m| m.stop_text_input());
         }
         if self.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary) {
             self.pan += ui.input(|i| i.pointer.delta());
@@ -673,6 +1353,53 @@ impl Editor {
             0.00001,
         );
         canvas.grid(&painter, response.rect);
+        #[cfg(test)]
+        {
+            self.last_canvas = Some(canvas);
+        }
+        let raw = |p: Pos2| canvas.world(p).map(|x| x.round().clamp(-100_000., 100_000.) as i32);
+        self.view_centre = (raw(response.rect.center()), response.rect.center());
+        if let Some(p) = response.hover_pos() {
+            self.last_cursor = Some((raw(p), p));
+        }
+        let typing = ui.ctx().wants_keyboard_input() || self.quick.is_some();
+        if !typing {
+            let pointer = response
+                .hover_pos()
+                .map(|p| (raw(p), p))
+                .unwrap_or(self.view_centre);
+            let actions = ui.input_mut(|input| {
+                self.wire_keys(input);
+                keys::pressed(input)
+            });
+            for (action, shift) in actions {
+                self.run(action, shift, pointer);
+            }
+        }
+        // Drag a part to move it; its wires follow.
+        if self.tool == Tool::Inspect && !self.testing && response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()).map(raw) {
+                if let Some(i) = self.design.symbol_at(start) {
+                    self.drag = Some((i, start, self.design.clone()));
+                    self.selected = Some(i);
+                    self.selected_wire = None;
+                }
+            }
+        }
+        if let Some((i, start, before)) = &self.drag {
+            if let Some(now) = response.interact_pointer_pos().map(raw) {
+                let mut moved = before.clone();
+                if moved.move_symbol(*i, [now[0] - start[0], now[1] - start[1]]).is_ok() {
+                    self.design = moved;
+                }
+            }
+            if !response.dragged() {
+                let (_, _, before) = self.drag.take().unwrap();
+                if self.design != before {
+                    self.remember(before);
+                }
+            }
+        }
         let picked = |p: Pos2| {
             let point = canvas
                 .world(p)
@@ -691,11 +1418,13 @@ impl Editor {
             .or_else(|| response.interact_pointer_pos())
             .map(picked);
         let down = ui.input(|i| i.pointer.press_origin()).map(picked);
-        if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::T)) {
-            self.testing = !self.testing;
-        }
-        if self.tool == Tool::Wire && response.drag_started_by(egui::PointerButton::Primary) {
-            self.wire_from = down;
+        if self.tool == Tool::Wire
+            && self.wire.is_none()
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            if let Some(start) = down {
+                self.wire = Some(WirePath::dragged_from(start));
+            }
         }
         if let Some(at) = cursor.filter(|_| {
             self.tool != Tool::Pan
@@ -703,23 +1432,46 @@ impl Editor {
         }) {
             match self.tool {
                 Tool::Wire => {
-                    if let Some(from) = self.wire_from.take() {
-                        if from != at {
-                            self.checkpoint();
-                            self.design.wire(from, at);
+                    let dragged = response.drag_stopped_by(egui::PointerButton::Primary);
+                    match self.wire.as_mut() {
+                        None => {
+                            if response.clicked() {
+                                self.wire = Some(WirePath::start(at));
+                            }
                         }
-                    } else if response.clicked() {
-                        self.wire_from = Some(at);
+                        // Pressed on a pin and let go on another: one wire, done.
+                        Some(path) if dragged && path.dragging => {
+                            path.dragging = false;
+                            if at != path.last() {
+                                path.extend(at);
+                                self.finish_wire();
+                            }
+                        }
+                        Some(path) => {
+                            path.dragging = false;
+                            let added = at != path.last();
+                            if added {
+                                path.extend(at);
+                            }
+                            let start = path.points[0];
+                            let reached = added && at != start && self.design.connects_at(at);
+                            // A double-click finishes only on the spot it was
+                            // clicked; two quick clicks apart are two bends.
+                            if reached || (!added && response.double_clicked()) {
+                                self.finish_wire();
+                            }
+                        }
                     }
                 }
                 _ if self.testing
                     && response.clicked()
                     && self
+                        .design
                         .symbol_at(at)
                         .is_some_and(|i| self.design.symbols[i].part == "Button_6mm") =>
                 {
                     // While testing, clicking a button presses or releases it.
-                    let i = self.symbol_at(at).unwrap();
+                    let i = self.design.symbol_at(at).unwrap();
                     let reference = self.design.symbols[i].reference.clone();
                     if !self.pressed.remove(&reference) {
                         self.pressed.insert(reference);
@@ -750,19 +1502,41 @@ impl Editor {
                         self.design.junctions.remove(&at);
                     }
                 }
-                Tool::Inspect if response.clicked() => self.selected = self.symbol_at(at),
+                Tool::Inspect if response.clicked() => {
+                    self.selected = self.design.symbol_at(at);
+                    self.selected_wire = match self.selected {
+                        Some(_) => None,
+                        None => self.design.wire_at(at),
+                    };
+                }
                 _ => {}
             }
         }
         let pos = |at: Point| canvas.screen(at.map(f64::from));
-        for wire in &self.design.wires {
-            painter.line_segment(wire.map(pos), Stroke::new(1.8, MINT));
+        let paint = self.design.wire_paint();
+        let crossings = self.design.crossings();
+        let colour_of = |k: usize| paint.get(k).copied().and_then(Paint::colour).map_or(MINT, colour32);
+        // The hop's size on screen: big enough to see, never past the grid.
+        let hop = (canvas.screen([1., 0.]).x - canvas.screen([0., 0.]).x).clamp(2., 7.) * 0.8;
+        for (k, wire) in self.design.wires.iter().enumerate() {
+            let stroke = if self.selected_wire == Some(k) {
+                Stroke::new(3.4, AMBER)
+            } else {
+                Stroke::new(1.8, colour_of(k))
+            };
+            let hops: Vec<Pos2> = crossings.iter().filter(|c| c.over == k).map(|c| pos(c.at)).collect();
+            if hops.is_empty() {
+                painter.line_segment(wire.map(pos), stroke);
+            } else {
+                painter.add(egui::Shape::line(bridged(pos(wire[0]), pos(wire[1]), hops, hop), stroke));
+            }
         }
-        if let Some((start, end)) = self.wire_from.zip(cursor) {
-            painter.add(egui::Shape::line(
-                vec![pos(start), pos([end[0], start[1]]), pos(end)],
-                Stroke::new(1.5, AMBER),
-            ));
+        if let Some(path) = &self.wire {
+            let points: Vec<Pos2> = path.preview(cursor).into_iter().map(pos).collect();
+            painter.add(egui::Shape::line(points, Stroke::new(1.6, AMBER)));
+            for &corner in &path.points {
+                painter.circle_filled(pos(corner), 2.4, AMBER);
+            }
         }
         for (&at, label) in &self.design.labels {
             let p = pos(at);
@@ -778,16 +1552,32 @@ impl Editor {
         for (i, s) in self.design.symbols.iter().enumerate() {
             paint_symbol(&painter, canvas, s, self.selected == Some(i));
         }
-        for &j in &self.design.junctions {
-            painter.circle_filled(pos(j), 3.4, MINT);
+        for j in self.design.connection_dots() {
+            let colour = self
+                .design
+                .wires
+                .iter()
+                .position(|w| (0..2).all(|i| (w[0][i].min(w[1][i])..=w[0][i].max(w[1][i])).contains(&j[i])))
+                .map_or(MINT, colour_of);
+            painter.circle_filled(pos(j), 3.4, colour);
         }
         for marker in issues {
             painter.circle_stroke(pos(marker.at), 6., Stroke::new(1.25, AMBER));
+        }
+        if let Some((i, number)) = &self.hover_pin {
+            if let Some(s) = self.design.symbols.get(*i) {
+                if let Some(pin) = s.pins().into_iter().find(|p| p.number == *number) {
+                    let at = pos(s.pin_at(&pin));
+                    painter.circle_stroke(at, 7., Stroke::new(2.2, AMBER));
+                    painter.circle_stroke(at, 11., Stroke::new(1., AMBER));
+                }
+            }
         }
         if self.testing {
             self.retest();
             self.paint_test(&painter, canvas);
         }
+        self.quick_popup(ui.ctx());
     }
 
     /// Voltages on the nets, and each part's readout under it.
@@ -813,9 +1603,10 @@ impl Editor {
             let Some(part) = report.part(&s.reference) else {
                 continue;
             };
-            let half = s.pins().iter().map(|p| p.offset[1].abs()).max().unwrap_or(0) + 1;
+            let (lo, hi) = s.extent();
             let colour = level_colour(part.level);
-            let below = canvas.screen([f64::from(s.at[0]), f64::from(s.at[1] - half)]);
+            let middle = f64::from(lo[0] + hi[0]) / 2.;
+            let below = canvas.screen([middle, f64::from(lo[1])]);
             painter.text(
                 below + Vec2::new(0., 17.),
                 egui::Align2::CENTER_TOP,
@@ -825,8 +1616,8 @@ impl Editor {
             );
             if part.level >= Level::Warn {
                 let rect = Rect::from_two_pos(
-                    canvas.screen([f64::from(s.at[0] - 3), f64::from(s.at[1] + half)]),
-                    canvas.screen([f64::from(s.at[0] + 3), f64::from(s.at[1] - half)]),
+                    canvas.screen([f64::from(lo[0]), f64::from(hi[1])]),
+                    canvas.screen([f64::from(hi[0]), f64::from(lo[1])]),
                 );
                 painter.rect_stroke(rect.expand(3.), 4., Stroke::new(2., colour));
             }
@@ -834,10 +1625,45 @@ impl Editor {
     }
 }
 
+fn colour32(colour: WireColour) -> Color32 {
+    let [r, g, b] = colour.rgb();
+    Color32::from_rgb(r, g, b)
+}
+
+/// A wire from `a` to `b` (across the sheet) that hops over each point in
+/// `hops` with a little half-circle bridge.
+fn bridged(a: Pos2, b: Pos2, mut hops: Vec<Pos2>, radius: f32) -> Vec<Pos2> {
+    let (a, b) = if a.x <= b.x { (a, b) } else { (b, a) };
+    hops.sort_by(|p, q| p.x.total_cmp(&q.x));
+    let mut points = vec![a];
+    for hop in hops {
+        // Leave room at the ends so a hop never runs past its wire.
+        if hop.x - radius <= a.x || hop.x + radius >= b.x {
+            continue;
+        }
+        const STEPS: usize = 8;
+        for step in 0..=STEPS {
+            let angle = std::f32::consts::PI * (1. - step as f32 / STEPS as f32);
+            points.push(Pos2::new(hop.x + radius * angle.cos(), a.y - radius * angle.sin()));
+        }
+    }
+    points.push(b);
+    points
+}
+
 fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
-    let xy = |x: f64, y: f64| canvas.screen([f64::from(s.at[0]) + x, f64::from(s.at[1]) + y]);
+    // Draw in the symbol's own frame (pins left and right), turned and flipped
+    // the way it sits on the sheet.
+    let xy = |x: f64, y: f64| {
+        let mut q = [if s.mirrored { -x } else { x }, y];
+        for _ in 0..s.rotation % 4 {
+            q = [-q[1], q[0]];
+        }
+        canvas.screen([f64::from(s.at[0]) + q[0], f64::from(s.at[1]) + q[1]])
+    };
     let point = |x: i32, y: i32| xy(f64::from(x), f64::from(y));
-    let pins = s.pins();
+    let pins = s.local_pins();
+    let sideways = s.rotation % 2 == 1;
     let theme = if selected { AMBER } else { INK };
     if matches!(s.part.as_str(), "GND" | "VCC" | "3V3") {
         p.line_segment([point(0, 0), point(0, 1)], Stroke::new(1.4, theme));
@@ -905,20 +1731,41 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
             2.
         }
     };
+    let (lo, hi) = s.extent();
+    let middle = f64::from(lo[0] + hi[0]) / 2.;
+    if sideways {
+        // Pins run up and down, so the names go beside the part.
+        let right = canvas.screen([f64::from(hi[0]), f64::from(s.at[1])]) + Vec2::new(8., 0.);
+        p.text(right, egui::Align2::LEFT_BOTTOM, &s.reference, egui::FontId::proportional(13.), theme);
+        p.text(right + Vec2::new(0., 2.), egui::Align2::LEFT_TOP, &s.value, egui::FontId::proportional(11.), theme);
+        if !s.purpose.is_empty() {
+            p.text(right + Vec2::new(0., 16.), egui::Align2::LEFT_TOP, &s.purpose, egui::FontId::proportional(11.), PURPOSE);
+        }
+    } else {
     p.text(
-        point(0, half) + Vec2::new(0., -4.),
+        canvas.screen([middle, f64::from(hi[1])]) + Vec2::new(0., -4.),
         egui::Align2::CENTER_BOTTOM,
         &s.reference,
         egui::FontId::proportional(13.),
         theme,
     );
     p.text(
-        point(0, -half) + Vec2::new(0., 3.),
+        canvas.screen([middle, f64::from(lo[1])]) + Vec2::new(0., 3.),
         egui::Align2::CENTER_TOP,
         &s.value,
         egui::FontId::proportional(11.),
         theme,
     );
+    if !s.purpose.is_empty() {
+        p.text(
+            canvas.screen([middle, f64::from(lo[1])]) + Vec2::new(0., 17.),
+            egui::Align2::CENTER_TOP,
+            &s.purpose,
+            egui::FontId::proportional(11.),
+            PURPOSE,
+        );
+    }
+    }
     for pin in pins {
         let [x, y] = pin.offset;
         let left = x < 0;
@@ -936,13 +1783,27 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
             } else {
                 format!("{} {}", pin.number, pin.name)
             };
-            p.text(
-                point(if left { -3 } else { 3 }, y) + Vec2::new(0., -3.),
-                egui::Align2::CENTER_BOTTOM,
-                title,
-                egui::FontId::monospace(8.),
-                theme,
-            );
+            // Start at the body's edge and run outward along the lead, so
+            // long names never cover the body.
+            let edge = xy(if left { -2.3 } else { 2.3 }, f64::from(y));
+            let out = xy(if left { -4. } else { 4. }, f64::from(y)) - edge;
+            if sideways {
+                // Up or down the lead, reading bottom to top.
+                let galley = p.layout_no_wrap(title, egui::FontId::monospace(8.), theme);
+                let size = galley.size();
+                let y = if out.y < 0. { edge.y - 1. } else { edge.y + size.x + 1. };
+                p.add(
+                    egui::epaint::TextShape::new(Pos2::new(edge.x - size.y - 1., y), galley, theme)
+                        .with_angle(-std::f32::consts::FRAC_PI_2),
+                );
+            } else {
+                let (anchor, nudge) = if out.x < 0. {
+                    (egui::Align2::RIGHT_BOTTOM, Vec2::new(-1., -2.))
+                } else {
+                    (egui::Align2::LEFT_BOTTOM, Vec2::new(1., -2.))
+                };
+                p.text(edge + nudge, anchor, title, egui::FontId::monospace(8.), theme);
+            }
         }
     }
 }
@@ -1159,5 +2020,241 @@ mod tests {
             editor.design.netlist().nets[0].1,
             vec![("R1".into(), "2".into()), ("R2".into(), "1".into())]
         );
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_opens_search_and_enter_adds_the_part_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let spot = rect.center() + Vec2::new(60., -30.);
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(spot), key(egui::Key::A)]);
+        assert!(editor.quick.is_some());
+        let at = editor.quick.as_ref().unwrap().at;
+        // The search box takes focus, then gets typed into.
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![egui::Event::Text("thermometer".into())]);
+        assert_eq!(editor.quick.as_ref().unwrap().query, "thermometer");
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Enter)]);
+        assert!(editor.quick.is_none());
+        assert_eq!(editor.design.symbols.len(), 1);
+        assert_eq!(editor.design.symbols[0].part, "DS18B20_Probe");
+        assert_eq!(editor.design.symbols[0].at, at);
+        assert_eq!(editor.selected, Some(0));
+        // Esc closes it without adding anything.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::A)]);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Escape)]);
+        assert!(editor.quick.is_none());
+        assert_eq!(editor.design.symbols.len(), 1);
+    }
+
+    #[test]
+    fn drag_moves_a_part_and_keys_turn_delete_undo_and_redo() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let at = editor.view_centre.0;
+        editor.design.place("ESP32_DevKitC", at).unwrap();
+        let start = rect.center();
+        let end = start + Vec2::new(80., 40.);
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(start), primary_button(start, true)]);
+        for k in 1..=8 {
+            let p = start + (end - start) * (k as f32 / 8.);
+            editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(p)]);
+        }
+        editor_frame(&ctx, &mut editor, vec![primary_button(end, false)]);
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let moved = editor.design.symbols[0].at;
+        assert_ne!(moved, at, "the part should follow the drag");
+        assert!(moved[0] > at[0] && moved[1] < at[1], "{moved:?} from {at:?}");
+        assert_eq!(editor.selected, Some(0));
+        assert_eq!(editor.undo.len(), 1);
+        // R turns the selected part.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::R)]);
+        assert_eq!(editor.design.symbols[0].rotation, 1);
+        // ⌘D (from the Edit menu) duplicates it.
+        editor.edit_command(23);
+        assert_eq!(editor.design.symbols.len(), 2);
+        assert_eq!(editor.design.symbols[1].rotation, 1);
+        // Delete removes the selected copy; Undo and Redo walk it back and forth.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Delete)]);
+        assert_eq!(editor.design.symbols.len(), 1);
+        editor.edit_command(7);
+        assert_eq!(editor.design.symbols.len(), 2);
+        editor.edit_command(8);
+        assert_eq!(editor.design.symbols.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_wire_selects_it_and_backspace_removes_it() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let c = editor.view_centre.0;
+        editor.design.wire([c[0] - 10, c[1]], [c[0] + 10, c[1]]);
+        click_canvas(&ctx, &mut editor, rect.center());
+        assert_eq!(editor.selected_wire, Some(0));
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Backspace)]);
+        assert!(editor.design.wires.is_empty());
+    }
+
+    #[test]
+    fn the_side_panel_draws_a_card_for_every_part_and_the_parts_list() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        for (k, info) in library::PARTS.iter().enumerate() {
+            editor.design.place(info.id, [k as i32 * 40, 0]).unwrap();
+        }
+        for i in 0..editor.design.symbols.len() {
+            editor.selected = Some(i);
+            editor_frame(&ctx, &mut editor, Vec::new());
+        }
+        editor.parts_list = true;
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor.design.rotate_symbol(0).unwrap();
+        editor.design.mirror_symbol(1).unwrap();
+        editor_frame(&ctx, &mut editor, Vec::new());
+    }
+
+    /// Where a sheet point is on screen, as last drawn.
+    fn on_screen(editor: &Editor, at: Point) -> Pos2 {
+        editor.last_canvas.unwrap().screen(at.map(f64::from))
+    }
+
+    fn click_sheet(ctx: &egui::Context, editor: &mut Editor, at: Point) {
+        let pos = on_screen(editor, at);
+        click_canvas(ctx, editor, pos);
+    }
+
+    fn pin_of(editor: &Editor, i: usize, number: &str) -> Point {
+        let s = &editor.design.symbols[i];
+        s.pin_at(&s.pins().into_iter().find(|p| p.number == number).unwrap())
+    }
+
+    #[test]
+    fn wires_bend_where_you_click_and_finish_on_a_pin() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [-20, 0]).unwrap();
+        editor.design.place("R_0805", [20, 12]).unwrap();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, Vec::new());
+        // W picks the wire tool.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::W)]);
+        assert_eq!(editor.tool, Tool::Wire);
+        let start = pin_of(&editor, 0, "2");
+        let end = pin_of(&editor, 1, "1");
+        click_sheet(&ctx, &mut editor, start);
+        // A click on open sheet is a bend; Space then sends the next leg up first.
+        click_sheet(&ctx, &mut editor, [start[0] + 6, start[1] + 4]);
+        assert_eq!(editor.wire.as_ref().map(|w| w.points.len()), Some(3));
+        // ⌫ takes the bend back instead of deleting anything.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Backspace)]);
+        assert_eq!(editor.wire.as_ref().map(|w| w.points.len()), Some(1));
+        click_sheet(&ctx, &mut editor, [start[0] + 6, start[1]]);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Space)]);
+        assert!(editor.wire.as_ref().unwrap().vertical_first);
+        // Clicking the other part's pin finishes the wire.
+        click_sheet(&ctx, &mut editor, end);
+        assert!(editor.wire.is_none(), "the pin finished it");
+        assert_eq!(
+            editor.design.netlist().nets[0].1,
+            vec![("R1".into(), "2".into()), ("R2".into(), "1".into())]
+        );
+        assert_eq!(editor.undo.len(), 1, "one wire, one undo step");
+        // Esc cancels a wire in progress and changes nothing.
+        let before = editor.design.clone();
+        click_sheet(&ctx, &mut editor, [0, -20]);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Escape)]);
+        assert!(editor.wire.is_none());
+        assert_eq!(editor.design, before);
+    }
+
+    #[test]
+    fn shortcuts_pick_tools_colour_nudge_and_open_the_cheat_sheet() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        for (k, tool) in [
+            (egui::Key::L, Tool::Label),
+            (egui::Key::J, Tool::Junction),
+            (egui::Key::H, Tool::Pan),
+            (egui::Key::P, Tool::Place),
+            (egui::Key::V, Tool::Inspect),
+        ] {
+            editor_frame(&ctx, &mut editor, vec![key(k)]);
+            assert_eq!(editor.tool, tool, "{k:?}");
+        }
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::C)]);
+        assert!(editor.design.auto_colour);
+        editor.edit_command(7);
+        assert!(!editor.design.auto_colour, "auto colour is undoable");
+        editor.design.place("Servo_MG90S", [0, 0]).unwrap();
+        editor.selected = Some(0);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.design.symbols[0].at, [1, 0]);
+        editor_frame(
+            &ctx,
+            &mut editor,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        assert_eq!(editor.design.symbols[0].at, [1, 5], "Shift moves 5");
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Questionmark)]);
+        assert!(editor.show_keys);
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert!(format!("{:?}", output.shapes).contains("Keyboard shortcuts"));
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Escape)]);
+        assert!(!editor.show_keys);
+        // ⌘-keys belong to the menu: ⌘W doesn't switch tools.
+        editor_frame(
+            &ctx,
+            &mut editor,
+            vec![egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(editor.tool, Tool::Inspect);
+    }
+
+    #[test]
+    fn crossing_coloured_wires_draw_a_bridge() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.add_path(&[[-10, 0], [10, 0]]).unwrap();
+        editor.design.add_path(&[[0, -10], [0, 10]]).unwrap();
+        editor.design.set_net_colour(0, Some(WireColour::Blue));
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let blue = colour32(WireColour::Blue);
+        let hop = output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Path(path) if path.stroke.color == blue && path.points.len() > 4)
+        });
+        assert!(hop, "the blue wire hops over the other one");
+        let points = bridged(Pos2::new(0., 0.), Pos2::new(100., 0.), vec![Pos2::new(50., 0.)], 5.);
+        assert!(points.iter().all(|p| p.y <= 1e-3 && (0. ..=100.).contains(&p.x)));
+        assert!(points.iter().any(|p| p.y < -4.), "it rises over the crossing");
     }
 }
