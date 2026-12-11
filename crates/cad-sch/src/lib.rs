@@ -25,6 +25,10 @@ pub struct Symbol {
     pub reference: String,
     pub value: String,
     pub at: Point,
+    /// Quarter turns counter-clockwise, 0–3.
+    pub rotation: u8,
+    /// Flipped left-to-right (before turning).
+    pub mirrored: bool,
 }
 
 pub fn rail(part: &str) -> bool {
@@ -51,7 +55,66 @@ pub fn prefix(part: &str) -> &'static str {
 }
 
 impl Symbol {
+    /// A new symbol, upright and unflipped.
+    pub fn new(part: &str, reference: &str, value: &str, at: Point) -> Self {
+        Self {
+            part: part.into(),
+            reference: reference.into(),
+            value: value.into(),
+            at,
+            rotation: 0,
+            mirrored: false,
+        }
+    }
+
+    /// Where a point of the symbol's own drawing (pins left and right, pin 1
+    /// top left) ends up: flipped left-to-right first, then turned.
+    pub fn orient(&self, [x, y]: Point) -> Point {
+        let mut p = [if self.mirrored { -x } else { x }, y];
+        for _ in 0..self.rotation % 4 {
+            p = [-p[1], p[0]];
+        }
+        p
+    }
+
+    /// Pins with their offsets turned and flipped the way the symbol sits.
     pub fn pins(&self) -> Vec<Pin> {
+        self.local_pins()
+            .into_iter()
+            .map(|pin| Pin {
+                offset: self.orient(pin.offset),
+                ..pin
+            })
+            .collect()
+    }
+
+    /// The symbol's drawing before it's turned: its body and pin ends.
+    pub fn local_box(&self) -> (Point, Point) {
+        if rail(&self.part) {
+            return ([-1, 0], [1, 2]);
+        }
+        let half = self
+            .local_pins()
+            .iter()
+            .map(|p| p.offset[1].abs())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        ([-4, -half], [4, half])
+    }
+
+    /// The area the symbol covers on the sheet.
+    pub fn extent(&self) -> (Point, Point) {
+        let (lo, hi) = self.local_box();
+        let (a, b) = (self.orient(lo), self.orient(hi));
+        (
+            [self.at[0] + a[0].min(b[0]), self.at[1] + a[1].min(b[1])],
+            [self.at[0] + a[0].max(b[0]), self.at[1] + a[1].max(b[1])],
+        )
+    }
+
+    /// Pins as drawn upright, before the symbol is turned or flipped.
+    pub fn local_pins(&self) -> Vec<Pin> {
         if rail(&self.part) {
             return vec![Pin {
                 number: String::new(),
@@ -200,12 +263,7 @@ impl Schematic {
                 .value
         };
         check_point(at)?;
-        self.symbols.push(Symbol {
-            part: part.into(),
-            reference: name.clone(),
-            value,
-            at,
-        });
+        self.symbols.push(Symbol::new(part, &name, &value, at));
         Ok(name)
     }
 
@@ -593,8 +651,10 @@ fn check_point(p: Point) -> Result<(), String> {
         .ok_or_else(|| "Coordinate is outside the diagram".into())
 }
 
+mod edit;
 mod format;
 pub mod sim;
+pub use edit::{search, BomLine, PartMatch};
 pub use format::{decode, encode};
 
 // cad-pcb's module list belongs to the PCB branch. Keep this registration
@@ -711,12 +771,7 @@ mod tests {
         assert_eq!(s.netlist().nets[0].0, "GND");
         for name in library::PARTS.iter().map(|p| p.id) {
             let fp = library::part(name, "U1", [0.; 2], 0.).unwrap();
-            let symbol = Symbol {
-                part: name.into(),
-                reference: "U1".into(),
-                value: fp.value,
-                at: [0, 0],
-            };
+            let symbol = Symbol::new(name, "U1", &fp.value, [0, 0]);
             let model: BTreeSet<_> = symbol.pins().into_iter().map(|p| p.number).collect();
             let pads: BTreeSet<_> = fp
                 .pads

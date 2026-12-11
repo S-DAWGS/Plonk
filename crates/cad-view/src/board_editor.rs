@@ -52,6 +52,13 @@ impl Workspace {
         self.tab = Some(Tab::Schematic);
     }
 
+    /// Edit menu commands (Undo, Redo, Duplicate) for the schematic.
+    pub(crate) fn edit_command(&mut self, tag: i32) {
+        if self.tab == Some(Tab::Schematic) {
+            self.schematic.edit_command(tag);
+        }
+    }
+
     pub(crate) fn file_command(&mut self, tag: i32, scene: Option<&Path>) {
         match tag {
             1 => {

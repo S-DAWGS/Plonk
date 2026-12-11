@@ -54,7 +54,7 @@ pub(crate) fn picker(
     let searching = !search.trim().is_empty();
     egui::ScrollArea::vertical()
         .id_source((id, "shelves"))
-        .max_height(240.)
+        .max_height(360.)
         .show(ui, |ui| {
             for (category, parts) in library::find(search) {
                 let holds = parts.iter().any(|p| p.id == chosen.as_str());

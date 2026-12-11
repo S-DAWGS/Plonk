@@ -1,7 +1,8 @@
 //! The schematic canvas and .cassch file controls.
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::document_save::{self, Revision};
-use crate::part_tester::{level_colour, picker};
+use crate::part_tester::{level_colour, picker, ratings_text};
+use cad_pcb::library;
 use cad_sch::{
     sim::{self, Level},
     Point, Schematic, Symbol,
@@ -132,7 +133,22 @@ pub(crate) struct Editor {
     revision: Option<Revision>,
     diagnostics: Diagnostics,
     undo: Vec<Schematic>,
+    redo: Vec<Schematic>,
     selected: Option<usize>,
+    /// A selected wire (an index into the design's wires).
+    selected_wire: Option<usize>,
+    /// A symbol being dragged: which one, where the drag began, and the design before it.
+    drag: Option<(usize, Point, Schematic)>,
+    /// The "Add part" search, when open.
+    quick: Option<Quick>,
+    /// A pin to ring on the sheet (symbol, pin number), from the pin list.
+    hover_pin: Option<(usize, String)>,
+    /// Where the pointer is on the sheet, so A adds a part there.
+    last_cursor: Option<(Point, Pos2)>,
+    /// The middle of the visible sheet, for the Add part button.
+    view_centre: (Point, Pos2),
+    /// Show the parts list instead of the library.
+    parts_list: bool,
     placing: String,
     search: String,
     /// The circuit test is showing.
@@ -149,6 +165,15 @@ pub(crate) struct Editor {
     zoom: f32,
     pan: Vec2,
     status: String,
+}
+
+/// The "Add part" search box: what's typed, where the part goes, which result is lit.
+struct Quick {
+    query: String,
+    at: Point,
+    screen: Pos2,
+    highlight: usize,
+    focus: bool,
 }
 
 struct Tested {
@@ -168,7 +193,15 @@ impl Default for Editor {
             revision: None,
             diagnostics: Diagnostics::default(),
             undo: Vec::new(),
+            redo: Vec::new(),
             selected: None,
+            selected_wire: None,
+            drag: None,
+            quick: None,
+            hover_pin: None,
+            last_cursor: None,
+            view_centre: ([0, 0], Pos2::ZERO),
+            parts_list: false,
             placing: "R_0805".into(),
             search: String::new(),
             testing: false,
@@ -210,8 +243,8 @@ impl Editor {
                 self.design = design;
                 self.path = Some(path);
                 self.undo.clear();
-                self.selected = None;
-                self.wire_from = None;
+                self.redo.clear();
+                self.clear_selection();
                 self.tool = Tool::Inspect;
                 self.fit_view();
                 self.status = "Schematic opened.".into();
@@ -260,6 +293,354 @@ impl Editor {
             self.undo.remove(0);
         }
         self.undo.push(design);
+        self.redo.clear();
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_wire = None;
+        self.wire_from = None;
+        self.drag = None;
+        self.hover_pin = None;
+    }
+
+    fn undo(&mut self) {
+        if let Some(design) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.design, design));
+            self.clear_selection();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(design) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.design, design));
+            self.clear_selection();
+        }
+    }
+
+    /// Edit menu commands while the schematic is showing: Undo, Redo, Duplicate.
+    pub(crate) fn edit_command(&mut self, tag: i32) {
+        match tag {
+            7 => self.undo(),
+            8 => self.redo(),
+            23 => self.duplicate_selected(),
+            _ => {}
+        }
+    }
+
+    /// Add `id` at `at`, select it and say what to do next.
+    fn add_part(&mut self, id: &str, at: Point) {
+        let before = self.design.clone();
+        match self.design.place(id, at) {
+            Ok(name) => {
+                self.remember(before);
+                self.clear_selection();
+                self.selected = Some(self.design.symbols.len() - 1);
+                self.tool = Tool::Inspect;
+                self.status = format!("Added {name}. Drag it to move it; R turns it, F flips it.");
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            self.status = "Select a part to duplicate it.".into();
+            return;
+        };
+        let (lo, hi) = self.design.symbols[i].extent();
+        let at = self.design.symbols[i].at;
+        let before = self.design.clone();
+        match self.design.duplicate_symbol(i, [at[0] + hi[0] - lo[0] + 4, at[1]]) {
+            Ok(copy) => {
+                self.remember(before);
+                self.clear_selection();
+                self.selected = Some(copy);
+                self.status = format!(
+                    "Duplicated {} as {}.",
+                    self.design.symbols[i].reference, self.design.symbols[copy].reference
+                );
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) {
+            self.checkpoint();
+            let gone = self.design.symbols.remove(i).reference;
+            self.clear_selection();
+            self.status = format!("Removed {gone}. Undo brings it back.");
+        } else if let Some(w) = self.selected_wire.filter(|&w| w < self.design.wires.len()) {
+            self.checkpoint();
+            self.design.remove_wire(w);
+            self.clear_selection();
+            self.status = "Removed the wire.".into();
+        }
+    }
+
+    /// Turn the selected part a quarter turn, or flip it.
+    fn turn_selected(&mut self, flip: bool) {
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            self.status = "Select a part to turn or flip it.".into();
+            return;
+        };
+        let before = self.design.clone();
+        let result = if flip {
+            self.design.mirror_symbol(i)
+        } else {
+            self.design.rotate_symbol(i)
+        };
+        match result {
+            Ok(()) if self.design != before => {
+                self.remember(before);
+                self.status.clear();
+            }
+            Ok(()) => {}
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn open_quick(&mut self, at: Point, screen: Pos2) {
+        self.quick = Some(Quick {
+            query: String::new(),
+            at,
+            screen,
+            highlight: 0,
+            focus: true,
+        });
+        self.tool = Tool::Inspect;
+        self.wire_from = None;
+    }
+
+    /// The "Add part" search: type, pick with the arrows, Enter adds it.
+    fn quick_popup(&mut self, ctx: &egui::Context) {
+        let Some(mut quick) = self.quick.take() else {
+            return;
+        };
+        let results = cad_sch::search(&quick.query);
+        let (down, up, enter, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        let last = results.len().saturating_sub(1);
+        if down {
+            quick.highlight = (quick.highlight + 1).min(last);
+        }
+        if up {
+            quick.highlight = quick.highlight.saturating_sub(1);
+        }
+        quick.highlight = quick.highlight.min(last);
+        let mut chosen = enter.then(|| results.get(quick.highlight).map(|m| m.id)).flatten();
+        let screen = ctx.screen_rect();
+        let pos = quick
+            .screen
+            .min(screen.max - Vec2::new(380., 460.))
+            .max(screen.min + Vec2::splat(8.));
+        let area = egui::Area::new(egui::Id::new("schematic-add-part"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(360.);
+                    ui.strong("Add a part");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut quick.query)
+                            .hint_text("Name, what it does, or a pin (e.g. SDA)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if quick.focus {
+                        edit.request_focus();
+                        quick.focus = false;
+                    }
+                    if edit.changed() {
+                        quick.highlight = 0;
+                    }
+                    if results.is_empty() {
+                        ui.weak("Nothing matches. Try fewer or other words.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_source("add-part-results")
+                        .max_height(340.)
+                        .show(ui, |ui| {
+                            for (k, m) in results.iter().enumerate().take(60) {
+                                let shelf = m.category.map_or("Power symbol", |c| c.title());
+                                let pins = if m.pins == 1 { "1 pin".into() } else { format!("{} pins", m.pins) };
+                                let detail = match &m.why {
+                                    Some(why) => format!("{shelf} · {pins} · {why}"),
+                                    None => format!("{shelf} · {pins}"),
+                                };
+                                let lit = k == quick.highlight;
+                                let r = ui.selectable_label(lit, egui::RichText::new(m.title).strong());
+                                ui.label(egui::RichText::new(detail).small().weak());
+                                if lit && (up || down) {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    chosen = Some(m.id);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.weak("↑ ↓ pick  ·  Enter adds  ·  Esc closes");
+                });
+            });
+        let clicked_away = area.response.clicked_elsewhere();
+        if let Some(id) = chosen {
+            self.add_part(id, quick.at);
+        } else if !escape && !clicked_away {
+            self.quick = Some(quick);
+        }
+    }
+
+    /// Everything about the selected part: what it is, its pins and nets.
+    fn selection_card(&mut self, ui: &mut egui::Ui) {
+        self.hover_pin = None;
+        if self.selected_wire.is_some_and(|w| w < self.design.wires.len()) {
+            ui.strong("Wire");
+            ui.weak("Delete or Backspace removes it.");
+            if ui.button("🗑 Remove wire").clicked() {
+                self.delete_selected();
+            }
+            return;
+        }
+        let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) else {
+            ui.weak("Click a part to see its pins. Drag a part to move it. Press A to add one.");
+            return;
+        };
+        let symbol = self.design.symbols[i].clone();
+        let rail = cad_sch::rail(&symbol.part);
+        let info = library::info_for(&symbol.part);
+        ui.strong(info.map_or(symbol.part.as_str(), |i| i.title));
+        ui.weak(format!(
+            "{} · {}",
+            symbol.reference,
+            info.map_or("Power symbol", |i| i.category.title())
+        ));
+        if !rail {
+            ui.horizontal(|ui| {
+                ui.label("Value");
+                let mut value = symbol.value.clone();
+                if ui.text_edit_singleline(&mut value).changed() {
+                    self.checkpoint();
+                    self.design.symbols[i].value = value;
+                }
+            });
+            if let Some(fp) = library::part(&symbol.part, "", [0.; 2], 0.) {
+                if let Some((lo, hi)) = fp.courtyard {
+                    let mm = |v: f64| format!("{}", (v * 10.).round() / 10.);
+                    ui.label(format!(
+                        "Size {} × {} × {} mm",
+                        mm(hi[0] - lo[0]),
+                        mm(hi[1] - lo[1]),
+                        mm(fp.height_mm)
+                    ));
+                }
+            }
+            if let Some(info) = info.filter(|i| i.ratings != Default::default()) {
+                ui.label(ratings_text(info));
+            }
+            if sim::simulated(&symbol.part) {
+                ui.colored_label(MINT, "⚡ Test circuit checks this part");
+            } else {
+                ui.weak("Test circuit leaves this part out for now");
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("⟲ Turn  R").clicked() {
+                self.turn_selected(false);
+            }
+            if ui.button("⇋ Flip  F").clicked() {
+                self.turn_selected(true);
+            }
+            if ui.button("⧉ Duplicate  ⌘D").clicked() {
+                self.duplicate_selected();
+            }
+            if ui.button("🗑 Remove  ⌫").clicked() {
+                self.delete_selected();
+            }
+        });
+        if rail {
+            return;
+        }
+        let pins = symbol.pins();
+        let nets = self.design.netlist();
+        ui.add_space(4.);
+        ui.strong(format!("Pins · {}", pins.len()));
+        egui::ScrollArea::vertical()
+            .id_source("pin-list")
+            .max_height(260.)
+            .show(ui, |ui| {
+                egui::Grid::new("pin-list-grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for pin in &pins {
+                            let net = nets.nets.iter().find(|(_, members)| {
+                                members.iter().any(|(r, n)| *r == symbol.reference && *n == pin.number)
+                            });
+                            let a = ui.monospace(&pin.number);
+                            let b = ui.label(if pin.name.is_empty() { "—" } else { pin.name });
+                            let c = match net {
+                                Some((name, _)) => ui.colored_label(MINT, name),
+                                None => ui.weak("not connected"),
+                            };
+                            ui.end_row();
+                            if a.hovered() || b.hovered() || c.hovered() {
+                                self.hover_pin = Some((i, pin.number.clone()));
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// The parts list: how many of each part, ready to copy.
+    fn parts_list_panel(&mut self, ui: &mut egui::Ui) {
+        let bom = self.design.bom();
+        if bom.is_empty() {
+            ui.weak("No parts yet. Press A to add one.");
+            return;
+        }
+        let total: usize = bom.iter().map(|l| l.references.len()).sum();
+        ui.horizontal(|ui| {
+            ui.label(format!("{total} parts · {} kinds", bom.len()));
+            if ui
+                .button("Copy as text")
+                .on_hover_text("Tab-separated, so it pastes into Numbers, Excel or Google Sheets.")
+                .clicked()
+            {
+                ui.output_mut(|o| o.copied_text = self.design.bom_text());
+                self.status = "Copied the parts list.".into();
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_source("parts-list")
+            .max_height(340.)
+            .show(ui, |ui| {
+                egui::Grid::new("parts-list-grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for line in &bom {
+                            ui.strong(format!("{}×", line.references.len()));
+                            let title = if line.title.is_empty() { line.part.as_str() } else { line.title };
+                            let r = ui
+                                .selectable_label(false, title)
+                                .on_hover_text(line.references.join(", "));
+                            ui.weak(&line.value);
+                            ui.end_row();
+                            if r.clicked() {
+                                let first = &line.references[0];
+                                self.clear_selection();
+                                self.selected = self.design.symbols.iter().position(|s| s.reference == *first);
+                            }
+                        }
+                    });
+            });
     }
 
     pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) -> bool {
@@ -410,11 +791,26 @@ impl Editor {
                 }
                 if ui
                     .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                    .on_hover_text("⌘Z")
                     .clicked()
                 {
-                    self.design = self.undo.pop().unwrap();
-                    self.selected = None;
-                    self.wire_from = None;
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                    .on_hover_text("⇧⌘Z")
+                    .clicked()
+                {
+                    self.redo();
+                }
+                ui.separator();
+                if ui
+                    .button(egui::RichText::new("＋ Add part").strong())
+                    .on_hover_text("Search every part by name, use or pin. Shortcut: A")
+                    .clicked()
+                {
+                    let (at, screen) = self.view_centre;
+                    self.open_quick(at, screen);
                 }
                 ui.separator();
                 for (tool, name) in [
@@ -456,53 +852,66 @@ impl Editor {
         });
         let issues = self.design.erc();
         egui::SidePanel::right("schematic-library")
-            .default_width(235.)
+            .resizable(true)
+            .default_width(300.)
+            .width_range(240.0..=560.)
             .show(ctx, |ui| {
-                ui.heading("Schematic");
-                ui.weak(
-                    self.path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map_or("Untitled schematic".into(), |p| {
-                            p.to_string_lossy().into_owned()
-                        }),
-                );
-                if self.design != self.saved {
-                    ui.weak("Unsaved edits");
-                }
-                ui.separator();
-                if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
-                    self.tool = Tool::Place;
-                    self.wire_from = None;
-                }
-                if self.tool == Tool::Label {
-                    ui.label("Net label");
-                    ui.text_edit_singleline(&mut self.label);
-                }
-                if let Some(i) = self.selected {
-                    let symbol = &self.design.symbols[i];
-                    ui.label(format!("{} · {}", symbol.reference, symbol.part));
-                    let mut value = symbol.value.clone();
-                    if ui.text_edit_singleline(&mut value).changed() {
-                        self.checkpoint();
-                        self.design.symbols[i].value = value;
+                egui::ScrollArea::vertical().id_source("schematic-side").show(ui, |ui| {
+                    ui.heading("Schematic");
+                    ui.weak(
+                        self.path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map_or("Untitled schematic".into(), |p| {
+                                p.to_string_lossy().into_owned()
+                            }),
+                    );
+                    if self.design != self.saved {
+                        ui.weak("Unsaved edits");
                     }
-                    if ui.button("Remove symbol").clicked() {
-                        self.checkpoint();
-                        self.design.symbols.remove(i);
-                        self.selected = None;
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.],
+                            egui::Button::new(egui::RichText::new("＋ Add part    A").strong()),
+                        )
+                        .clicked()
+                    {
+                        let (at, screen) = self.view_centre;
+                        self.open_quick(at, screen);
                     }
-                }
-                if self.testing {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.parts_list, false, "Library");
+                        let count = self
+                            .design
+                            .symbols
+                            .iter()
+                            .filter(|s| !cad_sch::rail(&s.part))
+                            .count();
+                        ui.selectable_value(&mut self.parts_list, true, format!("Parts list ({count})"));
+                    });
+                    if self.parts_list {
+                        self.parts_list_panel(ui);
+                    } else if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
+                        self.tool = Tool::Place;
+                        self.wire_from = None;
+                    }
+                    if self.tool == Tool::Label {
+                        ui.label("Net label");
+                        ui.text_edit_singleline(&mut self.label);
+                    }
                     ui.separator();
-                    self.test_panel(ui);
-                }
-                ui.separator();
-                ui.strong(format!("Electrical checks · {}", issues.len()));
-                egui::ScrollArea::vertical().id_source("erc").show(ui, |ui| {
-                    for issue in &issues {
-                        ui.colored_label(AMBER, &issue.detail);
+                    self.selection_card(ui);
+                    if self.testing {
+                        ui.separator();
+                        self.test_panel(ui);
                     }
+                    ui.separator();
+                    ui.strong(format!("Electrical checks · {}", issues.len()));
+                    egui::ScrollArea::vertical().id_source("erc").max_height(200.).show(ui, |ui| {
+                        for issue in &issues {
+                            ui.colored_label(AMBER, &issue.detail);
+                        }
+                    });
                 });
             });
         egui::TopBottomPanel::bottom("schematic-status").show(ctx, |ui| {
@@ -518,7 +927,7 @@ impl Editor {
                     Tool::Wire => "Drag between pins, or click a start and end. Esc cancels.",
                     Tool::Label => "Click a pin or a wire to assign the label.",
                     Tool::Junction => "Click a wire crossing to connect it.",
-                    Tool::Inspect => "Click a symbol to edit its value.",
+                    Tool::Inspect => "A adds a part · drag a part to move it · R turns · F flips · ⌫ deletes",
                 }
             } else {
                 &self.status
@@ -563,25 +972,6 @@ impl Editor {
         let symbol = self.design.symbols.iter().find(|s| s.reference == reference)?;
         let pin = symbol.pins().into_iter().find(|p| p.number == number)?;
         Some(symbol.pin_at(&pin))
-    }
-
-    fn symbol_at(&self, at: Point) -> Option<usize> {
-        self.design
-            .symbols
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, s)| {
-                let half_y = s
-                    .pins()
-                    .iter()
-                    .map(|p| p.offset[1].abs())
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                (s.at[0] - at[0]).abs() <= 3 && (s.at[1] - at[1]).abs() <= half_y
-            })
-            .map(|(i, _)| i)
     }
 
     fn test_panel(&mut self, ui: &mut egui::Ui) {
@@ -673,6 +1063,63 @@ impl Editor {
             0.00001,
         );
         canvas.grid(&painter, response.rect);
+        let raw = |p: Pos2| canvas.world(p).map(|x| x.round().clamp(-100_000., 100_000.) as i32);
+        self.view_centre = (raw(response.rect.center()), response.rect.center());
+        if let Some(p) = response.hover_pos() {
+            self.last_cursor = Some((raw(p), p));
+        }
+        let typing = ui.ctx().wants_keyboard_input() || self.quick.is_some();
+        if !typing {
+            let (add, delete, turn, flip) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::A),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                        | i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::R),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::F),
+                )
+            });
+            if add {
+                let (at, screen) = response
+                    .hover_pos()
+                    .map(|p| (raw(p), p))
+                    .unwrap_or(self.view_centre);
+                self.open_quick(at, screen);
+            }
+            if delete {
+                self.delete_selected();
+            }
+            if turn {
+                self.turn_selected(false);
+            }
+            if flip {
+                self.turn_selected(true);
+            }
+        }
+        // Drag a part to move it; its wires follow.
+        if self.tool == Tool::Inspect && !self.testing && response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()).map(raw) {
+                if let Some(i) = self.design.symbol_at(start) {
+                    self.drag = Some((i, start, self.design.clone()));
+                    self.selected = Some(i);
+                    self.selected_wire = None;
+                }
+            }
+        }
+        if let Some((i, start, before)) = &self.drag {
+            if let Some(now) = response.interact_pointer_pos().map(raw) {
+                let mut moved = before.clone();
+                if moved.move_symbol(*i, [now[0] - start[0], now[1] - start[1]]).is_ok() {
+                    self.design = moved;
+                }
+            }
+            if !response.dragged() {
+                let (_, _, before) = self.drag.take().unwrap();
+                if self.design != before {
+                    self.remember(before);
+                }
+            }
+        }
         let picked = |p: Pos2| {
             let point = canvas
                 .world(p)
@@ -715,11 +1162,12 @@ impl Editor {
                 _ if self.testing
                     && response.clicked()
                     && self
+                        .design
                         .symbol_at(at)
                         .is_some_and(|i| self.design.symbols[i].part == "Button_6mm") =>
                 {
                     // While testing, clicking a button presses or releases it.
-                    let i = self.symbol_at(at).unwrap();
+                    let i = self.design.symbol_at(at).unwrap();
                     let reference = self.design.symbols[i].reference.clone();
                     if !self.pressed.remove(&reference) {
                         self.pressed.insert(reference);
@@ -750,13 +1198,23 @@ impl Editor {
                         self.design.junctions.remove(&at);
                     }
                 }
-                Tool::Inspect if response.clicked() => self.selected = self.symbol_at(at),
+                Tool::Inspect if response.clicked() => {
+                    self.selected = self.design.symbol_at(at);
+                    self.selected_wire = match self.selected {
+                        Some(_) => None,
+                        None => self.design.wire_at(at),
+                    };
+                }
                 _ => {}
             }
         }
         let pos = |at: Point| canvas.screen(at.map(f64::from));
-        for wire in &self.design.wires {
-            painter.line_segment(wire.map(pos), Stroke::new(1.8, MINT));
+        for (k, wire) in self.design.wires.iter().enumerate() {
+            if self.selected_wire == Some(k) {
+                painter.line_segment(wire.map(pos), Stroke::new(3.4, AMBER));
+            } else {
+                painter.line_segment(wire.map(pos), Stroke::new(1.8, MINT));
+            }
         }
         if let Some((start, end)) = self.wire_from.zip(cursor) {
             painter.add(egui::Shape::line(
@@ -784,10 +1242,20 @@ impl Editor {
         for marker in issues {
             painter.circle_stroke(pos(marker.at), 6., Stroke::new(1.25, AMBER));
         }
+        if let Some((i, number)) = &self.hover_pin {
+            if let Some(s) = self.design.symbols.get(*i) {
+                if let Some(pin) = s.pins().into_iter().find(|p| p.number == *number) {
+                    let at = pos(s.pin_at(&pin));
+                    painter.circle_stroke(at, 7., Stroke::new(2.2, AMBER));
+                    painter.circle_stroke(at, 11., Stroke::new(1., AMBER));
+                }
+            }
+        }
         if self.testing {
             self.retest();
             self.paint_test(&painter, canvas);
         }
+        self.quick_popup(ui.ctx());
     }
 
     /// Voltages on the nets, and each part's readout under it.
@@ -813,9 +1281,10 @@ impl Editor {
             let Some(part) = report.part(&s.reference) else {
                 continue;
             };
-            let half = s.pins().iter().map(|p| p.offset[1].abs()).max().unwrap_or(0) + 1;
+            let (lo, hi) = s.extent();
             let colour = level_colour(part.level);
-            let below = canvas.screen([f64::from(s.at[0]), f64::from(s.at[1] - half)]);
+            let middle = f64::from(lo[0] + hi[0]) / 2.;
+            let below = canvas.screen([middle, f64::from(lo[1])]);
             painter.text(
                 below + Vec2::new(0., 17.),
                 egui::Align2::CENTER_TOP,
@@ -825,8 +1294,8 @@ impl Editor {
             );
             if part.level >= Level::Warn {
                 let rect = Rect::from_two_pos(
-                    canvas.screen([f64::from(s.at[0] - 3), f64::from(s.at[1] + half)]),
-                    canvas.screen([f64::from(s.at[0] + 3), f64::from(s.at[1] - half)]),
+                    canvas.screen([f64::from(lo[0]), f64::from(hi[1])]),
+                    canvas.screen([f64::from(hi[0]), f64::from(lo[1])]),
                 );
                 painter.rect_stroke(rect.expand(3.), 4., Stroke::new(2., colour));
             }
@@ -835,9 +1304,18 @@ impl Editor {
 }
 
 fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
-    let xy = |x: f64, y: f64| canvas.screen([f64::from(s.at[0]) + x, f64::from(s.at[1]) + y]);
+    // Draw in the symbol's own frame (pins left and right), turned and flipped
+    // the way it sits on the sheet.
+    let xy = |x: f64, y: f64| {
+        let mut q = [if s.mirrored { -x } else { x }, y];
+        for _ in 0..s.rotation % 4 {
+            q = [-q[1], q[0]];
+        }
+        canvas.screen([f64::from(s.at[0]) + q[0], f64::from(s.at[1]) + q[1]])
+    };
     let point = |x: i32, y: i32| xy(f64::from(x), f64::from(y));
-    let pins = s.pins();
+    let pins = s.local_pins();
+    let sideways = s.rotation % 2 == 1;
     let theme = if selected { AMBER } else { INK };
     if matches!(s.part.as_str(), "GND" | "VCC" | "3V3") {
         p.line_segment([point(0, 0), point(0, 1)], Stroke::new(1.4, theme));
@@ -905,15 +1383,17 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
             2.
         }
     };
+    let (lo, hi) = s.extent();
+    let middle = f64::from(lo[0] + hi[0]) / 2.;
     p.text(
-        point(0, half) + Vec2::new(0., -4.),
+        canvas.screen([middle, f64::from(hi[1])]) + Vec2::new(0., -4.),
         egui::Align2::CENTER_BOTTOM,
         &s.reference,
         egui::FontId::proportional(13.),
         theme,
     );
     p.text(
-        point(0, -half) + Vec2::new(0., 3.),
+        canvas.screen([middle, f64::from(lo[1])]) + Vec2::new(0., 3.),
         egui::Align2::CENTER_TOP,
         &s.value,
         egui::FontId::proportional(11.),
@@ -936,13 +1416,24 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
             } else {
                 format!("{} {}", pin.number, pin.name)
             };
-            p.text(
-                point(if left { -3 } else { 3 }, y) + Vec2::new(0., -3.),
-                egui::Align2::CENTER_BOTTOM,
-                title,
-                egui::FontId::monospace(8.),
-                theme,
-            );
+            let at = point(if left { -3 } else { 3 }, y);
+            if sideways {
+                // Up the lead, reading bottom to top.
+                let galley = p.layout_no_wrap(title, egui::FontId::monospace(8.), theme);
+                let size = galley.size();
+                p.add(
+                    egui::epaint::TextShape::new(at + Vec2::new(-size.y - 1., size.x / 2.), galley, theme)
+                        .with_angle(-std::f32::consts::FRAC_PI_2),
+                );
+            } else {
+                p.text(
+                    at + Vec2::new(0., -3.),
+                    egui::Align2::CENTER_BOTTOM,
+                    title,
+                    egui::FontId::monospace(8.),
+                    theme,
+                );
+            }
         }
     }
 }
@@ -1159,5 +1650,112 @@ mod tests {
             editor.design.netlist().nets[0].1,
             vec![("R1".into(), "2".into()), ("R2".into(), "1".into())]
         );
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_opens_search_and_enter_adds_the_part_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let spot = rect.center() + Vec2::new(60., -30.);
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(spot), key(egui::Key::A)]);
+        assert!(editor.quick.is_some());
+        let at = editor.quick.as_ref().unwrap().at;
+        // The search box takes focus, then gets typed into.
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![egui::Event::Text("thermometer".into())]);
+        assert_eq!(editor.quick.as_ref().unwrap().query, "thermometer");
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Enter)]);
+        assert!(editor.quick.is_none());
+        assert_eq!(editor.design.symbols.len(), 1);
+        assert_eq!(editor.design.symbols[0].part, "DS18B20_Probe");
+        assert_eq!(editor.design.symbols[0].at, at);
+        assert_eq!(editor.selected, Some(0));
+        // Esc closes it without adding anything.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::A)]);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Escape)]);
+        assert!(editor.quick.is_none());
+        assert_eq!(editor.design.symbols.len(), 1);
+    }
+
+    #[test]
+    fn drag_moves_a_part_and_keys_turn_delete_undo_and_redo() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let at = editor.view_centre.0;
+        editor.design.place("ESP32_DevKitC", at).unwrap();
+        let start = rect.center();
+        let end = start + Vec2::new(80., 40.);
+        editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(start), primary_button(start, true)]);
+        for k in 1..=8 {
+            let p = start + (end - start) * (k as f32 / 8.);
+            editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(p)]);
+        }
+        editor_frame(&ctx, &mut editor, vec![primary_button(end, false)]);
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let moved = editor.design.symbols[0].at;
+        assert_ne!(moved, at, "the part should follow the drag");
+        assert!(moved[0] > at[0] && moved[1] < at[1], "{moved:?} from {at:?}");
+        assert_eq!(editor.selected, Some(0));
+        assert_eq!(editor.undo.len(), 1);
+        // R turns the selected part.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::R)]);
+        assert_eq!(editor.design.symbols[0].rotation, 1);
+        // ⌘D (from the Edit menu) duplicates it.
+        editor.edit_command(23);
+        assert_eq!(editor.design.symbols.len(), 2);
+        assert_eq!(editor.design.symbols[1].rotation, 1);
+        // Delete removes the selected copy; Undo and Redo walk it back and forth.
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Delete)]);
+        assert_eq!(editor.design.symbols.len(), 1);
+        editor.edit_command(7);
+        assert_eq!(editor.design.symbols.len(), 2);
+        editor.edit_command(8);
+        assert_eq!(editor.design.symbols.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_wire_selects_it_and_backspace_removes_it() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let rect = canvas_rect(&editor_frame(&ctx, &mut editor, Vec::new()));
+        let c = editor.view_centre.0;
+        editor.design.wire([c[0] - 10, c[1]], [c[0] + 10, c[1]]);
+        click_canvas(&ctx, &mut editor, rect.center());
+        assert_eq!(editor.selected_wire, Some(0));
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::Backspace)]);
+        assert!(editor.design.wires.is_empty());
+    }
+
+    #[test]
+    fn the_side_panel_draws_a_card_for_every_part_and_the_parts_list() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        for (k, info) in library::PARTS.iter().enumerate() {
+            editor.design.place(info.id, [k as i32 * 40, 0]).unwrap();
+        }
+        for i in 0..editor.design.symbols.len() {
+            editor.selected = Some(i);
+            editor_frame(&ctx, &mut editor, Vec::new());
+        }
+        editor.parts_list = true;
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor.design.rotate_symbol(0).unwrap();
+        editor.design.mirror_symbol(1).unwrap();
+        editor_frame(&ctx, &mut editor, Vec::new());
     }
 }

@@ -1192,6 +1192,37 @@ pub enum Setup {
     None,
 }
 
+/// Whether the circuit test models `part` (others are left out with a note).
+pub fn simulated(part: &str) -> bool {
+    matches!(
+        part,
+        "R_0805"
+            | "R_0603"
+            | "R_Axial"
+            | "C_0805"
+            | "C_0603"
+            | "LED_0805"
+            | "LED_0603"
+            | "LED_5mm"
+            | "D_SOD-123"
+            | "D_SMA"
+            | "2N7002"
+            | "AMS1117"
+            | "TO-220"
+            | "RPi_Pico"
+            | "XIAO_ESP32C3"
+            | "ESP32_DevKitC"
+            | "USB_C_Power"
+            | "BarrelJack"
+            | "JST_PH_2"
+            | "TerminalBlock_2"
+            | "Button_6mm"
+            | "LRS-200-12"
+            | "XL4015_Buck"
+            | "Fuse_Inline"
+    )
+}
+
 pub fn setup_for(part: &str) -> Setup {
     match part {
         "LED_0805" | "LED_0603" | "LED_5mm" | "D_SOD-123" | "D_SMA" | "Button_6mm" => {

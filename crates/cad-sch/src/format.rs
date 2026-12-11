@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fmt::Write};
 pub fn encode(schematic: &Schematic) -> String {
     let mut text = "cassch 1\n".to_owned();
     for s in &schematic.symbols {
-        writeln!(
+        write!(
             text,
             "symbol {} {} {} {} {}",
             word(&s.part),
@@ -15,6 +15,12 @@ pub fn encode(schematic: &Schematic) -> String {
             word(&s.value)
         )
         .unwrap();
+        // Only turned or flipped symbols carry the extra field, so upright
+        // schematics still open in older versions of Plonk.
+        if s.rotation % 4 != 0 || s.mirrored {
+            write!(text, " r{}{}", s.rotation % 4, if s.mirrored { "m" } else { "" }).unwrap();
+        }
+        text.push('\n');
     }
     for &[a, b] in &schematic.wires {
         writeln!(text, "wire {} {} {} {}", a[0], a[1], b[0], b[1]).unwrap();
@@ -43,7 +49,7 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
         let fields: Vec<_> = record.split_ascii_whitespace().collect();
         let result = (|| {
             match fields.as_slice() {
-                ["symbol", part, reference, x, y, value] => {
+                ["symbol", part, reference, x, y, value, ref orient @ ..] if orient.len() <= 1 => {
                     let (part, reference, value) =
                         (unword(part)?, unword(reference)?, unword(value)?);
                     if !rail(&part) && library::info_for(&part).is_none() {
@@ -52,12 +58,23 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                     if reference.is_empty() || !refs.insert(reference.clone()) {
                         return Err("Empty or duplicate reference designator".into());
                     }
-                    schematic.symbols.push(Symbol {
-                        part,
-                        reference,
-                        value,
-                        at: point(x, y)?,
-                    });
+                    let mut symbol = Symbol::new(&part, &reference, &value, point(x, y)?);
+                    if let Some(orient) = orient.first() {
+                        let turn = orient.strip_prefix('r').ok_or("Invalid symbol orientation")?;
+                        let (turn, mirrored) = match turn.strip_suffix('m') {
+                            Some(turn) => (turn, true),
+                            None => (turn, false),
+                        };
+                        symbol.rotation = match turn {
+                            "0" => 0,
+                            "1" => 1,
+                            "2" => 2,
+                            "3" => 3,
+                            _ => return Err("Invalid symbol orientation".into()),
+                        };
+                        symbol.mirrored = mirrored;
+                    }
+                    schematic.symbols.push(symbol);
                 }
                 ["wire", x, y, end_x, end_y] => {
                     let (a, b) = (point(x, y)?, point(end_x, end_y)?);
