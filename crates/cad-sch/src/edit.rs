@@ -111,6 +111,11 @@ impl Schematic {
             .into_iter()
             .map(moved)
             .collect();
+        self.colours = std::mem::take(&mut self.colours)
+            .into_iter()
+            .map(|(p, colour)| (moved(p), colour))
+            .collect();
+        self.keep_colours(&original);
         if keep_nets && groups(&self.netlist()) != groups(&nets_before) {
             // Join each moved wire by name instead of by copper.
             self.wires.truncate(routed_from);
@@ -192,11 +197,18 @@ impl Schematic {
     /// Remove wire `i`, and any junction left with no wire through it.
     pub fn remove_wire(&mut self, i: usize) {
         if i < self.wires.len() {
+            let before = self.clone();
             self.wires.remove(i);
             let wires = &self.wires;
             self.junctions
                 .retain(|&j| wires.iter().any(|&[a, b]| on_segment(j, a, b)));
+            self.keep_colours(&before);
         }
+    }
+
+    /// Remove symbol `i`; its wires stay for the next part.
+    pub fn remove_symbol(&mut self, i: usize) -> Option<Symbol> {
+        (i < self.symbols.len()).then(|| self.symbols.remove(i))
     }
 
     /// The parts list: one line per part and value, in shelf order.
@@ -217,22 +229,29 @@ impl Schematic {
                     title: info.map_or("", |i| i.title),
                     value: s.value.clone(),
                     references: Vec::new(),
+                    uses: Vec::new(),
                 });
             line.references.push(s.reference.clone());
+            let purpose = s.purpose.trim();
+            if !purpose.is_empty() {
+                line.uses.push(format!("{}: {purpose}", s.reference));
+            }
         }
         let mut lines: Vec<_> = lines.into_values().collect();
         for line in &mut lines {
             line.references.sort_by_key(|r| natural(r));
+            line.uses
+                .sort_by_key(|u| natural(u.split(':').next().unwrap_or_default()));
         }
         lines
     }
 
     /// The parts list as tab-separated text, ready to paste into a spreadsheet.
     pub fn bom_text(&self) -> String {
-        let mut text = String::from("Qty\tPart\tValue\tReferences\n");
+        let mut text = String::from("Qty\tPart\tValue\tReferences\tUsed for\n");
         for line in self.bom() {
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\n",
                 line.references.len(),
                 if line.title.is_empty() {
                     &line.part
@@ -240,7 +259,8 @@ impl Schematic {
                     line.title
                 },
                 line.value,
-                line.references.join(", ")
+                line.references.join(", "),
+                line.uses.join("; ")
             ));
         }
         text
@@ -276,6 +296,8 @@ pub struct BomLine {
     pub title: &'static str,
     pub value: String,
     pub references: Vec<String>,
+    /// "M1: Dev tank valve" for each part that has a "Used for" name.
+    pub uses: Vec<String>,
 }
 
 /// One search result.

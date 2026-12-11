@@ -324,6 +324,7 @@ fn footprint(
     Footprint {
         reference: field("Reference", "reference"),
         value: field("Value", "value"),
+        purpose: field("Used for", "user"),
         height_mm: height_for(&lib_id),
         lib_id,
         at: place,
@@ -549,6 +550,10 @@ fn write_footprint(pcb: &Pcb, fp: &Footprint, ids: &mut Ids) -> Sexp {
             ],
         ),
     ];
+    if !fp.purpose.is_empty() {
+        let used_for = text("Used for", &fp.purpose, hi[1] + 1.5, fab, ids);
+        parts.push(used_for);
+    }
     for p in &fp.pads {
         let (kind, layers): (&str, Vec<String>) = match p.kind {
             PadKind::Smd => (

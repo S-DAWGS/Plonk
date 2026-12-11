@@ -497,6 +497,7 @@ pub fn part(name: &str, reference: &str, at: Xy, rotation_deg: f64) -> Option<Fo
     Some(Footprint {
         reference: reference.into(),
         value: value.into(),
+        purpose: String::new(),
         lib_id: lib_id.into(),
         at,
         rotation_deg,

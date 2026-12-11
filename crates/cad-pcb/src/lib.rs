@@ -94,6 +94,9 @@ pub struct Footprint {
     pub reference: String,
     /// "ESP32-C3", "10k".
     pub value: String,
+    /// What the part does in this project ("Fixer pump"), or empty. Kept in
+    /// KiCad files as a "Used for" property.
+    pub purpose: String,
     /// KiCad library and name, "Connector_USB:USB_C_Receptacle_GCT_USB4105".
     pub lib_id: String,
     pub at: Xy,

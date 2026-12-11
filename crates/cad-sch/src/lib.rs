@@ -29,6 +29,8 @@ pub struct Symbol {
     pub rotation: u8,
     /// Flipped left-to-right (before turning).
     pub mirrored: bool,
+    /// What the part is for in this project ("Fixer pump"), or empty.
+    pub purpose: String,
 }
 
 pub fn rail(part: &str) -> bool {
@@ -64,6 +66,7 @@ impl Symbol {
             at,
             rotation: 0,
             mirrored: false,
+            purpose: String::new(),
         }
     }
 
@@ -195,6 +198,7 @@ impl Symbol {
     fn footprint(&self) -> Option<Footprint> {
         let mut part = library::part(&self.part, &self.reference, [0.; 2], 0.)?;
         part.value.clone_from(&self.value);
+        part.purpose.clone_from(&self.purpose);
         Some(part)
     }
 }
@@ -205,6 +209,11 @@ pub struct Schematic {
     pub wires: Vec<[Point; 2]>,
     pub junctions: BTreeSet<Point>,
     pub labels: BTreeMap<Point, String>,
+    /// Colours picked for whole nets. Each is pinned to a point on one of the
+    /// net's wires, so it follows the net when other wires join or rename it.
+    pub colours: BTreeMap<Point, WireColour>,
+    /// Colour every net without a picked colour by what it carries.
+    pub auto_colour: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,7 +245,28 @@ struct Group<'a> {
     wired: bool,
 }
 
+/// The result of joining every wire, pin, label and junction into nets.
+struct Connected<'a> {
+    points: BTreeMap<Point, usize>,
+    sets: route::Components,
+    /// Keyed by each net's root point id.
+    groups: BTreeMap<usize, Group<'a>>,
+}
+
+impl Connected<'_> {
+    /// The net a point belongs to, if anything is drawn there.
+    fn net_of(&mut self, p: Point) -> Option<usize> {
+        let id = *self.points.get(&p)?;
+        Some(self.sets.root(id))
+    }
+}
+
 impl Group<'_> {
+    /// The net's name, if it has a label or a pin to name it after.
+    fn try_name(&self) -> Option<String> {
+        (!self.names.is_empty() || !self.pins.is_empty()).then(|| self.name())
+    }
+
     fn name(&self) -> String {
         self.names.first().map_or_else(
             || {
@@ -281,6 +311,15 @@ impl Schematic {
     }
 
     fn groups(&self) -> Vec<Group<'_>> {
+        self.connect()
+            .groups
+            .into_values()
+            .filter(|g| !g.pins.is_empty())
+            .collect()
+    }
+
+    /// Every connected piece of the drawing, pins or not.
+    fn connect(&self) -> Connected<'_> {
         let mut terminals = Vec::new();
         for symbol in &self.symbols {
             if !rail(&symbol.part) {
@@ -352,10 +391,11 @@ impl Schematic {
                 .pins
                 .push(terminal);
         }
-        groups
-            .into_values()
-            .filter(|g| !g.pins.is_empty())
-            .collect()
+        Connected {
+            points,
+            sets,
+            groups,
+        }
     }
 
     pub fn netlist(&self) -> Netlist {
@@ -440,7 +480,7 @@ impl Schematic {
 
     /// Adds/updates library parts and applies the current netlist. Existing copper
     /// on nets whose pin assignments changed is cleared and reported to the caller.
-    pub fn update_board(&self, pcb: &mut Pcb) -> Result<usize, String> {
+    pub fn update_board(&self, pcb: &mut Pcb) -> Result<BoardUpdate, String> {
         self.update_board_from(pcb, None)
     }
 
@@ -450,7 +490,7 @@ impl Schematic {
         &self,
         pcb: &mut Pcb,
         previous: Option<&Self>,
-    ) -> Result<usize, String> {
+    ) -> Result<BoardUpdate, String> {
         if self
             .erc()
             .iter()
@@ -465,7 +505,7 @@ impl Schematic {
         if next.outline.is_empty() {
             next.outline = Pcb::rectangle(70., 55.).outline;
         }
-        let (min, max) = next.bounds().ok_or("Give the board an outline first.")?;
+        let mut grown = None;
         let current: BTreeSet<_> = self
             .symbols
             .iter()
@@ -487,6 +527,7 @@ impl Schematic {
             }
             keep
         });
+        let mut new_parts = Vec::new();
         for symbol in &self.symbols {
             let Some(mut part) = symbol.footprint() else {
                 continue;
@@ -510,11 +551,40 @@ impl Schematic {
                     *existing = part;
                 } else {
                     existing.value = part.value;
+                    existing.purpose = part.purpose;
                 }
             } else {
-                place_footprint(&next, &mut part, min, max)?;
-                next.footprints.push(part);
+                new_parts.push(part);
             }
+        }
+        // Big parts first, so the small ones fill the gaps around them.
+        new_parts.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        for mut part in new_parts {
+            loop {
+                let (min, max) = next.bounds().ok_or("Give the board an outline first.")?;
+                match place_footprint(&next, &mut part, min, max) {
+                    Ok(()) => break,
+                    // A plain rectangle board grows to fit; a shaped one is the
+                    // user's design, so it's left alone.
+                    Err(error) => {
+                        let (lo, hi) = plain_rectangle(&next).ok_or(error.clone())?;
+                        let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+                        if w.max(h) > 2_000. {
+                            return Err(error);
+                        }
+                        let (plo, phi) = part.bounds().unwrap_or(([0.; 2], [0.; 2]));
+                        let need = [phi[0] - plo[0] + 4., phi[1] - plo[1] + 4.];
+                        // Grow the side that needs it most, keeping the corner.
+                        let size = [
+                            (w * 1.25).max(need[0]).max(w + 10.).round(),
+                            (h * 1.25).max(need[1]).max(h + 10.).round(),
+                        ];
+                        set_rectangle(&mut next, lo, [lo[0] + size[0], lo[1] + size[1]]);
+                        grown = Some(size);
+                    }
+                }
+            }
+            next.footprints.push(part);
         }
         let netlist = self.netlist();
         let missing = next.apply_netlist(&netlist);
@@ -561,7 +631,7 @@ impl Schematic {
         next.vias.retain(|via| !changed.contains(&via.net));
         let removed = original - next.tracks.len() - next.vias.len();
         *pcb = next;
-        Ok(removed)
+        Ok(BoardUpdate { removed, grown })
     }
 
     /// Used when a board undo may have restored pre-synchronization copper.
@@ -583,6 +653,7 @@ impl Schematic {
                 pcb.footprint(&part.reference).is_some_and(|existing| {
                     existing.lib_id == part.lib_id
                         && existing.value == part.value
+                        && existing.purpose == part.purpose
                         && part.pads.iter().all(|p| {
                             let name = expected
                                 .get(&(part.reference.as_str(), p.number.as_str()))
@@ -598,6 +669,45 @@ impl Schematic {
                 })
             })
     }
+}
+
+/// What sending the schematic to the board changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoardUpdate {
+    /// Tracks and vias cleared because their nets changed.
+    pub removed: usize,
+    /// The board's new width and height, if it grew to fit the parts.
+    pub grown: Option<[f64; 2]>,
+}
+
+fn area(part: &Footprint) -> f64 {
+    part.bounds()
+        .map_or(0., |(lo, hi)| (hi[0] - lo[0]) * (hi[1] - lo[1]))
+}
+
+/// The corners of a board that's a plain upright rectangle.
+fn plain_rectangle(pcb: &Pcb) -> Option<([f64; 2], [f64; 2])> {
+    use cad_pcb::Edge;
+    let (lo, hi) = pcb.bounds()?;
+    let corner = |p: [f64; 2]| {
+        (p[0] == lo[0] || p[0] == hi[0]) && (p[1] == lo[1] || p[1] == hi[1])
+    };
+    (pcb.outline.len() == 4
+        && pcb.outline.iter().all(|edge| match edge {
+            Edge::Line { a, b } => corner(*a) && corner(*b) && (a[0] == b[0] || a[1] == b[1]),
+            _ => false,
+        }))
+    .then_some((lo, hi))
+}
+
+fn set_rectangle(pcb: &mut Pcb, lo: [f64; 2], hi: [f64; 2]) {
+    let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+    pcb.outline = (0..4)
+        .map(|i| cad_pcb::Edge::Line {
+            a: corners[i],
+            b: corners[(i + 1) % 4],
+        })
+        .collect();
 }
 
 fn place_footprint(
@@ -654,7 +764,9 @@ fn check_point(p: Point) -> Result<(), String> {
 mod edit;
 mod format;
 pub mod sim;
+mod wires;
 pub use edit::{search, BomLine, PartMatch};
+pub use wires::{elbow, Crossing, Paint, WireColour};
 pub use format::{decode, encode};
 
 // cad-pcb's module list belongs to the PCB branch. Keep this registration
@@ -722,7 +834,7 @@ mod tests {
         assert_eq!(s.netlist(), expected);
         assert_eq!(decode(&encode(&s)).unwrap(), s);
         let mut pcb = Pcb::default();
-        assert_eq!(s.update_board(&mut pcb), Ok(0));
+        assert_eq!(s.update_board(&mut pcb).map(|u| u.removed), Ok(0));
         assert!(pcb.apply_netlist(&s.netlist()).is_empty());
         s.update_board(&mut pcb).unwrap();
         assert_eq!(
@@ -804,5 +916,47 @@ mod tests {
         let psu = s.symbols[2].pins();
         let outputs = psu.iter().filter(|p| p.kind == PinKind::Output).count();
         assert_eq!(outputs, 1);
+    }
+
+    #[test]
+    fn big_modules_grow_a_plain_board_and_nothing_overlaps() {
+        let mut s = Schematic::default();
+        s.place("ESP32_DevKitC", [0, 0]).unwrap();
+        s.place("LRS-200-12", [40, 0]).unwrap();
+        s.place("R_Axial", [80, 0]).unwrap();
+        s.symbols[1].purpose = "12 V supply".into();
+        let mut board = Pcb::rectangle(70., 55.);
+        let update = s.update_board(&mut board).unwrap();
+        let [w, h] = update.grown.expect("the supply needs a bigger board");
+        assert!(w >= 115. && h >= 215., "{w} × {h}");
+        let boxes: Vec<_> = board.footprints.iter().filter_map(Footprint::bounds).collect();
+        assert_eq!(boxes.len(), 3);
+        for (i, a) in boxes.iter().enumerate() {
+            for b in &boxes[i + 1..] {
+                let apart = (0..2).any(|k| a.1[k] <= b.0[k] || b.1[k] <= a.0[k]);
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
+        assert_eq!(board.footprint("PS1").unwrap().purpose, "12 V supply");
+        assert!(s.matches_board(&board));
+        // A second send has room already.
+        assert_eq!(s.update_board(&mut board).unwrap().grown, None);
+    }
+
+    #[test]
+    fn names_colours_and_auto_colour_save_and_load() {
+        let mut s = Schematic::default();
+        s.place("Pump_R385", [0, 0]).unwrap();
+        s.symbols[0].purpose = "Fixer pump, tank 2".into();
+        s.add_path(&[[10, 0], [20, 0]]).unwrap();
+        s.set_net_colour(0, Some(WireColour::Teal));
+        s.auto_colour = true;
+        let text = encode(&s);
+        assert_eq!(decode(&text), Ok(s.clone()));
+        // Plain schematics write none of the new records.
+        let plain = encode(&Schematic::default());
+        assert!(!plain.contains("use") && !plain.contains("colour"));
+        assert!(decode("cassch 1\ncolour 0 0 mauve\n").is_err());
+        assert!(decode("cassch 1\nuse M9 Nothing\n").is_err());
     }
 }

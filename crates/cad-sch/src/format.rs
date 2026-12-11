@@ -1,4 +1,4 @@
-use super::{check_point, rail, Point, Schematic, Symbol};
+use super::{check_point, rail, Point, Schematic, Symbol, WireColour};
 use cad_pcb::library;
 use std::{collections::BTreeSet, fmt::Write};
 
@@ -30,6 +30,17 @@ pub fn encode(schematic: &Schematic) -> String {
     }
     for (&[x, y], label) in &schematic.labels {
         writeln!(text, "label {x} {y} {}", word(label)).unwrap();
+    }
+    // Newer records go last and only when used, so plain schematics still
+    // open in older versions of Plonk.
+    for s in schematic.symbols.iter().filter(|s| !s.purpose.is_empty()) {
+        writeln!(text, "use {} {}", word(&s.reference), word(&s.purpose)).unwrap();
+    }
+    for (&[x, y], colour) in &schematic.colours {
+        writeln!(text, "colour {x} {y} {colour}").unwrap();
+    }
+    if schematic.auto_colour {
+        text.push_str("colours auto\n");
     }
     text
 }
@@ -92,6 +103,20 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                         return Err("Empty or duplicate label".into());
                     }
                 }
+                ["use", reference, purpose] => {
+                    let reference = unword(reference)?;
+                    let symbol = schematic
+                        .symbols
+                        .iter_mut()
+                        .find(|s| s.reference == reference)
+                        .ok_or_else(|| format!("No part {reference} to name"))?;
+                    symbol.purpose = unword(purpose)?;
+                }
+                ["colour", x, y, colour] => {
+                    let colour: WireColour = colour.parse()?;
+                    schematic.colours.insert(point(x, y)?, colour);
+                }
+                ["colours", "auto"] => schematic.auto_colour = true,
                 _ => return Err("Invalid schematic record".into()),
             }
             Ok(())
