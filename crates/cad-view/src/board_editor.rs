@@ -296,6 +296,31 @@ impl Default for Editor {
 }
 
 impl Editor {
+    /// Lay the board's parts out neatly, as one undo step.
+    pub(crate) fn tidy(&mut self, pcb: &mut Pcb, spacing: cad_sch::Spacing) {
+        let before = pcb.clone();
+        match cad_sch::tidy_board(pcb, spacing) {
+            Ok(_) if *pcb == before => self.status = "Already tidy.".into(),
+            Ok(done) => {
+                self.checkpoint(before);
+                self.invalidate();
+                let how = match spacing {
+                    cad_sch::Spacing::Spread => "Spread out",
+                    cad_sch::Spacing::Compact => "Packed",
+                };
+                let mut status = format!("{how} {} parts.", done.moved);
+                if let Some([w, h]) = done.grown {
+                    status.push_str(&format!(" The board grew to {w:.0} × {h:.0} mm to fit."));
+                }
+                if done.cleared > 0 {
+                    status.push_str(&format!(" Cleared {} tracks and vias, since the parts moved. Undo brings them back.", done.cleared));
+                }
+                self.status = status;
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     fn checkpoint(&mut self, before: Pcb) {
         self.push_undo(Undo {
             board: before,
@@ -352,6 +377,19 @@ impl Editor {
                 let bottom=ui.selectable_value(&mut self.side,Side::Bottom,"Bottom").changed();
                 if top || bottom {self.anchor=None;}
                 if ui.add_enabled(self.anchor.is_some(),egui::Button::new("Cancel route")).clicked(){self.anchor=None;}
+                ui.separator();
+                ui.add_enabled_ui(!pcb.footprints.is_empty(), |ui| {
+                    ui.menu_button("Tidy", |ui| {
+                        if ui.button("Spread out").on_hover_text("Even rows across the whole board, connected parts side by side.").clicked() {
+                            self.tidy(pcb, cad_sch::Spacing::Spread);
+                            ui.close_menu();
+                        }
+                        if ui.button("Compact").on_hover_text("Pack the parts close together in the middle of the board.").clicked() {
+                            self.tidy(pcb, cad_sch::Spacing::Compact);
+                            ui.close_menu();
+                        }
+                    }).response.on_hover_text("Lay the parts out neatly: spread out, or packed close");
+                });
                 if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("Undo")).clicked(){
                     let undo = self.undo.pop().unwrap();
                     *pcb = undo.board;
@@ -414,6 +452,9 @@ impl Editor {
                 if let Some(part) = self.selected.and_then(|i| pcb.footprints.get(i)) {
                     ui.separator();
                     ui.label(format!("{} · {}", part.reference, part.value));
+                    if !part.purpose.is_empty() {
+                        ui.label(egui::RichText::new(format!("Used for: {}", part.purpose)).color(crate::schematic::PURPOSE));
+                    }
                     let code = self.lcsc.entry(part.reference.clone()).or_default();
                     ui.horizontal(|ui| {
                         ui.label("LCSC");
@@ -711,6 +752,17 @@ impl Editor {
                 egui::FontId::proportional(12.),
                 color,
             );
+            // What the part is for, just under it.
+            if let Some((lo, hi)) = part.bounds().filter(|_| !part.purpose.is_empty()) {
+                let (a, b) = (canvas.screen(lo), canvas.screen(hi));
+                painter.text(
+                    egui::pos2(0.5 * (a.x + b.x), a.y.max(b.y) + 3.),
+                    egui::Align2::CENTER_TOP,
+                    &part.purpose,
+                    egui::FontId::proportional(11.),
+                    crate::schematic::PURPOSE,
+                );
+            }
         }
         if let Some((anchor, pos)) = self.anchor.zip(mouse) {
             let end = copper_anchor(board, self.side, canvas.world(pos), tolerance)
@@ -976,5 +1028,49 @@ mod tests {
         assert_eq!(workspace.pcb.footprints.len(), 2);
         assert_eq!(workspace.pcb.footprint("PS1").unwrap().purpose, "12 V supply");
         assert!(workspace.board_dirty(), "so leaving builds the board in 3D");
+    }
+
+    #[test]
+    fn tidy_is_one_undo_step_and_the_board_shows_what_parts_are_for() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace { tab: Some(Tab::Board), ..Workspace::default() };
+        let design = workspace.schematic.design_mut();
+        for (part, at) in [("R_0805", [0, 0]), ("R_0805", [20, 0]), ("LED_0805", [40, 0])] {
+            design.place(part, at).unwrap();
+        }
+        design.symbols[2].purpose = "Developer pump light".into();
+        let design = workspace.schematic.design().clone();
+        design.update_board_from(&mut workspace.pcb, None).unwrap();
+        workspace.synced = Some(design);
+        // Scatter them, then tidy.
+        for (k, part) in workspace.pcb.footprints.iter_mut().enumerate() {
+            part.at = [8. + 20. * k as f64, 45. - 15. * k as f64];
+        }
+        let scattered = workspace.pcb.clone();
+        workspace.board.tidy(&mut workspace.pcb, cad_sch::Spacing::Compact);
+        assert_ne!(workspace.pcb, scattered);
+        assert_eq!(workspace.board.undo.len(), 1);
+        assert_eq!(workspace.board.undo[0].board, scattered);
+        assert!(workspace.board.status.starts_with("Packed 3 parts"), "{}", workspace.board.status);
+        workspace.board.tidy(&mut workspace.pcb, cad_sch::Spacing::Compact);
+        assert_eq!(workspace.board.undo.len(), 1, "already tidy adds no step");
+        assert_eq!(workspace.board.status, "Already tidy.");
+
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 800.))),
+                ..Default::default()
+            },
+            |ctx| workspace.show(ctx, None),
+        );
+        fn has(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text == label,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has(s, label)),
+                _ => false,
+            }
+        }
+        assert!(output.shapes.iter().any(|s| has(&s.shape, "Developer pump light")));
+        assert!(output.shapes.iter().any(|s| has(&s.shape, "Tidy")));
     }
 }

@@ -626,6 +626,11 @@ impl Schematic {
             }
         }
         changed.remove(&NetId(0));
+        // The first time parts go onto a board, lay them out neatly rather
+        // than wherever they first fit.
+        if pcb.footprints.is_empty() && !next.footprints.is_empty() {
+            grown = layout::tidy_board(&mut next, Spacing::Spread)?.grown.or(grown);
+        }
         let original = next.tracks.len() + next.vias.len();
         next.tracks.retain(|track| !changed.contains(&track.net));
         next.vias.retain(|via| !changed.contains(&via.net));
@@ -763,9 +768,11 @@ fn check_point(p: Point) -> Result<(), String> {
 
 mod edit;
 mod format;
+mod layout;
 pub mod sim;
 mod wires;
 pub use edit::{search, BomLine, PartMatch};
+pub use layout::{tidy_board, Spacing, Tidied};
 pub use wires::{elbow, Crossing, Paint, WireColour};
 pub use format::{decode, encode};
 
