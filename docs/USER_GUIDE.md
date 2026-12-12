@@ -87,7 +87,7 @@ Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-p
 7. Press **L**, hover over a vertical outside edge and click when it highlights. Set **Radius** to **1 mm** and apply. Press **Z** and **Y** once each to see the sharp and rounded versions.
 8. Press **D** and click two hole centres using the centre markers. For two holes in the same row, the distance should be **36 mm** along X. Press **Esc** to return to Select.
 9. In the outliner, double-click the body's name and call it **Mounting plate**. Press **S** with the viewport focused and note the scene path in the status bar.
-10. Press **E**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
+10. Choose **File → Export → Export STL…**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
 
 ## Browse the gallery
 
