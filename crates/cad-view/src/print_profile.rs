@@ -1,5 +1,5 @@
 //! Print profiles for direct slicing. The printer is fixed: Plonk has verified
-//! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13.0. A profile picks a
+//! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13 and 5.14. A profile picks a
 //! material and a quality. Each material also says how much gap a fit needs,
 //! and Fit Check judges its verdicts by that.
 //!
@@ -161,7 +161,7 @@ impl PrintProfile {
                     if smart { "buildplate" } else { "everywhere" }
                 ),
                 "support_angle=50".into(),
-                // The standalone 5.13 engine needs these Cura defaults resolved.
+                // The standalone engine needs these Cura defaults resolved.
                 "min_wall_line_width=0.34".into(),
                 "support_z_seam_away_from_model=true".into(),
                 format!("support_z_distance={}", self.gap_z),
