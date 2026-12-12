@@ -2193,3 +2193,53 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
     }
     assert_eq!(doc.history_depth(), 0);
 }
+
+#[test]
+fn moving_or_turning_one_board_piece_takes_the_whole_board_along() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    doc.add(Body::new([-80.; 3], [5.; 3]).unwrap());
+    let other = doc.id_at(0).unwrap();
+    let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
+    pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap());
+    pcb.footprints.push(cad_pcb::library::part("LED_0805", "D1", [25., 15.], 0.).unwrap());
+    crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+    let pieces = crate::board::pieces(&doc);
+    assert_eq!(pieces.len(), 3);
+    let lows = |doc: &Document| -> Vec<[f64; 3]> {
+        crate::board::pieces(doc).iter().map(|(_, b)| b.bounds().0).collect()
+    };
+    let before = lows(&doc);
+    let resistor = pieces[1].0;
+    let depth = doc.history_depth();
+
+    let mut model = Modeling::default();
+    model.tool = Tool::Move { id: resistor, offset: [5., 0., 2.] };
+    // The preview already shows every piece moved.
+    let shown = model.viewport_preview(&doc, &kernel, true);
+    assert!(shown.1.is_none(), "a board takes the exact preview");
+    for (id, low) in pieces.iter().map(|(id, _)| *id).zip(&before) {
+        let body = &shown.0.iter().find(|(shown, _)| *shown == id).unwrap().1;
+        let moved = body.bounds().0;
+        assert!((moved[0] - low[0] - 5.).abs() < 1e-6 && (moved[2] - low[2] - 2.).abs() < 1e-6);
+    }
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.history_depth(), depth + 1, "one undo step");
+    for (low, after) in before.iter().zip(lows(&doc)) {
+        assert!((after[0] - low[0] - 5.).abs() < 1e-6, "{low:?} → {after:?}");
+        assert!((after[2] - low[2] - 2.).abs() < 1e-6);
+    }
+    assert_eq!(doc.bodies()[doc.index_of(other).unwrap()].bounds().0, [-80.; 3]);
+    // The board still knows where it is, so editing it later keeps the spot.
+    let scene = crate::board::scene_board(&doc).unwrap();
+    assert!(crate::board::frame(&doc, &scene).is_ok());
+
+    model.tool = Tool::Rotate { id: pieces[0].0, axis: 2, angle: 90. };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(doc.history_depth(), depth + 2);
+    assert!(crate::board::frame(&doc, &scene).is_ok());
+    assert!(doc.undo() && doc.undo());
+    for (low, after) in before.iter().zip(lows(&doc)) {
+        assert!((0..3).all(|i| (after[i] - low[i]).abs() < 1e-6));
+    }
+}

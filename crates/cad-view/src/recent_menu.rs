@@ -14,6 +14,8 @@ pub enum FileCommand {
     ExportKicad,
     Recent(usize),
     ClearRecent,
+    /// An autosave from File → Open Autosave, by its place in the list.
+    Autosave(usize),
 }
 
 type Object = *mut c_void;
@@ -57,6 +59,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         10 => FileCommand::ImportKicad,
         11 => FileCommand::ExportKicad,
         100..=109 => FileCommand::Recent(tag as usize - 100),
+        200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
     };
     EVENTS.with(|slot| {
@@ -101,8 +104,11 @@ unsafe fn add(menu: Object, title: &str, key: &str, tag: isize, target: Object) 
 
 pub struct RecentMenu {
     submenu: Object,
+    /// File → Open Autosave: autosaves kept apart from the files you opened.
+    autosaves: Object,
     target: Object,
     shown: Vec<(PathBuf, bool)>,
+    shown_autosaves: Option<Vec<String>>,
 }
 
 impl RecentMenu {
@@ -143,6 +149,14 @@ impl RecentMenu {
             send!(file, c"insertItem:atIndex:" => (), entry => Object, 1_isize => isize);
             send!(entry, c"release" => ());
 
+            // Open Autosave, right under Open Recent.
+            let autosaves = menu("Open Autosave");
+            let entry = item("Open Autosave", None, "");
+            send!(entry, c"setSubmenu:" => (), autosaves => Object);
+            send!(file, c"insertItem:atIndex:" => (), entry => Object, 2_isize => isize);
+            send!(entry, c"release" => ());
+            send!(autosaves, c"setAutoenablesItems:" => (), false => bool);
+
             // Import DXF as Sketch…, right under Import STEP….
             let step =
                 send!(file, c"indexOfItemWithTitle:" => isize, string("Import STEP…") => Object);
@@ -181,10 +195,13 @@ impl RecentMenu {
             send!(submenu, c"setAutoenablesItems:" => (), false => bool);
             let mut menu = Self {
                 submenu,
+                autosaves,
                 target,
                 shown: Vec::new(),
+                shown_autosaves: None,
             };
             menu.rebuild(&[]);
+            menu.update_autosaves(&[]);
             Some(menu)
         }
     }
@@ -229,6 +246,24 @@ impl RecentMenu {
         }
     }
 
+    /// Fill File → Open Autosave with these labels, newest first.
+    pub fn update_autosaves(&mut self, labels: &[String]) {
+        if self.shown_autosaves.as_deref() == Some(labels) {
+            return;
+        }
+        unsafe {
+            send!(self.autosaves, c"removeAllItems" => ());
+            if labels.is_empty() {
+                let none = add(self.autosaves, "No autosaves", "", 0, self.target);
+                send!(none, c"setEnabled:" => (), false => bool);
+            }
+            for (index, label) in labels.iter().take(100).enumerate() {
+                add(self.autosaves, label, "", 200 + index as isize, self.target);
+            }
+        }
+        self.shown_autosaves = Some(labels.to_vec());
+    }
+
     pub fn has_paths(&self, paths: &[PathBuf]) -> bool {
         self.shown
             .iter()
@@ -242,6 +277,7 @@ impl Drop for RecentMenu {
         // AppKit retains the submenu through the File item; release our own reference.
         unsafe {
             send!(self.submenu, c"release" => ());
+            send!(self.autosaves, c"release" => ());
             send!(self.target, c"release" => ());
         }
     }

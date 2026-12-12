@@ -1064,26 +1064,45 @@ impl Modeling {
         let Some((id, result)) = candidate else {
             return;
         };
+        // A circuit board moves as one: every piece gets the same motion.
+        let whole_board = self
+            .tool_motion(doc)
+            .filter(|(id, _)| crate::board::is_board_piece(doc, *id));
         let result = result.and_then(|body| {
             kernel
                 .evaluate(&body)
                 .as_ref()
                 .as_ref()
                 .map_err(Clone::clone)?;
-            doc.modify(id, body).map_err(str::to_owned)
+            match &whole_board {
+                Some((_, motion)) => {
+                    let mut changes = vec![(id, body)];
+                    for (other, piece) in crate::board::pieces(doc) {
+                        if other != id {
+                            changes.push((other, piece.moved(motion).map_err(str::to_owned)?));
+                        }
+                    }
+                    doc.modify_all(changes).map_err(str::to_owned)
+                }
+                None => doc.modify(id, body).map_err(str::to_owned),
+            }
         });
         match result {
             Ok(()) => {
                 self.committed = Some(id);
                 self.error = None;
+                let what = if whole_board.is_some() { "the circuit board " } else { "" };
                 match &mut self.tool {
                     Tool::Move { offset, .. } => {
-                        self.status = Some(format!("Moved by {} mm", format_point(*offset)));
+                        self.status = Some(format!("Moved {what}by {} mm", format_point(*offset)));
                         *offset = [0.; 3];
                     }
                     Tool::Rotate { axis, angle, .. } => {
-                        self.status =
-                            Some(format!("Turned {}° about {}", round(*angle), AXES[*axis]));
+                        self.status = Some(format!(
+                            "Turned {what}{}° about {}",
+                            round(*angle),
+                            AXES[*axis]
+                        ));
                         *angle = 0.;
                     }
                     _ => {}

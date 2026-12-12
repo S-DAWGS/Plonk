@@ -14,6 +14,14 @@ const SOURCE_PREFIX: &str = "# Plonk autosave source ";
 const OLD_SOURCE_PREFIX: &str = "# CasCADe autosave source ";
 const MAX_RECENT: usize = 10;
 
+/// Tests get a folder of their own, so running them never touches the
+/// real recent files, autosaves, theme or toolbar.
+#[cfg(test)]
+pub fn application_data() -> PathBuf {
+    std::env::temp_dir().join(format!("plonk-test-data-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
 pub fn application_data() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -119,6 +127,24 @@ fn decode_path(path: &str) -> PathBuf {
     )
 }
 
+/// The system's temporary folder, as written and with links resolved
+/// (/var/folders and /private/var/folders on a Mac).
+fn temporary_folders() -> Vec<PathBuf> {
+    let temp = std::env::temp_dir();
+    let resolved = fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+    let mut folders = vec![temp, resolved];
+    folders.dedup();
+    folders
+}
+
+/// Older builds let test runs record their throwaway scenes in the real
+/// recent list. Anything in the temporary folder is left out, unless the
+/// list itself lives there (as in tests).
+fn worth_listing(path: &Path, root: &Path, temp: &[PathBuf]) -> bool {
+    let scratch = |p: &Path| temp.iter().any(|t| p.starts_with(t));
+    scratch(root) || !scratch(path)
+}
+
 pub struct Recent {
     path: PathBuf,
     list: Vec<PathBuf>,
@@ -127,12 +153,17 @@ pub struct Recent {
 impl Recent {
     pub fn new(root: &Path) -> Self {
         let path = root.join("recent.txt");
+        // Older builds let test runs record their throwaway scenes here.
+        // Skip anything in the temporary folder, unless this list lives
+        // there too.
+        let temp = temporary_folders();
         let list = fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
             .filter(|line| !line.is_empty())
-            .take(MAX_RECENT)
             .map(decode_path)
+            .filter(|p| worth_listing(p, root, &temp))
+            .take(MAX_RECENT)
             .collect();
         Self { path, list }
     }
@@ -392,6 +423,10 @@ impl Backup {
             .is_some_and(|saved| saved >= self.modified)
     }
 
+    pub fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
     pub fn title(&self) -> String {
         self.source
             .as_ref()
@@ -400,6 +435,22 @@ impl Backup {
                 || "Untitled".to_owned(),
                 |filename| filename.to_string_lossy().into_owned(),
             )
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+pub fn age(at: SystemTime) -> String {
+    let seconds = SystemTime::now()
+        .duration_since(at)
+        .map_or(0, |d| d.as_secs());
+    match seconds {
+        0..=59 => "just now".into(),
+        60..=3_599 => format!("{} min ago", seconds / 60),
+        3_600..=86_399 => format!("{} h ago", seconds / 3_600),
+        _ => match seconds / 86_400 {
+            1 => "1 day ago".into(),
+            days => format!("{days} days ago"),
+        },
     }
 }
 
@@ -490,6 +541,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn throwaway_scenes_from_old_test_runs_drop_out_of_the_recent_list() {
+        let temp = [PathBuf::from("/var/folders/x/T"), PathBuf::from("/private/var/folders/x/T")];
+        let real = Path::new("/Users/someone/Library/Application Support/Plonk");
+        let quit = Path::new("/private/var/folders/x/T/cascade-quit-1/Box.cadscene");
+        let export = Path::new("/var/folders/x/T/.cascade-export-1-5/Board.cadscene");
+        let mine = Path::new("/Users/someone/Documents/Film developer.cadscene");
+        assert!(!worth_listing(quit, real, &temp));
+        assert!(!worth_listing(export, real, &temp));
+        assert!(worth_listing(mine, real, &temp));
+        // A list that itself lives in the temporary folder keeps everything.
+        assert!(worth_listing(quit, Path::new("/var/folders/x/T/run"), &temp));
+        // And tests never write to the real data folder.
+        assert!(application_data().starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn recent_list_keeps_ten_and_moves_reopened_file_to_front() {

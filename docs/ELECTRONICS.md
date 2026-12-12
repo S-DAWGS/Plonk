@@ -93,7 +93,9 @@ while testing. Parts the test can't model yet are listed on their card as
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
-pads. New parts go on biggest first, so the small ones fill the gaps. If
+pads. The first time, the parts are laid out in neat rows with connected
+parts side by side. Parts added later go on biggest first, so the small
+ones fill the gaps. If
 the board is a plain rectangle and a part doesn't fit, the board grows to
 fit and the status line says the new size. A board with a shaped outline is
 left alone, and Plonk tells you which part has no room.
@@ -104,6 +106,33 @@ size on the **Circuit board** layer.
 
 From the **Board** tab you can route tracks and export Gerbers and
 assembly files for JLCPCB.
+
+The board shows what each part is for (its **Used for** name) under the
+part, and in the part's card.
+
+### Tidy
+
+**Tidy** is on both the schematic and the board toolbar:
+
+- **Spread out**: even rows across the space, connected parts side by side.
+- **Compact**: parts packed close together in one block.
+
+On the schematic, the wires are redrawn after the parts move. Every
+connection stays exactly the same (Plonk checks), and colours, labels and
+Used for names are kept. Where a clean wire can't be drawn, the two ends
+get matching net labels instead. On the board, tracks are cleared if parts
+move, since they'd no longer reach. Either way it's one step to undo.
+
+### Using the board with your model
+
+In 3D, moving or turning any piece of the board moves the **whole board**
+together, so you can drop it into a case in one go. It keeps that place
+when you edit the board later.
+
+To cut a pocket for the board, join it to something, or export it, use
+**Layers → Circuit board → Copy board as one part**. That adds the board
+and all its parts as one ordinary solid on the Parts layer. The live board
+stays as it is.
 
 ## Shortcuts
 

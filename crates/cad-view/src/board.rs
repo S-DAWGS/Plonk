@@ -296,6 +296,52 @@ impl Frame {
     }
 }
 
+/// Every body of the scene's circuit board, with its shape.
+pub(crate) fn pieces(doc: &Document) -> Vec<(BodyId, Body)> {
+    if doc.pcb().is_empty() {
+        return Vec::new();
+    }
+    board_bodies(doc)
+        .into_iter()
+        .filter_map(|id| Some((id, doc.bodies()[doc.index_of(id)?].clone())))
+        .collect()
+}
+
+/// True for the layer that holds the scene's circuit board.
+pub(crate) fn is_board_layer(doc: &Document, layer: usize) -> bool {
+    !doc.pcb().is_empty() && doc.layers().get(layer).is_some_and(|l| l.name == LAYER)
+}
+
+/// Add the whole board, every part joined to it, as one ordinary solid on
+/// the Parts layer, where it works with booleans, moves and exports like any
+/// other body. The live board stays as it is. Returns the new body and its name.
+pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(BodyId, String), String> {
+    use cad_model::{BooleanOp, Feature};
+    let mut pieces = pieces(doc).into_iter();
+    let (_, board) = pieces.next().ok_or("There's no circuit board in this scene.")?;
+    let mut whole = board.drawn();
+    for (_, piece) in pieces {
+        let joined = whole
+            .with_feature(Feature::Boolean { op: BooleanOp::Union, body: Box::new(piece) })
+            .map_err(str::to_owned)?;
+        // A part that can't be joined (an odd 3D model) is left out rather
+        // than spoiling the whole copy.
+        if kernel.evaluate(&joined).is_ok() {
+            whole = joined;
+        }
+    }
+    kernel.evaluate(&whole).as_ref().as_ref().map_err(Clone::clone)?;
+    let name = "Circuit board (one part)".to_string();
+    let id = doc.next_body_id();
+    doc.add(whole);
+    let mut info = doc.body_info(id);
+    info.name = name.clone();
+    info.layer = cad_model::PARTS_LAYER;
+    info.visible = true;
+    doc.set_body_info(id, info);
+    Ok((id, name))
+}
+
 pub(crate) fn substrate(doc: &Document) -> Option<BodyId> {
     (!doc.pcb().is_empty()).then_some(())?;
     board_bodies(doc)
@@ -591,6 +637,26 @@ mod tests {
         // The resistor turned 90° is taller (in Y) than wide.
         let (rl, rh) = built.pieces[2].body.bounds();
         assert!(rh[1] - rl[1] > rh[0] - rl[0]);
+    }
+
+    #[test]
+    fn the_whole_board_copies_as_one_ordinary_part() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        import(&mut doc, &kernel, &kicad::write(&sample()), "demo").unwrap();
+        let count = doc.bodies().len();
+        let (id, name) = copy_as_one(&mut doc, &kernel).unwrap();
+        assert_eq!(doc.bodies().len(), count + 1);
+        assert_eq!(name, "Circuit board (one part)");
+        assert_eq!(doc.body_info(id).layer, cad_model::PARTS_LAYER);
+        assert!(!is_board_piece(&doc, id), "the copy is a plain body");
+        let copy = &doc.bodies()[doc.index_of(id).unwrap()];
+        assert!(kernel.evaluate(copy).is_ok());
+        // It covers the board and the parts standing on it.
+        let board = &doc.bodies()[doc.index_of(substrate(&doc).unwrap()).unwrap()];
+        assert!(copy.bounds().1[2] > board.bounds().1[2] + 0.5);
+        doc.undo();
+        assert_eq!(doc.bodies().len(), count);
     }
 
     #[test]

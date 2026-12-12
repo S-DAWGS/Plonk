@@ -268,7 +268,7 @@ impl Schematic {
 }
 
 /// Which pins are joined, whatever the nets are called.
-fn groups(netlist: &super::Netlist) -> std::collections::BTreeSet<Vec<(String, String)>> {
+pub(crate) fn groups(netlist: &super::Netlist) -> std::collections::BTreeSet<Vec<(String, String)>> {
     netlist
         .nets
         .iter()

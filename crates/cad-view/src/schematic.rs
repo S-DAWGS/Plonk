@@ -814,6 +814,18 @@ impl Editor {
         self.design != self.saved
     }
 
+    /// The window title while the schematic shows: its file name, with a
+    /// dot while there are unsaved changes.
+    pub(crate) fn title(&self) -> String {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or("Untitled schematic".into(), |n| n.to_string_lossy().into_owned());
+        let dot = if self.dirty() { " •" } else { "" };
+        format!("{name}{dot} — Plonk")
+    }
+
     pub(crate) fn confirm_close(&mut self, scene: Option<&Path>) -> bool {
         use rfd::{MessageButtons, MessageDialogResult};
         if !self.dirty() {
@@ -962,6 +974,16 @@ impl Editor {
                 {
                     self.set_auto_colour(auto);
                 }
+                ui.menu_button("Tidy", |ui| {
+                    if ui.button("Spread out").on_hover_text("Roomy rows, connected parts side by side, wires redrawn.").clicked() {
+                        self.tidy(cad_sch::Spacing::Spread);
+                        ui.close_menu();
+                    }
+                    if ui.button("Compact").on_hover_text("Pack the parts close, wires redrawn.").clicked() {
+                        self.tidy(cad_sch::Spacing::Compact);
+                        ui.close_menu();
+                    }
+                });
                 if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
                     self.show_keys = !self.show_keys;
                 }
@@ -1089,6 +1111,21 @@ impl Editor {
         egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, &issues));
         self.keys_window(ctx);
         request
+    }
+
+    /// Lay the symbols out neatly and redraw the wires, as one undo step.
+    pub(crate) fn tidy(&mut self, spacing: cad_sch::Spacing) {
+        let before = self.design.clone();
+        match self.design.tidy(spacing) {
+            Ok(_) if self.design == before => self.status = "Already tidy.".into(),
+            Ok(moved) => {
+                self.remember(before);
+                self.clear_selection();
+                self.fit_view();
+                self.status = format!("Tidied {moved} parts. Every connection is the same. Undo puts them back.");
+            }
+            Err(error) => self.status = error,
+        }
     }
 
     fn set_auto_colour(&mut self, on: bool) {
@@ -1823,7 +1860,9 @@ mod tests {
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(editor.title(), "Untitled schematic — Plonk");
         editor.design.labels.insert([0, 0], "SIGNAL".into());
+        assert_eq!(editor.title(), "Untitled schematic • — Plonk");
         assert!(editor.save_to(path.clone()).is_err());
         assert!(editor.dirty());
         assert!(editor.recovery_contents().is_some());
@@ -1832,6 +1871,7 @@ mod tests {
         let new_path = scratch.path().join("New circuit.cassch");
         editor.save_to(new_path.clone()).unwrap();
         assert!(!editor.dirty());
+        assert_eq!(editor.title(), "New circuit.cassch — Plonk", "the title shows the saved name");
         assert_eq!(
             cad_sch::decode(&fs::read_to_string(new_path).unwrap()).unwrap(),
             editor.design
@@ -2256,5 +2296,31 @@ mod tests {
         let points = bridged(Pos2::new(0., 0.), Pos2::new(100., 0.), vec![Pos2::new(50., 0.)], 5.);
         assert!(points.iter().all(|p| p.y <= 1e-3 && (0. ..=100.).contains(&p.x)));
         assert!(points.iter().any(|p| p.y < -4.), "it rises over the crossing");
+    }
+
+    #[test]
+    fn tidy_keeps_the_circuit_and_undoes_in_one_step() {
+        let mut editor = Editor::default();
+        for (part, at) in [("R_0805", [0, 0]), ("LED_0805", [37, 19]), ("GND", [-23, 31])] {
+            editor.design.place(part, at).unwrap();
+        }
+        let pin = |e: &Editor, i: usize, k: usize| {
+            let s = &e.design.symbols[i];
+            s.pin_at(&s.pins()[k])
+        };
+        let (a, b) = (pin(&editor, 0, 1), pin(&editor, 1, 0));
+        editor.design.wire(a, b);
+        let (a, b) = (pin(&editor, 1, 1), pin(&editor, 2, 0));
+        editor.design.wire(a, b);
+        let messy = editor.design.clone();
+        editor.tidy(cad_sch::Spacing::Spread);
+        assert_ne!(editor.design, messy);
+        assert_eq!(editor.design.netlist(), messy.netlist());
+        assert!(editor.status.starts_with("Tidied"), "{}", editor.status);
+        editor.undo();
+        assert_eq!(editor.design, messy);
+        editor.redo();
+        editor.tidy(cad_sch::Spacing::Spread);
+        assert_eq!(editor.status, "Already tidy.");
     }
 }
