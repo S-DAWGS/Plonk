@@ -432,7 +432,8 @@ fn matrix(motion: &Motion) -> (DMat3, DVec3) {
 
 /// Move or turn one part on the scene's board by `motion` (from `part_alone`).
 /// The part's place in the board's KiCad file changes and the board is rebuilt,
-/// as one undo step. Returns the part's new body and its reference.
+/// as one undo step. Returns the part's new body and its reference; the same
+/// body, with nothing changed, when the motion only lifts it off the board.
 pub(crate) fn move_part(
     doc: &mut Document,
     kernel: &OcctKernel,
@@ -454,11 +455,22 @@ pub(crate) fn move_part(
     let angle = turn.x_axis.y.atan2(turn.x_axis.x).to_degrees();
     // Rounded so the file doesn't fill with 1e-12 noise.
     let tidy = |v: f64| (v * 1e6).round() / 1e6 + 0.;
-    fp.at = [tidy(new_at.x + frame.centre[0]), tidy(new_at.y + frame.centre[1])];
-    if angle.abs() > 1e-9 {
-        fp.rotation_deg = tidy((fp.rotation_deg + angle).rem_euclid(360.)) % 360.;
+    let at = [tidy(new_at.x + frame.centre[0]), tidy(new_at.y + frame.centre[1])];
+    // A typed "inf" or a huge number would write a board file that can't be
+    // read back, losing the board.
+    if !angle.is_finite() || !at.iter().all(|v| v.is_finite() && v.abs() < 10_000.) {
+        return Err("That would put the part too far away.".into());
     }
     let reference = fp.reference.clone();
+    let turned = angle.abs() > 1e-9;
+    // Only a lift off the board, which a part doesn't do: nothing changes.
+    if at == fp.at && !turned {
+        return Ok((id, reference));
+    }
+    fp.at = at;
+    if turned {
+        fp.rotation_deg = tidy((fp.rotation_deg + angle).rem_euclid(360.)) % 360.;
+    }
     update(doc, kernel, &pcb)?;
     // The rebuilt board has new bodies: find this part's.
     let new = board_bodies(doc)

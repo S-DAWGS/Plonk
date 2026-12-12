@@ -2414,3 +2414,78 @@ fn a_renamed_part_is_still_found_by_its_place() {
     assert_eq!(footprint(&doc, "D1").at, [23., 16.]);
     assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
 }
+
+#[test]
+fn lifting_a_part_off_the_board_changes_nothing() {
+    let kernel = OcctKernel::default();
+    let (mut doc, _) = board_scene(&kernel);
+    let (resistor, shape) = board_part(&doc, "R1");
+    let depth = doc.history_depth();
+    let file = crate::board::export_text(&doc);
+    let mut model = Modeling::default();
+    // Straight up: the board's up, which a part can't move along.
+    model.tool = Tool::Move { id: resistor, offset: [0., 0., 4.] };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(doc.history_depth(), depth, "no empty undo step");
+    assert_eq!(crate::board::export_text(&doc), file);
+    // The part keeps its body, so the selection and the tool stay on it.
+    assert!(doc.index_of(resistor).is_some());
+    assert_eq!(board_part(&doc, "R1").1.bounds(), shape.bounds());
+    assert!(matches!(model.tool, Tool::Move { id, offset } if id == resistor && offset == [0.; 3]));
+    assert_eq!(model.status.as_deref(), Some("R1 only slides along the board, so it stays put"));
+}
+
+#[test]
+fn a_part_moved_to_infinity_leaves_the_board_file_readable() {
+    let kernel = OcctKernel::default();
+    let (mut doc, _) = board_scene(&kernel);
+    let (resistor, _) = board_part(&doc, "R1");
+    let depth = doc.history_depth();
+    let file = crate::board::export_text(&doc);
+    let mut model = Modeling::default();
+    for offset in [[f64::INFINITY, 0., 0.], [f64::NAN, 1., 0.], [2e6, 0., 0.]] {
+        model.tool = Tool::Move { id: resistor, offset };
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_some(), "{offset:?}");
+        assert_eq!(doc.history_depth(), depth);
+        assert_eq!(crate::board::export_text(&doc), file);
+        assert!(crate::board::scene_board(&doc).is_some());
+    }
+}
+
+#[test]
+fn a_part_under_the_board_moves_and_turns_on_its_own() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::default();
+    let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
+    pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap());
+    let mut chip = cad_pcb::library::part("SOIC-8", "U1", [25., 15.], 0.).unwrap();
+    chip.side = cad_pcb::Side::Bottom;
+    pcb.footprints.push(chip);
+    crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+    let (chip, shape) = board_part(&doc, "U1");
+    assert!(shape.bounds().1[2] <= 1e-9, "it hangs under the board");
+    let mut model = Modeling::default();
+    model.tool = Tool::Move { id: chip, offset: [2., -3., -1.] };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    let fp = footprint(&doc, "U1");
+    assert_eq!((fp.at, fp.side), ([27., 12.], cad_pcb::Side::Bottom));
+    let (chip, now) = board_part(&doc, "U1");
+    let was = shape.bounds().0;
+    assert!(near(now.bounds().0, [was[0] + 2., was[1] - 3., was[2]]), "{:?}", now.bounds().0);
+    // A quarter turn about Z turns it the same way on the board.
+    model.tool = Tool::Rotate { id: chip, axis: 2, angle: 90. };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(footprint(&doc, "U1").rotation_deg, 90.);
+    let (_, turned) = board_part(&doc, "U1");
+    assert!(near(turned.centre(), now.centre()));
+    let (lo, hi) = turned.bounds();
+    let (was_lo, was_hi) = now.bounds();
+    assert!(((hi[0] - lo[0]) - (was_hi[1] - was_lo[1])).abs() < 1e-6);
+    assert!((lo[2] - was_lo[2]).abs() < 1e-9 && hi[2] <= 1e-9, "still under the board");
+    // The resistor on top stayed put.
+    assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
+}

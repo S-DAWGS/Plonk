@@ -1071,6 +1071,16 @@ impl Modeling {
         };
         self.committed = Some(new);
         self.error = None;
+        if new == id {
+            // Only a lift off the board: the part stays where it was.
+            self.status = Some(format!("{reference} only slides along the board, so it stays put"));
+            match &mut self.tool {
+                Tool::Move { offset, .. } => *offset = [0.; 3],
+                Tool::Rotate { angle, .. } => *angle = 0.,
+                _ => {}
+            }
+            return;
+        }
         match &mut self.tool {
             Tool::Move { id, offset } => {
                 self.status = Some(format!(

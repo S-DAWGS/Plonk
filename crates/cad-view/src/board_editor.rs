@@ -82,7 +82,11 @@ impl Workspace {
         }
         let pcb = crate::board::scene_board(doc).unwrap_or_else(|| Pcb::rectangle(70., 55.));
         if self.pcb != pcb {
+            // A part moved in 3D changes the board but not what the schematic
+            // sent it, so don't ask for the schematic to be sent again.
+            let synced = self.synced.take().filter(|sent| sent.matches_board(&pcb));
             self.replace_board(pcb);
+            self.synced = synced;
         }
     }
 
@@ -412,9 +416,7 @@ impl Editor {
         let nets: BTreeSet<NetId> = part.pads.iter().map(|p| p.net).filter(|&n| n != NetId(0)).collect();
         let before = pcb.clone();
         pcb.footprints.remove(index);
-        let copper = pcb.tracks.len() + pcb.vias.len();
-        drop_dangling(pcb, &nets);
-        let cleared = copper - pcb.tracks.len() - pcb.vias.len();
+        let cleared = drop_dangling(pcb, &nets);
         self.push_undo(Undo {
             board: before,
             prior_sync: None,
@@ -446,10 +448,15 @@ impl Editor {
     pub(crate) fn tidy_wiring(&mut self, pcb: &mut Pcb) {
         let before = pcb.clone();
         match route::tidy_wiring(pcb) {
-            Ok(_) if *pcb == before => self.status = "The wiring is already tidy.".into(),
+            Ok(done) if *pcb == before && done.unrouted.is_empty() => {
+                self.status = "The wiring is already tidy.".into();
+            }
             Ok(done) => {
-                self.checkpoint(before);
-                self.invalidate();
+                // Nothing could be routed at all: no change, so no undo step.
+                if *pcb != before {
+                    self.checkpoint(before);
+                    self.invalidate();
+                }
                 let mut status = format!("Routed {} connections", done.routed);
                 match done.vias {
                     0 => status.push('.'),
@@ -1055,48 +1062,120 @@ impl Editor {
 
 /// Remove tracks and vias of `nets` that no longer lead anywhere: a track end
 /// that touches no pad, via or other track of its net goes, and so on until
-/// what's left joins up.
-fn drop_dangling(pcb: &mut Pcb, nets: &BTreeSet<NetId>) {
+/// what's left joins up. A track that something tees into part-way along is
+/// only cut back to that tee, so the copper beyond it stays joined. Returns
+/// how many tracks and vias went or were cut back.
+fn drop_dangling(pcb: &mut Pcb, nets: &BTreeSet<NetId>) -> usize {
+    let before = (pcb.tracks.clone(), pcb.vias.len());
     let near = |a: Xy, b: Xy| distance(a, b) < 1e-3;
-    // A track can end anywhere along another track (a tee), not just at its ends.
-    let on = |t: &cad_pcb::Track, p: Xy| {
+    // How far along `t` the point nearest `p` lies (0 at the start, 1 at the end).
+    let along = |t: &cad_pcb::Track, p: Xy| {
         let (d, q) = ([t.end[0] - t.start[0], t.end[1] - t.start[1]], [p[0] - t.start[0], p[1] - t.start[1]]);
         let length = d[0] * d[0] + d[1] * d[1];
-        let k = if length > 0. { ((q[0] * d[0] + q[1] * d[1]) / length).clamp(0., 1.) } else { 0. };
-        distance(p, [t.start[0] + k * d[0], t.start[1] + k * d[1]]) <= 0.5 * t.width
+        if length > 0. { ((q[0] * d[0] + q[1] * d[1]) / length).clamp(0., 1.) } else { 0. }
     };
+    let point = |t: &cad_pcb::Track, k: f64| [t.start[0] + k * (t.end[0] - t.start[0]), t.start[1] + k * (t.end[1] - t.start[1])];
+    // A track can end anywhere along another track (a tee), not just at its ends.
+    let on = |t: &cad_pcb::Track, p: Xy| distance(p, point(t, along(t, p))) <= 0.5 * t.width;
+    // Each pad's copper, so a track ending anywhere on a pad (not only at its
+    // middle) counts as joined.
+    let pads: Vec<(NetId, Xy, Vec<Xy>)> = pcb
+        .footprints
+        .iter()
+        .flat_map(|f| f.pads.iter().map(move |p| (p.net, f.pad_position(p), route::pad_outline(f, p, 0.))))
+        .collect();
+    let on_pad = |net: NetId, at: Xy, reach: f64| {
+        pads.iter().any(|(n, centre, outline)| *n == net && (distance(*centre, at) <= 1e-3 || touches(outline, at, reach)))
+    };
+    // Split the tracks of `nets` wherever other copper of the net joins them
+    // part-way, remembering which track each piece came from.
+    let mut pieces: Vec<(usize, cad_pcb::Track)> = Vec::new();
+    for (i, t) in pcb.tracks.iter().enumerate() {
+        let mut cuts: Vec<f64> = Vec::new();
+        if nets.contains(&t.net) {
+            let joins = pcb
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|&(j, other)| j != i && other.net == t.net)
+                .flat_map(|(_, other)| [other.start, other.end])
+                .chain(pcb.vias.iter().filter(|v| v.net == t.net).map(|v| v.at))
+                .chain(pads.iter().filter(|(n, ..)| *n == t.net).map(|(_, centre, _)| *centre));
+            for p in joins {
+                let k = along(t, p);
+                if on(t, p) && !near(point(t, k), t.start) && !near(point(t, k), t.end) {
+                    cuts.push(k);
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup_by(|a, b| near(point(t, *a), point(t, *b)));
+        }
+        let mut from = t.start;
+        for k in cuts {
+            let to = point(t, k);
+            pieces.push((i, cad_pcb::Track { start: from, end: to, ..*t }));
+            from = to;
+        }
+        pieces.push((i, cad_pcb::Track { start: from, ..*t }));
+    }
     loop {
-        // Each pad's centre and the reach of its copper.
-        let pads: Vec<(NetId, Xy, f64)> = pcb
-            .footprints
-            .iter()
-            .flat_map(|f| f.pads.iter().map(move |p| (p.net, f.pad_position(p), 0.5 * p.size[0].min(p.size[1]))))
-            .collect();
-        let tracks = pcb.tracks.clone();
+        let tracks: Vec<cad_pcb::Track> = pieces.iter().map(|(_, t)| *t).collect();
         let vias = pcb.vias.clone();
-        let joined = |net: NetId, at: Xy, me: Option<usize>| {
-            pads.iter().any(|&(n, p, r)| n == net && distance(p, at) <= r.max(1e-3))
+        let joined = |net: NetId, at: Xy, me: usize, reach: f64| {
+            on_pad(net, at, reach)
                 || vias.iter().any(|v| v.net == net && distance(v.at, at) <= 0.5 * v.diameter)
-                || tracks.iter().enumerate().any(|(i, t)| Some(i) != me && t.net == net && on(t, at))
+                || tracks.iter().enumerate().any(|(i, t)| i != me && t.net == net && on(t, at))
         };
-        let before = pcb.tracks.len() + pcb.vias.len();
+        let before = pieces.len() + pcb.vias.len();
         let mut i = 0;
-        pcb.tracks.retain(|t| {
+        pieces.retain(|(_, t)| {
             let me = i;
             i += 1;
-            !nets.contains(&t.net) || (joined(t.net, t.start, Some(me)) && joined(t.net, t.end, Some(me)))
+            !nets.contains(&t.net) || (joined(t.net, t.start, me, 0.5 * t.width) && joined(t.net, t.end, me, 0.5 * t.width))
         });
         // A via that no track or pad reaches any more.
-        let tracks = pcb.tracks.clone();
         pcb.vias.retain(|v| {
             !nets.contains(&v.net)
-                || tracks.iter().any(|t| t.net == v.net && (near(t.start, v.at) || near(t.end, v.at) || on(t, v.at)))
-                || pads.iter().any(|&(n, p, r)| n == v.net && distance(p, v.at) <= r.max(1e-3))
+                || pieces.iter().any(|(_, t)| t.net == v.net && (near(t.start, v.at) || near(t.end, v.at) || on(t, v.at)))
+                || on_pad(v.net, v.at, 0.5 * v.diameter)
         });
-        if pcb.tracks.len() + pcb.vias.len() == before {
+        if pieces.len() + pcb.vias.len() == before {
             break;
         }
     }
+    // Join the pieces of a track back up where they all stayed.
+    let mut tracks: Vec<(usize, cad_pcb::Track)> = Vec::new();
+    for (origin, piece) in pieces {
+        match tracks.last_mut() {
+            Some((last, t)) if *last == origin && t.end == piece.start => t.end = piece.end,
+            _ => tracks.push((origin, piece)),
+        }
+    }
+    let vias = before.1 - pcb.vias.len();
+    let kept = tracks.iter().filter(|(origin, t)| before.0[*origin] == *t).count();
+    pcb.tracks = tracks.into_iter().map(|(_, t)| t).collect();
+    before.0.len() - kept + vias
+}
+
+/// Whether `p` is inside a convex `outline`, or within `reach` of it.
+fn touches(outline: &[Xy], p: Xy, reach: f64) -> bool {
+    let n = outline.len();
+    if n < 3 {
+        return false;
+    }
+    let edge = |i: usize| (outline[i], outline[(i + 1) % n]);
+    let side = |(a, b): (Xy, Xy)| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let signs: Vec<f64> = (0..n).map(|i| side(edge(i))).collect();
+    if signs.iter().all(|&s| s >= 0.) || signs.iter().all(|&s| s <= 0.) {
+        return true;
+    }
+    (0..n).any(|i| {
+        let (a, b) = edge(i);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let length = d[0] * d[0] + d[1] * d[1];
+        let k = if length > 0. { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / length).clamp(0., 1.) } else { 0. };
+        distance(p, [a[0] + k * d[0], a[1] + k * d[1]]) <= reach
+    })
 }
 
 /// Where a part dragged from `origin` to `current` lands, on the 0.1 mm grid.
@@ -1336,6 +1415,41 @@ mod tests {
         assert_eq!(editor.undo.len(), 1);
     }
 
+    #[test]
+    fn tidy_wiring_that_cannot_route_anything_says_so() {
+        // Two pads of one net, each walled in by a ring of bare holes.
+        let mut board = Pcb::rectangle(30., 20.);
+        let net = board.net("trapped");
+        for (reference, at) in [("R1", [8., 10.]), ("R2", [22., 10.])] {
+            let mut part = cad_pcb::library::part("R_0805", reference, at, 0.).unwrap();
+            part.pads[0].net = net;
+            part.pads.truncate(1);
+            let centre = part.pad_position(&part.pads[0]);
+            part.pads.extend((0..12).map(|k| {
+                let (s, c) = (k as f64 * std::f64::consts::TAU / 12.).sin_cos();
+                let at = [centre[0] + 1.6 * c - part.at[0], centre[1] + 1.6 * s - part.at[1]];
+                cad_pcb::Pad {
+                    number: format!("H{k}"),
+                    kind: PadKind::Hole,
+                    shape: cad_pcb::PadShape::Circle,
+                    at,
+                    rotation_deg: 0.,
+                    size: [1.2, 1.2],
+                    drill: Some(1.2),
+                    net: NetId(0),
+                }
+            }));
+            board.footprints.push(part);
+        }
+        assert_eq!(route::ratsnest(&board).len(), 1);
+        let before = board.clone();
+        let mut editor = Editor::default();
+        editor.tidy_wiring(&mut board);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+        assert!(editor.status.contains("Couldn't fit"), "{}", editor.status);
+    }
+
     /// A workspace whose board was just sent from the example schematic.
     fn sent_example() -> Workspace {
         let design = cad_sch::decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
@@ -1399,6 +1513,32 @@ mod tests {
     }
 
     #[test]
+    fn a_part_moved_in_3d_doesnt_make_the_schematic_look_unsent() {
+        let kernel = cad_occt::OcctKernel::default();
+        let mut workspace = sent_example();
+        workspace.scene_board_snapshot = workspace.pcb.clone();
+        assert!(!stale(&workspace));
+        // In 3D, one part slides along the board: the scene's board file changes.
+        let mut moved = workspace.pcb.clone();
+        moved.footprints[0].at[0] += 3.;
+        let mut doc = cad_model::Document::default();
+        crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&moved), "scene").unwrap();
+        let scene = crate::board::scene_board(&doc).unwrap();
+        workspace.use_scene_board(&doc);
+        assert_eq!(workspace.pcb, scene, "the Board tab shows the new place");
+        assert!(workspace.synced.is_some());
+        assert!(!stale(&workspace), "still up to date with the schematic");
+        // A board that lost a schematic part does need sending again.
+        let mut fewer = scene.clone();
+        fewer.footprints.remove(0);
+        let mut doc = cad_model::Document::default();
+        crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&fewer), "scene").unwrap();
+        workspace.use_scene_board(&doc);
+        assert!(workspace.synced.is_none());
+        assert!(stale(&workspace));
+    }
+
+    #[test]
     fn a_board_only_part_just_comes_off() {
         let mut workspace = sent_example();
         let before = workspace.schematic.design().clone();
@@ -1450,6 +1590,73 @@ mod tests {
         assert!(board.tracks.iter().any(|t| t.start == r2b && t.end == r3));
         assert_eq!(board.vias.len(), 1);
         assert!(editor.status.contains("Cleared 3 tracks"), "{}", editor.status);
+    }
+
+    #[test]
+    fn removing_a_part_keeps_a_tee_that_joins_the_other_parts() {
+        // R1, R2 and R3 share a net. One straight track runs R1 → R2, and R3's
+        // track tees into the middle of it (as Tidy wiring and routing from
+        // copper both make).
+        let mut board = Pcb::rectangle(40., 30.);
+        let net = board.net("trace");
+        let mut parts = [("R1", [6., 10.], 0.), ("R2", [34., 10.], 0.), ("R3", [20., 24.], 90.)]
+            .map(|(name, at, turn)| cad_pcb::library::part("R_0805", name, at, turn).unwrap());
+        parts[0].pads[1].net = net;
+        parts[1].pads[0].net = net;
+        parts[2].pads[0].net = net;
+        board.footprints.extend(parts);
+        let pad = |b: &Pcb, r: &str, i: usize| {
+            let f = b.footprint(r).unwrap();
+            f.pad_position(&f.pads[i])
+        };
+        let track = |a: Xy, b: Xy| cad_pcb::Track { side: Side::Top, start: a, end: b, width: 0.25, net };
+        let (r1, r2, r3) = (pad(&board, "R1", 1), pad(&board, "R2", 0), pad(&board, "R3", 0));
+        let tee = [r3[0], r1[1]];
+        board.tracks = vec![track(r1, r2), track(r3, tee)];
+        assert!(route::ratsnest(&board).is_empty());
+        let mut editor = Editor::default();
+        let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
+        editor.remove_part(&mut board, index);
+        // R2 and R3 are still joined: only the run from the tee to R1 went.
+        assert!(route::ratsnest(&board).is_empty(), "{:?}", board.tracks);
+        assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
+        assert_eq!(board.tracks.len(), 2, "{:?}", board.tracks);
+        assert!(board.tracks.iter().any(|t| distance(t.start, tee) < 1e-9 && t.end == r2), "{:?}", board.tracks);
+        assert!(editor.status.contains("Cleared 1 tracks"), "{}", editor.status);
+        // Undo brings the whole track back.
+        let mut synced = None;
+        editor.undo(&mut board, &mut synced);
+        assert_eq!(board.tracks, vec![track(r1, r2), track(r3, tee)]);
+    }
+
+    #[test]
+    fn removing_a_part_keeps_tracks_that_end_off_centre_on_a_pad() {
+        // A ground track ends near the edge of a pin header's pad, not at its
+        // middle, as tracks in imported boards often do.
+        let mut board = Pcb::rectangle(40., 20.);
+        let net = board.net("GND");
+        let mut parts = [("R_0805", "R1", [6., 10.]), ("R_0805", "R2", [20., 10.]), ("PinHeader_1x04", "J1", [34., 6.])]
+            .map(|(name, reference, at)| cad_pcb::library::part(name, reference, at, 0.).unwrap());
+        parts[0].pads[1].net = net;
+        parts[1].pads[0].net = net;
+        parts[1].pads[1].net = net;
+        parts[2].pads[0].net = net;
+        board.footprints.extend(parts);
+        let pad = |b: &Pcb, r: &str, i: usize| {
+            let f = b.footprint(r).unwrap();
+            f.pad_position(&f.pads[i])
+        };
+        let track = |a: Xy, b: Xy| cad_pcb::Track { side: Side::Top, start: a, end: b, width: 0.25, net };
+        let (r1, r2a, r2b, j1) = (pad(&board, "R1", 1), pad(&board, "R2", 0), pad(&board, "R2", 1), pad(&board, "J1", 0));
+        let size = board.footprint("J1").unwrap().pads[0].size;
+        // On the pad, but further from its middle than half its short side.
+        let edge = [j1[0] - 0.45 * size[0], j1[1] + 0.45 * size[1]];
+        let corner = [r2b[0], edge[1]];
+        board.tracks = vec![track(r1, r2a), track(r2b, corner), track(corner, edge)];
+        let mut editor = Editor::default();
+        let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
+        editor.remove_part(&mut board, index);
+        assert_eq!(board.tracks, vec![track(r2b, corner), track(corner, edge)], "R2 → J1 stays");
     }
 
     #[test]

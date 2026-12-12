@@ -109,8 +109,9 @@ assembly files for JLCPCB. Drag a part's body to move it, whichever tool is
 on; dragging from a pad still starts a track.
 
 To take a part off the board, select it and press **⌫** (or Delete), or
-right-click it → **Remove from board**. Tracks that only led to it go too,
-and ⌘Z puts it all back. A part from the schematic stays in the schematic,
+right-click it → **Remove from board**. Tracks that only led to it go too
+(a track that another one joins part-way along is only cut back to that
+join, so the other parts stay connected), and ⌘Z puts it all back. A part from the schematic stays in the schematic,
 left off the board: Send to board won't put it back. It's listed under
 **Left off the board** in the Board tab; **Put back** returns it. In the
 schematic, the part card's **On the board** box does the same.
@@ -149,7 +150,8 @@ the board later.
 Moving a **part** moves just that part, sliding along the board, and
 turning it about the board's up axis turns it on the spot. The board in
 the Board tab follows, so you can keep moving parts there too. Tilting a
-part off the board isn't possible, so that turns the whole board instead.
+part off the board isn't possible, so that turns the whole board instead,
+and a move straight up or down off the board leaves the part where it is.
 Tracks stay put when a part moves; use Tidy wiring to reroute them.
 
 To cut a pocket for the board, join it to something, or export it, use
