@@ -251,6 +251,11 @@ impl Editor {
         self.diagnostics = diagnostics;
     }
 
+    /// Leave a part off the board, or put it back. False if there's no such part.
+    pub(crate) fn set_off_board(&mut self, reference: &str, off: bool) -> bool {
+        self.design.set_off_board(reference, off)
+    }
+
     #[cfg(test)]
     pub(crate) fn design_mut(&mut self) -> &mut Schematic {
         &mut self.design
@@ -564,6 +569,15 @@ impl Editor {
                 }
                 ui.end_row();
             });
+            let mut on_board = !symbol.off_board;
+            if ui
+                .checkbox(&mut on_board, "On the board")
+                .on_hover_text("Untick to keep the part in the schematic but leave it off the circuit board. Send to board then takes it off, and won't put it back until you tick this again.")
+                .changed()
+            {
+                self.checkpoint();
+                self.design.symbols[i].off_board = !on_board;
+            }
             if let Some(fp) = library::part(&symbol.part, "", [0.; 2], 0.) {
                 if let Some((lo, hi)) = fp.courtyard {
                     let mm = |v: f64| format!("{}", (v * 10.).round() / 10.);

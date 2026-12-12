@@ -5,7 +5,7 @@ use cad_pcb::{NetId, PadKind, Pcb, Side, Xy};
 use cad_sch::{fab, route, Schematic};
 use egui::{Color32, Sense, Stroke, Vec2};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -52,10 +52,16 @@ impl Workspace {
         self.tab = Some(Tab::Schematic);
     }
 
-    /// Edit menu commands (Undo, Redo, Duplicate) for the schematic.
+    /// Edit menu commands: Undo, Redo and Duplicate on the schematic, Undo on the board.
     pub(crate) fn edit_command(&mut self, tag: i32) {
-        if self.tab == Some(Tab::Schematic) {
-            self.schematic.edit_command(tag);
+        match self.tab {
+            Some(Tab::Schematic) => self.schematic.edit_command(tag),
+            // Edit → Undo (⌘Z) on the board.
+            Some(Tab::Board) if tag == 7 => {
+                self.board.undo(&mut self.pcb, &mut self.synced);
+                self.apply_board_requests();
+            }
+            _ => {}
         }
     }
 
@@ -114,6 +120,58 @@ impl Workspace {
         let status = update(&self.pcb)?;
         self.scene_board_snapshot = self.pcb.clone();
         Ok(Some(status))
+    }
+
+    /// Pass the board's part removals and put-backs on to the schematic.
+    fn apply_board_requests(&mut self) {
+        if let Some(OffBoard { reference, off }) = self.board.flag.take() {
+            // Keep the last-sent copy in step, so the board doesn't look stale.
+            if let Some(synced) = &mut self.synced {
+                synced.set_off_board(&reference, off);
+            }
+            if self.schematic.set_off_board(&reference, off) && off {
+                self.board.status = format!(
+                    "{} It stays in the schematic, left off the board; Put back returns it.",
+                    self.board.status
+                );
+            }
+        }
+        if let Some(reference) = self.board.put_back.take() {
+            self.put_back(&reference);
+        }
+    }
+
+    /// Put a part that was left off the board back on, as one undo step.
+    fn put_back(&mut self, reference: &str) {
+        let before = self.pcb.clone();
+        let previous = self.synced.clone();
+        if !self.schematic.set_off_board(reference, false) {
+            return;
+        }
+        if let Some(synced) = &mut self.synced {
+            synced.set_off_board(reference, false);
+        }
+        let design = self.schematic.design();
+        match design.update_board_from(&mut self.pcb, self.synced.as_ref()) {
+            Ok(update) => {
+                self.board.push_undo(Undo {
+                    board: before,
+                    prior_sync: Some(previous),
+                    flag: Some(OffBoard { reference: reference.into(), off: true }),
+                });
+                self.board.invalidate();
+                self.synced = Some(design.clone());
+                self.board.selected = self.pcb.footprints.iter().position(|f| f.reference == reference);
+                self.board.status = format!("Put {reference} back on the board. {}", board_status(update));
+            }
+            Err(error) => {
+                self.schematic.set_off_board(reference, true);
+                if let Some(synced) = &mut self.synced {
+                    synced.set_off_board(reference, true);
+                }
+                self.board.status = format!("Couldn't put {reference} back: {error}");
+            }
+        }
     }
 
     /// The window title in Electronics: the schematic you're working on.
@@ -209,7 +267,14 @@ impl Workspace {
                         previous != self.schematic.design() || !previous.matches_board(&self.pcb)
                     },
                 );
-                self.board.show(ctx, &mut self.pcb, stale, &mut self.synced);
+                let left_off: Vec<(String, String)> = self
+                    .schematic
+                    .design()
+                    .off_board()
+                    .map(|s| (s.reference.clone(), if s.purpose.is_empty() { s.value.clone() } else { s.purpose.clone() }))
+                    .collect();
+                self.board.show(ctx, &mut self.pcb, stale, &mut self.synced, &left_off);
+                self.apply_board_requests();
             }
             None => ctx.request_repaint(),
         }
@@ -261,11 +326,25 @@ struct Editor {
     size: Xy,
     adding: String,
     search: String,
+    /// A schematic part to leave off the board (or put back), for the
+    /// workspace to pass on to the schematic.
+    flag: Option<OffBoard>,
+    /// A part to put back on the board, chosen from "Left off the board".
+    put_back: Option<String>,
+}
+
+/// Whether a schematic part is left off the board.
+#[derive(Clone, Debug, PartialEq)]
+struct OffBoard {
+    reference: String,
+    off: bool,
 }
 
 struct Undo {
     board: Pcb,
     prior_sync: Option<Option<Schematic>>,
+    /// Restored on undo: whether the part was left off the board.
+    flag: Option<OffBoard>,
 }
 
 struct Checks {
@@ -291,6 +370,8 @@ impl Default for Editor {
             size: [70., 55.],
             adding: "MountingHole_M3".into(),
             search: String::new(),
+            flag: None,
+            put_back: None,
         }
     }
 }
@@ -319,6 +400,46 @@ impl Editor {
             }
             Err(error) => self.status = error,
         }
+    }
+
+    /// Take a part off the board, with the tracks that only led to it, as one
+    /// undo step. A schematic part is then left off the board (see `flag`).
+    fn remove_part(&mut self, pcb: &mut Pcb, index: usize) {
+        let Some(part) = pcb.footprints.get(index) else {
+            return;
+        };
+        let reference = part.reference.clone();
+        let nets: BTreeSet<NetId> = part.pads.iter().map(|p| p.net).filter(|&n| n != NetId(0)).collect();
+        let before = pcb.clone();
+        pcb.footprints.remove(index);
+        let copper = pcb.tracks.len() + pcb.vias.len();
+        drop_dangling(pcb, &nets);
+        let cleared = copper - pcb.tracks.len() - pcb.vias.len();
+        self.push_undo(Undo {
+            board: before,
+            prior_sync: None,
+            flag: Some(OffBoard { reference: reference.clone(), off: false }),
+        });
+        self.flag = Some(OffBoard { reference: reference.clone(), off: true });
+        self.invalidate();
+        self.status = format!("Took {reference} off the board.");
+        if cleared > 0 {
+            self.status.push_str(&format!(" Cleared {cleared} tracks and vias that led to it."));
+        }
+        self.status.push_str(" Undo puts it back.");
+    }
+
+    fn undo(&mut self, pcb: &mut Pcb, synced: &mut Option<Schematic>) {
+        let Some(undo) = self.undo.pop() else {
+            return;
+        };
+        *pcb = undo.board;
+        if let Some(previous) = undo.prior_sync {
+            *synced = previous;
+        }
+        self.flag = undo.flag;
+        self.invalidate();
+        self.status = "Board edit undone.".into();
     }
 
     /// Reroute every connection so tracks don't overlap, as one undo step.
@@ -350,6 +471,7 @@ impl Editor {
         self.push_undo(Undo {
             board: before,
             prior_sync: None,
+            flag: None,
         });
     }
 
@@ -357,6 +479,7 @@ impl Editor {
         self.push_undo(Undo {
             board: before,
             prior_sync: Some(previous),
+            flag: None,
         });
     }
 
@@ -380,6 +503,7 @@ impl Editor {
         pcb: &mut Pcb,
         stale: bool,
         synced: &mut Option<Schematic>,
+        left_off: &[(String, String)],
     ) {
         let issue_count = self
             .checks
@@ -421,11 +545,7 @@ impl Editor {
                     });
                 });
                 if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("Undo")).clicked(){
-                    let undo = self.undo.pop().unwrap();
-                    *pcb = undo.board;
-                    if let Some(previous) = undo.prior_sync { *synced = previous; }
-                    self.invalidate();
-                    self.status="Board edit undone.".into();
+                    self.undo(pcb, synced);
                 }
                 ui.separator();
                 if ui.add_enabled(!stale && issue_count==0 && !pcb.footprints.is_empty(),egui::Button::new("Export for JLCPCB"))
@@ -490,11 +610,26 @@ impl Editor {
                         ui.label("LCSC");
                         ui.add(egui::TextEdit::singleline(code).hint_text("C123456"));
                     });
-                    if ui.button("Rotate 90°").clicked() {
-                        self.checkpoint(pcb.clone());
-                        let part = &mut pcb.footprints[self.selected.unwrap()];
-                        part.rotation_deg = (part.rotation_deg + 90.).rem_euclid(360.);
-                        self.checks = None;
+                    let index = self.selected.unwrap();
+                    ui.horizontal(|ui| {
+                        if ui.button("Rotate 90°").clicked() {
+                            self.rotate_part(pcb, index);
+                        }
+                        if ui.button("Remove from board").on_hover_text("Takes the part off the board (⌫). A schematic part stays in the schematic, left off the board.").clicked() {
+                            self.remove_part(pcb, index);
+                        }
+                    });
+                }
+                if !left_off.is_empty() {
+                    ui.separator();
+                    ui.strong("Left off the board");
+                    for (reference, what) in left_off {
+                        ui.horizontal(|ui| {
+                            ui.label(reference).on_hover_text(what);
+                            if ui.small_button("Put back").on_hover_text("Puts the part back on the board from the schematic.").clicked() {
+                                self.put_back = Some(reference.clone());
+                            }
+                        });
                     }
                 }
                 if let Some(anchor) = self.anchor {
@@ -619,6 +754,40 @@ impl Editor {
             self.anchor = None;
             self.moving = None;
             self.status.clear();
+        }
+        // ⌫ or Delete takes the selected part off the board.
+        if let Some(index) = self.selected.filter(|_| {
+            self.moving.is_none()
+                && !ui.ctx().wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+        }) {
+            self.remove_part(board, index);
+        }
+        // Right-click a part for what you can do with it.
+        if response.secondary_clicked() {
+            self.selected = mouse.and_then(|p| part_at(board, canvas.world(p)));
+            self.anchor = None;
+        }
+        let mut action = None;
+        if self.selected.is_some() {
+            response.context_menu(|ui| {
+                if let Some(part) = self.selected.and_then(|i| board.footprints.get(i)) {
+                    ui.label(egui::RichText::new(&part.reference).strong());
+                    if ui.button("Rotate 90°").clicked() {
+                        action = Some(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Remove from board   ⌫").clicked() {
+                        action = Some(true);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        match (action, self.selected) {
+            (Some(true), Some(index)) => self.remove_part(board, index),
+            (Some(false), Some(index)) => self.rotate_part(board, index),
+            _ => {}
         }
         if self.tool == Tool::Route {
             let dragging = response.drag_started_by(egui::PointerButton::Primary);
@@ -824,6 +993,13 @@ impl Editor {
         }
     }
 
+    fn rotate_part(&mut self, pcb: &mut Pcb, index: usize) {
+        self.checkpoint(pcb.clone());
+        let part = &mut pcb.footprints[index];
+        part.rotation_deg = (part.rotation_deg + 90.).rem_euclid(360.);
+        self.checks = None;
+    }
+
     /// Put a dragged part down where it was dropped, as one undo step.
     fn drop_part(&mut self, board: &mut Pcb, index: usize, at: Xy) {
         if board.footprints[index].at == at {
@@ -873,6 +1049,52 @@ impl Editor {
                 self.status = error;
                 false
             }
+        }
+    }
+}
+
+/// Remove tracks and vias of `nets` that no longer lead anywhere: a track end
+/// that touches no pad, via or other track of its net goes, and so on until
+/// what's left joins up.
+fn drop_dangling(pcb: &mut Pcb, nets: &BTreeSet<NetId>) {
+    let near = |a: Xy, b: Xy| distance(a, b) < 1e-3;
+    // A track can end anywhere along another track (a tee), not just at its ends.
+    let on = |t: &cad_pcb::Track, p: Xy| {
+        let (d, q) = ([t.end[0] - t.start[0], t.end[1] - t.start[1]], [p[0] - t.start[0], p[1] - t.start[1]]);
+        let length = d[0] * d[0] + d[1] * d[1];
+        let k = if length > 0. { ((q[0] * d[0] + q[1] * d[1]) / length).clamp(0., 1.) } else { 0. };
+        distance(p, [t.start[0] + k * d[0], t.start[1] + k * d[1]]) <= 0.5 * t.width
+    };
+    loop {
+        // Each pad's centre and the reach of its copper.
+        let pads: Vec<(NetId, Xy, f64)> = pcb
+            .footprints
+            .iter()
+            .flat_map(|f| f.pads.iter().map(move |p| (p.net, f.pad_position(p), 0.5 * p.size[0].min(p.size[1]))))
+            .collect();
+        let tracks = pcb.tracks.clone();
+        let vias = pcb.vias.clone();
+        let joined = |net: NetId, at: Xy, me: Option<usize>| {
+            pads.iter().any(|&(n, p, r)| n == net && distance(p, at) <= r.max(1e-3))
+                || vias.iter().any(|v| v.net == net && distance(v.at, at) <= 0.5 * v.diameter)
+                || tracks.iter().enumerate().any(|(i, t)| Some(i) != me && t.net == net && on(t, at))
+        };
+        let before = pcb.tracks.len() + pcb.vias.len();
+        let mut i = 0;
+        pcb.tracks.retain(|t| {
+            let me = i;
+            i += 1;
+            !nets.contains(&t.net) || (joined(t.net, t.start, Some(me)) && joined(t.net, t.end, Some(me)))
+        });
+        // A via that no track or pad reaches any more.
+        let tracks = pcb.tracks.clone();
+        pcb.vias.retain(|v| {
+            !nets.contains(&v.net)
+                || tracks.iter().any(|t| t.net == v.net && (near(t.start, v.at) || near(t.end, v.at) || on(t, v.at)))
+                || pads.iter().any(|&(n, p, r)| n == v.net && distance(p, v.at) <= r.max(1e-3))
+        });
+        if pcb.tracks.len() + pcb.vias.len() == before {
+            break;
         }
     }
 }
@@ -989,7 +1211,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    editor.show(ctx, &mut board, false, &mut synced);
+                    editor.show(ctx, &mut board, false, &mut synced, &[]);
                 },
             )
         };
@@ -1036,7 +1258,7 @@ mod tests {
         let mut frame = |editor: &mut Editor, board: &mut Pcb, events| {
             ctx.run(
                 egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ctx| editor.show(ctx, board, false, &mut synced),
+                |ctx| editor.show(ctx, board, false, &mut synced, &[]),
             )
         };
         frame(&mut editor, &mut board, Vec::new());
@@ -1111,6 +1333,168 @@ mod tests {
         editor.tidy_wiring(&mut board);
         assert_eq!(board, routed);
         assert_eq!(editor.status, "The wiring is already tidy.");
+        assert_eq!(editor.undo.len(), 1);
+    }
+
+    /// A workspace whose board was just sent from the example schematic.
+    fn sent_example() -> Workspace {
+        let design = cad_sch::decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
+        let mut workspace = Workspace::default();
+        *workspace.schematic.design_mut() = design.clone();
+        workspace.pcb = Pcb::rectangle(70., 55.);
+        design.update_board_from(&mut workspace.pcb, None).unwrap();
+        workspace.synced = Some(design);
+        workspace.tab = Some(Tab::Board);
+        workspace
+    }
+
+    fn stale(workspace: &Workspace) -> bool {
+        workspace.synced.as_ref().is_none_or(|previous| {
+            previous != workspace.schematic.design() || !previous.matches_board(&workspace.pcb)
+        })
+    }
+
+    #[test]
+    fn removing_a_schematic_part_leaves_it_off_the_board_until_put_back() {
+        let mut workspace = sent_example();
+        let count = workspace.pcb.footprints.len();
+        let index = workspace.pcb.footprints.iter().position(|f| f.pads.iter().any(|p| p.net != NetId(0))).unwrap();
+        let reference = workspace.pcb.footprints[index].reference.clone();
+        workspace.board.remove_part(&mut workspace.pcb, index);
+        workspace.apply_board_requests();
+        assert!(workspace.pcb.footprint(&reference).is_none());
+        assert_eq!(workspace.pcb.footprints.len(), count - 1);
+        let symbol = |w: &Workspace| w.schematic.design().symbols.iter().find(|s| s.reference == reference).unwrap().clone();
+        assert!(symbol(&workspace).off_board, "still in the schematic, left off the board");
+        assert!(!stale(&workspace), "the board doesn't ask to be sent again");
+        assert!(workspace.board.status.contains("stays in the schematic"), "{}", workspace.board.status);
+        assert_eq!(workspace.board.undo.len(), 1);
+        // Sending the schematic to the board again doesn't put it back.
+        let design = workspace.schematic.design().clone();
+        design.update_board_from(&mut workspace.pcb, workspace.synced.as_ref()).unwrap();
+        assert!(workspace.pcb.footprint(&reference).is_none());
+
+        // ⌘Z brings it back, on the board and in the schematic.
+        workspace.edit_command(7);
+        assert!(workspace.pcb.footprint(&reference).is_some());
+        assert_eq!(workspace.pcb.footprints.len(), count);
+        assert!(!symbol(&workspace).off_board);
+        assert!(!stale(&workspace));
+
+        // Take it off again, then Put back from the list.
+        let index = workspace.pcb.footprints.iter().position(|f| f.reference == reference).unwrap();
+        workspace.board.remove_part(&mut workspace.pcb, index);
+        workspace.apply_board_requests();
+        workspace.board.put_back = Some(reference.clone());
+        workspace.apply_board_requests();
+        assert!(workspace.pcb.footprint(&reference).is_some(), "{}", workspace.board.status);
+        assert!(!symbol(&workspace).off_board);
+        assert!(!stale(&workspace));
+        assert!(workspace.board.status.starts_with(&format!("Put {reference} back")), "{}", workspace.board.status);
+        // Undoing the put-back leaves it off again.
+        workspace.edit_command(7);
+        assert!(workspace.pcb.footprint(&reference).is_none());
+        assert!(symbol(&workspace).off_board);
+        assert!(!stale(&workspace));
+    }
+
+    #[test]
+    fn a_board_only_part_just_comes_off() {
+        let mut workspace = sent_example();
+        let before = workspace.schematic.design().clone();
+        let hole = cad_pcb::library::part("MountingHole_M3", "H1", [3., 3.], 0.).unwrap();
+        workspace.pcb.footprints.push(hole);
+        let index = workspace.pcb.footprints.len() - 1;
+        workspace.board.remove_part(&mut workspace.pcb, index);
+        workspace.apply_board_requests();
+        assert!(workspace.pcb.footprint("H1").is_none());
+        assert_eq!(workspace.schematic.design(), &before, "the schematic is untouched");
+        assert!(!workspace.board.status.contains("schematic"), "{}", workspace.board.status);
+        workspace.edit_command(7);
+        assert!(workspace.pcb.footprint("H1").is_some());
+    }
+
+    #[test]
+    fn removing_a_part_clears_only_the_tracks_that_led_to_it() {
+        let mut board = Pcb::rectangle(40., 20.);
+        let net = board.net("trace");
+        let mut parts = [("R1", [6., 10.]), ("R2", [20., 10.]), ("R3", [34., 10.])]
+            .map(|(name, at)| cad_pcb::library::part("R_0805", name, at, 0.).unwrap());
+        parts[0].pads[1].net = net;
+        parts[1].pads[0].net = net;
+        parts[1].pads[1].net = net;
+        parts[2].pads[0].net = net;
+        board.footprints.extend(parts);
+        let pad = |b: &Pcb, r: &str, i: usize| {
+            let f = b.footprint(r).unwrap();
+            f.pad_position(&f.pads[i])
+        };
+        let track = |a: Xy, b: Xy| cad_pcb::Track { side: Side::Top, start: a, end: b, width: 0.25, net };
+        let (r1, r2a, r2b, r3) = (pad(&board, "R1", 1), pad(&board, "R2", 0), pad(&board, "R2", 1), pad(&board, "R3", 0));
+        let bend = [r1[0] + 4., 14.];
+        board.tracks = vec![
+            track(r1, bend),              // R1 → bend
+            track(bend, [r2a[0], 14.]),   // bend → above R2
+            track([r2a[0], 14.], r2a),    // down into R2
+            track(r2b, r3),               // R2 → R3, straight
+            // Tees into the middle of R2 → R3 and runs to a via.
+            track([(r2b[0] + r3[0]) / 2., r2b[1]], [(r2b[0] + r3[0]) / 2., 4.]),
+        ];
+        board.vias.push(cad_pcb::Via { at: [(r2b[0] + r3[0]) / 2., 4.], diameter: 0.6, drill: 0.3, net });
+        let mut editor = Editor::default();
+        let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
+        editor.remove_part(&mut board, index);
+        assert!(board.footprint("R1").is_none());
+        // The three-piece run to R1 goes; R2 → R3 and its tee to the via stay.
+        assert_eq!(board.tracks.len(), 2, "{:?}", board.tracks);
+        assert!(board.tracks.iter().any(|t| t.start == r2b && t.end == r3));
+        assert_eq!(board.vias.len(), 1);
+        assert!(editor.status.contains("Cleared 3 tracks"), "{}", editor.status);
+    }
+
+    #[test]
+    fn backspace_and_the_right_click_menu_take_a_part_off() {
+        let ctx = egui::Context::default();
+        let mut board = Pcb::rectangle(30., 20.);
+        board.footprints.extend([
+            cad_pcb::library::part("R_0805", "R1", [6., 10.], 0.).unwrap(),
+            cad_pcb::library::part("R_0805", "R2", [18., 10.], 0.).unwrap(),
+        ]);
+        let mut editor = Editor::default();
+        let mut synced = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000., 700.));
+        let mut frame = |editor: &mut Editor, board: &mut Pcb, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| editor.show(ctx, board, false, &mut synced, &[]),
+            )
+        };
+        frame(&mut editor, &mut board, Vec::new());
+        let output = frame(&mut editor, &mut board, Vec::new());
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == schematic::BG => Some(rect.rect),
+                _ => None,
+            })
+            .unwrap();
+        let scale = (rect.width() * 0.86 / 30.).min(rect.height() * 0.84 / 20.);
+        let at = |x: f32| rect.center() + Vec2::new((x - 15.) * scale, 0.);
+        let click = |pos, button| {
+            [true, false].map(|pressed| egui::Event::PointerButton { pos, pressed, button, modifiers: egui::Modifiers::NONE })
+        };
+        // Right-click R2 selects it; Backspace removes it.
+        let mut events = vec![egui::Event::PointerMoved(at(18.))];
+        events.extend(click(at(18.), egui::PointerButton::Secondary));
+        frame(&mut editor, &mut board, events);
+        assert_eq!(editor.selected.map(|i| board.footprints[i].reference.clone()), Some("R2".into()));
+        frame(&mut editor, &mut board, Vec::new());
+        let key = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut editor, &mut board, vec![key]);
+        assert!(board.footprint("R2").is_none());
+        assert!(board.footprint("R1").is_some());
+        assert_eq!(editor.flag, Some(OffBoard { reference: "R2".into(), off: true }));
         assert_eq!(editor.undo.len(), 1);
     }
 

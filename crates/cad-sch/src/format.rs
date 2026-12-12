@@ -42,6 +42,9 @@ pub fn encode(schematic: &Schematic) -> String {
     if schematic.auto_colour {
         text.push_str("colours auto\n");
     }
+    for s in schematic.symbols.iter().filter(|s| s.off_board) {
+        writeln!(text, "offboard {}", word(&s.reference)).unwrap();
+    }
     text
 }
 
@@ -117,6 +120,15 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                     schematic.colours.insert(point(x, y)?, colour);
                 }
                 ["colours", "auto"] => schematic.auto_colour = true,
+                ["offboard", reference] => {
+                    let reference = unword(reference)?;
+                    let symbol = schematic
+                        .symbols
+                        .iter_mut()
+                        .find(|s| s.reference == reference && !rail(&s.part))
+                        .ok_or_else(|| format!("No part {reference} to leave off the board"))?;
+                    symbol.off_board = true;
+                }
                 _ => return Err("Invalid schematic record".into()),
             }
             Ok(())

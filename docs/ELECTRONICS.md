@@ -108,6 +108,16 @@ From the **Board** tab you can route tracks and export Gerbers and
 assembly files for JLCPCB. Drag a part's body to move it, whichever tool is
 on; dragging from a pad still starts a track.
 
+To take a part off the board, select it and press **⌫** (or Delete), or
+right-click it → **Remove from board**. Tracks that only led to it go too,
+and ⌘Z puts it all back. A part from the schematic stays in the schematic,
+left off the board: Send to board won't put it back. It's listed under
+**Left off the board** in the Board tab; **Put back** returns it. In the
+schematic, the part card's **On the board** box does the same.
+
+Schematics with parts left off the board won't open in older versions of
+Plonk.
+
 The board shows what each part is for (its **Used for** name) under the
 part, and in the part's card.
 

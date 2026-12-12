@@ -31,6 +31,9 @@ pub struct Symbol {
     pub mirrored: bool,
     /// What the part is for in this project ("Fixer pump"), or empty.
     pub purpose: String,
+    /// Kept in the schematic but left off the circuit board, so sending the
+    /// schematic to the board doesn't put it back.
+    pub off_board: bool,
 }
 
 pub fn rail(part: &str) -> bool {
@@ -67,6 +70,7 @@ impl Symbol {
             rotation: 0,
             mirrored: false,
             purpose: String::new(),
+            off_board: false,
         }
     }
 
@@ -196,6 +200,9 @@ impl Symbol {
     }
 
     fn footprint(&self) -> Option<Footprint> {
+        if self.off_board {
+            return None;
+        }
         let mut part = library::part(&self.part, &self.reference, [0.; 2], 0.)?;
         part.value.clone_from(&self.value);
         part.purpose.clone_from(&self.purpose);
@@ -398,6 +405,43 @@ impl Schematic {
         }
     }
 
+    /// The netlist for the board: pins of parts left off the board are dropped.
+    fn board_netlist(&self) -> Netlist {
+        let off: BTreeSet<_> = self
+            .symbols
+            .iter()
+            .filter(|s| s.off_board)
+            .map(|s| s.reference.as_str())
+            .collect();
+        let mut netlist = self.netlist();
+        if !off.is_empty() {
+            for (_, pins) in &mut netlist.nets {
+                pins.retain(|(reference, _)| !off.contains(reference.as_str()));
+            }
+        }
+        netlist
+    }
+
+    /// Leave a part off the board, or put it back. False if there's no such part.
+    pub fn set_off_board(&mut self, reference: &str, off: bool) -> bool {
+        match self
+            .symbols
+            .iter_mut()
+            .find(|s| s.reference == reference && !rail(&s.part))
+        {
+            Some(symbol) => {
+                symbol.off_board = off;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The parts kept in the schematic but left off the board.
+    pub fn off_board(&self) -> impl Iterator<Item = &Symbol> {
+        self.symbols.iter().filter(|s| s.off_board)
+    }
+
     pub fn netlist(&self) -> Netlist {
         let mut nets: Vec<_> = self
             .groups()
@@ -506,10 +550,11 @@ impl Schematic {
             next.outline = Pcb::rectangle(70., 55.).outline;
         }
         let mut grown = None;
+        // Parts left off the board are taken off it, like deleted ones.
         let current: BTreeSet<_> = self
             .symbols
             .iter()
-            .filter(|s| !rail(&s.part))
+            .filter(|s| !rail(&s.part) && !s.off_board)
             .map(|s| s.reference.as_str())
             .collect();
         let managed: BTreeSet<_> = previous
@@ -586,7 +631,7 @@ impl Schematic {
             }
             next.footprints.push(part);
         }
-        let netlist = self.netlist();
+        let netlist = self.board_netlist();
         let missing = next.apply_netlist(&netlist);
         if !missing.is_empty() {
             return Err(format!("Missing PCB pads: {missing:?}"));
@@ -641,7 +686,7 @@ impl Schematic {
 
     /// Used when a board undo may have restored pre-synchronization copper.
     pub fn matches_board(&self, pcb: &Pcb) -> bool {
-        let netlist = self.netlist();
+        let netlist = self.board_netlist();
         let expected: BTreeMap<_, _> = netlist
             .nets
             .iter()
@@ -923,6 +968,57 @@ mod tests {
         let psu = s.symbols[2].pins();
         let outputs = psu.iter().filter(|p| p.kind == PinKind::Output).count();
         assert_eq!(outputs, 1);
+    }
+
+    #[test]
+    fn a_part_left_off_the_board_stays_off_until_put_back() {
+        let s = decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
+        let mut board = Pcb::rectangle(70., 55.);
+        s.update_board(&mut board).unwrap();
+        // A part that's wired to something.
+        let wired = s.board_netlist();
+        let reference = s
+            .symbols
+            .iter()
+            .find(|sym| !rail(&sym.part) && wired.nets.iter().any(|(_, pins)| pins.iter().any(|(r, _)| *r == sym.reference)))
+            .unwrap()
+            .reference
+            .clone();
+        let count = board.footprints.len();
+        let previous = s.clone();
+        let mut off = s.clone();
+        assert!(off.set_off_board(&reference, true));
+        assert!(!off.set_off_board("NOPE", true));
+        assert_eq!(off.off_board().count(), 1);
+        // Sending to the board takes it off and doesn't complain about its pins.
+        off.update_board_from(&mut board, Some(&previous)).unwrap();
+        assert_eq!(board.footprints.len(), count - 1);
+        assert!(board.footprint(&reference).is_none());
+        assert!(off.matches_board(&board), "the board is up to date without it");
+        assert!(!s.matches_board(&board), "the full schematic wants it back");
+        // Sending again doesn't put it back.
+        off.update_board_from(&mut board, Some(&off)).unwrap();
+        assert!(board.footprint(&reference).is_none());
+        // It's still in the schematic, wired as before.
+        assert_eq!(off.netlist(), s.netlist());
+        // The flag survives saving.
+        let reopened = decode(&encode(&off)).unwrap();
+        assert_eq!(reopened, off);
+        assert!(encode(&off).contains(&format!("offboard {reference}")));
+        assert!(!encode(&s).contains("offboard"), "plain schematics don't carry it");
+        // Put back: the next send places it again.
+        let mut back = off.clone();
+        back.set_off_board(&reference, false);
+        back.update_board_from(&mut board, Some(&off)).unwrap();
+        assert!(board.footprint(&reference).is_some());
+        assert_eq!(board.footprints.len(), count);
+        assert!(back.matches_board(&board));
+    }
+
+    #[test]
+    fn an_offboard_record_needs_a_real_part() {
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R1\n").unwrap().symbols[0].off_board);
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R2\n").is_err());
     }
 
     #[test]
