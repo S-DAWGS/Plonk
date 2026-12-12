@@ -262,10 +262,65 @@ pub fn view_name(camera: &crate::camera::Camera) -> &'static str {
                 let turn = (camera.yaw - yaw).rem_euclid(TAU);
                 // Straight up or down, the turn only spins the picture.
                 let flat = pitch.abs() > 1.5;
-                (camera.pitch - pitch).abs() < 0.01 && (flat || turn < 0.01 || turn > TAU - 0.01)
+                (camera.pitch - pitch).abs() < 0.01 && (flat || !(0.01..=TAU - 0.01).contains(&turn))
             })
         })
         .map_or("Custom", |(_, name, _)| name)
+}
+
+/// The section view's bar, above the camera bar: which way to cut, where
+/// (slide or type, in mm), which side to keep, and Off.
+pub fn section_bar(
+    ctx: &egui::Context,
+    viewport: egui::Rect,
+    axis: &mut Option<usize>,
+    at: &mut Option<f64>,
+    flip: &mut bool,
+    range: Option<(f64, f64)>,
+) {
+    let Some(current) = *axis else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("section-bar"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(viewport.left() + 96., viewport.bottom() - 56.))
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.style()).inner_margin(4.).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Section");
+                    let mut chosen = current;
+                    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.selectable_value(&mut chosen, k, name);
+                    }
+                    if chosen != current {
+                        *axis = Some(chosen);
+                        *at = None;
+                    }
+                    if let Some((low, high)) = range {
+                        let mut value = at.unwrap_or(0.5 * (low + high)).clamp(low, high);
+                        let before = value;
+                        ui.add(
+                            egui::Slider::new(&mut value, low..=high)
+                                .suffix(" mm")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text("Where the cut is. Drag, or click the number to type it.");
+                        if value != before {
+                            *at = Some(value);
+                        }
+                    }
+                    ui.selectable_value(flip, false, "Keep low")
+                        .on_hover_text("Show the side with the lower numbers (left, front or bottom)");
+                    ui.selectable_value(flip, true, "Keep high")
+                        .on_hover_text("Show the side with the higher numbers (right, back or top)");
+                    if ui.button("Off").clicked() {
+                        *axis = None;
+                        *at = None;
+                    }
+                });
+            });
+        });
 }
 
 #[cfg(test)]
@@ -383,59 +438,4 @@ mod tests {
         assert_eq!(shortcut("&", false, true), Some(Action::ViewLeft));
         assert_eq!(shortcut("5", false, false), Some(Action::ViewTop));
     }
-}
-
-/// The section view's bar, above the camera bar: which way to cut, where
-/// (slide or type, in mm), which side to keep, and Off.
-pub fn section_bar(
-    ctx: &egui::Context,
-    viewport: egui::Rect,
-    axis: &mut Option<usize>,
-    at: &mut Option<f64>,
-    flip: &mut bool,
-    range: Option<(f64, f64)>,
-) {
-    let Some(current) = *axis else {
-        return;
-    };
-    egui::Area::new(egui::Id::new("section-bar"))
-        .order(egui::Order::Middle)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(egui::pos2(viewport.left() + 96., viewport.bottom() - 56.))
-        .show(ctx, |ui| {
-            egui::Frame::popup(&ctx.style()).inner_margin(4.).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Section");
-                    let mut chosen = current;
-                    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                        ui.selectable_value(&mut chosen, k, name);
-                    }
-                    if chosen != current {
-                        *axis = Some(chosen);
-                        *at = None;
-                    }
-                    if let Some((low, high)) = range {
-                        let mut value = at.unwrap_or(0.5 * (low + high)).clamp(low, high);
-                        let before = value;
-                        ui.add(
-                            egui::Slider::new(&mut value, low..=high)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        )
-                        .on_hover_text("Where the cut is. Drag, or click the number to type it.");
-                        if value != before {
-                            *at = Some(value);
-                        }
-                    }
-                    ui.selectable_value(flip, false, "Keep low")
-                        .on_hover_text("Show the side with the lower numbers (left, front or bottom)");
-                    ui.selectable_value(flip, true, "Keep high")
-                        .on_hover_text("Show the side with the higher numbers (right, back or top)");
-                    if ui.button("Off").clicked() {
-                        *axis = None;
-                        *at = None;
-                    }
-                });
-            });
-        });
 }

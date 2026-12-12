@@ -283,9 +283,9 @@ pub fn job(doc: &Document, viewport: &crate::camera::Camera, s: &Settings) -> Op
     let mut frame = (low, high);
     for g in &guides {
         for p in [g.a, g.b] {
-            for i in 0..3 {
-                frame.0[i] = frame.0[i].min(p[i]);
-                frame.1[i] = frame.1[i].max(p[i]);
+            for ((lo, hi), v) in frame.0.iter_mut().zip(frame.1.iter_mut()).zip(p) {
+                *lo = lo.min(v);
+                *hi = hi.max(v);
             }
         }
     }

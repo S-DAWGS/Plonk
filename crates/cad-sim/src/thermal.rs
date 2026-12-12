@@ -112,8 +112,7 @@ impl Network {
     }
 
     /// Heat flowing out to the surroundings through each link (W).
-    fn to_surroundings(&self, temps: &[f64]) -> impl Iterator<Item = (usize, f64)> + '_ {
-        let t: Vec<f64> = temps.to_vec();
+    fn to_surroundings<'a>(&'a self, t: &'a [f64]) -> impl Iterator<Item = (usize, f64)> + 'a {
         self.links
             .iter()
             .enumerate()

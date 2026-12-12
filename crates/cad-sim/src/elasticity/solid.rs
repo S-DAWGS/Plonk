@@ -1,6 +1,8 @@
 //! Small-strain elasticity on a Cartesian approximation of a closed CAD surface.
 use super::printed::{utilization, PrintFailure, PrintSettings};
-use super::{cross, dot, mises, multiply, rule, solve, stress, Row, Strain, Vec3, PERMUTATIONS};
+use super::{
+    cross, dot, mises, multiply, rule, solve, stress, Sparse, Strain, Vec3, PERMUTATIONS,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -487,10 +489,7 @@ impl Grid {
         if !load.iter().any(|&f| f != 0.) {
             return Err("The load is entirely on restrained nodes. Try a finer grid.");
         }
-        let matrix: Vec<Row> = matrix
-            .into_iter()
-            .map(|r| r.into_iter().collect())
-            .collect();
+        let matrix = Sparse::from_rows(matrix);
         let (u, _, residual) = solve(&matrix, &load, &fixed)?;
         let load_displacement_mm = u.iter().zip(&load).map(|(a, b)| a * b).sum::<f64>() / force;
         let mut balanced = vec![0.; u.len()];
@@ -625,6 +624,49 @@ impl SolidResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six faces of an axis-aligned box, two triangles each; face `2 * axis + side`.
+    fn box_surface(size: Vec3) -> Vec<SurfaceTriangle> {
+        let mut out = Vec::new();
+        for axis in 0..3 {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            for side in 0..2 {
+                let corner = |a: f64, b: f64| {
+                    let mut p = [0.; 3];
+                    p[axis] = side as f64 * size[axis];
+                    p[u] = a * size[u];
+                    p[v] = b * size[v];
+                    p
+                };
+                let face = 2 * axis + side;
+                out.push(SurfaceTriangle { points: [corner(0., 0.), corner(1., 0.), corner(1., 1.)], face });
+                out.push(SurfaceTriangle { points: [corner(0., 0.), corner(1., 1.), corner(0., 1.)], face });
+            }
+        }
+        out
+    }
+
+    /// `cargo test --release -p cad-sim solid_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn solid_speed() {
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 96,
+        };
+        let start = std::time::Instant::now();
+        let result = study.run(&tris).unwrap();
+        println!(
+            "solid study 96 cells: {:.0} ms, {} tets, displacement {:.10} mm",
+            start.elapsed().as_secs_f64() * 1000.,
+            result.tetrahedra,
+            result.load_displacement_mm
+        );
+    }
 
     #[test]
     fn rotated_isotropic_constants_match_the_isotropic_tensor() {

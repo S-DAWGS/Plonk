@@ -121,12 +121,73 @@ fn rule(permutation: [usize; 3], step: Vec3, constitutive: impl Fn(Strain) -> St
     }
 }
 
-type Row = Vec<(usize, f64)>;
+/// A stiffness matrix in compressed rows: row `i` holds `columns[starts[i]..starts[i + 1]]`
+/// and the values at the same positions, in increasing column order. One flat
+/// allocation instead of a vector per row, and 4-byte column numbers, so the
+/// conjugate-gradient loop streams through less memory.
+struct Sparse {
+    starts: Vec<usize>,
+    columns: Vec<u32>,
+    values: Vec<f64>,
+}
 
-fn multiply(matrix: &[Row], x: &[f64], out: &mut [f64]) {
-    for (output, row) in out.iter_mut().zip(matrix) {
-        *output = row.iter().map(|&(column, value)| value * x[column]).sum();
+impl Sparse {
+    fn from_rows(rows: Vec<BTreeMap<usize, f64>>) -> Self {
+        let entries = rows.iter().map(BTreeMap::len).sum();
+        let mut starts = Vec::with_capacity(rows.len() + 1);
+        let mut columns = Vec::with_capacity(entries);
+        let mut values = Vec::with_capacity(entries);
+        starts.push(0);
+        for row in rows {
+            for (column, value) in row {
+                columns.push(u32::try_from(column).expect("fewer than 2^32 unknowns"));
+                values.push(value);
+            }
+            starts.push(columns.len());
+        }
+        Self {
+            starts,
+            columns,
+            values,
+        }
     }
+
+    fn rows(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    fn row(&self, i: usize) -> (&[u32], &[f64]) {
+        let range = self.starts[i]..self.starts[i + 1];
+        (&self.columns[range.clone()], &self.values[range])
+    }
+
+    fn diagonal(&self, i: usize) -> f64 {
+        let (columns, values) = self.row(i);
+        columns
+            .iter()
+            .position(|&j| j as usize == i)
+            .map_or(0., |k| values[k])
+    }
+}
+
+/// Rows run in parallel; each row's sum keeps its column order, so the result
+/// is bit-for-bit the same as a single-threaded product.
+fn multiply(matrix: &Sparse, x: &[f64], out: &mut [f64]) {
+    use rayon::prelude::*;
+    const ROWS_PER_TASK: usize = 2048;
+    out[..matrix.rows()]
+        .par_chunks_mut(ROWS_PER_TASK)
+        .enumerate()
+        .for_each(|(chunk, out)| {
+            for (k, output) in out.iter_mut().enumerate() {
+                let (columns, values) = matrix.row(chunk * ROWS_PER_TASK + k);
+                *output = columns
+                    .iter()
+                    .zip(values)
+                    .map(|(&column, &value)| value * x[column as usize])
+                    .sum();
+            }
+        });
 }
 
 fn inner(a: &[f64], b: &[f64]) -> f64 {
@@ -134,29 +195,25 @@ fn inner(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn solve(
-    matrix: &[Row],
+    matrix: &Sparse,
     load: &[f64],
     fixed: &[bool],
 ) -> Result<(Vec<f64>, usize, f64), &'static str> {
     // Jacobi-preconditioned conjugate gradients on the free displacement components.
-    let diagonal: Vec<_> = matrix
-        .iter()
-        .enumerate()
-        .map(|(i, row)| row.iter().find(|&&(j, _)| i == j).map_or(0., |&(_, v)| v))
-        .collect();
+    let diagonal: Vec<_> = (0..matrix.rows()).map(|i| matrix.diagonal(i)).collect();
     if diagonal.iter().any(|x| !x.is_finite() || *x <= 0.) {
         return Err("The stiffness matrix has an invalid diagonal.");
     }
     let mut displacement = vec![0.; load.len()];
     let mut residual = load.to_vec();
-    let precondition = |r: &[f64]| -> Vec<f64> {
-        r.iter()
-            .zip(&diagonal)
-            .zip(fixed)
-            .map(|((&r, &d), &fixed)| if fixed { 0. } else { r / d })
-            .collect()
+    let precondition = |r: &[f64], z: &mut [f64]| {
+        for (((z, &r), &d), &fixed) in z.iter_mut().zip(r).zip(&diagonal).zip(fixed) {
+            *z = if fixed { 0. } else { r / d };
+        }
     };
-    let mut direction = precondition(&residual);
+    let mut direction = vec![0.; load.len()];
+    precondition(&residual, &mut direction);
+    let mut z = vec![0.; load.len()];
     let mut product = vec![0.; load.len()];
     let load_norm = inner(load, load).sqrt();
     let mut rr = inner(&residual, &direction);
@@ -193,9 +250,9 @@ fn solve(
             }
             return Ok((displacement, iteration, relative));
         }
-        let z = precondition(&residual);
+        precondition(&residual, &mut z);
         let next = inner(&residual, &z);
-        for (d, z) in direction.iter_mut().zip(z) {
+        for (d, &z) in direction.iter_mut().zip(&z) {
             *d = z + (next / rr) * *d;
         }
         rr = next;
@@ -245,10 +302,7 @@ impl Tension {
                 }
             }
         }
-        let matrix: Vec<Row> = matrix
-            .into_iter()
-            .map(|row| row.into_iter().collect())
-            .collect();
+        let matrix = Sparse::from_rows(matrix);
         let mut fixed = vec![false; dof_count];
         let mut load = vec![0.; dof_count];
         for i in 0..=n {

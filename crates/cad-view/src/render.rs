@@ -537,14 +537,25 @@ impl Renderer {
             let c = if y > 0. { top } else { bottom };
             [x, y, 0.9999, c[0], c[1], c[2]]
         };
-        let mut points = vec![
+        // Reserve the whole frame up front: six corners per ribbon, and model
+        // edges drawn at most twice (rim and ink, or hidden and ink).
+        let outlines =
+            scene.hover_outline.len() + scene.outline.len() + scene.selected_outline.len();
+        let mut points = Vec::with_capacity(
+            6 + scene.vertices.len()
+                + 6 * (scene.background_grid.len()
+                    + scene.lines.len()
+                    + 2 * scene.model_edges.len()
+                    + 2 * outlines),
+        );
+        points.extend([
             corner(-1., -1.),
             corner(1., -1.),
             corner(1., 1.),
             corner(-1., -1.),
             corner(1., 1.),
             corner(-1., 1.),
-        ];
+        ]);
         let full = [self.config.width as f32, self.config.height as f32];
         let to_full = |[cx, cy, depth]: [f32; 3]| {
             [

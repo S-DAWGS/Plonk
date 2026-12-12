@@ -125,7 +125,7 @@ pub fn render_rgba(scene: &Projection, options: &RenderOptions) -> Result<Vec<u8
         Vec::new()
     };
     let ribbon_buffer = crate::line_pass::LinePass::buffer(&device, &ribbons);
-    let stride = ((width * 4 + 255) / 256) * 256;
+    let stride = (width * 4).div_ceil(256) * 256;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("render image readback"),
         size: u64::from(stride) * u64::from(height),
@@ -346,7 +346,7 @@ pub fn run_cli() -> Result<(), String> {
     let view = View::new(&bounds, &camera, opts.width as f32 / opts.height as f32);
     let mut meshes = DisplayMeshes::default();
     let scene = camera::project_scene_styled(
-        shown.into_iter(),
+        shown,
         &kernel,
         &mut meshes,
         |_| view,
