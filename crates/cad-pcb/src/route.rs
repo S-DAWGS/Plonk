@@ -1816,6 +1816,7 @@ mod tests {
             reference: reference.into(),
             value: "Test pad".into(),
             purpose: String::new(),
+            lcsc: String::new(),
             lib_id: "test".into(),
             at,
             rotation_deg: 0.,

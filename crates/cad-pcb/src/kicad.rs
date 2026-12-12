@@ -237,10 +237,13 @@ fn footprint(
         Side::Top
     };
     // KiCad 8+: (property "Reference" "U1"); KiCad 6–7: (fp_text reference "U1").
-    let field = |name: &str, old: &str| {
+    let property = |name: &str| {
         item.all("property")
             .find(|p| p.arg(0) == Some(name))
             .and_then(|p| p.arg(1))
+    };
+    let field = |name: &str, old: &str| {
+        property(name)
             .or_else(|| {
                 item.all("fp_text")
                     .find(|t| t.arg(0) == Some(old))
@@ -325,6 +328,7 @@ fn footprint(
         reference: field("Reference", "reference"),
         value: field("Value", "value"),
         purpose: field("Used for", "user"),
+        lcsc: property("LCSC").unwrap_or_default().to_string(),
         height_mm: height_for(&lib_id),
         lib_id,
         at: place,
@@ -501,27 +505,30 @@ fn write_footprint(pcb: &Pcb, fp: &Footprint, ids: &mut Ids) -> Sexp {
         Side::Top => ("F", "F.SilkS", "F.Fab", "F.CrtYd"),
         Side::Bottom => ("B", "B.SilkS", "B.Fab", "B.CrtYd"),
     };
-    let text = |name: &str, value: &str, y: f64, layer: &str, ids: &mut Ids| {
-        Sexp::node(
-            "property",
-            [
-                Sexp::string(name),
-                Sexp::string(value),
-                Sexp::node("at", [num(0.), num(y), num(fp.rotation_deg)]),
-                layer_of(layer),
-                ids.next(),
-                Sexp::node(
-                    "effects",
-                    [Sexp::node(
-                        "font",
-                        [
-                            Sexp::node("size", [num(1.), num(1.)]),
-                            Sexp::node("thickness", [num(0.15)]),
-                        ],
-                    )],
-                ),
-            ],
-        )
+    let text = |name: &str, value: &str, y: f64, layer: &str, hidden: bool, ids: &mut Ids| {
+        let mut items = vec![
+            Sexp::string(name),
+            Sexp::string(value),
+            Sexp::node("at", [num(0.), num(y), num(fp.rotation_deg)]),
+            layer_of(layer),
+        ];
+        if hidden {
+            items.push(Sexp::node("hide", [Sexp::atom("yes")]));
+        }
+        items.extend([
+            ids.next(),
+            Sexp::node(
+                "effects",
+                [Sexp::node(
+                    "font",
+                    [
+                        Sexp::node("size", [num(1.), num(1.)]),
+                        Sexp::node("thickness", [num(0.15)]),
+                    ],
+                )],
+            ),
+        ]);
+        Sexp::node("property", items)
     };
     let (lo, hi) = fp.courtyard.unwrap_or(([-1., -1.], [1., 1.]));
     let mut parts = vec![
@@ -536,8 +543,8 @@ fn write_footprint(pcb: &Pcb, fp: &Footprint, ids: &mut Ids) -> Sexp {
                 num(fp.rotation_deg),
             ],
         ),
-        text("Reference", &fp.reference, lo[1] - 1.5, silk, ids),
-        text("Value", &fp.value, -hi[1] - 1.5, fab, ids),
+        text("Reference", &fp.reference, lo[1] - 1.5, silk, false, ids),
+        text("Value", &fp.value, -hi[1] - 1.5, fab, false, ids),
         Sexp::node(
             "fp_rect",
             [
@@ -551,8 +558,11 @@ fn write_footprint(pcb: &Pcb, fp: &Footprint, ids: &mut Ids) -> Sexp {
         ),
     ];
     if !fp.purpose.is_empty() {
-        let used_for = text("Used for", &fp.purpose, hi[1] + 1.5, fab, ids);
+        let used_for = text("Used for", &fp.purpose, hi[1] + 1.5, fab, false, ids);
         parts.push(used_for);
+    }
+    if !fp.lcsc.is_empty() {
+        parts.push(text("LCSC", &fp.lcsc, 0., fab, true, ids));
     }
     for p in &fp.pads {
         let (kind, layers): (&str, Vec<String>) = match p.kind {
@@ -664,6 +674,28 @@ mod tests {
         assert_eq!(pcb.net_name(pcb.tracks[0].net), "GND");
         assert_eq!(pcb.vias.len(), 1);
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[test]
+    fn lcsc_is_a_hidden_footprint_property_and_defaults_to_empty() {
+        let mut pcb = read(BOARD).unwrap().pcb;
+        assert!(pcb.footprint("R1").unwrap().lcsc.is_empty());
+        pcb.footprints[0].lcsc = "C123456".into();
+
+        let text = write(&pcb);
+        let tree = parse(&text).unwrap();
+        let property = tree
+            .get("footprint")
+            .unwrap()
+            .all("property")
+            .find(|property| property.arg(0) == Some("LCSC"))
+            .unwrap();
+        assert_eq!(property.arg(1), Some("C123456"));
+        assert_eq!(property.get("hide").unwrap().arg(0), Some("yes"));
+
+        let reopened = read(&text).unwrap().pcb;
+        assert_eq!(reopened.footprint("R1").unwrap().lcsc, "C123456");
+        assert!(reopened.footprint("H1").unwrap().lcsc.is_empty());
     }
 
     #[test]

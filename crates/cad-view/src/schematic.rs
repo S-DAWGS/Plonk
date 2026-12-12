@@ -91,6 +91,11 @@ impl Canvas {
             self.world[1] - f64::from(d.y),
         ]
     }
+    pub(crate) fn center_on(&mut self, at: [f64; 2], centre: Pos2, pan: &mut Vec2) {
+        let delta = centre - self.screen(at);
+        *pan += delta;
+        self.centre += delta;
+    }
     pub(crate) fn grid(self, painter: &Painter, rect: Rect) {
         painter.rect_filled(rect, 8., BG);
         let step = [1., 2., 5., 10., 20., 50., 100., 250., 500., 1000., 5000.]

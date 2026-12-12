@@ -498,6 +498,7 @@ pub fn part(name: &str, reference: &str, at: Xy, rotation_deg: f64) -> Option<Fo
         reference: reference.into(),
         value: value.into(),
         purpose: String::new(),
+        lcsc: String::new(),
         lib_id: lib_id.into(),
         at,
         rotation_deg,
