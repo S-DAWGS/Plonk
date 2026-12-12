@@ -612,6 +612,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let request = match action {
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
+                FileCommand::ExportDrillTemplate
+                    if electronics.tab.is_some() || print_panel.workspace => None,
+                FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
@@ -1259,6 +1262,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     was_electronics = electronics.tab.is_some();
                 }
                 if electronics.tab.is_some() && recovery.is_empty() {
+                    #[cfg(target_os = "macos")]
+                    if let Some(menu) = native_menu.as_ref() {
+                        menu.show_drill_template(false);
+                    }
                     params::publish(&doc);
                     let new_title = electronics.title();
                     if new_title != title {
@@ -1932,9 +1939,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ExportUsdz => {
                             files.export_usdz(&doc, &kernel, &inspector.all(&doc))
                         }
-                        Request::ExportFaceDxf => {
-                            let (message, problems) =
-                                files.export_face_dxf(&doc, &kernel, inspector.selected_face());
+                        Request::ExportFaceDxf | Request::ExportDrillTemplate => {
+                            let (format, face) = if request == Request::ExportFaceDxf {
+                                (files::FaceExport::Dxf, inspector.selected_face())
+                            } else {
+                                (files::FaceExport::DrillTemplate, inspector.single_face())
+                            };
+                            let (message, problems) = files.export_face(
+                                &doc, &kernel, face, format,
+                            );
                             modeling.dxf_problems = problems;
                             message
                         }
@@ -1969,6 +1982,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kernel.engine() == cad_plop::Engine::Occt,
                     kernel.engine() == cad_plop::Engine::Plop,
                 ]);
+                #[cfg(target_os = "macos")]
+                if let Some(menu) = native_menu.as_ref() {
+                    menu.show_drill_template(
+                        !print_panel.workspace
+                            && recovery.is_empty()
+                            && inspector.single_face().is_some()
+                            && inspector.selected_surface() == Some(cad_model::Surface::Plane),
+                    );
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(menu) = native_menu
                     .as_mut()

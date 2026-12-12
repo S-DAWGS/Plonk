@@ -13,6 +13,12 @@ use std::{
 const MAX_DXF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KICAD_BYTES: u64 = 32 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum FaceExport {
+    Dxf,
+    DrillTemplate,
+}
+
 pub struct Files {
     /// The scene file being edited, once it has one.
     pub path: Option<PathBuf>,
@@ -706,24 +712,28 @@ impl Files {
         ))
     }
 
-    /// The selected flat face's outline and holes as a 1:1 DXF in millimetres, read
-    /// exactly from the B-rep. When an edge isn't a line, arc or circle nothing is
-    /// written: the message says why and the returned paths are those edges, to
-    /// highlight.
-    pub fn export_face_dxf(
+    /// Export the exact outline and return any edges that need highlighting.
+    pub fn export_face(
         &self,
         doc: &Document,
         kernel: &OcctKernel,
         selected: Option<(cad_model::BodyId, cad_model::FaceId)>,
+        format: FaceExport,
     ) -> (Option<String>, Vec<Vec<cad_model::Point>>) {
+        let (pick_face, curved_face, drawing) = match format {
+            FaceExport::Dxf => (
+                "Click a flat face first (Face selection, key 3), then Export face as DXF.",
+                "That face is curved. A DXF drawing needs a flat face; pick one of those.",
+                "A DXF of lines, arcs and circles",
+            ),
+            FaceExport::DrillTemplate => (
+                "Select one flat face first (Face selection, key 3).",
+                "That face is curved. Select a flat face for the drill template.",
+                "This drill template",
+            ),
+        };
         let Some((id, face)) = selected else {
-            return (
-                Some(
-                    "Click a flat face first (Face selection, key 3), then Export face as DXF."
-                        .into(),
-                ),
-                Vec::new(),
-            );
+            return (Some(pick_face.into()), Vec::new());
         };
         let Some(index) = doc.index_of(id) else {
             return (None, Vec::new());
@@ -737,13 +747,7 @@ impl Files {
             );
         };
         let Some(plane) = evaluated.mesh.planes.get(face.0).copied().flatten() else {
-            return (
-                Some(
-                    "That face is curved. A DXF drawing needs a flat face; pick one of those."
-                        .into(),
-                ),
-                Vec::new(),
-            );
+            return (Some(curved_face.into()), Vec::new());
         };
         let boundary = match evaluated.solid().and_then(|s| s.face_boundary(face.0)) {
             Ok(boundary) => boundary,
@@ -780,7 +784,7 @@ impl Files {
                 .collect();
             return (
                 Some(format!(
-                    "Not exported: {} edge{} of this face {} {} (shown in red). A DXF of lines, arcs and circles can't hold {} exactly, so no file was written.",
+                    "Not exported: {} edge{} of this face {} {} (shown in red). {drawing} can't hold {} exactly, so no file was written.",
                     bad.len(),
                     if bad.len() == 1 { "" } else { "s" },
                     if bad.len() == 1 { "is a" } else { "are" },
@@ -795,6 +799,31 @@ impl Files {
             );
         };
         let name = doc.body_info(id).name;
+        if let FaceExport::DrillTemplate = format {
+            let title = format!("{name} · Face {}", face.0 + 1);
+            let svg = match cad_io::write_drill_template_svg(&loops, plane.normal, &title) {
+                Ok(svg) => svg,
+                Err(error) => return (Some(error), Vec::new()),
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Save drill template (SVG)")
+                .set_directory(self.start())
+                .set_file_name(format!("{name} drill template.svg"))
+                .add_filter("SVG drawing", &["svg"])
+                .save_file()
+            else {
+                return (None, Vec::new());
+            };
+            let path = with_extension(path, "svg");
+            let message = match fs::write(&path, svg) {
+                Ok(()) => format!(
+                    "Saved the drill template to {}. Print on A4 at 100%.",
+                    path.display()
+                ),
+                Err(error) => format!("Couldn't save the drill template: {error}"),
+            };
+            return (Some(message), Vec::new());
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export face as DXF")
             .set_directory(self.start())

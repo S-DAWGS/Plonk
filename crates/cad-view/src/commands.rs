@@ -360,6 +360,12 @@ const COMMANDS: &[Command] = &[
         "",
         "laser cut drawing flat outline 2d sheet",
     ),
+    command(
+        Request(File::ExportDrillTemplate),
+        "Drill template (SVG)…",
+        "",
+        "export print drilling holes a4 full scale",
+    ),
 ];
 
 const fn command(
@@ -574,6 +580,7 @@ mod tests {
         assert_eq!(shortcut("e", false, false), Some(Extrude));
         assert_eq!(shortcut("x", false, false), Some(Extrude));
         assert_eq!(find("stl export"), [Request(File::ExportStl)]);
+        assert_eq!(find("drill template"), [Request(File::ExportDrillTemplate)]);
         assert_eq!(shortcut("e", false, true), Some(Request(File::ExportStep)));
         assert_eq!(shortcut("z", true, true), Some(Request(File::Redo)));
         assert_eq!(shortcut("s", true, true), Some(Request(File::SaveAs)));

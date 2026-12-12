@@ -9,6 +9,7 @@ use winit::event_loop::EventLoopProxy;
 
 pub enum FileCommand {
     ExportDxf,
+    ExportDrillTemplate,
     ImportDxf,
     ImportKicad,
     ExportKicad,
@@ -58,6 +59,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         9 => FileCommand::ImportDxf,
         10 => FileCommand::ImportKicad,
         11 => FileCommand::ExportKicad,
+        12 => FileCommand::ExportDrillTemplate,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -106,6 +108,7 @@ pub struct RecentMenu {
     submenu: Object,
     /// File → Open Autosave: autosaves kept apart from the files you opened.
     autosaves: Object,
+    drill_template: Object,
     target: Object,
     shown: Vec<(PathBuf, bool)>,
     shown_autosaves: Option<Vec<String>>,
@@ -173,8 +176,9 @@ impl RecentMenu {
                 send!(kicad, c"release" => ());
             }
 
-            // Export → Face as DXF….
+            // Add the face and board exports.
             let export = send!(file, c"itemWithTitle:" => Object, string("Export") => Object);
+            let mut drill_template = std::ptr::null_mut();
             if !export.is_null() {
                 add(
                     send!(export, c"submenu" => Object),
@@ -183,6 +187,14 @@ impl RecentMenu {
                     6,
                     target,
                 );
+                drill_template = add(
+                    send!(export, c"submenu" => Object),
+                    "Drill template (SVG)…",
+                    "",
+                    12,
+                    target,
+                );
+                send!(drill_template, c"setHidden:" => (), true => bool);
                 add(
                     send!(export, c"submenu" => Object),
                     "KiCad Board…",
@@ -196,6 +208,7 @@ impl RecentMenu {
             let mut menu = Self {
                 submenu,
                 autosaves,
+                drill_template,
                 target,
                 shown: Vec::new(),
                 shown_autosaves: None,
@@ -203,6 +216,12 @@ impl RecentMenu {
             menu.rebuild(&[]);
             menu.update_autosaves(&[]);
             Some(menu)
+        }
+    }
+
+    pub fn show_drill_template(&self, show: bool) {
+        if !self.drill_template.is_null() {
+            unsafe { send!(self.drill_template, c"setHidden:" => (), !show => bool) }
         }
     }
 

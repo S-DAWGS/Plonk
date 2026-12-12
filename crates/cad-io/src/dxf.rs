@@ -70,16 +70,13 @@ fn drawing_axes(loops: &[Vec<Curve>], normal: Point) -> (Point, Point) {
     (u, v)
 }
 
-/// DXF text of `loops` (the outer loop first, then holes) lying in the plane with
-/// unit `normal`. The drawing's lower-left corner is at (0, 0).
-pub fn write_face_dxf(loops: &[Vec<Curve>], normal: Point) -> (String, DxfSummary) {
+/// Project into the face's drawing plane, with the lower-left corner at (0, 0).
+pub(crate) fn face_projection(
+    loops: &[Vec<Curve>],
+    normal: Point,
+) -> (impl Fn(Point) -> (f64, f64), [f64; 2]) {
     let (u, v) = drawing_axes(loops, normal);
-    let flat = |p: Point| {
-        (
-            p[0] * u[0] + p[1] * u[1] + p[2] * u[2],
-            p[0] * v[0] + p[1] * v[1] + p[2] * v[2],
-        )
-    };
+    let flat = move |p: Point| (dot(p, u), dot(p, v));
     // Bounds from the outer loop (holes lie inside it).
     let (mut lo, mut hi) = (
         (f64::INFINITY, f64::INFINITY),
@@ -121,14 +118,21 @@ pub fn write_face_dxf(loops: &[Vec<Curve>], normal: Point) -> (String, DxfSummar
             }
         }
     }
-    let to2 = |p: Point| {
+    let to2 = move |p: Point| {
         let (x, y) = flat(p);
         (x - lo.0, y - lo.1)
     };
+    (to2, [hi.0 - lo.0, hi.1 - lo.1])
+}
+
+/// DXF text of `loops` (the outer loop first, then holes) lying in the plane with
+/// unit `normal`. The drawing's lower-left corner is at (0, 0).
+pub fn write_face_dxf(loops: &[Vec<Curve>], normal: Point) -> (String, DxfSummary) {
+    let (to2, [width, height]) = face_projection(loops, normal);
     let mut summary = DxfSummary {
         holes: loops.len().saturating_sub(1),
-        width: hi.0 - lo.0,
-        height: hi.1 - lo.1,
+        width,
+        height,
         ..DxfSummary::default()
     };
     let mut body = String::new();
@@ -199,7 +203,7 @@ pub fn write_face_dxf(loops: &[Vec<Curve>], normal: Point) -> (String, DxfSummar
     (out, summary)
 }
 
-fn dot(a: Point, b: Point) -> f64 {
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 

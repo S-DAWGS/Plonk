@@ -49,6 +49,10 @@ impl Inspector {
         Some((self.selected?, self.face?.0))
     }
 
+    pub fn single_face(&self) -> Option<(BodyId, FaceId)> {
+        self.selected_face().filter(|_| self.extra.is_empty())
+    }
+
     /// The picked face's surface (flat, cylinder…), if a face is picked.
     pub fn selected_surface(&self) -> Option<Surface> {
         self.face.map(|(_, surface)| surface)
@@ -381,6 +385,21 @@ pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_with_another_selected_body_is_not_a_single_face() {
+        let doc = cad_io::decode(cad_io::DEMO).unwrap();
+        let mut inspector = Inspector::default();
+        let face = (doc.id_at(0).unwrap(), FaceId(0));
+        let other = doc.id_at(1).unwrap();
+        inspector.select(&doc, Some((face, Surface::Plane)));
+        assert_eq!(inspector.single_face(), Some(face));
+        inspector.toggle_body(&doc, other);
+        assert_eq!(inspector.single_face(), None);
+        inspector.toggle_body(&doc, other);
+        assert_eq!(inspector.single_face(), Some(face));
+    }
+
     #[test]
     fn bracket_preview_commit_cancel_and_export() {
         let mut doc = cad_io::decode(cad_io::DEMO).unwrap();
