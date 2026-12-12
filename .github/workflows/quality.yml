@@ -3,6 +3,14 @@ name: Plonk quality
 'on':
   pull_request:
   workflow_dispatch:
+  # Runs on main keep a warm build cache. Pull request caches are private to
+  # each pull request, but every pull request can read the main branch cache,
+  # so later pull requests skip most of the Open CASCADE build.
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
 
 permissions:
   contents: read
@@ -12,6 +20,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  supply-chain:
+    name: Dependency licenses and advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # Licenses, banned crates and sources only change with Cargo.lock or
+      # deny.toml, so these block.
+      - name: Licenses, bans and sources (required)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check bans licenses sources
+      # New RustSec advisories can appear on any day, so report them without
+      # failing unrelated pull requests.
+      - name: RustSec advisories (report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
   verify:
     name: macOS ARM64 tests
     runs-on: macos-15
@@ -39,6 +70,18 @@ jobs:
           cargo --version
           rustfmt --version
           cargo clippy --version
+      # Caches ~/.cargo and the dependency part of target/, including the
+      # occt-sys build output (Open CASCADE takes 30+ minutes to build).
+      # The cache key follows Cargo.lock and rust-toolchain.toml.
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-release
+          # Keep the Open CASCADE build even when a later test step fails.
+          cache-on-failure: true
+          # Pull requests read the main cache but do not write their own,
+          # which keeps the repository cache under the 10 GB limit.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check shell and Python tooling
         run: |
           for script in scripts/*.sh; do sh -n "$script"; done
