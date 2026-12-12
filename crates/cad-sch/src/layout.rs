@@ -701,4 +701,27 @@ mod tests {
         }
         assert!(Schematic::default().tidy(Spacing::Spread).is_err());
     }
+
+    #[test]
+    fn the_example_board_wires_itself_after_a_tidy() {
+        for spacing in [Spacing::Spread, Spacing::Compact] {
+            let mut pcb = scattered_board();
+            tidy_board(&mut pcb, spacing).unwrap();
+            let links = route::ratsnest(&pcb).len();
+            assert!(links >= 5, "{links}");
+            let start = std::time::Instant::now();
+            let done = route::tidy_wiring(&mut pcb).unwrap();
+            println!(
+                "{spacing:?}: {links} connections, routed {}, unrouted {:?}, vias {}, {:?}",
+                done.routed,
+                done.unrouted,
+                done.vias,
+                start.elapsed()
+            );
+            let issues = route::drc(&pcb);
+            assert!(issues.iter().all(|i| i.rule == route::Rule::Unrouted), "{issues:?}");
+            assert_eq!(route::ratsnest(&pcb).len(), done.unrouted.len());
+            assert!(done.routed * 10 >= links * 8, "{done:?}");
+        }
+    }
 }

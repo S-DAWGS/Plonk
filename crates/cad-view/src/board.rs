@@ -357,6 +357,117 @@ pub(crate) fn is_board_piece(doc: &Document, id: BodyId) -> bool {
             .is_some_and(|layer| layer.name == LAYER)
 }
 
+/// The board's up direction in the scene, read from the Board body's outline.
+fn up(doc: &Document) -> Option<DVec3> {
+    let id = substrate(doc)?;
+    match &doc.bodies()[doc.index_of(id)?] {
+        Body::Extruded { profile, .. } => DVec3::from_array(profile.normal).try_normalize(),
+        _ => None,
+    }
+}
+
+/// How a part on the board moves on its own, or None when the motion takes
+/// the whole board along: moving the Board itself, or a turn that would tilt
+/// the part off the board. A part only slides along the board, so any shift
+/// along the board's up is dropped.
+pub(crate) fn part_alone(doc: &Document, id: BodyId, motion: &Motion) -> Option<Motion> {
+    if !is_board_piece(doc, id) || substrate(doc) == Some(id) {
+        return None;
+    }
+    let up = up(doc)?;
+    if DVec3::from_array(motion.vector(up.to_array())).distance(up) > 1e-6 {
+        return None;
+    }
+    let centre = doc.bodies()[doc.index_of(id)?].centre();
+    let shift = DVec3::from_array(motion.point(centre)) - DVec3::from_array(centre);
+    let lift = up * shift.dot(up);
+    Some(motion.then(&Motion::translation((-lift).to_array())))
+}
+
+/// The parts that get a body, in the order `build` makes them.
+fn drawn_parts(pcb: &Pcb) -> Vec<usize> {
+    (0..pcb.footprints.len())
+        .filter(|&i| {
+            let fp = &pcb.footprints[i];
+            fp.height_mm > 0. && footprint_corners(fp).is_some()
+        })
+        .collect()
+}
+
+/// The footprint a part body was built from. Body names start with the
+/// part's reference ("U1 · Pump"), so that is tried first; if the name was
+/// changed or the reference is used twice, the body's place in the board
+/// layer (the order `build` made them) decides, when that still lines up.
+fn footprint_of(doc: &Document, pcb: &Pcb, id: BodyId) -> Option<usize> {
+    let drawn = drawn_parts(pcb);
+    let name = doc.body_info(id).name;
+    let reference = name.split(" · ").next().unwrap_or_default();
+    let named: Vec<usize> = drawn
+        .iter()
+        .copied()
+        .filter(|&i| pcb.footprints[i].reference == reference)
+        .collect();
+    if let [only] = named[..] {
+        return Some(only);
+    }
+    let parts: Vec<BodyId> = board_bodies(doc)
+        .into_iter()
+        .filter(|&b| Some(b) != substrate(doc))
+        .collect();
+    if parts.len() != drawn.len() {
+        return None;
+    }
+    let by_place = drawn[parts.iter().position(|&b| b == id)?];
+    (named.is_empty() || named.contains(&by_place)).then_some(by_place)
+}
+
+/// Rows and shift of a motion: p' = R p + t.
+fn matrix(motion: &Motion) -> (DMat3, DVec3) {
+    let p = motion.placement();
+    (
+        DMat3::from_cols_array(&std::array::from_fn(|i| p[i])).transpose(),
+        DVec3::new(p[9], p[10], p[11]),
+    )
+}
+
+/// Move or turn one part on the scene's board by `motion` (from `part_alone`).
+/// The part's place in the board's KiCad file changes and the board is rebuilt,
+/// as one undo step. Returns the part's new body and its reference.
+pub(crate) fn move_part(
+    doc: &mut Document,
+    kernel: &OcctKernel,
+    id: BodyId,
+    motion: &Motion,
+) -> Result<(BodyId, String), String> {
+    let mut pcb = scene_board(doc).ok_or("There's no circuit board in this scene.")?;
+    let index = footprint_of(doc, &pcb, id).ok_or("Couldn't tell which part this body is on the board.")?;
+    let frame = frame(doc, &pcb)?;
+    // The motion as seen from the board: board → scene, move, scene → board.
+    let (board, shift) = matrix(&frame.motion);
+    let (moved, by) = matrix(motion);
+    let back = board.transpose();
+    let to_board = |p: DVec3| back * (p - shift);
+    let fp = &mut pcb.footprints[index];
+    let at = DVec3::new(fp.at[0] - frame.centre[0], fp.at[1] - frame.centre[1], 0.);
+    let new_at = to_board(moved * (board * at + shift) + by);
+    let turn = back * moved * board;
+    let angle = turn.x_axis.y.atan2(turn.x_axis.x).to_degrees();
+    // Rounded so the file doesn't fill with 1e-12 noise.
+    let tidy = |v: f64| (v * 1e6).round() / 1e6 + 0.;
+    fp.at = [tidy(new_at.x + frame.centre[0]), tidy(new_at.y + frame.centre[1])];
+    if angle.abs() > 1e-9 {
+        fp.rotation_deg = tidy((fp.rotation_deg + angle).rem_euclid(360.)) % 360.;
+    }
+    let reference = fp.reference.clone();
+    update(doc, kernel, &pcb)?;
+    // The rebuilt board has new bodies: find this part's.
+    let new = board_bodies(doc)
+        .into_iter()
+        .find(|&b| Some(b) != substrate(doc) && footprint_of(doc, &pcb, b) == Some(index))
+        .ok_or("The part couldn't be rebuilt.")?;
+    Ok((new, reference))
+}
+
 /// Recover the placement from the unchanged, ordered outline vertices in the
 /// base prism. This keeps rotation even for square boards and after reopening.
 pub(crate) fn frame(doc: &Document, pcb: &Pcb) -> Result<Frame, String> {

@@ -1359,18 +1359,8 @@ impl Modeling {
             });
             return Some((target, combined.map_err(str::to_owned)));
         }
-        let motion = match self.tool {
-            Tool::Move { id, offset, .. } if offset != [0.; 3] => {
-                Some((id, Motion::translation(offset)))
-            }
-            Tool::Rotate { id, axis, angle } if angle % 360. != 0. => {
-                let body = &doc.bodies()[doc.index_of(id)?];
-                Some((id, Motion::rotation(axis, angle, body.centre())))
-            }
-            Tool::Move { .. } | Tool::PlaceOnFace { .. } | Tool::Rotate { .. } => return None,
-            _ => None,
-        };
-        if let Some((id, motion)) = motion {
+        if let Tool::Move { .. } | Tool::PlaceOnFace { .. } | Tool::Rotate { .. } = self.tool {
+            let (id, motion) = self.tool_motion(doc)?;
             let body = &doc.bodies()[doc.index_of(id)?];
             return Some((id, body.moved(&motion).map_err(str::to_owned)));
         }
@@ -1474,10 +1464,15 @@ impl Modeling {
         kernel: &OcctKernel,
         allow_mesh_move: bool,
     ) -> (Vec<(BodyId, Body)>, Option<(BodyId, Point)>) {
-        if let Tool::Move { id, offset } = self.tool {
-            // A board's pieces all move, so it takes the exact preview.
+        if let Tool::Move { id, .. } = self.tool {
+            // A whole board moves together, so it takes the exact preview. A
+            // part on its own slides along the board.
+            let offset = match self.tool_motion(doc) {
+                Some((_, motion)) if motion.is_translation() => motion.point([0.; 3]),
+                _ => [0.; 3],
+            };
             if allow_mesh_move
-                && !crate::board::is_board_piece(doc, id)
+                && self.board_motion(doc).is_none()
                 && self.grip_drag.is_some()
                 && offset != [0.; 3]
                 && offset.iter().all(|value| value.is_finite())
@@ -1540,12 +1535,8 @@ impl Modeling {
                 }
             }
         }
-        // Moving or turning one piece of a circuit board shows the whole
-        // board going with it.
-        if let Some((id, motion)) = self
-            .tool_motion(doc)
-            .filter(|(id, _)| crate::board::is_board_piece(doc, *id))
-        {
+        // Moving or turning the Board shows every part going with it.
+        if let Some((id, motion)) = self.board_motion(doc) {
             for (other, body) in &mut bodies {
                 if *other != id && crate::board::is_board_piece(doc, *other) {
                     if let Ok(moved) = body.moved(&motion) {
@@ -1921,8 +1912,26 @@ impl Modeling {
         self.tool = Tool::CombinePick { first: selected };
     }
 
-    /// The move or turn being previewed: which body, and how it moves.
+    /// The move or turn being previewed: which body, and how it moves. A part on a circuit board only
+    /// slides and turns along the board, so its motion is kept in the board.
     pub(crate) fn tool_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
+        let (id, motion) = self.raw_motion(doc)?;
+        match crate::board::part_alone(doc, id, &motion) {
+            Some(alone) => Some((id, alone)),
+            None => Some((id, motion)),
+        }
+    }
+
+    /// A move or turn that takes the whole circuit board along: the Board
+    /// itself, or a part turned about an axis that would tilt it.
+    pub(crate) fn board_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
+        let (id, motion) = self.raw_motion(doc)?;
+        (crate::board::is_board_piece(doc, id)
+            && crate::board::part_alone(doc, id, &motion).is_none())
+        .then_some((id, motion))
+    }
+
+    fn raw_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
         match self.tool {
             Tool::Move { id, offset } if offset != [0.; 3] => {
                 Some((id, Motion::translation(offset)))

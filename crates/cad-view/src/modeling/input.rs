@@ -1056,6 +1056,43 @@ impl Modeling {
         }
     }
 
+    /// Moves or turns one part on a circuit board, as one undo step, and stays
+    /// on the part (it has a new body once the board is rebuilt).
+    fn commit_part_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+        let Some((id, motion)) = self.tool_motion(doc) else {
+            return;
+        };
+        let (new, reference) = match crate::board::move_part(doc, kernel, id, &motion) {
+            Ok(moved) => moved,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.committed = Some(new);
+        self.error = None;
+        match &mut self.tool {
+            Tool::Move { id, offset } => {
+                self.status = Some(format!(
+                    "Moved {reference} by {} mm",
+                    format_point(motion.point([0.; 3]))
+                ));
+                *id = new;
+                *offset = [0.; 3];
+            }
+            Tool::Rotate { id, axis, angle } => {
+                self.status = Some(format!(
+                    "Turned {reference} {}° about {}",
+                    round(*angle),
+                    AXES[*axis]
+                ));
+                *id = new;
+                *angle = 0.;
+            }
+            _ => {}
+        }
+    }
+
     /// Applies a move or turn as one undo step and stays on the same body, ready
     /// for the next one.
     pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
@@ -1064,10 +1101,13 @@ impl Modeling {
         let Some((id, result)) = candidate else {
             return;
         };
-        // A circuit board moves as one: every piece gets the same motion.
-        let whole_board = self
-            .tool_motion(doc)
-            .filter(|(id, _)| crate::board::is_board_piece(doc, *id));
+        // A part on a circuit board moves on its own: its place in the board
+        // file changes and the board is rebuilt.
+        if crate::board::is_board_piece(doc, id) && self.board_motion(doc).is_none() {
+            return self.commit_part_motion(doc, kernel);
+        }
+        // Moving the Board moves the whole board: every piece gets the same motion.
+        let whole_board = self.board_motion(doc);
         let result = result.and_then(|body| {
             kernel
                 .evaluate(&body)

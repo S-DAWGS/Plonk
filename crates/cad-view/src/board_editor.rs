@@ -321,6 +321,31 @@ impl Editor {
         }
     }
 
+    /// Reroute every connection so tracks don't overlap, as one undo step.
+    pub(crate) fn tidy_wiring(&mut self, pcb: &mut Pcb) {
+        let before = pcb.clone();
+        match route::tidy_wiring(pcb) {
+            Ok(_) if *pcb == before => self.status = "The wiring is already tidy.".into(),
+            Ok(done) => {
+                self.checkpoint(before);
+                self.invalidate();
+                let mut status = format!("Routed {} connections", done.routed);
+                match done.vias {
+                    0 => status.push('.'),
+                    1 => status.push_str(" with 1 via."),
+                    n => status.push_str(&format!(" with {n} vias.")),
+                }
+                match done.unrouted.len() {
+                    0 => {}
+                    1 => status.push_str(&format!(" Couldn't fit {}; move a part to make room and try again.", done.unrouted[0])),
+                    n => status.push_str(&format!(" Couldn't fit {n} connections ({}); move parts apart or Tidy → Spread out, then try again.", done.unrouted.join(", "))),
+                }
+                self.status = status;
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     fn checkpoint(&mut self, before: Pcb) {
         self.push_undo(Undo {
             board: before,
@@ -386,6 +411,11 @@ impl Editor {
                         }
                         if ui.button("Compact").on_hover_text("Pack the parts close together in the middle of the board.").clicked() {
                             self.tidy(pcb, cad_sch::Spacing::Compact);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Tidy wiring").on_hover_text("Clear every track and via, then route each connection again so no tracks overlap. Parts stay where they are.").clicked() {
+                            self.tidy_wiring(pcb);
                             ui.close_menu();
                         }
                     });
@@ -493,7 +523,7 @@ impl Editor {
         egui::TopBottomPanel::bottom("board-status").show(ctx,|ui|{
             ui.label(if self.status.is_empty() {
                 match self.tool {
-                    Tool::Route=>"Drag from a pad to route. V places a via at the cursor and switches layers. Esc cancels.",
+                    Tool::Route=>"Drag from a pad to route, or drag a part to move it. V places a via at the cursor and switches layers. Esc cancels.",
                     Tool::Move=>"Drag a footprint. Use Undo if moving it disconnects existing copper.",
                 }
             }else{&self.status});
@@ -595,6 +625,15 @@ impl Editor {
             if dragging && self.anchor.is_none() {
                 self.anchor = press.and_then(|p| copper_anchor(board, self.side, p, tolerance));
                 self.selected = press.and_then(|p| part_at(board, p));
+                // Dragging a part's body (not a pad) moves the part, so parts
+                // stay movable without switching tools.
+                if self.anchor.is_none() {
+                    self.moving = self.selected.zip(press).map(|(index, origin)| Moving {
+                        index,
+                        origin,
+                        position: board.footprints[index].at,
+                    });
+                }
             }
             let cursor = mouse.map(|p| canvas.world(p));
             if let Some(p) = cursor.filter(|_| {
@@ -604,7 +643,9 @@ impl Editor {
                     self.commit_route(board, anchor, snap(p), true);
                 }
             }
-            if let Some(p) = cursor.filter(|_| response.clicked() || release) {
+            if let Some(p) = cursor.filter(|_| {
+                self.moving.is_none() && (response.clicked() || release)
+            }) {
                 if let Some(anchor) = self.anchor {
                     let candidate = copper_anchor(board, self.side, p, tolerance);
                     if candidate.is_some_and(|other| other.net != anchor.net) {
@@ -638,22 +679,18 @@ impl Editor {
                     position: board.footprints[index].at,
                 });
             }
-            if let Some((moving, mouse)) = self.moving.as_mut().zip(mouse) {
-                let current = canvas.world(mouse);
-                let delta = [current[0] - moving.origin[0], current[1] - moving.origin[1]];
-                moving.position = snap([
-                    board.footprints[moving.index].at[0] + delta[0],
-                    board.footprints[moving.index].at[1] + delta[1],
-                ]);
-            }
-            if release {
-                if let Some(moving) = self.moving.take().filter(|_| mouse.is_some()) {
-                    self.checkpoint(board.clone());
-                    board.footprints[moving.index].at = moving.position;
-                    self.checks = None;
-                }
-            } else if response.clicked() {
+            if !release && response.clicked() {
                 self.selected = mouse.and_then(|p| part_at(board, canvas.world(p)));
+            }
+        }
+        // Both tools can drag a part: follow the pointer, drop it on release.
+        if let Some((moving, mouse)) = self.moving.as_mut().zip(mouse) {
+            let current = canvas.world(mouse);
+            moving.position = dragged(board.footprints[moving.index].at, moving.origin, current);
+        }
+        if release {
+            if let Some(moving) = self.moving.take().filter(|_| mouse.is_some()) {
+                self.drop_part(board, moving.index, moving.position);
             }
         }
         if let Some(checks) = &self.checks {
@@ -787,6 +824,20 @@ impl Editor {
         }
     }
 
+    /// Put a dragged part down where it was dropped, as one undo step.
+    fn drop_part(&mut self, board: &mut Pcb, index: usize, at: Xy) {
+        if board.footprints[index].at == at {
+            return;
+        }
+        self.checkpoint(board.clone());
+        board.footprints[index].at = at;
+        self.checks = None;
+        self.status = format!(
+            "Moved {}. Tidy → Tidy wiring reroutes any tracks it left behind.",
+            board.footprints[index].reference
+        );
+    }
+
     fn commit_route(&mut self, board: &mut Pcb, anchor: Anchor, end: Xy, through: bool) -> bool {
         let attempt = (|| {
             let track = route::route(board, anchor.net, self.side, anchor.at, end)?;
@@ -824,6 +875,11 @@ impl Editor {
             }
         }
     }
+}
+
+/// Where a part dragged from `origin` to `current` lands, on the 0.1 mm grid.
+fn dragged(start: Xy, origin: Xy, current: Xy) -> Xy {
+    snap([start[0] + current[0] - origin[0], start[1] + current[1] - origin[1]])
 }
 
 fn snap(at: Xy) -> Xy {
@@ -961,6 +1017,101 @@ mod tests {
         frame(vec![pointer(end, false)]);
         assert_eq!(board.tracks.len(), 1);
         assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
+    }
+
+    #[test]
+    fn parts_drag_to_a_new_place_without_leaving_the_route_tool() {
+        let ctx = egui::Context::default();
+        let mut board = Pcb::rectangle(30., 20.);
+        let net = board.net("trace");
+        let mut a = cad_pcb::library::part("R_0805", "R1", [6., 10.], 0.).unwrap();
+        let mut b = cad_pcb::library::part("R_0805", "R2", [18., 10.], 0.).unwrap();
+        a.pads[1].net = net;
+        b.pads[0].net = net;
+        board.footprints.extend([a, b]);
+        let mut editor = Editor::default();
+        assert!(editor.tool == Tool::Route);
+        let mut synced = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000., 700.));
+        let mut frame = |editor: &mut Editor, board: &mut Pcb, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| editor.show(ctx, board, false, &mut synced),
+            )
+        };
+        frame(&mut editor, &mut board, Vec::new());
+        let output = frame(&mut editor, &mut board, Vec::new());
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == schematic::BG => Some(rect.rect),
+                _ => None,
+            })
+            .unwrap();
+        let scale = (rect.width() * 0.86 / 30.).min(rect.height() * 0.84 / 20.);
+        // The middle of R1, between its pads.
+        let start = rect.center() + Vec2::new((6. - 15.) * scale, 0.);
+        let end = start + Vec2::new(5. * scale, 0.);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(start), pointer(start, true)]);
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(start + Vec2::new(2. * scale, 0.))]);
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut editor, &mut board, vec![pointer(end, false)]);
+        let at = board.footprints[0].at;
+        assert!((at[0] - 11.).abs() < 0.15 && (at[1] - 10.).abs() < 0.15, "R1 moved to {at:?}");
+        assert_eq!(board.footprints[1].at, [18., 10.], "only the dragged part moves");
+        assert!(board.tracks.is_empty(), "a part drag doesn't route");
+        assert_eq!(editor.undo.len(), 1, "one undo step");
+        // A second drag later still moves it: parts stay movable.
+        let again = end + Vec2::new(0., 3. * scale);
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(end), pointer(end, true)]);
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(end + Vec2::new(0., 1.5 * scale))]);
+        frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(again)]);
+        frame(&mut editor, &mut board, vec![pointer(again, false)]);
+        assert!((board.footprints[0].at[1] - 10.).abs() > 2.5, "moved again: {:?}", board.footprints[0].at);
+        assert_eq!(editor.undo.len(), 2);
+    }
+
+    #[test]
+    fn tidy_wiring_reroutes_overlapping_tracks_as_one_undo_step() {
+        let mut board = Pcb::rectangle(30., 20.);
+        let (one, two) = (board.net("one"), board.net("two"));
+        let mut parts = [
+            ("R1", [6., 6.]), ("R2", [22., 14.]), ("R3", [6., 14.]), ("R4", [22., 6.]),
+        ]
+        .map(|(name, at)| cad_pcb::library::part("R_0805", name, at, 0.).unwrap());
+        parts[0].pads[1].net = one;
+        parts[1].pads[0].net = one;
+        parts[2].pads[1].net = two;
+        parts[3].pads[0].net = two;
+        let ends = |p: &cad_pcb::Footprint, i: usize| p.pad_position(&p.pads[i]);
+        // Two straight tracks that cross: a short between the nets.
+        let track = |net, a, b| cad_pcb::Track { side: Side::Top, start: a, end: b, width: 0.25, net };
+        board.tracks = vec![
+            track(one, ends(&parts[0], 1), ends(&parts[1], 0)),
+            track(two, ends(&parts[2], 1), ends(&parts[3], 0)),
+        ];
+        board.footprints.extend(parts);
+        assert!(!route::drc(&board).is_empty(), "crossing tracks break the rules");
+        let mut editor = Editor::default();
+        let before = board.clone();
+        editor.tidy_wiring(&mut board);
+        assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
+        assert!(route::ratsnest(&board).is_empty(), "everything is connected");
+        assert!(editor.status.starts_with("Routed 2 connections"), "{}", editor.status);
+        assert_eq!(editor.undo.len(), 1);
+        assert_eq!(editor.undo[0].board, before, "undo brings the old tracks back");
+        let routed = board.clone();
+        editor.tidy_wiring(&mut board);
+        assert_eq!(board, routed);
+        assert_eq!(editor.status, "The wiring is already tidy.");
+        assert_eq!(editor.undo.len(), 1);
     }
 
     #[test]

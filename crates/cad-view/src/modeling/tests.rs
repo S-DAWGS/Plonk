@@ -2194,27 +2194,50 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
     assert_eq!(doc.history_depth(), 0);
 }
 
-#[test]
-fn moving_or_turning_one_board_piece_takes_the_whole_board_along() {
-    let kernel = OcctKernel::default();
+/// A 40 × 30 mm board with a resistor and an LED, next to an unrelated box.
+fn board_scene(kernel: &OcctKernel) -> (Document, BodyId) {
     let mut doc = Document::default();
     doc.add(Body::new([-80.; 3], [5.; 3]).unwrap());
     let other = doc.id_at(0).unwrap();
     let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
     pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap());
     pcb.footprints.push(cad_pcb::library::part("LED_0805", "D1", [25., 15.], 0.).unwrap());
-    crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+    crate::board::import(&mut doc, kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+    (doc, other)
+}
+
+fn board_lows(doc: &Document) -> Vec<[f64; 3]> {
+    crate::board::pieces(doc).iter().map(|(_, b)| b.bounds().0).collect()
+}
+
+/// The board body named after `reference`, and its shape.
+fn board_part(doc: &Document, reference: &str) -> (BodyId, Body) {
+    crate::board::pieces(doc)
+        .into_iter()
+        .find(|(id, _)| doc.body_info(*id).name.split(" · ").next() == Some(reference))
+        .unwrap()
+}
+
+fn footprint(doc: &Document, reference: &str) -> cad_pcb::Footprint {
+    crate::board::scene_board(doc).unwrap().footprint(reference).unwrap().clone()
+}
+
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6)
+}
+
+#[test]
+fn moving_or_turning_the_board_takes_every_part_along() {
+    let kernel = OcctKernel::default();
+    let (mut doc, other) = board_scene(&kernel);
     let pieces = crate::board::pieces(&doc);
     assert_eq!(pieces.len(), 3);
-    let lows = |doc: &Document| -> Vec<[f64; 3]> {
-        crate::board::pieces(doc).iter().map(|(_, b)| b.bounds().0).collect()
-    };
-    let before = lows(&doc);
-    let resistor = pieces[1].0;
+    let before = board_lows(&doc);
+    let board = pieces[0].0;
     let depth = doc.history_depth();
 
     let mut model = Modeling::default();
-    model.tool = Tool::Move { id: resistor, offset: [5., 0., 2.] };
+    model.tool = Tool::Move { id: board, offset: [5., 0., 2.] };
     // The preview already shows every piece moved.
     let shown = model.viewport_preview(&doc, &kernel, true);
     assert!(shown.1.is_none(), "a board takes the exact preview");
@@ -2225,7 +2248,8 @@ fn moving_or_turning_one_board_piece_takes_the_whole_board_along() {
     }
     model.commit(&mut doc, &kernel);
     assert_eq!(doc.history_depth(), depth + 1, "one undo step");
-    for (low, after) in before.iter().zip(lows(&doc)) {
+    assert!(model.status.as_deref().unwrap().starts_with("Moved the circuit board by"));
+    for (low, after) in before.iter().zip(board_lows(&doc)) {
         assert!((after[0] - low[0] - 5.).abs() < 1e-6, "{low:?} → {after:?}");
         assert!((after[2] - low[2] - 2.).abs() < 1e-6);
     }
@@ -2234,12 +2258,159 @@ fn moving_or_turning_one_board_piece_takes_the_whole_board_along() {
     let scene = crate::board::scene_board(&doc).unwrap();
     assert!(crate::board::frame(&doc, &scene).is_ok());
 
-    model.tool = Tool::Rotate { id: pieces[0].0, axis: 2, angle: 90. };
+    model.tool = Tool::Rotate { id: board, axis: 2, angle: 90. };
     model.commit(&mut doc, &kernel);
     assert_eq!(doc.history_depth(), depth + 2);
     assert!(crate::board::frame(&doc, &scene).is_ok());
+    // The parts' places on the board don't change.
+    assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
     assert!(doc.undo() && doc.undo());
-    for (low, after) in before.iter().zip(lows(&doc)) {
-        assert!((0..3).all(|i| (after[i] - low[i]).abs() < 1e-6));
+    for (low, after) in before.iter().zip(board_lows(&doc)) {
+        assert!(near(*low, after));
     }
+}
+
+#[test]
+fn moving_a_part_moves_only_that_part_on_the_board() {
+    let kernel = OcctKernel::default();
+    let (mut doc, other) = board_scene(&kernel);
+    let before = board_lows(&doc);
+    let (resistor, shape) = board_part(&doc, "R1");
+    let led = footprint(&doc, "D1");
+    let depth = doc.history_depth();
+
+    let mut model = Modeling::default();
+    // Lifting it off the board is dropped: a part only slides along it.
+    model.tool = Tool::Move { id: resistor, offset: [5., 3., 2.] };
+    let (shown, _) = model.viewport_preview(&doc, &kernel, true);
+    for (id, low) in crate::board::pieces(&doc).iter().map(|(id, _)| *id).zip(&before) {
+        let moved = shown.iter().find(|(shown, _)| *shown == id).unwrap().1.bounds().0;
+        let expected = if id == resistor { [low[0] + 5., low[1] + 3., low[2]] } else { *low };
+        assert!(near(moved, expected), "{moved:?} vs {expected:?}");
+    }
+    // A fast drag slides only the part's mesh, along the board.
+    model.grip_drag = Some(GripDrag::Square { axis: 2, from: [0.; 3], start: [0.; 3] });
+    assert_eq!(model.viewport_preview(&doc, &kernel, true).1, Some((resistor, [5., 3., 0.])));
+    model.grip_drag = None;
+
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(doc.history_depth(), depth + 1, "one undo step");
+    assert_eq!(model.status.as_deref(), Some("Moved R1 by (5, 3, 0) mm"));
+    // The board file has the part in its new place; nothing else changed.
+    assert_eq!(footprint(&doc, "R1").at, [15., 13.]);
+    assert_eq!(footprint(&doc, "D1"), led);
+    let (moved, now) = board_part(&doc, "R1");
+    assert!(near(now.bounds().0, [shape.bounds().0[0] + 5., shape.bounds().0[1] + 3., shape.bounds().0[2]]));
+    for (i, (low, after)) in before.iter().zip(board_lows(&doc)).enumerate() {
+        if crate::board::pieces(&doc)[i].0 != moved {
+            assert!(near(*low, after), "{low:?} → {after:?}");
+        }
+    }
+    assert_eq!(doc.bodies()[doc.index_of(other).unwrap()].bounds().0, [-80.; 3]);
+    // The tool stays on the part's new body, ready for the next move.
+    assert!(matches!(model.tool, Tool::Move { id, .. } if id == moved));
+    assert_eq!(model.committed, Some(moved));
+
+    // One undo puts it back, in the file and in 3D.
+    assert!(doc.undo());
+    assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
+    for (low, after) in before.iter().zip(board_lows(&doc)) {
+        assert!(near(*low, after));
+    }
+}
+
+#[test]
+fn turning_a_part_about_the_board_up_turns_only_that_part() {
+    let kernel = OcctKernel::default();
+    let (mut doc, _) = board_scene(&kernel);
+    let (resistor, shape) = board_part(&doc, "R1");
+    let before = board_lows(&doc);
+    let mut model = Modeling::default();
+    model.tool = Tool::Rotate { id: resistor, axis: 2, angle: 90. };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(model.status.as_deref(), Some("Turned R1 90° about Z"));
+    let fp = footprint(&doc, "R1");
+    assert_eq!(fp.rotation_deg, 90.);
+    // Turned about its own centre.
+    let (_, now) = board_part(&doc, "R1");
+    assert!(near(now.centre(), shape.centre()), "{:?} vs {:?}", now.centre(), shape.centre());
+    let (low, high) = now.bounds();
+    let (was_low, was_high) = shape.bounds();
+    assert!(((high[0] - low[0]) - (was_high[1] - was_low[1])).abs() < 1e-6);
+    // The board and the LED stay put.
+    assert!(near(board_lows(&doc)[0], before[0]));
+    assert_eq!(footprint(&doc, "D1").rotation_deg, 0.);
+
+    // Tilting a part would lift it off the board, so the whole board turns.
+    let (resistor, _) = board_part(&doc, "R1");
+    let lows = board_lows(&doc);
+    model.tool = Tool::Rotate { id: resistor, axis: 0, angle: 90. };
+    model.commit(&mut doc, &kernel);
+    assert!(model.status.as_deref().unwrap().starts_with("Turned the circuit board"));
+    for (low, after) in lows.iter().zip(board_lows(&doc)) {
+        assert!(!near(*low, after));
+    }
+    assert_eq!(footprint(&doc, "R1").rotation_deg, 90.);
+}
+
+#[test]
+fn a_part_moves_along_a_board_that_was_placed_and_tilted() {
+    let kernel = OcctKernel::default();
+    let (mut doc, _) = board_scene(&kernel);
+    let board = crate::board::pieces(&doc)[0].0;
+    let mut model = Modeling::default();
+    // Stand the board up on its edge and move it away.
+    model.tool = Tool::Rotate { id: board, axis: 2, angle: 30. };
+    model.commit(&mut doc, &kernel);
+    model.tool = Tool::Rotate { id: board, axis: 0, angle: 90. };
+    model.commit(&mut doc, &kernel);
+    model.tool = Tool::Move { id: board, offset: [100., 0., 20.] };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+
+    // The board's up is now -Y, so a push along Y is dropped.
+    let (resistor, shape) = board_part(&doc, "R1");
+    let board_low = board_lows(&doc)[0];
+    model.tool = Tool::Move { id: resistor, offset: [3., 7., 4.] };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    let (_, now) = board_part(&doc, "R1");
+    let was = shape.bounds().0;
+    assert!(near(now.bounds().0, [was[0] + 3., was[1], was[2] + 4.]), "{:?}", now.bounds().0);
+    assert!(near(board_lows(&doc)[0], board_low));
+    // On the board, that is the world move turned back by the board's turns.
+    let (s, c) = 30f64.to_radians().sin_cos();
+    let local = [c * 3. + s * 4., -s * 3. + c * 4.];
+    let at = footprint(&doc, "R1").at;
+    assert!((at[0] - 10. - local[0]).abs() < 1e-6 && (at[1] - 10. - local[1]).abs() < 1e-6, "{at:?}");
+
+    // Turning about world Y (the board's down) turns the part the other way
+    // on the board.
+    let (resistor, shape) = board_part(&doc, "R1");
+    model.tool = Tool::Rotate { id: resistor, axis: 1, angle: 45. };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(footprint(&doc, "R1").rotation_deg, 315.);
+    let (_, now) = board_part(&doc, "R1");
+    assert!(near(now.centre(), shape.centre()));
+    // The rebuilt board is still where it was.
+    assert!(near(board_lows(&doc)[0], board_low));
+}
+
+#[test]
+fn a_renamed_part_is_still_found_by_its_place() {
+    let kernel = OcctKernel::default();
+    let (mut doc, _) = board_scene(&kernel);
+    let (led, _) = board_part(&doc, "D1");
+    let mut info = doc.body_info(led);
+    info.name = "Status light".into();
+    doc.set_body_info(led, info);
+    let mut model = Modeling::default();
+    model.tool = Tool::Move { id: led, offset: [-2., 1., 0.] };
+    model.commit(&mut doc, &kernel);
+    assert_eq!(model.error, None);
+    assert_eq!(footprint(&doc, "D1").at, [23., 16.]);
+    assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
 }

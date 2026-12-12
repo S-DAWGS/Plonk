@@ -105,7 +105,8 @@ built: the board with its holes, and every part as a block at its real
 size on the **Circuit board** layer.
 
 From the **Board** tab you can route tracks and export Gerbers and
-assembly files for JLCPCB.
+assembly files for JLCPCB. Drag a part's body to move it, whichever tool is
+on; dragging from a pad still starts a track.
 
 The board shows what each part is for (its **Used for** name) under the
 part, and in the part's card.
@@ -123,11 +124,23 @@ Used for names are kept. Where a clean wire can't be drawn, the two ends
 get matching net labels instead. On the board, tracks are cleared if parts
 move, since they'd no longer reach. Either way it's one step to undo.
 
+On the board there's also **Tidy wiring**. It clears every track and via
+and routes each connection again, so no tracks overlap. Parts stay where
+they are. If a connection can't fit, the status line names it: move a part
+to make room, or Spread out, and try again. One undo brings the old tracks
+back.
+
 ### Using the board with your model
 
-In 3D, moving or turning any piece of the board moves the **whole board**
-together, so you can drop it into a case in one go. It keeps that place
-when you edit the board later.
+In 3D, moving or turning the **Board** itself takes every part along, so
+you can drop it into a case in one go. It keeps that place when you edit
+the board later.
+
+Moving a **part** moves just that part, sliding along the board, and
+turning it about the board's up axis turns it on the spot. The board in
+the Board tab follows, so you can keep moving parts there too. Tilting a
+part off the board isn't possible, so that turns the whole board instead.
+Tracks stay put when a part moves; use Tidy wiring to reroute them.
 
 To cut a pocket for the board, join it to something, or export it, use
 **Layers → Circuit board → Copy board as one part**. That adds the board
