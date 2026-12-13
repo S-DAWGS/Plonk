@@ -1,6 +1,6 @@
 //! Scene-local mesh references. They never enter the OCCT or export body lists.
 #[path = "scan_mesh.rs"]
-mod mesh;
+pub(crate) mod mesh;
 
 use crate::camera::View;
 use cad_model::{Body, BooleanOp, Curve, Document, Feature, Point, Profile};

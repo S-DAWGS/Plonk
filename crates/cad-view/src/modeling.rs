@@ -567,6 +567,7 @@ pub enum Request {
     PrintWorkspace,
     ImportStep,
     ImportStl,
+    ImportObj,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
     /// Read spreadsheet X,Y coordinates as circular sketch markers.

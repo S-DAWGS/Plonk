@@ -65,6 +65,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Check bed clearance | 3D Print → Prepare | Select a printer bed to see the smallest edge margin for the centered print. A zero margin touches an edge; a negative margin means the part exceeds the bed. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
+| Import OBJ | Command palette → Import OBJ… | OBJ has no reliable unit declaration. Choose millimetres or inches in the import prompt before adding the mesh; inch coordinates are multiplied by 25.4. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
 | Test block | B | Add a 12 mm test cube. |
 | Reset view | F | Restore the default camera. |

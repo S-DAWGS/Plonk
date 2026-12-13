@@ -5,6 +5,36 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_FILES: usize = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjUnits {
+    #[default]
+    Millimetres,
+    Inches,
+}
+
+impl ObjUnits {
+    pub fn to_mm(self) -> f64 {
+        match self {
+            Self::Millimetres => 1.,
+            Self::Inches => 25.4,
+        }
+    }
+}
+
+pub fn load_obj(path: &Path, units: ObjUnits) -> Result<Body, String> {
+    let mesh = crate::scan::mesh::Mesh::read(
+        std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?),
+        "obj",
+    )?;
+    let scale = units.to_mm();
+    let triangles = mesh.triangles.into_iter().map(|[a, b, c]| {
+        [mesh.points[a], mesh.points[b], mesh.points[c]].map(|p| {
+            std::array::from_fn(|i| (p[i] * scale) as f32)
+        })
+    });
+    Body::imported_mesh(triangles).map_err(str::to_owned)
+}
+
 pub fn is_stl(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
@@ -183,6 +213,22 @@ pub fn drop_hint(ctx: &egui::Context, canvas: egui::Rect, supported: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obj_unit_conversion_and_default_are_explicit() {
+        assert_eq!(ObjUnits::default(), ObjUnits::Millimetres);
+        assert_eq!(ObjUnits::Millimetres.to_mm(), 1.);
+        assert_eq!(ObjUnits::Inches.to_mm(), 25.4);
+        let path = std::env::temp_dir().join(format!("plonk-unit-{}.obj", std::process::id()));
+        std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mm = load_obj(&path, ObjUnits::default()).unwrap();
+        let inches = load_obj(&path, ObjUnits::Inches).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for (actual, expected) in inches.bounds().1.into_iter().zip([25.4, 25.4, 0.]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        assert_eq!(mm.bounds().1, [1., 1., 0.]);
+    }
     #[test]
     fn bounds_label_reports_each_axis_and_longest_dimension() {
         assert_eq!(bounds_label([-2., 1., 0.], [4., 5., 2.]), "X 6.00 × Y 4.00 × Z 2.00 mm · longest 6.00 mm");
