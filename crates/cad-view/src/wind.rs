@@ -560,6 +560,10 @@ impl Panel {
         }
 
         ui.add_space(4.);
+        let setup = crate::sim_setup::wind(visible().count(), self.case.speed);
+        if let Some(crate::sim_setup::Fix::SetWindSpeed(v)) = crate::sim_setup::show(ui, &setup) {
+            self.case.speed = v;
+        }
         if let Some(job) = &self.job {
             let progress = job.progress.load(Relaxed);
             ui.add(
@@ -574,7 +578,7 @@ impl Panel {
             }
         } else if ui
             .add_enabled(
-                visible().next().is_some(),
+                !crate::sim_setup::blocked(&setup),
                 egui::Button::new(
                     RichText::new("Run airflow")
                         .color(ui.visuals().selection.stroke.color)

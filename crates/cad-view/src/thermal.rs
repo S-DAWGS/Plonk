@@ -232,6 +232,58 @@ impl Panel {
         Ok((case, inside, [0, 1, 2].map(|i| high[i] - low[i])))
     }
 
+    /// What is still missing before the estimate means anything.
+    fn setup_items(&self, doc: &Document) -> Vec<crate::sim_setup::Missing> {
+        let ids = candidates(doc);
+        let footprint = |id: BodyId| {
+            let s = doc.bodies()[doc.index_of(id).unwrap()].size();
+            s[0] * s[1]
+        };
+        let likely_box = ids
+            .iter()
+            .copied()
+            .filter(|&id| !crate::board::is_board_piece(doc, id))
+            .max_by(|&a, &b| footprint(a).total_cmp(&footprint(b)))
+            .map(|id| id.number());
+        let bodies = ids
+            .iter()
+            .filter_map(|&id| {
+                let role = *self.roles.get(&id)?;
+                Some(crate::sim_setup::HeatBody {
+                    number: id.number(),
+                    name: doc.body_info(id).name,
+                    is_box: role == Role::Box,
+                    is_inside: role == Role::Inside,
+                    watts: self.watts.get(&id).copied().unwrap_or(0.),
+                })
+            })
+            .collect();
+        crate::sim_setup::heat(&crate::sim_setup::HeatInput {
+            bodies,
+            ambient_c: self.ambient_c,
+            limit_c: self.target_c,
+            likely_box,
+        })
+    }
+
+    fn apply_fix(&mut self, fix: crate::sim_setup::Fix) {
+        use crate::sim_setup::Fix;
+        match fix {
+            Fix::SetAmbient(c) => self.ambient_c = c,
+            Fix::SetWatts(n, w) => {
+                if let Some(id) = self.roles.keys().copied().find(|id| id.number() == n) {
+                    self.watts.insert(id, w);
+                }
+            }
+            Fix::MakeBox(n) => {
+                if let Some(id) = self.roles.keys().copied().find(|id| id.number() == n) {
+                    self.roles.insert(id, Role::Box);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Solve again only when an input changed.
     fn update(&mut self, doc: &Document, kernel: &OcctKernel, material: &Material) {
         let (case, ids, size_mm) = match self.case(doc, kernel, material) {
@@ -278,6 +330,10 @@ impl Panel {
     ) {
         self.guess_roles(doc);
         ui.weak("Quick estimate: how hot the box and the parts inside get.");
+        let setup = self.setup_items(doc);
+        if let Some(fix) = crate::sim_setup::show(ui, &setup) {
+            self.apply_fix(fix);
+        }
         ui.add_space(4.);
         ui.strong("Bodies");
         egui::Grid::new("heat-bodies")

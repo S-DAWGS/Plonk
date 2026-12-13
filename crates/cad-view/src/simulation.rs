@@ -326,6 +326,16 @@ impl Panel {
 
     fn flex_controls(&mut self, ui: &mut egui::Ui) {
         ui.label("Rectangular cantilever · first bending mode estimate.");
+        crate::sim_setup::show(
+            ui,
+            &crate::sim_setup::cantilever(
+                self.beam_length_mm,
+                self.beam_width_mm,
+                self.beam_thickness_mm,
+                self.beam_young_mpa,
+                self.beam_density_kg_m3,
+            ),
+        );
         egui::Grid::new("simulation-cantilever-settings")
             .num_columns(2)
             .min_col_width(98.)
@@ -371,6 +381,7 @@ impl Panel {
 fn tipping_panel(ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>, kernel: &OcctKernel) {
     ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");
     ui.label("Ignores desk friction, cable pulls, attached mass and flexibility.");
+    crate::sim_setup::show(ui, &crate::sim_setup::tipping(selected.is_some(), true));
     let Some(id) = selected else {
         ui.label("Select one solid to estimate its first tipping angle.");
         return;

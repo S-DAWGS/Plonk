@@ -1694,6 +1694,14 @@ impl Editor {
             .collect();
         self.pressed.retain(|r| buttons.contains(r));
         ui.strong("Circuit test");
+        let setup = crate::sim_setup::circuit(&self.design);
+        if let Some(crate::sim_setup::Fix::SetPartValue(reference, value)) =
+            crate::sim_setup::show(ui, &setup)
+        {
+            if let Some(symbol) = self.design.symbols.iter_mut().find(|s| s.reference == reference) {
+                symbol.value = value;
+            }
+        }
         for b in buttons {
             let mut held = self.pressed.contains(&b);
             if ui.checkbox(&mut held, format!("Hold {b} down")).changed() {
