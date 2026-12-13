@@ -69,6 +69,10 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
+## Area and perimeter of a sketch
+
+Draw a closed shape (a rectangle, circle, closed polyline, or lines and arcs that meet end to end) and the side panel shows its size, for example **Area 1,250.0 mm² · Perimeter 150.0 mm**. It appears under **Tool** while a tool is active and under **Inspector** otherwise. With several shapes you also get a count such as **3 closed shapes**. A shape drawn inside another counts as a hole and is taken off the area. The second line, **≈ 1.25 cm³ per mm of thickness**, is the material in a cut-out 1 mm thick, handy for estimating. Open sketches show nothing.
+
 ## Organize bodies and sketches
 
 The outliner on the left starts with **Parts** and **Sketches**. Use **+ Layer** for more groups. Click a body name to select it and use the layer dropdown on a row to move the item.
