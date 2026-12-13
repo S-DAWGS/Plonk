@@ -177,3 +177,12 @@ Choose **Release on wheels** after a fixed-part airflow run to replay the record
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
 
 Choose **Simulation → Flex** to estimate the first bending frequency of a rectangular cantilever before printing a prototype. Enter its length, width, thickness, Young’s modulus and density, plus any mass at the tip. The estimate assumes a uniform beam, small deflection and an ideal clamp; printed material direction, supports and joints can shift the real frequency.
+### Estimate enclosure heat
+
+Open **Simulation → Heat** with the enclosure and its contents visible. Mark the
+box walls as **Box**, assign each heat source its wattage, then enter the
+proposed fan rating in **Fan (CFM)**. The results show peak temperature with
+the fan and with fan airflow set to zero, using the same model, heat load,
+vents and room temperature. The warm-up and cool-down chart follows the fan
+case. This is a rough estimate for simple shapes and still room air, not a
+replacement for measuring a finished enclosure.
