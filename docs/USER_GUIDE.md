@@ -154,3 +154,5 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+Choose **Buckling** for a quick Euler estimate of a slender circular rod or post. Select the part, enter its unsupported length, diameter and Young’s modulus, then choose the end condition. The result is an ideal elastic critical load in newtons, not a strength rating; it does not account for print anisotropy, crookedness, creep, eccentric loading or material failure.

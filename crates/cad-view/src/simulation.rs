@@ -7,6 +7,7 @@ use crate::{
 };
 use cad_model::{BodyId, Document};
 use cad_occt::OcctKernel;
+use cad_sim::elasticity::ColumnEndCondition;
 use cad_sim::pipe::{Drive, Fluid, Pipe, PipeResult};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
@@ -15,6 +16,7 @@ enum Analysis {
     Wind,
     Inlet,
     Tension,
+    Buckling,
     Pipe,
     Heat,
     HeatField,
@@ -76,6 +78,10 @@ pub struct Panel {
     pressure_pa: f64,
     rings: usize,
     flow_preview: Option<(Pipe, Result<PipeResult, &'static str>)>,
+    buckling_length_mm: f64,
+    buckling_diameter_mm: f64,
+    buckling_young_mpa: f64,
+    buckling_ends: ColumnEndCondition,
 }
 
 impl Default for Panel {
@@ -99,6 +105,10 @@ impl Default for Panel {
             pressure_pa: 17.,
             rings: 32,
             flow_preview: None,
+            buckling_length_mm: 100.0,
+            buckling_diameter_mm: 5.0,
+            buckling_young_mpa: 3000.0,
+            buckling_ends: ColumnEndCondition::PinnedPinned,
         }
     }
 }
@@ -136,6 +146,7 @@ impl Panel {
             ui.selectable_value(&mut self.analysis, Analysis::Inlet, "Inlet");
             ui.selectable_value(&mut self.analysis, Analysis::Pipe, "Pipe");
             ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
+            ui.selectable_value(&mut self.analysis, Analysis::Buckling, "Buckling");
             ui.selectable_value(&mut self.analysis, Analysis::Heat, "Heat");
             ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
         });
@@ -155,6 +166,7 @@ impl Panel {
             Analysis::Inlet => self.inlet.show(ui, doc, selected),
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Tension => self.stress.show(ui, doc, kernel),
+            Analysis::Buckling => self.buckling_controls(ui, doc, selected),
             Analysis::Heat => {
                 let material = &crate::print_profile::MATERIALS
                     [self.material.min(crate::print_profile::MATERIALS.len() - 1)];
@@ -219,6 +231,58 @@ impl Panel {
 
     pub fn showing_stress(&self) -> bool {
         self.open && self.analysis == Analysis::Tension
+    }
+
+    /// Euler estimate for a circular column using mm, MPa and N.
+    pub fn euler_buckling_load_n(
+        length_mm: f64,
+        diameter_mm: f64,
+        young_mpa: f64,
+        ends: ColumnEndCondition,
+    ) -> Option<f64> {
+        cad_sim::elasticity::euler_buckling_load_n(length_mm, diameter_mm, young_mpa, ends)
+    }
+
+    fn buckling_controls(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) {
+        ui.heading("Euler buckling estimate");
+        if let Some(id) = selected {
+            ui.label(doc.body_info(id).name);
+        } else {
+            ui.weak("Select a rod or post to identify the part.");
+        }
+        ui.weak("Ideal straight circular column · elastic, concentric loading");
+        egui::Grid::new("buckling-inputs").show(ui, |ui| {
+            input(ui, "Length", &mut self.buckling_length_mm, " mm", 1.0);
+            input(ui, "Diameter", &mut self.buckling_diameter_mm, " mm", 0.1);
+            input(ui, "Young’s modulus", &mut self.buckling_young_mpa, " MPa", 100.0);
+        });
+        egui::ComboBox::from_label("End condition")
+            .selected_text(match self.buckling_ends {
+                ColumnEndCondition::PinnedPinned => "Pinned–pinned",
+                ColumnEndCondition::FixedPinned => "Fixed–pinned",
+                ColumnEndCondition::FixedFixed => "Fixed–fixed",
+                ColumnEndCondition::FixedFree => "Fixed–free",
+            })
+            .show_ui(ui, |ui| {
+                for (condition, label) in [
+                    (ColumnEndCondition::PinnedPinned, "Pinned–pinned"),
+                    (ColumnEndCondition::FixedPinned, "Fixed–pinned"),
+                    (ColumnEndCondition::FixedFixed, "Fixed–fixed"),
+                    (ColumnEndCondition::FixedFree, "Fixed–free"),
+                ] {
+                    ui.selectable_value(&mut self.buckling_ends, condition, label);
+                }
+            });
+        match Self::euler_buckling_load_n(
+            self.buckling_length_mm,
+            self.buckling_diameter_mm,
+            self.buckling_young_mpa,
+            self.buckling_ends,
+        ) {
+            Some(load) if load.is_finite() => ui.strong(format!("Estimated critical load  {:.3} N", load)),
+            _ => ui.colored_label(Color32::LIGHT_RED, "Enter positive finite dimensions and modulus."),
+        };
+        ui.weak("Euler theory ignores imperfections, creep, print anisotropy and material failure.");
     }
 
     fn flow_controls(&mut self, ui: &mut egui::Ui) {
