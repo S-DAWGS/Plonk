@@ -43,6 +43,45 @@ pub use stl::{
 };
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
+
+/// A conservative suggestion from mesh dimensions. This never changes geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrientationHint {
+    ZTallest,
+    ZNotTallest,
+    Ambiguous,
+}
+
+/// Compare axis-aligned bounds, treating near-equal dimensions as ambiguous.
+pub fn orientation_hint(size: [f64; 3]) -> OrientationHint {
+    if size.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return OrientationHint::Ambiguous;
+    }
+    let mut axes = size;
+    axes.sort_by(f64::total_cmp);
+    if axes[2] / axes[1] < 1.25 {
+        OrientationHint::Ambiguous
+    } else if size[2] == axes[2] {
+        OrientationHint::ZTallest
+    } else {
+        OrientationHint::ZNotTallest
+    }
+}
+
+#[cfg(test)]
+mod orientation_hint_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_tall_flat_and_ambiguous_bounds() {
+        assert_eq!(orientation_hint([10., 12., 30.]), OrientationHint::ZTallest);
+        assert_eq!(orientation_hint([30., 12., 10.]), OrientationHint::ZNotTallest);
+        assert_eq!(orientation_hint([10., 11., 12.]), OrientationHint::Ambiguous);
+        assert_eq!(orientation_hint([0., 10., 30.]), OrientationHint::Ambiguous);
+        assert_eq!(orientation_hint([f64::NAN, 10., 30.]), OrientationHint::Ambiguous);
+    }
+}
+
 const FACES: &str = "cadscene 14 mm";
 /// Version 15 adds `study` lines: Motion Studio joints and Fit Check entries.
 const STUDY: &str = "cadscene 15 mm";

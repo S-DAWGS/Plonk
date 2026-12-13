@@ -84,6 +84,10 @@ While a sketch tool is active, the tool panel lists the area and perimeter of ea
 
 Choose **File → Import STL** or drop an STL file into the 3D view. STL coordinates are interpreted as millimetres. After import, the status bar reports the mesh's X, Y and Z bounds and its longest overall dimension; use these dimensions to check scan scale before positioning the part.
 
+### Mesh orientation hints
+
+After importing a mesh, Plonk compares its bounding-box dimensions with the Z axis. If Z is not the tallest axis, the status message suggests checking whether the part arrived on its side. Similar-sized bounds are reported as unclear. This is only a hint: Plonk does not rotate imported geometry automatically, so inspect the part and orient it yourself before editing.
+
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
 ## Import a DXF drawing

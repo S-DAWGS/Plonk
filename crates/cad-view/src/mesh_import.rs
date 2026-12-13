@@ -173,6 +173,16 @@ pub fn apply(batch: LoadedBatch, doc: &mut Document, camera: &mut Camera) -> (Ve
     }
     let mut status = format!("Imported {imported} (mm)");
     status.push_str(&format!(" · {}", bounds_label(lo, hi)));
+    let size = std::array::from_fn(|i| hi[i] - lo[i]);
+    match cad_io::orientation_hint(size) {
+        cad_io::OrientationHint::ZNotTallest => status.push_str(
+            ". Orientation hint: Z is not the tallest axis; check whether the part arrived on its side.",
+        ),
+        cad_io::OrientationHint::Ambiguous => status.push_str(
+            ". Orientation is unclear from the bounds; inspect the part before editing.",
+        ),
+        cad_io::OrientationHint::ZTallest => {}
+    }
     if open_meshes > 0 {
         status.push_str(". Some mesh surfaces need repair before printing.");
     }
