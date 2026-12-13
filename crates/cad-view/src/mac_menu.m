@@ -237,7 +237,7 @@ void cascade_install_menu(void) {
     command(theme, @"Sakura", @"", 0, PlonkMenuThemeSakura);
     command(theme, @"Matcha", @"", 0, PlonkMenuThemeMatcha);
     command(theme, @"High contrast", @"", 0, PlonkMenuThemeHighContrast);
-    command(theme, @"Custom…", @"", 0, PlonkMenuThemeCustom);
+    command(theme, @"Edit theme…", @"", 0, PlonkMenuThemeCustom);
     opacity = command(view, @"Reduce Transparency", @"", 0, PlonkMenuToggleTransparency);
     NSMenu *engine = submenu(view, @"Geometry Engine");
     occt = command(engine, @"Open CASCADE for CAD Solids", @"", 0, PlonkMenuEngineOcct);

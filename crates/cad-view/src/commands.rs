@@ -67,6 +67,8 @@ pub enum Action {
     CustomiseToolbar,
     /// Switch the toolbar to saved layout number n (see `toolbox::Shelf::layout_names`).
     SwitchLayout(u8),
+    /// Use the n-th custom colour theme (see `theme::custom::list_in`).
+    UserTheme(u8),
     Settings,
     KeyboardShortcuts,
     ExportRender,
@@ -433,7 +435,7 @@ const COMMANDS: &[Command] = &[
     menu(M::ThemeSakura, "Theme: Sakura", "colours appearance pink"),
     menu(M::ThemeMatcha, "Theme: Matcha", "colours appearance green"),
     menu(M::ThemeHighContrast, "Theme: High contrast", "colours appearance accessibility"),
-    menu(M::ThemeCustom, "Theme: Custom…", "colours appearance edit file"),
+    menu(M::ThemeCustom, "Edit theme…", "theme custom colours appearance edit file save share"),
     menu(M::EngineOcct, "Geometry engine: Open CASCADE", "kernel occt solids"),
     menu(M::EnginePlop, "Geometry engine: Plop (experimental)", "kernel plop own"),
     menu(M::ImportScan, "Import Scan…", "photogrammetry lidar usdz obj object capture iphone"),
@@ -606,6 +608,8 @@ pub fn layout_commands<'a>(names: &[String], query: &str) -> Vec<(String, &'a st
 pub struct Palette {
     /// Names of the toolbar layouts, listed as `Layout: <name>`.
     pub layouts: Vec<String>,
+    /// Names of the user's own colour themes, listed as `Theme: <name>`.
+    pub themes: Vec<String>,
     open: bool,
     first_frame: bool,
     query: String,
@@ -686,6 +690,11 @@ impl Palette {
                         .map(|c| (c.title.to_string(), c.keys, c.action))
                         .collect();
                     results.extend(layout_commands(&self.layouts, &query));
+                    results.extend(
+                        crate::theme::custom::theme_commands(&self.themes, &query)
+                            .into_iter()
+                            .map(|(title, k)| (title, "", Action::UserTheme(k.min(255) as u8))),
+                    );
                     if results.is_empty() {
                         ui.weak("No matching commands");
                         return;

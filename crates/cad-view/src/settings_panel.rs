@@ -46,7 +46,7 @@ const fn row(id: Id, group: &'static str, name: &'static str, explain: &'static 
 }
 
 pub const ROWS: &[Row] = &[
-    row(Id::Theme, "Look", "Theme", "The colours of the panels and the 3D view.", "dark light colour color midnight sakura matcha contrast appearance"),
+    row(Id::Theme, "Look", "Theme", "The colours of the panels and the 3D view.", "dark light colour color midnight sakura matcha contrast appearance custom edit theme share"),
     row(Id::PanelOpacity, "Look", "Panel opacity", "How solid the panels are. Lower lets the model show through.", "transparent see through glass transparency"),
     row(Id::ReduceTransparency, "Look", "Reduce transparency", "Make every panel solid. Turn off to go back to the last see-through level.", "solid opaque accessibility glass"),
     row(Id::TouchMode, "Look", "Touch mode", "Bigger buttons, an on-screen key bar and a number pad, for fingers and Apple Pencil.", "ipad pencil finger big tablet"),
@@ -245,17 +245,30 @@ fn pick<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &s
 fn control(ui: &mut egui::Ui, id: Id, ctx: &Context, live: &mut Live, want: &mut Option<Engine>) {
     let changed = match id {
         Id::Theme => {
-            let names = crate::theme::colours::preset_names();
-            let mut now = crate::theme::colours::current_preset();
-            egui::ComboBox::from_id_source("settings theme").selected_text(names[now]).show_ui(ui, |ui| {
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut now, i, *n);
+            let all = crate::theme::custom::all_names_in(&crate::theme::custom::themes_dir());
+            let built_in = crate::theme::colours::preset_names().len();
+            let using = crate::theme::colours::active_custom_name();
+            let shown = using.clone().unwrap_or_else(|| all[crate::theme::colours::current_preset()].clone());
+            let mut pick = None;
+            egui::ComboBox::from_id_source("settings theme").selected_text(shown).show_ui(ui, |ui| {
+                for (i, n) in all.iter().enumerate() {
+                    if i == built_in {
+                        ui.separator();
+                    }
+                    let on = if i < built_in { using.is_none() && i == crate::theme::colours::current_preset() } else { using.as_ref() == Some(n) };
+                    if ui.selectable_label(on, n).clicked() {
+                        pick = Some(if i < built_in { Err(i) } else { Ok(n.clone()) });
+                    }
                 }
             });
-            if now != crate::theme::colours::current_preset() {
-                crate::theme::colours::choose_preset(ctx, now);
+            match pick {
+                Some(Err(i)) => crate::theme::colours::choose_preset(ctx, i),
+                Some(Ok(name)) => {
+                    crate::theme::custom::use_theme(ctx, &name);
+                }
+                None => {}
             }
-            if ui.small_button("Edit colours…").clicked() {
+            if ui.small_button("Edit theme…").on_hover_text("Change the colours, save your own theme, share it as a file").clicked() {
                 crate::theme::colours::menu(ctx, 46);
             }
             false
