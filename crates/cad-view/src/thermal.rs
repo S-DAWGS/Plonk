@@ -41,6 +41,7 @@ pub struct Panel {
     roles: HashMap<BodyId, Role>,
     watts: HashMap<BodyId, f64>,
     ambient_c: f64,
+    target_c: f64,
     low_vents_mm2: f64,
     high_vents_mm2: f64,
     vent_rise_mm: f64,
@@ -60,6 +61,7 @@ impl Default for Panel {
             watts: HashMap::new(),
             // A Singapore room without air-con.
             ambient_c: 30.,
+            target_c: 60.,
             low_vents_mm2: 0.,
             high_vents_mm2: 0.,
             vent_rise_mm: 0.,
@@ -309,6 +311,7 @@ impl Panel {
                 input(ui, "Vent height apart", &mut self.vent_rise_mm, " mm", 0.5);
                 input(ui, "Fan", &mut self.fan_cfm, " CFM", 0.1);
                 input(ui, "Wind outside", &mut self.wind_m_s, " m/s", 0.05);
+                input(ui, "Part temperature limit", &mut self.target_c, " °C", 0.5);
             });
         for value in [
             &mut self.low_vents_mm2,
@@ -343,7 +346,9 @@ impl Panel {
             Err(error) => {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
-            Ok((estimate, warm, cool)) => results(ui, solved, estimate, warm, cool, material),
+            Ok((estimate, warm, cool)) => {
+                results(ui, solved, estimate, warm, cool, material, self.target_c);
+            }
         }
     }
 
@@ -390,6 +395,44 @@ fn heat_colour(t: f64, ambient: f64) -> Color32 {
     }
 }
 
+struct Crossing {
+    time_s: f64,
+    end_sample: usize,
+    fraction: f64,
+}
+
+fn first_crossing(curve: &Curve, target_c: f64) -> Option<Crossing> {
+    let mut samples = curve
+        .times_s
+        .iter()
+        .copied()
+        .zip(curve.hottest_c.iter().copied());
+    let (mut previous_s, mut previous_c) = samples.next()?;
+    if previous_c >= target_c {
+        return Some(Crossing {
+            time_s: previous_s,
+            end_sample: 0,
+            fraction: 0.,
+        });
+    }
+    for (index, (time_s, temp_c)) in samples.enumerate() {
+        if temp_c >= target_c {
+            let fraction = (target_c - previous_c) / (temp_c - previous_c);
+            return Some(Crossing {
+                time_s: if fraction == 1. {
+                    time_s
+                } else {
+                    previous_s + fraction * (time_s - previous_s)
+                },
+                end_sample: index + 1,
+                fraction,
+            });
+        }
+        (previous_s, previous_c) = (time_s, temp_c);
+    }
+    None
+}
+
 fn results(
     ui: &mut egui::Ui,
     solved: &Solved,
@@ -397,6 +440,7 @@ fn results(
     warm: &Curve,
     cool: &Curve,
     material: &Material,
+    target_c: f64,
 ) {
     let case = &solved.case;
     let power: f64 = case.sources.iter().map(|s| s.power_w).sum();
@@ -476,9 +520,28 @@ fn results(
                 e.airflow_m3_s * 60_000.
             ));
         }
+    } else {
+        ui.weak("Give a part some watts to see how it warms up.");
+    }
+    if !case.sources.is_empty() {
         ui.add_space(4.);
+        let crossing = first_crossing(warm, target_c);
+        ui.label(match crossing.as_ref().map(|hit| hit.time_s) {
+            Some(0.) => format!("The hottest part is already at or above {target_c} °C at switch-on."),
+            Some(seconds) => {
+                let elapsed = if seconds < 90. {
+                    format!("{seconds:.1} s")
+                } else {
+                    format!("{:.1} min", seconds / 60.)
+                };
+                format!("The hottest part is estimated to reach {target_c} °C {elapsed} after switch-on.")
+            }
+            None => format!("The hottest part stays below {target_c} °C during the simulated warm-up."),
+        });
         ui.label("Switched on, then off: how far each has got to its settled temperature");
-        chart(ui, warm, cool, case.ambient_c);
+        chart(ui, warm, cool, case.ambient_c, crossing);
+    }
+    if power > 0. {
         let minutes = |s: Option<f64>| {
             s.map_or("—".into(), |s| {
                 if s < 90. {
@@ -493,8 +556,6 @@ fn results(
             minutes(warm.air_time_to(0.9)),
             minutes(cool.air_time_to(0.9)),
         ));
-    } else {
-        ui.weak("Give a part some watts to see temperatures.");
     }
     ui.weak("Estimate for still room air and simple shapes: expect the rise within about ±30%.");
 }
@@ -502,7 +563,7 @@ fn results(
 /// The warm-up curve, then the cool-down curve after it, each drawn as how far
 /// it has got (0% at room temperature, 100% settled), so a tiny hot part and
 /// the slow box air share one chart.
-fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
+fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64, crossing: Option<Crossing>) {
     let (response, painter) =
         ui.allocate_painter(Vec2::new(ui.available_width(), 90.), Sense::hover());
     let rect = response.rect.shrink(4.);
@@ -527,6 +588,7 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
     );
     let part = Color32::from_rgb(240, 120, 70);
     let air = Color32::LIGHT_BLUE;
+    let share = |temp: f64, settled: f64| (temp - ambient) / (settled - ambient).max(1e-9);
     for (curve, offset) in [(warm, 0.), (cool, span)] {
         for (values, colour) in [(&curve.hottest_c, part), (&curve.air_c, air)] {
             // Settled temperature: the end of the warm-up, the start of the cool-down.
@@ -537,13 +599,12 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
             }
             .copied()
             .unwrap_or(ambient);
-            let rise = (settled - ambient).max(1e-9);
             painter.add(egui::Shape::line(
                 curve
                     .times_s
                     .iter()
                     .zip(values)
-                    .map(|(&s, &t)| point(offset + s, (t - ambient) / rise))
+                    .map(|(&s, &t)| point(offset + s, share(t, settled)))
                     .collect(),
                 Stroke::new(2., colour),
             ));
@@ -584,12 +645,95 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
         "■ air".into(),
         air,
     );
+    if let Some(hit) = crossing {
+        let settled = warm.hottest_c.last().copied().unwrap_or(ambient);
+        let sample_share = |i| share(warm.hottest_c[i], settled).clamp(0., 1.);
+        let before = sample_share(hit.end_sample.saturating_sub(1));
+        let after = sample_share(hit.end_sample);
+        let at = point(hit.time_s, before + hit.fraction * (after - before));
+        painter.circle(at, 4., part, Stroke::new(1.5, ui.visuals().text_color()));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::print_profile::MATERIALS;
+
+    fn warm_curve(times_s: &[f64], hottest_c: &[f64]) -> Curve {
+        Curve {
+            times_s: times_s.to_vec(),
+            hottest_c: hottest_c.to_vec(),
+            air_c: vec![40.; times_s.len()],
+        }
+    }
+
+    fn crossing_time(warm: &Curve, target_c: f64) -> Option<f64> {
+        first_crossing(warm, target_c).map(|hit| hit.time_s)
+    }
+
+    #[test]
+    fn heat_countdown_interpolates_between_samples() {
+        let warm = warm_curve(&[0., 20.], &[40., 60.]);
+        let hit = first_crossing(&warm, 50.).unwrap();
+        assert_eq!(hit.time_s, 10.);
+        assert_eq!(hit.end_sample, 1);
+        assert_eq!(hit.fraction, 0.5);
+    }
+
+    #[test]
+    fn heat_countdown_hits_exact_samples() {
+        let warm = warm_curve(&[0., 10., 20.], &[40., 50., 60.]);
+        assert_eq!(crossing_time(&warm, 50.), Some(10.));
+        assert_eq!(crossing_time(&warm, 60.), Some(20.));
+    }
+
+    #[test]
+    fn heat_countdown_starts_at_zero_for_limits_already_reached() {
+        let warm = warm_curve(&[0., 20.], &[40., 60.]);
+        assert_eq!(crossing_time(&warm, 40.), Some(0.));
+        assert_eq!(crossing_time(&warm, 35.), Some(0.));
+    }
+
+    #[test]
+    fn heat_countdown_stays_within_the_simulated_window() {
+        let warm = warm_curve(&[0., 20.], &[40., 60.]);
+        assert_eq!(crossing_time(&warm, 65.), None);
+    }
+
+    #[test]
+    fn heat_countdown_uses_the_first_crossing() {
+        let warm = warm_curve(&[0., 10., 20., 30.], &[40., 60., 40., 50.]);
+        assert_eq!(crossing_time(&warm, 50.), Some(5.));
+    }
+
+    #[test]
+    fn heat_countdown_marks_the_warm_up_line() {
+        let warm = warm_curve(&[0., 10., 20.], &[40., 60., 50.]);
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                chart(ui, &warm, &warm, 40., first_crossing(&warm, 50.));
+            });
+        });
+        let line = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) => Some(&path.points),
+                _ => None,
+            })
+            .unwrap();
+        let marker = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) => Some(circle.center),
+                _ => None,
+            })
+            .unwrap();
+        assert!((marker - line[0].lerp(line[1], 0.5)).length() < 0.01);
+    }
 
     #[test]
     fn a_box_flatter_than_the_thinnest_wall_is_measured_without_crashing() {
