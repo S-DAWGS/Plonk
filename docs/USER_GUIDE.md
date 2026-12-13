@@ -232,3 +232,7 @@ Open **Simulation → Heat**, mark your parts as **Inside** and give one some wa
 ### Tipping estimate
 
 Open **Simulation → Tipping** and select one solid. The displayed angle estimates when gravity alone would tip a uniform-density body over the nearest edge of its axis-aligned XY bounding footprint. It is a rough geometry estimate: desks have friction, real parts flex, and cable pulls or added components can move the centre of mass substantially. Do not treat it as a safety rating.
+
+## Inspector groups
+
+The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown. Click **Pin** on a group to keep it showing even when it's empty. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.

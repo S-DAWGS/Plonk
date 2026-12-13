@@ -18,6 +18,7 @@ mod fit_check;
 mod flow;
 mod history;
 mod inspector;
+mod inspector_groups;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod menu_commands;
@@ -302,6 +303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     );
     let mut inspector = inspector::Inspector::default();
+    inspector.use_saved_layout();
     let mut constraint_panel = constraints::Panel::default();
     let mut shelf = toolbox::Shelf::default();
     let mut render_panel = render_studio::Panel::default();

@@ -20,6 +20,9 @@ pub struct Inspector {
     fields: [String; 3],
     show_balance_dot: bool,
     history: crate::history::History,
+    layout: crate::inspector_groups::Layout,
+    /// Save the group layout to inspector.txt when it changes (off in tests).
+    persist: bool,
 }
 
 impl Inspector {
@@ -243,28 +246,138 @@ impl Inspector {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
-        let all = self.all(doc);
-        if all.len() >= 2 {
-            self.align.ui(ui, doc, kernel, &all);
-            ui.separator();
+    /// Load the saved group layout and keep saving it when it changes.
+    pub fn use_saved_layout(&mut self) {
+        self.layout = crate::inspector_groups::Layout::load();
+        self.persist = true;
+    }
+
+    fn save_layout(&self) {
+        if self.persist {
+            self.layout.save();
         }
-        self.draw_body(ui, doc, kernel);
-        ui.separator();
-        self.gear.ui(ui, doc, kernel);
-        ui.separator();
-        self.battery_holder.ui(ui, doc, kernel);
-        if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
-            if all.len() == 1 {
-                ui.separator();
-                self.mold.ui(ui, doc, kernel, id);
-                ui.separator();
-                self.text.ui(ui, doc, kernel, id);
-                self.measured.ui(ui, doc, id);
-            }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+        use crate::inspector_groups::{sections_in, section_applies, Context};
+        let all = self.all(doc);
+        let selected = self.selected.filter(|&id| doc.index_of(id).is_some());
+        let cx = Context { bodies: all.len() };
+        let before = self.layout.clone();
+        ui.horizontal(|ui| {
+            ui.weak("Groups");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("⋯", |ui| {
+                    if ui.button("Expand all").clicked() {
+                        self.layout.expand_all();
+                        ui.close_menu();
+                    }
+                    if ui.button("Collapse all").clicked() {
+                        self.layout.collapse_all();
+                        ui.close_menu();
+                    }
+                    if ui.button("Reset layout").clicked() {
+                        self.layout.reset();
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
+        if selected.is_none() {
+            ui.weak("Select a body to inspect it.");
+        }
+        for group in self.layout.visible(cx) {
             ui.separator();
-            if self.history.ui(ui, doc, kernel, id) {
-                self.reset(doc);
+            let open = self.layout.is_open(group);
+            ui.horizontal(|ui| {
+                let arrow = if open { "▾" } else { "▸" };
+                let title = egui::RichText::new(format!("{arrow} {}", group.name())).strong();
+                if ui.add(egui::Button::new(title).frame(false)).clicked() {
+                    self.layout.set_open(group, !open);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pinned = self.layout.is_pinned(group);
+                    if ui
+                        .selectable_label(pinned, "Pin")
+                        .on_hover_text("Keep this group showing even when it has nothing for the selection.")
+                        .clicked()
+                    {
+                        self.layout.set_pinned(group, !pinned);
+                    }
+                });
+            });
+            if !open {
+                continue;
+            }
+            let mut any = false;
+            for section in sections_in(group) {
+                if !section_applies(section, cx) {
+                    continue;
+                }
+                if any {
+                    ui.separator();
+                }
+                any = true;
+                self.draw_section(ui, doc, kernel, section, selected, &all);
+            }
+            if !any {
+                ui.weak("Nothing here for this selection.");
+            }
+        }
+        if self.layout != before {
+            self.save_layout();
+        }
+    }
+
+    fn draw_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        kernel: &OcctKernel,
+        section: crate::inspector_groups::Section,
+        selected: Option<BodyId>,
+        all: &[BodyId],
+    ) {
+        use crate::inspector_groups::Section;
+        match section {
+            Section::Align => {
+                self.align.ui(ui, doc, kernel, all);
+            }
+            Section::Size => self.draw_body(ui, doc, kernel),
+            Section::Measurements => self.draw_measurements(ui, doc, kernel),
+            Section::Gear => self.gear.ui(ui, doc, kernel),
+            Section::BatteryHolder => self.battery_holder.ui(ui, doc, kernel),
+            Section::Mold => {
+                if let Some(id) = selected {
+                    self.mold.ui(ui, doc, kernel, id);
+                }
+            }
+            Section::Text => {
+                if let Some(id) = selected {
+                    self.text.ui(ui, doc, kernel, id);
+                }
+            }
+            Section::MeasuredScale => {
+                if let Some(id) = selected {
+                    self.measured.ui(ui, doc, id);
+                }
+            }
+            Section::History => {
+                if let Some(id) = selected {
+                    if self.history.ui(ui, doc, kernel, id) {
+                        self.reset(doc);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_measurements(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel) {
+        let Some(index) = self.index(doc) else { return };
+        match kernel.evaluate(&doc.bodies()[index]).as_ref() {
+            Ok(solid) => self.metrics(ui, solid, doc, kernel),
+            Err(e) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, e);
             }
         }
     }
@@ -310,7 +423,6 @@ impl Inspector {
                         }
                     });
                     ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
-                    self.metrics(ui, solid, doc, kernel);
                 }
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
@@ -353,16 +465,6 @@ impl Inspector {
                 });
             }
         });
-        // Re-read the index: Apply may have replaced the body.
-        if let Some(index) = self.index(doc) {
-            let shape = kernel.evaluate(&doc.bodies()[index]);
-            match shape.as_ref() {
-                Ok(solid) => self.metrics(ui, solid, doc, kernel),
-                Err(e) => {
-                    ui.colored_label(egui::Color32::LIGHT_RED, e);
-                }
-            }
-        }
     }
 
     fn metrics(
@@ -373,7 +475,6 @@ impl Inspector {
         kernel: &OcctKernel,
     ) {
         let facts = &shape.facts;
-        ui.separator();
         ui.strong("Volume");
         ui.label(format!("{:.3} mm³", facts.volume));
         if let Some([x, y, z]) = shape.balance_point() {
