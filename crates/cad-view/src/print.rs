@@ -2146,7 +2146,7 @@ mod tests {
         (send, stop)
     }
 
-    fn draw_once(panel: &mut Panel, doc: &Document, kernel: &OcctKernel) {
+    fn draw_once(panel: &mut Panel, doc: &Document, kernel: &crate::test_engine::TestKernel) {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| { panel.draw(ctx, doc, kernel, &[]); });
     }
@@ -2154,7 +2154,7 @@ mod tests {
     #[test]
     fn changing_tilt_discards_a_completed_preview_before_it_is_drawn() {
         let doc = block_doc();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
         let (send, stop) = running_preview(&mut panel, &doc, &[]);
         send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
@@ -2168,7 +2168,7 @@ mod tests {
     #[test]
     fn a_finished_preview_is_shown_as_the_slicing_thread_prepared_it() {
         let doc = block_doc();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
         let (send, _) = running_preview(&mut panel, &doc, &[]);
         let prepared = crate::print_preview::prepare(ONE_WALL, Some(([10., 20., 0.], [40., 40., 5.])));
@@ -2188,7 +2188,7 @@ mod tests {
     #[test]
     fn preview_errors_and_a_lost_worker_are_shown() {
         let doc = block_doc();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
         let (send, _) = running_preview(&mut panel, &doc, &[]);
         send.send(Err("CuraEngine did not finish within two minutes.".into())).unwrap();
@@ -2246,7 +2246,7 @@ mod tests {
 
     #[test]
     fn the_print_set_is_kept_until_the_parts_or_tilt_change() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = block_doc();
         doc.add(Body::new([50., 0., 0.], [5.; 3]).unwrap());
         let ids: Vec<_> = doc.ids().collect();
@@ -2408,7 +2408,7 @@ mod tests {
         }
         let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
-        let output = cad_io::write_3mf(&set, &OcctKernel::default()).unwrap();
+        let output = cad_io::write_3mf(&set, &crate::test_engine::kernel()).unwrap();
         assert_eq!(output.objects, 2);
         for name in ["Switch housing", "Snap insert"] {
             assert!(output.bytes.windows(name.len()).any(|w| w == name.as_bytes()));
@@ -2433,7 +2433,7 @@ mod tests {
 
     #[test]
     fn tilt_is_for_printing_only_and_never_changes_the_model() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block_doc();
         let before = (doc.bodies().to_vec(), doc.history_depth());
         let mut panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
@@ -2456,7 +2456,7 @@ mod tests {
 
     #[test]
     fn exported_mesh_is_the_tilted_part() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block_doc();
         let panel = Panel { workspace: true, tilt: [0., 90.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
@@ -2506,7 +2506,7 @@ mod tests {
             doc.set_body_info(id, info);
         }
         let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let root = std::env::temp_dir();
         let folder = Scratch::new(&root).unwrap();
         assert_eq!(panel.export_each_body(&doc, &kernel, &[], folder.path()).unwrap(), 2);
@@ -2530,7 +2530,7 @@ mod tests {
 
     #[test]
     fn custom_beds_check_the_fit_but_never_make_g_code() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 300., 20., 5.).unwrap());
         // Too wide for the Ender-3, fine on a 350 mm custom bed.
@@ -2565,7 +2565,7 @@ mod tests {
 
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 190., 20., 5.).unwrap());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel { workspace: true, ..Panel::default() };
         panel.apply_bed_settings(settings.clone());
         let bounds = panel.print_bounds(&doc, &[], &kernel);
@@ -2732,7 +2732,7 @@ mod tests {
     #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn slice_a_fit_coupon_with_installed_cura() {
         // The switch enclosure's knob-in-slot check, as a printable coupon.
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (doc, study) = cad_fit::demo::switch_enclosure();
         let fit = &study.fits[0];
         let part = |i: usize| {

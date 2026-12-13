@@ -801,7 +801,7 @@ mod tests {
     #[test]
     #[ignore = "timing, run by hand"]
     fn frame_cost() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = busy_scene();
         let camera = Camera::default();
         let view = View::new(doc.bodies(), &camera, 1.5);
@@ -1007,7 +1007,7 @@ mod tests {
                     ((y - 5.) / 10. * 0.53) as f32,
                 ]
             };
-            let kernel = cad_occt::OcctKernel::default();
+            let kernel = crate::test_engine::kernel();
             for _ in 0..3 {
                 let projection = vertices(doc.ids().zip(doc.bodies()), &kernel, &top, 1., None);
                 assert_eq!(
@@ -1039,7 +1039,7 @@ mod tests {
     fn angled_pick_reports_occt_faces_and_history_reuses_the_boolean() {
         let mut doc =
             cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let id = doc.id_at(0).unwrap();
         let mut inspector = crate::inspector::Inspector::default();
         let mut camera = Camera::default();

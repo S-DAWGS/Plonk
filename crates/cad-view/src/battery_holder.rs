@@ -334,7 +334,6 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
 
     fn close(a: f64, b: f64) -> bool {
@@ -442,7 +441,7 @@ mod tests {
 
     #[test]
     fn small_solid_is_valid_and_hollow() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let s = Settings { count: 1, ..Settings::default() };
         let body = build(&s).unwrap();
         let v = kernel.evaluate(&body).as_ref().as_ref().unwrap().facts.volume;
@@ -452,7 +451,7 @@ mod tests {
 
     #[test]
     fn adding_a_holder_is_one_named_undo() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let id = add(&mut doc, &kernel, &Settings { count: 2, ..Settings::default() }).unwrap();
         assert_eq!(doc.body_info(id).name, "Battery holder 2x AA");

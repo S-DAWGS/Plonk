@@ -547,12 +547,11 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
 
 #[cfg(test)]
 mod measured_tests {
-    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]
     fn measured_part_samples_export_as_closed_stl_and_three_named_3mf_objects() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         for shape in [SampleShape::Socket, SampleShape::Peg] {
             let doc = samples_document(measured_fit::samples(shape, 20., 0.2, 0.1, 6.).unwrap());
             let bytes = sample_bytes(&doc, &kernel, "stl").unwrap();

@@ -516,7 +516,6 @@ fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
 #[cfg(test)]
 mod pipe_tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     fn path(points: &[Point]) -> Vec<Curve> {
         points
@@ -541,7 +540,7 @@ mod pipe_tests {
         assert!(matches!(curves[1], Curve::Arc { .. }));
         let body = tool.candidate(&doc).unwrap().unwrap();
         for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
-            let kernel = OcctKernel::with_engine(engine);
+            let kernel = crate::engine_setting::make_kernel(engine);
             let solid = kernel.evaluate(&body);
             let facts = &solid.as_ref().as_ref().unwrap().facts;
             let radius = tool.diameter / 2.;

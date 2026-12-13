@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn targets_include_corners_midpoints_and_hole_centres() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let all = targets(&block(), &kernel);
         let has = |p: Point, k: SnapKind| {
             all.iter()
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn near_a_corner_the_point_jumps_onto_it() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
         let all = targets(&doc, &kernel);
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn aligning_with_two_midpoints_centres_a_hole_on_the_top_face() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc =
             Document::from_bodies(vec![Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap()]);
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -510,7 +510,7 @@ mod tests {
     fn hidden_points_off_the_plane_are_ignored() {
         // Over the top face, right next to where the hidden back vertical edge's
         // midpoint (0, 10, 4) appears on screen: no jump, no alignment with it.
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 832. / 624.);
         let all = targets(&doc, &kernel);

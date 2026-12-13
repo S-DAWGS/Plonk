@@ -1621,7 +1621,7 @@ mod tests {
             cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap(),
         );
         let mut doc = cad_model::Document::default();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         workspace.sync_board(&mut doc, &kernel).unwrap();
         workspace.board.selected = Some(0);
         let ctx = egui::Context::default();
@@ -1681,7 +1681,7 @@ mod tests {
         // Reentering Electronics must not replace an edited board after an error.
         workspace.use_scene_board(&doc);
         assert_eq!(workspace.pcb.thickness_mm, 2.);
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         assert!(workspace.sync_board(&mut doc, &kernel).unwrap().is_some());
         assert!(!workspace.board_dirty());
         assert_eq!(crate::board::scene_board(&doc).unwrap().thickness_mm, 2.);
@@ -1814,7 +1814,7 @@ mod tests {
         let board = text.trim_end().strip_suffix(')').unwrap();
         let text = format!("{board}\n{zone}\n{silk}\n{extra}\n)\n");
         let mut doc = cad_model::Document::default();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         crate::board::import(&mut doc, &kernel, &text, "test").unwrap();
 
         let mut workspace = Workspace::default();
@@ -2142,7 +2142,7 @@ mod tests {
 
     #[test]
     fn a_part_moved_in_3d_doesnt_make_the_schematic_look_unsent() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut workspace = sent_example();
         workspace.scene_board_snapshot = workspace.pcb.clone();
         assert!(!stale(&workspace));

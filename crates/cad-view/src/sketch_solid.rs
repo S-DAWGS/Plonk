@@ -231,7 +231,6 @@ pub fn area_readout(ui: &mut egui::Ui, curves: &[Curve]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
         Curve::Line { a: [a[0], a[1], 0.], b: [b[0], b[1], 0.] }
@@ -248,7 +247,7 @@ mod tests {
 
     #[test]
     fn a_square_with_a_circle_inside_becomes_a_washer() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut curves = square(0., 0., 30.);
         curves.push(Curve::Circle { centre: [15., 15., 0.], normal: [0., 0., 1.], radius: 5. });
         let body = solid(&curves, 1, 4.).unwrap();

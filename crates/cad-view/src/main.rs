@@ -47,6 +47,8 @@ mod outliner;
 #[cfg(test)]
 mod plop_seam_tests;
 #[cfg(test)]
+mod test_engine;
+#[cfg(test)]
 mod weld_speed_tests;
 mod part_tester;
 mod print;

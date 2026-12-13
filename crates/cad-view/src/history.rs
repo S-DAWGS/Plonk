@@ -205,12 +205,11 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
     use cad_model::Point;
 
     #[test]
     fn edit_and_remove_steps_rebuild_the_body() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let hole = |d: f64| Feature::Hole {
             centre: [10., 5., 8.],
             direction: [0., 0., -1.],

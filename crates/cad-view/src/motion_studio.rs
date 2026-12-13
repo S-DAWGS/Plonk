@@ -551,7 +551,6 @@ impl PartCache {
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
 
     const EXAMPLE: &str = "../../examples/switch-enclosure.cadscene";
@@ -592,7 +591,7 @@ mod tests {
         assert_eq!(doc.body_info(study.joints[0].0).name, "Lid");
 
         // What the panel works out for the lid, through the same calls.
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut studio = MotionStudio {
             open: true,
             chosen: Some(study.joints[0].0),

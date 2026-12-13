@@ -658,7 +658,7 @@ mod tests {
     }
 
     fn block() -> (Document, OcctKernel, View, Projection, BodyId) {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);

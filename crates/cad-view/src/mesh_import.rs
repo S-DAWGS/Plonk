@@ -249,7 +249,7 @@ mod tests {
     fn imports_into_current_scene_with_one_undo_and_round_trips_for_print() {
         let path = std::env::temp_dir().join(format!("plonk-drop-{}.STL", std::process::id()));
         let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10., 12., 15.]).unwrap()]);
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
         std::fs::write(&path, bytes).unwrap();
         let batch = load(

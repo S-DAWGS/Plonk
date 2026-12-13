@@ -560,7 +560,6 @@ pub fn body_triangles(kernel: &dyn Plop, body: &cad_model::Body) -> Vec<[[f64; 3
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
     use crate::camera::Camera;
     use cad_model::Body;
@@ -741,7 +740,7 @@ G1 X110 Y105 E5
 
     #[test]
     fn layer_lines_ring_a_block_and_overhangs_are_found() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let block = Body::new([0.; 3], [10., 10., 2.]).unwrap();
         let tris = body_triangles(&kernel, &block);
         let (lines, every) = layer_lines(&tris, 0.2, 600);

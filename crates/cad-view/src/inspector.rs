@@ -592,7 +592,7 @@ mod tests {
         let solid = Body::new([0.; 3], [2.; 3]).unwrap();
         let (a, b, c, d) = ([0.; 3], [2., 0., 0.], [0., 2., 0.], [0., 0., 2.]);
         let stl = Body::imported_mesh([[a, c, b], [a, b, d], [a, d, c], [b, c, d]]).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mesh = kernel.evaluate(&stl);
         assert!(mesh.as_ref().as_ref().unwrap().facts.volume > 0.);
         let doc = Document::from_bodies(vec![solid, stl]);
@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(reopened.bodies()[0].size(), [60., 32., 5.]);
         let mut obj = Vec::new();
         // Export both boxes through the same kernel as the viewport.
-        cad_io::write_obj(&reopened, &OcctKernel::default(), &mut obj).unwrap();
+        cad_io::write_obj(&reopened, &crate::test_engine::kernel(), &mut obj).unwrap();
         let obj = std::str::from_utf8(&obj).unwrap();
         assert_eq!(
             obj.lines().filter(|line| line.starts_with("v ")).count(),
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn drilled_block_inspector_reports_the_occt_solid() {
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut editor = Inspector::default();
         editor.select(
             &doc,

@@ -446,7 +446,7 @@ mod tests {
             ..Default::default()
         };
         editor.preset(&mut doc, id, &[(0, 0., 0.), (2000, 12., 90.)]);
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut display = crate::display_mesh::DisplayMeshes::default();
         let view = View::new(doc.bodies(), &Default::default(), 1.);
         editor.toggle_play(&doc, 0.);

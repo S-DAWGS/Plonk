@@ -278,7 +278,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     fn volume(kernel: &dyn Plop, body: &Body) -> f64 {
         kernel.facts(body).unwrap().volume
@@ -286,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_two_piece_mold_holds_the_part_shape() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let settings = Settings {
             margin: 5.,
@@ -309,7 +308,7 @@ mod tests {
 
     #[test]
     fn pour_vents_and_pins_change_the_halves_as_expected() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let plain = Settings { margin: 6., pour: 0., vent: 0., keys: false, spread: false, ..Settings::default() };
         let full = Settings { margin: 6., keys: true, spread: true, ..Settings::default() };
@@ -327,7 +326,7 @@ mod tests {
 
     #[test]
     fn an_open_top_mold_and_bad_settings() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let open = make(&kernel, &part, Settings { two_piece: false, margin: 4., ..Settings::default() }).unwrap();
         assert_eq!(open.pieces.len(), 1);
@@ -339,7 +338,7 @@ mod tests {
 
     #[test]
     fn adding_a_mold_is_one_undo_step_on_its_own_layer() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [12.; 3]).unwrap());
         let part = doc.id_at(0).unwrap();

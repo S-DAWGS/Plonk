@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(doc.body_info(id).layer, cad_model::PARTS_LAYER);
 
         // With a PCB in the scene, its layer is off limits both ways.
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let pcb = cad_pcb::Pcb::rectangle(20., 10.);
         crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
         let board_layer = doc

@@ -587,7 +587,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     const LOGO: &str = include_str!("../../../examples/logo/plonk-logo.cadscene");
 
@@ -595,7 +594,7 @@ mod tests {
     fn the_logo_fixture_is_one_clean_solid() {
         let doc = cad_io::decode(LOGO).unwrap();
         assert_eq!(doc.bodies().len(), 1);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let e = kernel.evaluate(&doc.bodies()[0]);
         let facts = &e.as_ref().as_ref().unwrap().facts;
         assert!(facts.valid && facts.solids == 1);
@@ -697,7 +696,7 @@ mod tests {
             ..Settings::drafting()
         };
         let job = job(&doc, &crate::camera::Camera::default(), &settings).unwrap();
-        let (raster, png) = render(&job, &OcctKernel::default()).unwrap();
+        let (raster, png) = render(&job, &crate::test_engine::kernel()).unwrap();
         assert_eq!([raster.width, raster.height], [1024, 1024]);
         assert_eq!(raster.rgba[3], 0);
         assert!(raster.rgba.chunks_exact(4).filter(|p| p[3] == 255).count() > 100_000);
@@ -712,7 +711,7 @@ mod tests {
     #[ignore = "needs the Mac's GPU"]
     fn renders_natively_with_and_without_guides() {
         let doc = cad_io::decode(LOGO).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let out = std::env::var_os("PLONK_RENDER_OUT").map(std::path::PathBuf::from);
         let camera = crate::camera::Camera::default();
         for (suffix, size) in [("square", [1024, 1024]), ("wide", [1360, 640]), ("tall", [640, 1360])] {

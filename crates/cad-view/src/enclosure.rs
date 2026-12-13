@@ -715,7 +715,7 @@ mod tests {
     use super::*;
 
     /// The demo base's inside floor, found the way a click would find it.
-    fn floor(doc: &Document, kernel: &OcctKernel) -> (BodyId, FaceId) {
+    fn floor(doc: &Document, kernel: &crate::test_engine::TestKernel) -> (BodyId, FaceId) {
         let base = doc.id_at(0).unwrap();
         let evaluated = kernel.evaluate(&doc.bodies()[0]);
         let solid = evaluated.as_ref().as_ref().unwrap();
@@ -742,7 +742,7 @@ mod tests {
 
     #[test]
     fn bosses_and_lid_holes_undo_together() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
         let t = target(&doc, &kernel, base, face).expect("the floor is flat");
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn failed_lid_cut_leaves_both_bodies_unchanged() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
         let t = target(&doc, &kernel, base, face).unwrap();
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn mounting_slot_undo_restores_the_body() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
         let t = target(&doc, &kernel, base, face).unwrap();
@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn a_snap_clip_is_one_undo_step() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
         let t = target(&doc, &kernel, base, face).unwrap();

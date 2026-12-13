@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn drilled_block_retains_an_open_bore_and_solves() {
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let evaluated = kernel.evaluate(&doc.bodies()[0]);
         let mesh = &evaluated.as_ref().as_ref().unwrap().mesh.mesh;
         let shapes = vec![mesh

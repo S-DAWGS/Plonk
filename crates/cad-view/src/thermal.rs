@@ -861,7 +861,6 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64, crossing: 
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
     use crate::print_profile::MATERIALS;
 
@@ -991,7 +990,7 @@ mod tests {
         let mut doc = Document::default();
         doc.add(cad_model::Body::new([0.; 3], [40., 40., 0.5]).unwrap());
         doc.add(cad_model::Body::new([10., 10., 0.], [5., 5., 0.4]).unwrap());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel::default();
         panel.roles.insert(doc.id_at(0).unwrap(), Role::Box);
         panel.roles.insert(doc.id_at(1).unwrap(), Role::Inside);
@@ -1002,7 +1001,7 @@ mod tests {
     #[test]
     fn the_switch_box_is_measured_and_warms_its_knob() {
         let (doc, _) = cad_fit::demo::switch_enclosure();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut panel = Panel::default();
         panel.guess_roles(&doc);
         let roles: Vec<_> = doc.ids().map(|id| panel.roles[&id]).collect();

@@ -774,7 +774,7 @@ meta 0 1 Heater
         };
         panel.job = Some(
             panel
-                .start(enclosure, &cad_occt::OcctKernel::default(), &egui::Context::default())
+                .start(enclosure, &crate::test_engine::kernel(), &egui::Context::default())
                 .unwrap(),
         );
         let result = panel

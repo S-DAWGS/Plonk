@@ -1157,7 +1157,7 @@ mod tests {
     fn copy_button_requires_two_picked_points_and_copies_the_values() {
         let ctx = egui::Context::default();
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut model = Modeling::default();
         model.measure_tool();
         let a = [0.; 3];
@@ -1203,7 +1203,7 @@ mod tests {
             Curve::Line { a: [0., 5., 0.], b: [0., 0., 0.] },
             Curve::Line { a: [20., 0., 0.], b: [22., 0., 0.] },
         ]).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut model = Modeling { tool: Tool::SketchLine { plane: None }, ..Modeling::default() };
         let frame = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); });

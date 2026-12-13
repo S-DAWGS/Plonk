@@ -567,12 +567,11 @@ fn box_around(low: Point, high: Point, clearance: f64, wall: f64) -> Result<Body
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
     use std::io::Cursor;
 
     #[test]
     fn a_case_has_a_cable_hole_and_a_lid_that_drops_in() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let volume = |b: &Body| cad_plop::Plop::facts(&kernel, b).unwrap().volume;
         let (low, high) = ([-41., -25., 0.], [41., 25., 18.]);
         let plain = box_around(low, high, 1., 2.).unwrap();
@@ -707,7 +706,7 @@ mod tests {
     fn enclosure_has_clearance_and_two_mm_walls() {
         let body = box_around([-41., -25., 0.], [41., 25., 18.], 1., 2.).unwrap();
         assert_eq!(body.bounds(), ([-44., -28., -3.], [44., 28., 21.]));
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let evaluated = kernel.evaluate(&body);
         let result = evaluated.as_ref().as_ref().unwrap();
         let facts = &result.facts;

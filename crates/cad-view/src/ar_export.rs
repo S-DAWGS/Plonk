@@ -171,7 +171,6 @@ fn write_stage(mut out: impl Write, meshes: &[Rc<Mesh>], placement: Placement) -
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Body;
 
@@ -185,7 +184,7 @@ mod tests {
         let mut hidden = doc.body_info(ids[1]);
         hidden.visible = false;
         doc.set_body_info(ids[1], hidden);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let meshes = visible_meshes(&doc, &[], &kernel).unwrap();
         assert_eq!(meshes.len(), 1);
         assert!(visible_meshes(&doc, &ids[1..], &kernel).is_err());
@@ -207,7 +206,7 @@ mod tests {
         let dir = Scratch::new(&std::env::temp_dir()).unwrap();
         let path = dir.path().join("drilled block.usdz");
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let count = export(&doc, &[], &OcctKernel::default(), &path).unwrap();
+        let count = export(&doc, &[], &crate::test_engine::kernel(), &path).unwrap();
         assert_eq!(count, 1);
         let result = Command::new("/usr/bin/usdchecker")
             .args(["--arkit", "--strict"])
@@ -222,7 +221,7 @@ mod tests {
         );
         if let Some(output) = std::env::var_os("CASCADE_AR_TEST_OUTPUT") {
             let test = Document::from_bodies(vec![Body::new([0.; 3], [100., 40., 30.]).unwrap()]);
-            export(&test, &[], &OcctKernel::default(), Path::new(&output)).unwrap();
+            export(&test, &[], &crate::test_engine::kernel(), Path::new(&output)).unwrap();
         }
     }
 }

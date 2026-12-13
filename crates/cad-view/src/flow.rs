@@ -495,7 +495,6 @@ fn default_inlet(doc: &Document, selected: Option<BodyId>) -> Inlet {
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]
@@ -516,7 +515,7 @@ mod tests {
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
         doc.add(Body::new([0., -3., 0.], [10., 2., 10.]).unwrap());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut inlet = default_inlet(&doc, None);
         inlet.source = [5., -10., 5.];
         let mut preview = Preview {
@@ -537,7 +536,7 @@ mod tests {
 
     #[test]
     fn inlet_clearance_flags_nearby_wall_and_leaves_open_path_clear() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut inlet = Inlet {
             source: [5., 0., 5.],
             yaw_deg: 90.,

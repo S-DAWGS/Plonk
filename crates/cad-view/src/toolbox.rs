@@ -1227,7 +1227,6 @@ fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>, tooltips: boo
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]
@@ -1237,7 +1236,7 @@ mod tests {
         assert!(cable_clip_opening(f64::NAN).is_err());
 
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let settings = CableClipSettings { count: 4, spacing: 12., ..Default::default() };
         let ids = add_cable_clips(&mut doc, &kernel, settings).unwrap();
         assert_eq!(ids.len(), 4);

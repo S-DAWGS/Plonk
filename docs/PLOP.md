@@ -200,14 +200,24 @@ First slice (done):
   - Uses went from 287 to 275. Tests build `OcctKernel` as `cad_occt::OcctKernel`
     inline. New test: `facts_carry_the_manifold_flag_and_version_text`.
 
-### What's left (after slice 11: 275 lines)
+- Twelfth slice (done): one test-only helper, `test_engine.rs` in `cad-view`
+  (`kernel()` and `type TestKernel`, both through `engine_setting::Kernel`).
+  Test modules (and `modeling/tests.rs`) now call `crate::test_engine::kernel()`,
+  `&TestKernel` and `engine_setting::make_kernel` instead of naming
+  `OcctKernel`. Mechanical: test behaviour is the same.
+  - Uses went from 275 to 82. The helper file itself has no direct lines.
+  - Left in tests: `#[cfg(test)]` helper functions outside a test module
+    (for example `print::fit`) and `weld_speed_tests.rs`.
 
-Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`, about 47 in
-program code and about 256 in tests (tests build their own `OcctKernel`).
+### What's left (after slice 12: 82 lines)
+
+Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`; nearly all are
+now program code. Tests go through `test_engine`. The per-file counts below
+are from slice 11 and are now much lower for test-heavy files.
 
 | File | Lines | What it needs |
 |---|---|---|
-| `modeling/tests.rs` | 60 | Tests only. Need a `Plop` test engine builder, one helper instead of 60 `OcctKernel::default()` |
+| `modeling/tests.rs` | 0 | Done in slice 12 (`test_engine::kernel()`) |
 | `print.rs` | 28 | `steepest_overhang` done in slice 10; the rest is `fit`/`solid_bounds`/`prepared` (pass the kernel to `mold::bounds` and others) and tests |
 | `files.rs` | 17 | 1 in code; STEP import/export (`import_step`, `write_step`) and booleans: needs the file and combine calls on the trait |
 | `modeling.rs` | 14 | `use` line, editing calls (`evaluate`, booleans, `suggest_round`) and tests |
@@ -224,7 +234,7 @@ Next sessions, in order of payoff:
 2. (Done in slice 9: `engine_setting::make_engine`.)
 3. Widen the trait with the editing calls (`fillet`, `shell`, booleans,
    `placed`) and STEP files, then the remaining big files.
-4. Last: tests, with a shared test-engine helper.
+4. (Done in slice 12: tests use `test_engine`.)
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

@@ -677,7 +677,6 @@ pub fn export_text(doc: &Document) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Tessellator;
     use cad_pcb::library::part;
@@ -708,7 +707,7 @@ mod tests {
 
     #[test]
     fn a_board_becomes_bodies_that_evaluate() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let built = build(&sample(), &kernel).unwrap();
         // Board, USB-C, resistor, header, chip underneath (holes have no height).
         let names: Vec<_> = built.pieces.iter().map(|p| p.name.as_str()).collect();
@@ -775,7 +774,7 @@ mod tests {
 
     #[test]
     fn the_whole_board_copies_as_one_ordinary_part() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         import(&mut doc, &kernel, &kicad::write(&sample()), "demo").unwrap();
         let count = doc.bodies().len();
@@ -797,7 +796,7 @@ mod tests {
     fn importing_keeps_the_file_and_is_one_undo_step() {
         let text = kicad::write(&sample());
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let message = import(&mut doc, &kernel, &text, "demo.kicad_pcb").unwrap();
         assert!(message.contains("50.0 × 30.0 mm board"), "{message}");
         assert_eq!(doc.bodies().len(), 5);
@@ -820,7 +819,7 @@ mod tests {
         pcb.footprints[2].reference = "R?".into();
         let text = kicad::write(&pcb);
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let message = import(&mut doc, &kernel, &text, "demo.kicad_pcb").unwrap();
         assert!(message.contains("Renamed references: R1 → R1_2, R? → R2"), "{message}");
         let exported = kicad::read(&export_text(&doc).unwrap()).unwrap();
@@ -831,7 +830,7 @@ mod tests {
 
     #[test]
     fn an_edited_board_comes_back_where_it_was() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [5., 5., 5.]).unwrap());
         import(&mut doc, &kernel, &kicad::write(&sample()), "demo").unwrap();
@@ -881,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_board_keeps_its_rotation_after_reopening_and_editing() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         import(&mut doc, &kernel, &kicad::write(&sample()), "sample").unwrap();
         let motion = Motion::rotation(2, 133., [0.; 3])
@@ -930,7 +929,7 @@ mod tests {
     #[ignore]
     fn write_board_example() {
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         import(&mut doc, &kernel, &kicad::write(&sample()), "usb-led").unwrap();
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -948,7 +947,7 @@ mod tests {
     #[test]
     #[ignore]
     fn kicad_demos_build() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let root = std::path::Path::new("/Library/Application Support/kicad/demos");
         let mut walk = vec![root.to_path_buf()];
         while let Some(dir) = walk.pop() {

@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn tab_then_typing_moves_a_body_by_an_exact_amount() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let id = doc.id_at(0).unwrap();
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn typing_a_negative_offset_changes_each_side_on_enter() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [12., 8., 6.]).unwrap()]);
         let mut model = Modeling::default();
         model.offset_solid_tool(doc.id_at(0));
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn typing_a_number_opens_the_box_with_it_in_the_first_value() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let mut model = Modeling::default();
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn typing_then_tab_replaces_the_next_value() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn typing_a_whole_block_gives_exactly_those_sizes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         model.tool = Tool::Corner { start: [0., 0.], end: [1., 1.] };
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_rectangle_typed_goes_straight_on_to_its_height() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         model.tool = Tool::Corner { start: [1., 2.], end: [5., -3.] };
@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn sketch_shapes_come_from_typed_sizes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
@@ -880,7 +880,7 @@ mod tests {
         }
         assert_eq!(typed, "-0.2");
 
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let mut model = Modeling::default();

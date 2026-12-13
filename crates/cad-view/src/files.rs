@@ -1384,7 +1384,7 @@ mod dxf_import_tests {
             }
             doc.set_body_info(id, info);
         }
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (_, mesh, volume) = prepare_visible_stl(&doc, &kernel).unwrap();
         assert_eq!(mesh.triangles, 12);
         assert!((mesh.volume - 24.).abs() < 1e-8 && (volume - 24.).abs() < 1e-8);
@@ -1416,7 +1416,7 @@ mod dxf_import_tests {
 
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.path().join("mixed.step");
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         assert_eq!(kernel.write_step(solids, &path).unwrap(), 1);
         assert_eq!(kernel.import_step(&path).unwrap().len(), 1);
         assert!(visible_step_solids(&Document::from_bodies(vec![open_triangle()]))
@@ -1432,7 +1432,7 @@ mod dxf_import_tests {
         let mut item = doc.body_info(id);
         item.name = "Open cover".into();
         doc.set_body_info(id, item.clone());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         for message in [
             prepare_visible_stl(&doc, &kernel).unwrap_err(),
             prepare_visible_3mf(&doc, &kernel).unwrap_err(),
@@ -1450,7 +1450,7 @@ mod dxf_import_tests {
     fn file_combined_stl_surface_failure_offers_separate_bodies_in_3mf() {
         let solid = Body::new([0.; 3], [2., 3., 4.]).unwrap();
         let doc = Document::from_bodies(vec![solid; 2]);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let message = prepare_visible_stl(&doc, &kernel).unwrap_err();
         assert!(message.contains("Export 3MF") && message.contains("separate"), "{message}");
         assert_eq!(prepare_visible_3mf(&doc, &kernel).unwrap().objects, 2);

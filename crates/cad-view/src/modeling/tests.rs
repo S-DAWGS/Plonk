@@ -11,7 +11,7 @@ fn cursor(view: View, p: [f64; 3]) -> [f32; 2] {
 #[test]
 fn draw_pull_drag_and_reopen() {
     let mut doc = Document::default();
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut model = Modeling::default();
     let camera = Camera::default();
     let view = View::new(doc.bodies(), &camera, 1.5);
@@ -76,7 +76,7 @@ fn draw_pull_drag_and_reopen() {
 fn cancel_incomplete_profile_and_extrude_downwards() {
     let mut doc = Document::default();
     let view = View::new(&[], &Camera::default(), 1.);
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let blank = Projection::default();
     let mut model = Modeling::default();
     model.rectangle();
@@ -124,7 +124,7 @@ fn drip_lip_profile_has_requested_bounds_and_volume() {
     let body = crate::shape_tools::drip_lip([12., 20., 30.], 40., 8., 5., 1.).unwrap();
     assert_eq!(body.origin(), [12., 20., 25.]);
     assert_eq!(body.size(), [8., 40., 5.]);
-    let facts = OcctKernel::default().evaluate(&body);
+    let facts = crate::test_engine::kernel().evaluate(&body);
     let solid = facts.as_ref().as_ref().unwrap();
     assert!((solid.facts.volume - 40. * (8. + 5. - 1.)).abs() < 1e-6);
 }
@@ -149,19 +149,19 @@ fn drip_lip_rejects_nonfinite_nonpositive_and_too_thick_profiles() {
     assert!(crate::shape_tools::drip_lip([f64::NAN, 0., 0.], 40., 8., 5., 1.).is_err());
 }
 
-fn volume(doc: &Document, kernel: &OcctKernel) -> f64 {
+fn volume(doc: &Document, kernel: &crate::test_engine::TestKernel) -> f64 {
     let evaluated = kernel.evaluate(&doc.bodies()[0]);
     let solid = evaluated.as_ref().as_ref().unwrap();
     assert!(solid.facts.valid && solid.facts.solids == 1 && solid.mesh.manifold);
     solid.facts.volume
 }
 
-fn display(doc: &Document, kernel: &OcctKernel, view: View) -> Projection {
+fn display(doc: &Document, kernel: &crate::test_engine::TestKernel, view: View) -> Projection {
     project_bodies(doc.ids().zip(doc.bodies()), kernel, view, None)
 }
 
 /// Draw 20 x 10 mm on XY and extrude 8 mm through the normal tool path.
-fn extruded_block(kernel: &OcctKernel) -> Document {
+fn extruded_block(kernel: &crate::test_engine::TestKernel) -> Document {
     let mut doc = Document::default();
     let mut model = Modeling::default();
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -180,7 +180,7 @@ const VIEWPORT: [f32; 2] = [1500., 1000.];
 /// The acceptance part: block, top hole, rounded vertical edge, history, reopen, STL.
 #[test]
 fn mounting_block_hole_fillet_history_and_stl() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let block = 1600.;
     let drilled = 1600. - 32. * PI;
@@ -307,7 +307,7 @@ fn mounting_block_hole_fillet_history_and_stl() {
 
 #[test]
 fn side_face_hole_uses_the_face_normal() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     // Look at the +X face.
     let camera = Camera {
@@ -348,7 +348,7 @@ fn side_face_hole_uses_the_face_normal() {
 
 #[test]
 fn escape_cancels_previews_and_diagonals_are_never_edges() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let shown = display(&doc, &kernel, view);
@@ -409,7 +409,7 @@ fn escape_cancels_previews_and_diagonals_are_never_edges() {
 /// Press on a face point and drag the cursor to where that point should go.
 fn pull_face(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &crate::test_engine::TestKernel,
     camera: &Camera,
     from: Point,
     to: Point,
@@ -427,7 +427,7 @@ fn pull_face(
 
 #[test]
 fn pull_side_and_bottom_faces_keep_features() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let id = doc.id_at(0).unwrap();
     let camera = Camera::default();
@@ -484,7 +484,7 @@ fn pull_side_and_bottom_faces_keep_features() {
 
 #[test]
 fn hole_faces_cannot_be_pulled() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let shown = display(&doc, &kernel, view);
@@ -525,7 +525,7 @@ fn hole_faces_cannot_be_pulled() {
 
 #[test]
 fn pulled_faces_carry_the_fillet_and_hole_with_them() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let text =
         "cadscene 5 mm\nextrude-rect 0 0 0 20 10 8\nhole 10 5 8 0 0 -1 4\nfillet 20 0 0 20 0 8 1\n";
     let mut doc = cad_io::decode(text).unwrap();
@@ -590,7 +590,7 @@ fn snap_steps_shift_and_free_readout() {
     .active());
 
     // With snap off, a rectangle corner keeps the exact cursor position.
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let blank = Projection::default();
@@ -623,7 +623,7 @@ fn snap_steps_shift_and_free_readout() {
 
 #[test]
 fn hover_snaps_a_corner_and_a_hole_centre_to_geometry() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let shown = display(&doc, &kernel, view);
@@ -652,7 +652,7 @@ fn hover_snaps_a_corner_and_a_hole_centre_to_geometry() {
 }
 
 /// Click world points with the current tool, hovering first like a real pointer.
-fn click(model: &mut Modeling, doc: &mut Document, kernel: &OcctKernel, view: View, p: Point) {
+fn click(model: &mut Modeling, doc: &mut Document, kernel: &crate::test_engine::TestKernel, view: View, p: Point) {
     let shown = display(doc, kernel, view);
     let at = cursor(view, p);
     model.hover(at, view, &shown, doc, kernel, VIEWPORT, 12.);
@@ -661,7 +661,7 @@ fn click(model: &mut Modeling, doc: &mut Document, kernel: &OcctKernel, view: Vi
 
 #[test]
 fn offset_workplanes_make_loft_sections_without_construction_bodies() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let camera = Camera::default();
     let mut model = Modeling::default();
@@ -702,7 +702,7 @@ fn offset_workplanes_make_loft_sections_without_construction_bodies() {
 
 #[test]
 fn explicit_vertical_plane_overrides_the_visible_face() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [20., 10., 8.]).unwrap()]);
     let index = doc.add_workplane(
         cad_model::Workplane::new("Front datum", cad_model::PlaneAxis::XZ, 3.).unwrap(),
@@ -726,7 +726,7 @@ fn explicit_vertical_plane_overrides_the_visible_face() {
 
 #[test]
 fn closed_and_open_polylines_on_the_ground() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let mut model = Modeling::default();
@@ -775,7 +775,7 @@ fn closed_and_open_polylines_on_the_ground() {
 
 #[test]
 fn circle_on_a_face_and_arc_on_the_ground() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let mut model = Modeling::default();
@@ -836,7 +836,7 @@ fn face_grid_stops_at_voids_and_joins_at_triangle_seams() {
 
 #[test]
 fn place_body_uses_destination_grid_and_undoes_as_one_move() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::from_bodies(vec![
         Body::new([0., 0., 0.], [20., 14., 8.]).unwrap(),
         Body::new([24., 0., 0.], [4., 6., 3.]).unwrap(),
@@ -872,7 +872,7 @@ fn place_body_uses_destination_grid_and_undoes_as_one_move() {
 
 #[test]
 fn hovered_face_shows_its_grid_markers_and_edge_extent() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
     let shown = display(&doc, &kernel, view);
@@ -926,7 +926,7 @@ fn hovered_face_shows_its_grid_markers_and_edge_extent() {
 
 #[test]
 fn extrude_a_drawn_square_into_a_new_body() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let corners = [[0., 0., 0.], [20., 0., 0.], [20., 10., 0.], [0., 10., 0.]];
     doc.sketch(
@@ -965,7 +965,7 @@ fn extrude_a_drawn_square_into_a_new_body() {
 
 #[test]
 fn a_circle_on_the_top_face_cuts_a_pocket_or_adds_a_boss() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     doc.sketch(vec![Curve::Circle {
         centre: [10., 5., 8.],
@@ -1000,7 +1000,7 @@ fn a_circle_on_the_top_face_cuts_a_pocket_or_adds_a_boss() {
 
 #[test]
 fn hidden_and_locked_items_drop_out_of_picking_snapping_and_extrude() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = extruded_block(&kernel);
     doc.sketch(vec![Curve::Circle {
         centre: [10., 5., 8.],
@@ -1068,7 +1068,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     assert!(polygon_corners([0.; 3], [0.; 3], up, 6).is_none());
 
     // A square with a circle inside extrudes as a washer-like plate.
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let square: Vec<Curve> = (0..4)
         .map(|i| Curve::Line {
@@ -1160,7 +1160,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
 
 #[test]
 fn shift_click_adds_edges_to_one_fillet() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -1294,7 +1294,7 @@ fn trim_round_corners_and_drag_handles() {
 
 #[test]
 fn perspective_pan_section_and_box_select() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
     doc.add(Body::extrude_rectangle([40., 0., 0.], 10., 10., 8.).unwrap());
@@ -1350,7 +1350,7 @@ fn perspective_pan_section_and_box_select() {
 
 #[test]
 fn max_rounds_both_rims_until_the_strip_is_gone() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     for chamfer in [false, true] {
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap());
@@ -1453,7 +1453,7 @@ fn offset_outline_adds_a_grown_copy_as_a_new_sketch() {
 
 #[test]
 fn rectangle_on_a_face_makes_a_new_body_on_it() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
     let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -1488,7 +1488,7 @@ fn a_draft_typed_as_a_distance_moves_the_far_end_that_far() {
     assert!((draft_angle_for(-2., 40.) + 2.862405226).abs() < 1e-6);
     // A 20 × 40 × 8 block: tilt its +X wall about the Y = 0 end so the
     // far end (Y = 40) moves 2 mm. That cuts or adds a 2 × 40 × 8 wedge.
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let block = Body::extrude_rectangle([0.; 3], 20., 40., 8.).unwrap();
     let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
     let before = volume(&block);
@@ -1510,7 +1510,7 @@ fn a_draft_typed_as_a_distance_moves_the_far_end_that_far() {
 #[test]
 fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
     let mut doc = Document::default();
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 12.).unwrap());
     let camera = Camera::default();
     let view = View::new(doc.bodies(), &camera, 1.5);
@@ -1550,7 +1550,7 @@ fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
 #[test]
 fn clicking_the_hole_spot_twice_keeps_it_on_the_top_face() {
     let mut doc = Document::default();
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     doc.add(Body::extrude_rectangle([96., 8., 0.], 12., 12., 12.).unwrap());
     let camera = Camera::default();
     let view = View::new(doc.bodies(), &camera, 1.5);
@@ -1575,7 +1575,7 @@ fn clicking_the_hole_spot_twice_keeps_it_on_the_top_face() {
 #[test]
 fn rectangle_then_extrude_previews_the_whole_prism_from_the_first_move() {
     use cad_model::Tessellator;
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     for (w, h) in [(30., 20.), (-30., 20.), (30., -20.)] {
         for distance in [0.05, 0.5, 5., -5.] {
             let mut doc = Document::default();
@@ -1622,7 +1622,7 @@ fn rectangle_then_extrude_previews_the_whole_prism_from_the_first_move() {
     }
 }
 
-fn offset_rectangle_extrusion(kernel: &OcctKernel) -> (Document, Modeling) {
+fn offset_rectangle_extrusion(kernel: &crate::test_engine::TestKernel) -> (Document, Modeling) {
     let mut doc = Document::default();
     let mut model = Modeling::default();
     let plane = Plane {
@@ -1648,7 +1648,7 @@ fn offset_rectangle_extrusion(kernel: &OcctKernel) -> (Document, Modeling) {
 #[test]
 fn offset_rectangle_extrusion_keeps_visible_preview_faces_inside_depth_range() {
     use cad_model::Tessellator;
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (doc, model) = offset_rectangle_extrusion(&kernel);
     let preview = model.preview(&doc, &kernel);
     assert_eq!(preview.len(), 1);
@@ -1687,7 +1687,7 @@ fn offset_rectangle_extrusion_keeps_visible_preview_faces_inside_depth_range() {
 #[ignore = "requires a working graphics adapter"]
 fn offset_rectangle_extrusion_gpu_renders_previously_clipped_faces() {
     use crate::offscreen::{render_rgba, RenderOptions};
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (doc, model) = offset_rectangle_extrusion(&kernel);
     let preview = model.preview(&doc, &kernel);
     let [(id, body)] = preview.as_slice() else {
@@ -1740,7 +1740,7 @@ fn mesh_pattern_budget_counts_copies_before_creating_them() {
 
 #[test]
 fn offset_solid_previews_commits_and_round_trips_the_same_body() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let original = Body::extrude_rectangle([2., 3., 4.], 12., 8., 6.).unwrap();
     let mut doc = Document::from_bodies(vec![original.clone()]);
     let id = doc.id_at(0).unwrap();
@@ -1772,7 +1772,7 @@ fn offset_solid_previews_commits_and_round_trips_the_same_body() {
 
 #[test]
 fn offset_solid_preserves_cylinder_geometry_and_refuses_featured_parts() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let circle = Curve::Circle { centre: [4., 2., 3.], normal: [0., 0., 1.], radius: 5. };
     let cylinder = Body::extrude_profile(
         Profile { normal: [0., 0., 1.], curves: vec![circle] }, 8.,
@@ -1804,7 +1804,7 @@ fn offset_solid_preserves_cylinder_geometry_and_refuses_featured_parts() {
 
 #[test]
 fn pull_then_offset_solid_is_one_undoable_step_that_saves() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let circle = Curve::Circle { centre: [0.; 3], normal: [0., 0., 1.], radius: 5. };
     let cylinder = Body::extrude_profile(
         Profile { normal: [0., 0., 1.], curves: vec![circle] }, 8.,
@@ -1843,7 +1843,7 @@ fn pull_then_offset_solid_is_one_undoable_step_that_saves() {
 
 #[test]
 fn offset_outline_can_apply_typed_circle_offset_without_moving_the_centre() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let centre = [2., 3., 4.];
     let normal = [0., 0., 1.];
@@ -1887,14 +1887,14 @@ fn crossing(distance: f64) -> (Document, Modeling, Body) {
     (doc, model, block)
 }
 
-fn facts(kernel: &OcctKernel, body: &Body) -> cad_occt::ShapeFacts {
+fn facts(kernel: &crate::test_engine::TestKernel, body: &Body) -> cad_occt::ShapeFacts {
     let evaluated = kernel.evaluate(body);
     evaluated.as_ref().as_ref().unwrap().facts.clone()
 }
 
 #[test]
 fn extrude_operations_choose_what_happens_to_a_crossed_body() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     // (operation, bodies after, volume of the changed or new body, its lowest z)
     let cases = [
         (ExtrudeOp::New, 2, 2000., -10.),
@@ -1934,7 +1934,7 @@ fn extrude_operations_choose_what_happens_to_a_crossed_body() {
 
 #[test]
 fn switching_operations_changes_only_the_preview() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, mut model, block) = crossing(20.);
     assert_eq!(model.extrude_op, ExtrudeOp::Auto);
     // Auto off a body's face makes a new body, as before.
@@ -1955,7 +1955,7 @@ fn switching_operations_changes_only_the_preview() {
 
 #[test]
 fn intersect_with_no_overlap_explains_and_keeps_the_model() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     // Only touches the block's bottom face.
     let (mut doc, mut model, block) = crossing(10.);
     model.extrude_op = ExtrudeOp::Intersect;
@@ -1996,7 +1996,7 @@ fn intersect_with_no_overlap_explains_and_keeps_the_model() {
 
 #[test]
 fn extrude_operations_handle_odd_distances_and_shapes() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     // Zero and non-finite distances make no edit.
     for distance in [0., f64::NAN, f64::INFINITY] {
         let (mut doc, mut model, block) = crossing(distance);
@@ -2045,7 +2045,7 @@ fn extrude_operations_handle_odd_distances_and_shapes() {
 
 #[test]
 fn extrude_operation_uses_the_picked_body_only() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let a = Body::extrude_rectangle([0.; 3], 20., 20., 10.).unwrap();
     let b = Body::extrude_rectangle([30., 0., 0.], 20., 20., 10.).unwrap();
     let mut doc = Document::from_bodies(vec![a.clone(), b]);
@@ -2079,7 +2079,7 @@ fn extrude_operation_uses_the_picked_body_only() {
 
 #[test]
 fn ground_rectangle_and_face_rectangle_take_the_operation() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     // Ground rectangle up 20 mm through a block sitting 5 mm below the ground.
     let block = Body::extrude_rectangle([0., 0., -5.], 20., 20., 10.).unwrap();
     let profile = Rectangle { base: [5., 5., 0.], width: 10., depth: 10. };
@@ -2128,7 +2128,7 @@ fn ground_rectangle_and_face_rectangle_take_the_operation() {
 
 #[test]
 fn extrude_operation_undoes_redoes_and_saves() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, mut model, block) = crossing(20.);
     model.extrude_op = ExtrudeOp::Intersect;
     model.commit(&mut doc, &kernel);
@@ -2150,7 +2150,7 @@ fn extrude_operation_undoes_redoes_and_saves() {
 #[test]
 fn move_drag_reuses_committed_mesh_until_commit_under_both_engines() {
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
-        let kernel = OcctKernel::with_engine(engine);
+        let kernel = crate::engine_setting::make_kernel(engine);
         let mut doc = Document::from_bodies(vec![
             Body::new([0.; 3], [20., 14., 8.]).unwrap(),
             Body::new([24., 0., 0.], [4., 6., 3.]).unwrap(),
@@ -2200,7 +2200,7 @@ fn move_drag_reuses_committed_mesh_until_commit_under_both_engines() {
 
 #[test]
 fn long_move_previews_share_depth_without_shifting_the_camera() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let doc = Document::from_bodies(vec![
         Body::new([0.; 3], [2.; 3]).unwrap(),
         Body::new([0.; 3], [2.; 3]).unwrap(),
@@ -2247,7 +2247,7 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
 }
 
 /// A 40 × 30 mm board with a resistor and an LED, next to an unrelated box.
-fn board_scene(kernel: &OcctKernel) -> (Document, BodyId) {
+fn board_scene(kernel: &crate::test_engine::TestKernel) -> (Document, BodyId) {
     let mut doc = Document::default();
     doc.add(Body::new([-80.; 3], [5.; 3]).unwrap());
     let other = doc.id_at(0).unwrap();
@@ -2280,7 +2280,7 @@ fn near(a: [f64; 3], b: [f64; 3]) -> bool {
 
 #[test]
 fn moving_or_turning_the_board_takes_every_part_along() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, other) = board_scene(&kernel);
     let pieces = crate::board::pieces(&doc);
     assert_eq!(pieces.len(), 3);
@@ -2324,7 +2324,7 @@ fn moving_or_turning_the_board_takes_every_part_along() {
 
 #[test]
 fn moving_a_part_moves_only_that_part_on_the_board() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, other) = board_scene(&kernel);
     let before = board_lows(&doc);
     let (resistor, shape) = board_part(&doc, "R1");
@@ -2374,7 +2374,7 @@ fn moving_a_part_moves_only_that_part_on_the_board() {
 
 #[test]
 fn turning_a_part_about_the_board_up_turns_only_that_part() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, _) = board_scene(&kernel);
     let (resistor, shape) = board_part(&doc, "R1");
     let before = board_lows(&doc);
@@ -2409,7 +2409,7 @@ fn turning_a_part_about_the_board_up_turns_only_that_part() {
 
 #[test]
 fn a_part_moves_along_a_board_that_was_placed_and_tilted() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, _) = board_scene(&kernel);
     let board = crate::board::pieces(&doc)[0].0;
     let mut model = Modeling::default();
@@ -2453,7 +2453,7 @@ fn a_part_moves_along_a_board_that_was_placed_and_tilted() {
 
 #[test]
 fn a_renamed_part_is_still_found_by_its_place() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, _) = board_scene(&kernel);
     let (led, _) = board_part(&doc, "D1");
     let mut info = doc.body_info(led);
@@ -2469,7 +2469,7 @@ fn a_renamed_part_is_still_found_by_its_place() {
 
 #[test]
 fn lifting_a_part_off_the_board_changes_nothing() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, _) = board_scene(&kernel);
     let (resistor, shape) = board_part(&doc, "R1");
     let depth = doc.history_depth();
@@ -2490,7 +2490,7 @@ fn lifting_a_part_off_the_board_changes_nothing() {
 
 #[test]
 fn a_part_moved_to_infinity_leaves_the_board_file_readable() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let (mut doc, _) = board_scene(&kernel);
     let (resistor, _) = board_part(&doc, "R1");
     let depth = doc.history_depth();
@@ -2508,7 +2508,7 @@ fn a_part_moved_to_infinity_leaves_the_board_file_readable() {
 
 #[test]
 fn a_part_under_the_board_moves_and_turns_on_its_own() {
-    let kernel = OcctKernel::default();
+    let kernel = crate::test_engine::kernel();
     let mut doc = Document::default();
     let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
     pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap());

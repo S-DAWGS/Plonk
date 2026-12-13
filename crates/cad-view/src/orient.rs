@@ -239,13 +239,12 @@ mod tests {
     use super::*;
     use crate::print_preview::body_triangles;
     use cad_model::{Body, Curve, Profile};
-    use cad_occt::OcctKernel;
 
     #[test]
     fn a_t_shape_prints_best_lying_flat() {
         // A T: a wide bar on top of a thin stem. Standing up, the bar's
         // underside overhangs; upside down it doesn't.
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let pts = [
             [0., 0.],
             [40., 0.],
@@ -288,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_plain_block_needs_no_support_any_way() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let tris = body_triangles(
             &kernel,
             &Body::extrude_rectangle([0.; 3], 30., 20., 5.).unwrap(),

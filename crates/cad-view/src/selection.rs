@@ -165,11 +165,10 @@ mod tests {
     use super::*;
     use crate::camera::{project_scene, Camera};
     use cad_model::Body;
-    use cad_occt::OcctKernel;
 
     #[test]
     fn edge_mode_selects_a_bore_rim_and_respects_hidden_and_locked_bodies() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let body = Body::new([0.; 3], [20., 10., 8.])
             .unwrap()
             .drill_through([0.5, 0.5], 2.)

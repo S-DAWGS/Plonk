@@ -459,7 +459,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     fn volume(kernel: &dyn Plop, body: &Body) -> f64 {
         kernel.facts(body).unwrap().volume
@@ -485,7 +484,7 @@ mod tests {
 
     #[test]
     fn embossing_adds_and_engraving_removes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::extrude_rectangle([0.; 3], 60., 20., 5.).unwrap();
         let plain = volume(&kernel, &part);
         let mut s = Settings { text: "HI O".into(), font: 3, ..Settings::default() };
@@ -504,7 +503,7 @@ mod tests {
 
     #[test]
     fn text_too_big_for_the_side_says_so_and_fit_fixes_it() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::extrude_rectangle([0.; 3], 12., 12., 12.).unwrap();
         let mut s = Settings { text: "Plonk".into(), font: 3, ..Settings::default() };
         let error = apply(&kernel, &part, &s).unwrap_err();

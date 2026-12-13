@@ -254,7 +254,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     fn radius(p: [f64; 2]) -> f64 {
         p[0].hypot(p[1])
@@ -322,7 +321,7 @@ mod tests {
 
     #[test]
     fn solid_volume_sits_between_root_and_outside_cylinders() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let s = Settings { bore: 0., ..Settings::default() };
         let volume = |b: &Body| kernel.facts(b).unwrap().volume;
         let gear = build(&s).unwrap();
@@ -337,7 +336,7 @@ mod tests {
 
     #[test]
     fn adding_a_gear_is_one_named_undo() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let id = add(&mut doc, &kernel, &Settings::default()).unwrap();
         assert_eq!(doc.body_info(id).name, "Gear m1 z20");

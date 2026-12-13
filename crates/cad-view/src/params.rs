@@ -341,7 +341,6 @@ pub fn link_menu(ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
     use cad_model::Feature;
 
     #[test]
@@ -358,7 +357,7 @@ mod tests {
 
     #[test]
     fn changing_a_parameter_rebuilds_every_linked_step_in_one_undo() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         for x in [0., 30.] {
             let block = Body::extrude_rectangle([x, 0., 0.], 20., 20., 8.).unwrap();

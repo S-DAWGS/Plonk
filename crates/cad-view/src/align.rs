@@ -240,7 +240,6 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Body;
 
@@ -268,7 +267,7 @@ mod tests {
 
     #[test]
     fn aligning_real_bodies_is_one_named_undo_step() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
         doc.add(Body::new([30., 7., 2.], [4.; 3]).unwrap());

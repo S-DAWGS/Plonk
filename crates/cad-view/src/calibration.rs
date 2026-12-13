@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn the_kit_builds_with_its_holes_and_labels() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let pieces = kit(&kernel, cad_fit::inserts::DEFAULT).unwrap();
         assert_eq!(pieces.len(), 3);
         let facts = |b: &Body| {
