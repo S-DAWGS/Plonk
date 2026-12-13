@@ -632,6 +632,19 @@ impl Files {
         })
     }
 
+    /// CSV names for the visible bodies, for labelling separately printed parts.
+    pub fn export_manifest(&self, doc: &Document) -> Option<String> {
+        let mut bytes = Vec::new();
+        if let Err(error) = cad_io::write_body_manifest(&mut bytes, doc) {
+            return Some(format!("Manifest export failed: {error}"));
+        }
+        let path = self.export_path("Export body name manifest", "CSV manifest", &["csv"])?;
+        Some(match self.write_export(&path, &bytes) {
+            Ok(()) => format!("Exported body name manifest to {}", path.display()),
+            Err(error) => format!("Manifest export failed: {error}"),
+        })
+    }
+
     /// Choose STL meshes for the shared import path.
     pub fn choose_stl(&self) -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
