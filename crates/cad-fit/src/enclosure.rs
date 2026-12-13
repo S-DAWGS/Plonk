@@ -7,6 +7,7 @@
 //! - **Lid lip**: a rim under the lid that drops inside the box opening.
 //! - **Vents**: a row of rounded slots through a wall.
 //! - **Mounting slot**: a single rounded slot at a chosen spot on a face.
+//! - **Snap-fit clip**: a cantilever hook that stands off a wall and catches a lid.
 //! - **Cut-outs**: a USB-C cable opening, a round cable hole or a rectangle.
 //!
 //! Sizes that depend on the printer (clearance holes, the lip's gap) come from
@@ -306,6 +307,75 @@ pub fn lip(
         .with_feature(subtract(block(inner, bottom - 1., top + 1.)?))
         .map_err(str::to_owned)?;
     Ok(union(ring))
+}
+
+/// Where a printed PLA beam starts to risk cracking: bending strain, in percent.
+pub const PLA_STRAIN_LIMIT_PCT: f64 = 4.;
+
+/// A cantilever snap hook: a beam `length` × `thickness` × `width` standing off
+/// the face, with a hook of overhang `hook` (mm) across its tip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapFit {
+    pub length: f64,
+    pub thickness: f64,
+    pub width: f64,
+    pub hook: f64,
+}
+
+impl Default for SnapFit {
+    fn default() -> Self {
+        Self {
+            length: 8.,
+            thickness: 1.2,
+            width: 5.,
+            hook: 0.8,
+        }
+    }
+}
+
+impl SnapFit {
+    /// Estimated bending strain (%) when the tip is pushed back by the hook's
+    /// overhang.
+    pub fn strain_percent(&self) -> f64 {
+        snap_strain_percent(self.length, self.thickness, self.hook)
+    }
+
+    /// True when the strain is above what printed PLA takes.
+    pub fn too_strained(&self) -> bool {
+        self.strain_percent() > PLA_STRAIN_LIMIT_PCT
+    }
+}
+
+/// Bending strain (%) of a rectangular cantilever deflected by `deflection`
+/// at its tip: ε = 1.5 · t · h / L².
+pub fn snap_strain_percent(length: f64, thickness: f64, deflection: f64) -> f64 {
+    150. * thickness * deflection / (length * length)
+}
+
+/// A snap hook standing off `face` at `at` (mm from its middle). The beam's
+/// thickness runs along `u`, its width along `v`, and the hook points along `+u`.
+/// The hook block is as long (along the normal) as the beam is thick.
+pub fn snap_fit(face: &FacePlane, at: [f64; 2], snap: &SnapFit) -> Result<Vec<Feature>, String> {
+    let SnapFit {
+        length: l,
+        thickness: t,
+        width: w,
+        hook: h,
+    } = *snap;
+    if !above(l, 2. * t) || !above(t, 0.4) || !above(w, 1.) || !above(h, 0.1) {
+        return Err("A clip needs a beam longer than twice its thickness (at least 0.4 mm), 1 mm wide, with a hook over 0.1 mm".into());
+    }
+    let (n, u, v) = (vec(face.normal), vec(face.u), vec(face.v));
+    let base = vec(face.at(at));
+    // Start half a millimetre inside the face so the beam fuses with it.
+    let beam_outline = rounded_rectangle(base - n * 0.5, u, v, [t, w], 0., n);
+    let beam = prism(&beam_outline, n, l + 0.5)?;
+    // The hook sits at the tip, overlapping the beam by 0.2 mm so they fuse.
+    let reach = h + 0.2;
+    let centre = base + u * (t / 2. - 0.2 + reach / 2.) + n * (l - t / 2.) - v * (w / 2.);
+    let hook_outline = rounded_rectangle(centre, u, n, [reach, t], 0., v);
+    let hook = prism(&hook_outline, v, w)?;
+    Ok(vec![union(beam), union(hook)])
 }
 
 /// A row of rounded slots through a wall, across its middle.
@@ -664,6 +734,55 @@ mod tests {
         );
         // A plain block has no opening for a lip.
         assert!(lip(plain_lid, base, 1.2, 2., PLA).is_err());
+    }
+
+    #[test]
+    fn snap_strain_matches_the_beam_formula() {
+        // 1.5 · 1.2 · 0.8 / 64 = 2.25 %.
+        let snap = SnapFit::default();
+        assert!((snap.strain_percent() - 2.25).abs() < 1e-12);
+        assert!(!snap.too_strained());
+        // Stubby and thick goes past PLA's limit: 1.5 · 2 · 1 / 25 = 12 %.
+        assert!((snap_strain_percent(5., 2., 1.) - 12.).abs() < 1e-12);
+        assert!(SnapFit {
+            length: 5.,
+            thickness: 2.,
+            hook: 1.,
+            ..snap
+        }
+        .too_strained());
+        // Doubling the length quarters the strain.
+        assert!((snap_strain_percent(16., 1.2, 0.8) - 0.5625).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_snap_hook_adds_its_beam_and_hook_and_reaches_out_by_its_length() {
+        let kernel = OcctKernel::default();
+        let block = Body::extrude_rectangle([0.; 3], 60., 40., 25.).unwrap();
+        let top = FacePlane {
+            centre: [30., 20., 25.],
+            normal: [0., 0., 1.],
+            u: [1., 0., 0.],
+            v: [0., 1., 0.],
+            half: [30., 20.],
+        };
+        let snap = SnapFit::default();
+        let clipped = with(&block, snap_fit(&top, [5., -3.], &snap).unwrap());
+        let added =
+            snap.length * snap.thickness * snap.width + snap.hook * snap.thickness * snap.width;
+        let grew = volume(&kernel, &clipped) - volume(&kernel, &block);
+        assert!((grew - added).abs() / added < 0.005, "{grew} vs {added}");
+        let highest = |b: &Body| {
+            kernel
+                .shared_mesh(b)
+                .vertices
+                .iter()
+                .map(|p| p[2])
+                .fold(f64::MIN, f64::max)
+        };
+        assert!((highest(&clipped) - highest(&block) - snap.length).abs() < 1e-6);
+        // A beam that's too short for its thickness is refused.
+        assert!(snap_fit(&top, [0., 0.], &SnapFit { length: 2., ..snap }).is_err());
     }
 
     #[test]
