@@ -1634,6 +1634,14 @@ mod tests {
     }
 
     #[test]
+    fn the_led_helper_finds_the_series_resistor() {
+        let s = usb_led("330");
+        let i = crate::led::series_resistor(&s, "D1").unwrap();
+        assert_eq!(s.symbols[i].reference, "R1");
+        assert_eq!(crate::led::series_resistor(&Schematic::default(), "D1"), None);
+    }
+
+    #[test]
     fn reads_values() {
         assert_eq!(parse_si("330 Ω, 5%"), Some(330.));
         assert_eq!(parse_si("4k7"), Some(4700.));

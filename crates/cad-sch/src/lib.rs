@@ -866,6 +866,7 @@ fn check_point(p: Point) -> Result<(), String> {
 mod edit;
 mod format;
 mod layout;
+pub mod led;
 pub mod sim;
 mod wires;
 pub use edit::{search, BomLine, PartMatch};
