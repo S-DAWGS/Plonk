@@ -54,6 +54,7 @@ pub struct EnclosurePanel {
     port_rotated: bool,
     round: f64,
     rectangle: [f64; 2],
+    connector: String,
     /// Where the opening sits, from the face's middle (mm along its u and v).
     offset: [f64; 2],
     /// How deep cuts go; `None` means the wall's thickness.
@@ -88,12 +89,41 @@ impl Default for EnclosurePanel {
             port_rotated: false,
             round: 6.,
             rectangle: [10., 5.],
+            connector: "JST_PH_2".into(),
             offset: [0., 0.],
             depth: None,
             message: None,
             board_links: box_links::Panel::default(),
             nut_pocket: nut_pocket::Panel::default(),
         }
+    }
+}
+
+/// Smallest per-side margin between centred rectangular sizes. Negative means
+/// the footprint is too large on at least one axis.
+fn opening_clearance(footprint: [f64; 2], opening: [f64; 2]) -> Option<f64> {
+    if footprint.iter().chain(opening.iter()).any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    Some(((opening[0] - footprint[0]) / 2.).min((opening[1] - footprint[1]) / 2.))
+}
+
+#[cfg(test)]
+mod connector_fit_tests {
+    use super::opening_clearance;
+
+    #[test]
+    fn connector_fit_reports_exact_fit_clearance_and_interference() {
+        assert_eq!(opening_clearance([7., 5.], [7., 5.]), Some(0.));
+        assert_eq!(opening_clearance([7., 5.], [9., 7.]), Some(1.));
+        assert_eq!(opening_clearance([7., 5.], [9., 4.]), Some(-0.5));
+    }
+
+    #[test]
+    fn connector_fit_rejects_invalid_dimensions() {
+        assert_eq!(opening_clearance([0., 5.], [9., 7.]), None);
+        assert_eq!(opening_clearance([7., 5.], [f64::NAN, 7.]), None);
+        assert_eq!(opening_clearance([7., 5.], [f64::INFINITY, 7.]), None);
     }
 }
 
@@ -443,6 +473,33 @@ impl EnclosurePanel {
                 if ui.button("Cut opening").clicked() {
                     let cut = enclosure::cutout(&t.face, self.offset, shape, depth);
                     apply = Some((t.body, cut.map(|f| vec![f]), "Cut a cable opening".into()));
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("Connector fit").show(ui, |ui| {
+            ui.label(RichText::new("Compare a library connector's board courtyard with the rectangular opening.").weak());
+            egui::ComboBox::from_id_source("enclosure_connector")
+                .selected_text(cad_pcb::library::PARTS.iter().find(|p| p.id == self.connector).map_or("Choose connector", |p| p.title))
+                .show_ui(ui, |ui| {
+                    for part in cad_pcb::library::PARTS.iter().filter(|p| p.category == cad_pcb::library::Category::Connectors) {
+                        ui.selectable_value(&mut self.connector, part.id.to_string(), part.title);
+                    }
+                });
+            if let Some(fp) = cad_pcb::library::part(&self.connector, "J1", [0., 0.], 0.) {
+                if let Some((lo, hi)) = fp.bounds() {
+                    let footprint = [hi[0] - lo[0], hi[1] - lo[1]];
+                    if let Some(clearance) = opening_clearance(footprint, self.rectangle) {
+                        if clearance >= 0. {
+                            ui.label(format!("Footprint {:.2} × {:.2} mm · opening {:.2} × {:.2} mm · {:.2} mm clearance per side", footprint[0], footprint[1], self.rectangle[0], self.rectangle[1], clearance));
+                        } else {
+                            ui.colored_label(Color32::LIGHT_RED, format!("Interference: footprint {:.2} × {:.2} mm exceeds opening {:.2} × {:.2} mm by up to {:.2} mm per side", footprint[0], footprint[1], self.rectangle[0], self.rectangle[1], -clearance));
+                        }
+                    } else {
+                        ui.colored_label(Color32::LIGHT_RED, "Enter positive dimensions for both sizes.");
+                    }
+                } else {
+                    ui.label("This connector has no footprint bounds.");
                 }
             }
         });

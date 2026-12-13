@@ -22,6 +22,14 @@ and order with other named modules on the board. A different pin count, an
 unnamed pin, or a different name at the same pin position is shown in the
 part details. This is a quick check before layout; it does not prove that two
 connectors physically mate or that their electrical ratings are suitable.
+## Connector fit in an enclosure
+
+In **3D Design → Enclosure tools → Cable openings**, choose **Rectangle** and
+set the opening size. The **Connector fit** section compares that opening with
+the selected connector's library courtyard (its board footprint envelope) and
+shows the per-side clearance or interference. The comparison assumes the
+connector is centred and aligned with the opening; rotate the part or opening
+as needed, and leave extra room for the physical plug and printing tolerances.
 
 The film developer parts are all in there too: ESP32-WROOM-32 DevKitC,
 PCA9685 servo driver, MG90S servo, JGA25-370 gear motor, Pololu TB6612FNG
