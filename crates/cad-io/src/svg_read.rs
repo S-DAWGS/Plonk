@@ -534,7 +534,7 @@ fn flatten_path(d: &str, tol: f64) -> (Vec<Sub>, bool) {
                 }
             }
             b'C' | b'S' => {
-                let c1 = if cmd.to_ascii_uppercase() == b'S' {
+                let c1 = if cmd.eq_ignore_ascii_case(&b'S') {
                     last_cubic.map_or(cur, |l| [2. * cur[0] - l[0], 2. * cur[1] - l[1]])
                 } else {
                     [origin[0] + num!(), origin[1] + num!()]
@@ -551,7 +551,7 @@ fn flatten_path(d: &str, tol: f64) -> (Vec<Sub>, bool) {
                 cubic_ctrl = Some(c2);
             }
             b'Q' | b'T' => {
-                let c1 = if cmd.to_ascii_uppercase() == b'T' {
+                let c1 = if cmd.eq_ignore_ascii_case(&b'T') {
                     last_quad.map_or(cur, |l| [2. * cur[0] - l[0], 2. * cur[1] - l[1]])
                 } else {
                     [origin[0] + num!(), origin[1] + num!()]
