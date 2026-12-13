@@ -24,6 +24,7 @@ enum Analysis {
     Flex,
     Tipping,
 }
+use crate::sim_hub::{self, Sim as Analysis, Verdict};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DriveMode {
@@ -66,6 +67,7 @@ pub struct Panel {
     pub inlet: flow::Preview,
     pub wind: wind::Panel,
     analysis: Analysis,
+    hub: sim_hub::Hub,
     pub stress: stress::Panel,
     pub heat: thermal::Panel,
     /// The print material (index into `print_profile::MATERIALS`), set by the app.
@@ -99,6 +101,7 @@ impl Default for Panel {
         Self {
             open: false,
             analysis: Analysis::Wind,
+            hub: sim_hub::Hub::default(),
             wind: wind::Panel::default(),
             inlet: flow::Preview::default(),
             stress: stress::Panel::default(),
@@ -158,6 +161,11 @@ impl Panel {
                 }
             });
         });
+        let signature = sim_hub::scene_signature(&doc.bodies());
+        if let Some(sim) = self.hub.show(ui, signature) {
+            self.analysis = sim;
+        }
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.analysis, Analysis::Wind, "Airflow");
             ui.selectable_value(&mut self.analysis, Analysis::Inlet, "Inlet");
@@ -168,6 +176,9 @@ impl Panel {
             ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
             ui.selectable_value(&mut self.analysis, Analysis::Flex, "Flex");
             ui.selectable_value(&mut self.analysis, Analysis::Tipping, "Tipping");
+            for (sim, label) in sim_hub::tabs() {
+                ui.selectable_value(&mut self.analysis, sim, label);
+            }
         });
         ui.separator();
         ui.add_space(4.);
@@ -177,23 +188,43 @@ impl Panel {
         if self.analysis != Analysis::HeatField {
             self.heat_field.hide();
         }
-        match self.analysis {
-            Analysis::HeatField => self.heat_field.show(ui, doc, kernel),
+        let verdict = match self.analysis {
+            Analysis::HeatField => {
+                self.heat_field.show(ui, doc, kernel);
+                self.heat_field.verdict()
+            }
             Analysis::Tipping => tipping_panel(ui, doc, selected, kernel),
-            Analysis::Wind => self
-                .wind
-                .show(ui, doc, kernel, self.inlet.angles(), selected),
-            Analysis::Inlet => self.inlet.show(ui, doc, selected, kernel),
+            Analysis::Wind => {
+                self.wind
+                    .show(ui, doc, kernel, self.inlet.angles(), selected);
+                self.wind.verdict()
+            }
+            Analysis::Inlet => {
+                self.inlet.show(ui, doc, selected, kernel);
+                self.inlet.verdict()
+            }
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Flex => self.flex_controls(ui),
             Analysis::Tension => self.stress.show(ui, doc, kernel),
             Analysis::Buckling => self.buckling_controls(ui, doc, selected),
+            Analysis::Tension => {
+                self.stress.show(ui, doc, kernel);
+                self.stress.verdict()
+            }
             Analysis::Heat => {
                 let material = &crate::print_profile::MATERIALS
                     [self.material.min(crate::print_profile::MATERIALS.len() - 1)];
                 let speed = self.wind.recorded_speed();
                 self.heat.show(ui, doc, kernel, material, speed);
+                self.heat.verdict(material)
             }
+            // These live in other workspaces and have no tab here.
+            Analysis::FitCheck | Analysis::Motion | Analysis::Circuit => None,
+        };
+        if let Some(verdict) = verdict {
+            ui.separator();
+            verdict.show(ui);
+            self.hub.record(self.analysis, signature, &verdict);
         }
     }
 
@@ -307,6 +338,7 @@ impl Panel {
     }
 
     fn flow_controls(&mut self, ui: &mut egui::Ui) {
+    fn flow_controls(&mut self, ui: &mut egui::Ui) -> Option<Verdict> {
         ui.label("Straight circular pipe · steady, fully developed laminar flow.");
         let previous = self.fluid_choice;
         egui::ComboBox::from_id_source("simulation-fluid")
@@ -384,18 +416,23 @@ impl Panel {
         if let Some((computed, result)) = &self.flow_preview {
             if *computed != case {
                 ui.weak("Inputs changed. Run the preview to update the results.");
-                return;
+                return None;
             }
-            match result {
-                Ok(preview) => flow_results(ui, preview),
+            return match result {
+                Ok(preview) => {
+                    flow_results(ui, preview);
+                    Some(sim_hub::pipe_verdict(preview.reynolds))
+                }
                 Err(error) => {
                     ui.colored_label(Color32::LIGHT_RED, *error);
+                    Some(Verdict::new(sim_hub::Level::Bad, *error))
                 }
-            }
+            };
         }
+        None
     }
 
-    fn flex_controls(&mut self, ui: &mut egui::Ui) {
+    fn flex_controls(&mut self, ui: &mut egui::Ui) -> Option<Verdict> {
         ui.label("Rectangular cantilever · first bending mode estimate.");
         crate::sim_setup::show(
             ui,
@@ -418,7 +455,7 @@ impl Panel {
                 input(ui, "Material density", &mut self.beam_density_kg_m3, " kg/m³", 1.);
                 input(ui, "Tip mass", &mut self.beam_tip_mass_g, " g", 0.1);
             });
-        match rectangular_cantilever_frequency_hz(
+        let verdict = match rectangular_cantilever_frequency_hz(
             self.beam_length_mm,
             self.beam_width_mm,
             self.beam_thickness_mm,
@@ -426,10 +463,17 @@ impl Panel {
             self.beam_density_kg_m3,
             self.beam_tip_mass_g,
         ) {
-            Ok(frequency) => ui.strong(format!("Estimated first bending frequency  {frequency:.2} Hz")),
-            Err(error) => ui.colored_label(Color32::LIGHT_RED, error),
+            Ok(frequency) => {
+                ui.strong(format!("Estimated first bending frequency  {frequency:.2} Hz"));
+                Some(sim_hub::flex_verdict(frequency))
+            }
+            Err(error) => {
+                ui.colored_label(Color32::LIGHT_RED, error);
+                None
+            }
         };
         ui.weak("Uniform beam, small deflection, ideal clamp; printed anisotropy and joint compliance are not included.");
+        verdict
     }
 
     pub fn overlay_lines(
@@ -449,26 +493,31 @@ impl Panel {
     }
 }
 
-fn tipping_panel(ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>, kernel: &OcctKernel) {
+fn tipping_panel(
+    ui: &mut egui::Ui,
+    doc: &Document,
+    selected: Option<BodyId>,
+    kernel: &OcctKernel,
+) -> Option<Verdict> {
     ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");
     ui.label("Ignores desk friction, cable pulls, attached mass and flexibility.");
     crate::sim_setup::show(ui, &crate::sim_setup::tipping(selected.is_some(), true));
     let Some(id) = selected else {
         ui.label("Select one solid to estimate its first tipping angle.");
-        return;
+        return None;
     };
     let Some(body) = doc.index_of(id).and_then(|index| doc.bodies().get(index)) else {
         ui.label("Selected body is unavailable.");
-        return;
+        return None;
     };
     let evaluated = kernel.evaluate(body);
     let Ok(evaluated) = evaluated.as_ref() else {
         ui.label("Could not evaluate the selected solid.");
-        return;
+        return None;
     };
     let Some(com) = evaluated.balance_point() else {
         ui.label("A closed CAD solid is required for its uniform-density centre of mass.");
-        return;
+        return None;
     };
     let vertices = &evaluated.mesh.mesh.vertices;
     let mut lower = [f64::INFINITY; 3];
@@ -483,6 +532,15 @@ fn tipping_panel(ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>, ke
         Some(angle) => ui.strong(format!("Estimated first tipping angle: {}", crate::units::deg(angle))),
         None => ui.label("Could not calculate an angle for this footprint and centre of mass."),
     };
+        Some(angle) => {
+            ui.strong(format!("Estimated first tipping angle: {angle:.1}°"));
+            Some(sim_hub::tipping_verdict(angle))
+        }
+        None => {
+            ui.label("Could not calculate an angle for this footprint and centre of mass.");
+            None
+        }
+    }
 }
 
 pub(crate) fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str, speed: f64) {

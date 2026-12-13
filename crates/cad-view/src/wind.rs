@@ -722,6 +722,16 @@ impl Panel {
         self.last.as_ref().map(|(case, _)| case.speed)
     }
 
+    /// One plain line once a run has finished or failed.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        use crate::sim_hub::{Level, Verdict};
+        if self.error.is_some() && self.field.is_none() {
+            return Some(Verdict::new(Level::Bad, "Airflow run failed: see the message above"));
+        }
+        let speed = self.recorded_speed()?;
+        Some(Verdict::new(Level::Ok, format!("OK: airflow recorded at {speed:.2} m/s")))
+    }
+
     pub fn redraw(&self) -> bool {
         self.job.is_some()
             || self.field.is_some() && self.playback.playing

@@ -448,6 +448,24 @@ impl Panel {
         }
     }
 
+    /// One plain line on the last estimate; none until a part has watts.
+    pub fn verdict(&self, material: &Material) -> Option<crate::sim_hub::Verdict> {
+        use crate::sim_hub::{heat_verdict, softening_verdict};
+        let (estimate, ..) = self.solved.as_ref()?.result.as_ref().ok()?;
+        let case = &self.solved.as_ref()?.case;
+        if case.sources.iter().map(|s| s.power_w).sum::<f64>() <= 0. {
+            return None;
+        }
+        let (source, &hottest) = case
+            .sources
+            .iter()
+            .zip(&estimate.sources_c)
+            .max_by(|a, b| a.1.total_cmp(b.1))?;
+        let limit = heat_verdict(&source.name, hottest, self.target_c);
+        let touching = estimate.wall_inside_c.max(estimate.air_c);
+        Some(limit.worst(softening_verdict(material.name, touching, material.softens_c)))
+    }
+
     /// Temperature labels on the heat sources in the viewport.
     pub fn draw_labels(&self, ctx: &egui::Context, bounds: egui::Rect, view: crate::camera::View) {
         let painter = ctx
