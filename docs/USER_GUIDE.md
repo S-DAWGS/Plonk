@@ -16,6 +16,8 @@ For a blank scene, omit the path after `--`. The first build compiles Open CASCA
 
 Use **4** to select a whole body, **3** for a face or **2** for an edge. The inspector shows the body dimensions and volume. Face and Edge modes also describe the selected surface or edge. Drag empty space to orbit and scroll to zoom. Press **F** to reset the camera. The arrows in the corner identify X, Y and Z. Blue, teal and sand faces help you read a part's orientation. Curved faces use terracotta.
 
+In Face mode, select a flat face to see its approximate area in mm² in the Inspector. Use it to estimate gasket or adhesive material size; curved faces do not show an area.
+
 Select a CAD solid and turn on **Show balance dot** in the Inspector to see where it would balance at uniform density. The X, Y and Z coordinates are in scene millimetres.
 In the camera dropdown beside **View plane**, choose **Pin this view** to save or replace your close-up, then choose **Recall pinned view** to return to it. The pin lasts until you open another scene or quit Plonk.
 

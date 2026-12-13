@@ -10,6 +10,42 @@ pub const MAX_MESH_TRIANGLES: usize = 200_000;
 pub const MAX_SCENE_MESH_TRIANGLES: usize = 500_000;
 pub type StlTriangle = [[f32; 3]; 3];
 
+/// Area of a triangle in square millimetres.
+pub fn triangle_area(a: Point, b: Point, c: Point) -> f64 {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cross = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    0.5 * cross.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+#[cfg(test)]
+mod area_tests {
+    use super::triangle_area;
+
+    #[test]
+    fn triangle_area_matches_known_triangle() {
+        assert_eq!(triangle_area([0., 0., 0.], [4., 0., 0.], [0., 3., 0.]), 6.);
+    }
+
+    #[test]
+    fn triangulated_rectangle_sums_to_its_dimensions() {
+        let a = [0., 0., 0.];
+        let b = [8., 0., 0.];
+        let c = [8., 5., 0.];
+        let d = [0., 5., 0.];
+        assert_eq!(triangle_area(a, b, c) + triangle_area(a, c, d), 40.);
+    }
+
+    #[test]
+    fn degenerate_triangle_has_zero_area() {
+        assert_eq!(triangle_area([0., 0., 0.], [1., 1., 1.], [2., 2., 2.]), 0.);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facets {
     points: Vec<Point>,
