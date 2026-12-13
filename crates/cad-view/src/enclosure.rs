@@ -6,7 +6,9 @@
 #[path = "box_links.rs"]
 mod box_links;
 
-use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
+use cad_fit::enclosure::{
+    self, Boss, Cutout, FacePlane, Fastening, Screw, SnapFit, PLA_STRAIN_LIMIT_PCT,
+};
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
 use cad_occt::OcctKernel;
@@ -40,6 +42,7 @@ pub struct EnclosurePanel {
     vent_count: usize,
     vent_width: f64,
     vent_length: f64,
+    snap: SnapFit,
     opening: Opening,
     round: f64,
     rectangle: [f64; 2],
@@ -65,6 +68,7 @@ impl Default for EnclosurePanel {
             vent_count: 5,
             vent_width: 2.,
             vent_length: 12.,
+            snap: SnapFit::default(),
             opening: Opening::UsbC,
             round: 6.,
             rectangle: [10., 5.],
@@ -275,6 +279,36 @@ impl EnclosurePanel {
                         depth,
                     );
                     apply = Some((t.body, cut, format!("Cut {} vent slots", self.vent_count)));
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("Snap-fit clip").show(ui, |ui| {
+            ui.label(RichText::new("A cantilever hook standing off the picked wall, to catch a lid.").weak());
+            ui.horizontal(|ui| {
+                for (label, value, low) in [
+                    ("Length", &mut self.snap.length, 3.0),
+                    ("Thick", &mut self.snap.thickness, 0.4),
+                    ("Width", &mut self.snap.width, 1.0),
+                    ("Hook", &mut self.snap.hook, 0.2),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(value).speed(0.05).suffix(" mm").clamp_range(low..=50.0));
+                }
+            });
+            let strain = self.snap.strain_percent();
+            let text = format!("Bending strain at full deflection: {strain:.1}% (ε = 1.5·t·h / L²)");
+            if self.snap.too_strained() {
+                ui.colored_label(
+                    Color32::from_rgb(255, 191, 0),
+                    format!("{text}. Above {PLA_STRAIN_LIMIT_PCT:.0}% PLA may crack: make it longer or thinner, or the hook smaller."),
+                );
+            } else {
+                ui.label(RichText::new(text).weak());
+            }
+            if let Some(t) = target.as_ref() {
+                if ui.button("Add clip").clicked() {
+                    apply = Some((t.body, enclosure::snap_fit(&t.face, self.offset, &self.snap), "Added a snap-fit clip".into()));
                 }
             }
         });
@@ -545,6 +579,29 @@ mod tests {
         assert!(bad.is_err());
         assert_eq!(doc.history_depth(), before + 2);
         doc.undo();
+        doc.undo();
+        assert_eq!(
+            doc.bodies()[0],
+            cad_fit::demo::switch_enclosure().0.bodies()[0]
+        );
+    }
+
+    #[test]
+    fn a_snap_clip_is_one_undo_step() {
+        let kernel = OcctKernel::default();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
+        let before = doc.history_depth();
+        apply_features(
+            &mut doc,
+            &kernel,
+            base,
+            enclosure::snap_fit(&t.face, [0., 0.], &SnapFit::default()),
+            "clip",
+        )
+        .unwrap();
+        assert_eq!(doc.history_depth(), before + 1);
         doc.undo();
         assert_eq!(
             doc.bodies()[0],
