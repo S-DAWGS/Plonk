@@ -240,43 +240,6 @@ pub fn brim_filament_mm(perimeter_mm: f64, brim_width_mm: f64, line_width_mm: f6
     perimeter_mm * brim_width_mm / line_width_mm
 }
 
-pub const FILAMENT_RESERVE_G: f64 = 10.;
-
-#[derive(Debug, PartialEq)]
-pub struct FilamentEstimate {
-    pub remaining_g: f64,
-    pub below_reserve: bool,
-}
-
-pub fn filament_estimate(
-    spool_now: &str,
-    spool_empty: &str,
-    print_g: f64,
-) -> Result<Option<FilamentEstimate>, &'static str> {
-    let parse = |text: &str| {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        text.parse::<f64>()
-            .ok()
-            .filter(|g| g.is_finite() && *g >= 0.)
-            .map(Some)
-            .ok_or("Enter a weight of zero or more in grams.")
-    };
-    let (Some(now), Some(empty)) = (parse(spool_now)?, parse(spool_empty)?) else {
-        return Ok(None);
-    };
-    if empty > now {
-        return Err("The empty spool weighs more than the spool now. Check both weights.");
-    }
-    let remaining_g = now - empty - print_g;
-    Ok(Some(FilamentEstimate {
-        remaining_g,
-        below_reserve: remaining_g < FILAMENT_RESERVE_G,
-    }))
-}
-
 /// "1 h 23 min" or "17 min".
 pub fn duration(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);

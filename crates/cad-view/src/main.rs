@@ -1754,7 +1754,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let palette_was_open = palette.is_open();
                     palette.layouts = shelf.layout_names();
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick);
                     selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take());
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();

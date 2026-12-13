@@ -63,6 +63,7 @@ pub enum Section {
     History,
 }
 
+#[cfg(test)]
 pub const ALL_SECTIONS: [Section; 10] = [
     Section::Align,
     Section::Size,
@@ -89,10 +90,6 @@ pub const SECTIONS: &[(Section, Group)] = &[
     (Section::Measurements, Group::Analysis),
     (Section::History, Group::Other),
 ];
-
-pub fn group_of(section: Section) -> Option<Group> {
-    SECTIONS.iter().find(|(s, _)| *s == section).map(|&(_, g)| g)
-}
 
 pub fn sections_in(group: Group) -> impl Iterator<Item = Section> {
     SECTIONS.iter().filter(move |(_, g)| *g == group).map(|&(s, _)| s)

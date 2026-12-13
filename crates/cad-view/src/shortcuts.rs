@@ -181,10 +181,6 @@ impl Map {
         Self::find(title).and_then(|i| default_combo(&i))
     }
 
-    pub fn default_for(title: &str) -> Option<Combo> {
-        Self::find(title).and_then(|i| default_combo(&i))
-    }
-
     pub fn is_changed(&self, title: &str) -> bool {
         self.overrides.contains_key(title)
     }
@@ -256,6 +252,7 @@ impl Map {
     }
 
     /// User keys first, then the defaults of commands the user left alone.
+    #[cfg(test)]
     pub fn lookup(&self, combo: &Combo) -> Option<Action> {
         self.lookup_user(combo).or_else(|| {
             Self::infos()
@@ -359,9 +356,6 @@ impl Panel {
         &self.map
     }
 
-    pub fn notes(&self) -> &[String] {
-        &self.notes
-    }
 
     /// True while waiting for a key: the main key handler must stay quiet.
     pub fn recording(&self) -> bool {

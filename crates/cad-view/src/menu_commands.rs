@@ -92,6 +92,7 @@ menu_commands! {
 /// these; the macOS menu (`mac_menu.m`, `recent_menu.rs`) must use the same labels, which a
 /// test checks. Scan import and Render PNG are macOS-only or panel-based, so they live only
 /// in the native menu.
+#[cfg(test)]
 pub(crate) const IMPORTS: &[(&str, crate::modeling::Request)] = &[
     ("STEP…", crate::modeling::Request::ImportStep),
     ("STL…", crate::modeling::Request::ImportStl),
@@ -101,6 +102,7 @@ pub(crate) const IMPORTS: &[(&str, crate::modeling::Request)] = &[
     ("KiCad Board…", crate::modeling::Request::ImportKicad),
 ];
 
+#[cfg(test)]
 pub(crate) const EXPORTS: &[(&str, crate::modeling::Request)] = &[
     ("STL…", crate::modeling::Request::ExportStl),
     ("3MF…", crate::modeling::Request::Export3mf),

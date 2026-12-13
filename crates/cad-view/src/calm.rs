@@ -21,15 +21,6 @@ pub enum Detail {
     Full,
 }
 
-impl Detail {
-    pub fn label(self) -> &'static str {
-        match self {
-            Detail::Simple => "Simple",
-            Detail::Full => "Full",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ui {
     pub calm: bool,

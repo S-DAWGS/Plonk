@@ -7,6 +7,7 @@ pub enum Sim {
     Airflow,
     Inlet,
     Stress,
+    #[cfg_attr(not(test), allow(dead_code))]
     PrintStrength,
     Buckling,
     Pipe,
@@ -19,6 +20,7 @@ pub enum Sim {
     Fit,
 }
 
+#[cfg(test)]
 pub const ALL: [Sim; 13] = [
     Sim::Airflow,
     Sim::Inlet,
