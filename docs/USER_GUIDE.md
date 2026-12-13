@@ -357,6 +357,10 @@ Choose **Buckling** for a quick Euler estimate of a slender circular rod or post
 
 Use **Drip lip** from the Solid tools to preview a simple constant-thickness profile along a chosen edge location. Set the edge start (X, Y, Z), length, projection, downturn and thickness, then apply the generated geometry. This creates a geometric starting point for a rain shield; it does not establish fit, print strength or weatherproofing.
 
+## Stop or reuse a long solve
+
+Heat Field, Stress and Airflow take a few seconds or more, so they run in the background. While one runs you see a bar with a label such as "Solving heat… 40 %", and a **Cancel** button. Cancel stops it within a moment. In Heat Field the previous result stays on screen and Plonk says "Cancelled. Showing the previous result." Press the solve button again with nothing changed since the last finished run and the stored result comes back at once with "No changes since last run." Change any input (watts, grid cells, material, the model itself) and it solves again; if you change something and then change it back, the old result is still reused. In Heat Field, after you change an input the old picture stays visible, marked "Out of date", until you solve again. In Stress, a changed input clears the old result so you never read a stale overlay.
+
 ## What each simulation assumes
 
 Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).

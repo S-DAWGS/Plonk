@@ -12,7 +12,7 @@ use cad_sim::elasticity::{
 use egui::Color32;
 use glam::{DVec3, Vec2};
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::atomic::AtomicU32;
 
 type Outcome = Result<Analysis, &'static str>;
 
@@ -23,15 +23,20 @@ struct Analysis {
 }
 
 impl Analysis {
-    fn run(settings: SolidStudy, triangles: &[SurfaceTriangle]) -> Outcome {
-        let baseline = settings.run(triangles)?;
+    fn run(
+        settings: SolidStudy,
+        triangles: &[SurfaceTriangle],
+        control: &crate::sim_job::Control,
+    ) -> Outcome {
+        let baseline = settings.run_with(triangles, control.cancel_flag(), control.progress_cell())?;
+        control.report(1000);
         let turned = if let Material::Printed(print) = settings.material {
             Some(
                 SolidStudy {
                     material: Material::Printed(print.turned()),
                     ..settings
                 }
-                .run(triangles)
+                .run_with(triangles, control.cancel_flag(), &AtomicU32::new(0))
                 .and_then(|result| result.print_failure.ok_or("Missing orientation results.")),
             )
         } else {
@@ -163,21 +168,18 @@ impl Setup {
 #[derive(Default)]
 struct Study {
     setup: Setup,
-    pending: Option<Receiver<Outcome>>,
-    discard_pending: bool,
-    result: Option<Outcome>,
+    run: crate::sim_job::SimRun<SolidStudy, Analysis>,
     probe: Option<[f64; 3]>,
 }
 
 impl Study {
     fn invalidate(&mut self) {
-        self.discard_pending = self.pending.is_some();
-        self.result = None;
+        self.run.clear();
         self.probe = None;
     }
 
     fn analysis(&self) -> Option<&Analysis> {
-        self.result.as_ref()?.as_ref().ok()
+        self.run.fresh()
     }
 
     fn result(&self) -> Option<&SolidResult> {
@@ -185,21 +187,7 @@ impl Study {
     }
 
     fn update(&mut self) {
-        if let Some(job) = &self.pending {
-            match job.try_recv() {
-                Ok(value) => {
-                    if !self.discard_pending {
-                        self.result = Some(value);
-                    }
-                    self.pending = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.result = Some(Err("The stress worker stopped unexpectedly."));
-                    self.pending = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        self.run.poll();
     }
 }
 
@@ -330,7 +318,7 @@ impl Panel {
         self.pick = None;
     }
     pub fn pending(&self) -> bool {
-        self.studies.iter().any(|s| s.pending.is_some())
+        self.studies.iter().any(|s| s.run.busy())
     }
 
     fn current_body(&self, doc: &Document) -> Option<BodyId> {
@@ -433,7 +421,7 @@ impl Panel {
                 self.error = Some("Pick a planar face to sit on the print bed.");
             }
         }
-        let waiting = self.studies[self.active].pending.is_some();
+        let waiting = self.studies[self.active].run.busy();
         for study in &mut self.studies {
             study.update();
         }
@@ -680,49 +668,48 @@ impl Panel {
                     );
                 }
             }
+            study.run.show(ui, "Solving stress");
             if ui
                 .add_enabled(
-                    ready.is_some() && study.pending.is_none(),
+                    ready.is_some() && !study.run.busy(),
                     egui::Button::new("Solve stress"),
                 )
                 .clicked()
             {
                 let settings = ready.unwrap();
-                let value = self
-                    .body
-                    .as_ref()
-                    .map(|(_, body)| surface(kernel, body))
-                    .expect("picked body");
-                match value {
-                    Ok(triangles) => {
-                        let (tx, rx) = mpsc::channel();
-                        let launch = std::thread::Builder::new()
-                            .name("cascade-stress".into())
-                            .spawn(move || {
-                                let _ = tx.send(Analysis::run(settings, &triangles));
-                            });
-                        study.invalidate();
-                        if launch.is_ok() {
-                            study.pending = Some(rx);
-                        } else {
-                            study.result = Some(Err("Could not start the stress solver."));
+                if study.run.needs_run(&settings) {
+                    let value = self
+                        .body
+                        .as_ref()
+                        .map(|(_, body)| surface(kernel, body))
+                        .expect("picked body");
+                    match value {
+                        Ok(triangles) => {
+                            study.invalidate();
+                            let ctx = ui.ctx().clone();
+                            study.run.launch(
+                                "cascade-stress",
+                                settings,
+                                if matches!(settings.material, Material::Printed(_)) {
+                                    2000
+                                } else {
+                                    1000
+                                },
+                                move || ctx.request_repaint(),
+                                move |control| {
+                                    Analysis::run(settings, &triangles, control)
+                                        .map_err(String::from)
+                                },
+                            );
                         }
+                        Err(error) => study.run.fail(error.into()),
                     }
-                    Err(error) => study.result = Some(Err(error)),
                 }
-            }
-            if study.pending.is_some() {
-                ui.spinner();
-                ui.weak(if study.discard_pending {
-                    "Finishing previous solve…"
-                } else {
-                    "Solving voxel stress…"
-                });
             }
             if let Some(error) = self.error {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
-            if let Some(Err(error)) = study.result {
+            if let Some(Err(error)) = &study.run.result {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
 
@@ -1314,7 +1301,7 @@ mod tests {
             material: Material::Printed(print),
             resolution: 36,
         };
-        let analysis = Analysis::run(settings, &triangles).unwrap();
+        let analysis = Analysis::run(settings, &triangles, &crate::sim_job::Control::new(2000)).unwrap();
         let flat = analysis.baseline.print_failure.unwrap();
         let upright = analysis.turned.unwrap().unwrap();
         println!(
