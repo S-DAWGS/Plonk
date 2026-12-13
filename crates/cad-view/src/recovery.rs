@@ -61,12 +61,15 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn unique_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::UNIX_EPOCH;
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{}-{time}", std::process::id())
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{time}-{count}", std::process::id())
 }
 
 /// Protect the last usable file if a process is interrupted during a write.
@@ -77,6 +80,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn parent_dir(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Replace an export only after its new contents have been written.
+pub(crate) fn write_export(path: &Path, bytes: &[u8], scene: Option<&Path>) -> io::Result<()> {
+    let path = crate::document_save::destination(path)?;
+    if scene.is_some_and(|scene| scene == path || fs::canonicalize(scene).is_ok_and(|p| p == path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "That is the scene you are editing. Choose another name.",
+        ));
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "The export link has no target."));
+    }
+    replace_file(&path, bytes)
 }
 
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -219,7 +237,7 @@ struct Access {
 /// autosave is offered next time. Autosaves without a lock file (from before
 /// leases) are offered as they always were.
 struct Lease {
-    _file: fs::File,
+    _lock: crate::document_save::FileLock,
     path: PathBuf,
 }
 
@@ -244,19 +262,16 @@ impl Lease {
         fs::create_dir_all(parent_dir(backup))?;
         let path = lock_path(backup);
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(fs::TryLockError::Error(error)) => return Err(error),
-        }
+        let Some(lock) = crate::document_save::FileLock::try_take(file)? else {
+            return Ok(None);
+        };
         held_here().push(path.clone());
-        Ok(Some(Self { _file: file, path }))
+        Ok(Some(Self { _lock: lock, path }))
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        // Closing the file releases the lock.
         held_here().retain(|held| *held != self.path);
     }
 }
@@ -271,7 +286,7 @@ fn held_elsewhere(backup: &Path) -> bool {
     let Ok(file) = OpenOptions::new().write(true).open(&path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    matches!(crate::document_save::FileLock::try_take(file), Ok(None))
 }
 
 /// Hold the lease before checking or changing this backup. A failed check
@@ -527,6 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn exports_replace_a_writable_target_and_preserve_links_and_old_bytes_on_error() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let target = scratch.path().join("Part.stl");
+        let link = scratch.path().join("Link.stl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(super::write_export(&link, b"new export", None).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        fs::write(&target, b"old export").unwrap();
+        super::write_export(&link, b"new export", None).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"new export");
+
+        let original = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        let result = super::write_export(&link, b"another export", None);
+        fs::set_permissions(&target, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new export");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn old_settings_are_copied_folders_and_all() {
         let root = std::env::temp_dir().join(format!("plonk-carry-{}", std::process::id()));
         let (old, new) = (root.join("CasCADe"), root.join("Plonk"));
@@ -541,6 +582,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn concurrent_recovery_names_do_not_clash() {
+        let names: Vec<String> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..500).map(|_| unique_name()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len());
+    }
+
+    #[test]
+    fn a_released_lock_is_available_while_a_duplicate_handle_is_open() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("copy.cadscene");
+        let raw = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(lock_path(&path))
+            .unwrap();
+        let duplicate = raw.try_clone().unwrap();
+        let lock = crate::document_save::FileLock::try_take(raw).unwrap().unwrap();
+        assert!(held_elsewhere(&path));
+
+        drop(lock);
+        assert!(!held_elsewhere(&path));
+        drop(duplicate);
+    }
 
     #[test]
     fn throwaway_scenes_from_old_test_runs_drop_out_of_the_recent_list() {

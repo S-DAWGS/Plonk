@@ -48,7 +48,7 @@ fn parse(path: &Path) -> Option<Version> {
         path: path.to_owned(),
         name: parts.next()?.to_owned(),
         auto,
-        saved: UNIX_EPOCH + Duration::from_millis(millis),
+        saved: UNIX_EPOCH.checked_add(Duration::from_millis(millis))?,
     })
 }
 
@@ -115,7 +115,11 @@ pub(crate) fn save_bytes(scene: &Path, bytes: &[u8], name: &str, auto: bool) -> 
         .first()
         .and_then(|v| v.saved.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64);
-    let millis = now.max(newest + 1);
+    let next = newest.checked_add(1).ok_or("History has run out of timestamps.")?;
+    let millis = now.max(next);
+    if UNIX_EPOCH.checked_add(Duration::from_millis(millis)).is_none() {
+        return Err("History has run out of timestamps.".into());
+    }
     let path = dir.join(format!(
         "{millis}~{}~{}.cadscene",
         if auto { "a" } else { "n" },
@@ -206,6 +210,25 @@ mod tests {
         assert_eq!(load(&all[0].path).unwrap().bodies().len(), 26);
         assert_eq!(ago(SystemTime::now()), "just now");
         assert_eq!(ago(SystemTime::now() - Duration::from_secs(7200)), "2 h ago");
+        let _ = fs::remove_dir_all(scene.parent().unwrap());
+    }
+
+    #[test]
+    fn an_exhausted_history_timestamp_does_not_overwrite_a_version() {
+        let scene = scratch("end-of-time");
+        fs::create_dir_all(folder(&scene)).unwrap();
+        let far = folder(&scene).join(format!("{}~n~Saved.cadscene", u64::MAX));
+        fs::write(&far, b"last version").unwrap();
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+
+        if UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX)).is_some() {
+            assert_eq!(save(&scene, &doc, "Saved", false).unwrap_err(),
+                "History has run out of timestamps.");
+        } else {
+            assert!(save(&scene, &doc, "Saved", false).unwrap().is_some());
+        }
+        assert_eq!(fs::read(&far).unwrap(), b"last version");
         let _ = fs::remove_dir_all(scene.parent().unwrap());
     }
 }

@@ -168,7 +168,8 @@ impl Panel {
             .filter_map(|&id| volume_mm3(doc, kernel, id))
             .sum::<f64>()
             * 1e-9;
-        let thickness = (solid / area).clamp(0.0004, 0.5 * size[2]);
+        // On a shallow box, the half-height cap takes priority.
+        let thickness = (solid / area).max(0.0004).min(0.5 * size[2]);
         let inner: f64 = size.iter().map(|s| (s - 2. * thickness).max(0.)).product();
         let mut sources = Vec::new();
         let mut taken = 0.;
@@ -589,6 +590,19 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
 mod tests {
     use super::*;
     use crate::print_profile::MATERIALS;
+
+    #[test]
+    fn a_box_flatter_than_the_thinnest_wall_is_measured_without_crashing() {
+        let mut doc = Document::default();
+        doc.add(cad_model::Body::new([0.; 3], [40., 40., 0.5]).unwrap());
+        doc.add(cad_model::Body::new([10., 10., 0.], [5., 5., 0.4]).unwrap());
+        let kernel = OcctKernel::default();
+        let mut panel = Panel::default();
+        panel.roles.insert(doc.id_at(0).unwrap(), Role::Box);
+        panel.roles.insert(doc.id_at(1).unwrap(), Role::Inside);
+        let (case, _, _) = panel.case(&doc, &kernel, &MATERIALS[0]).unwrap();
+        assert!((case.wall.thickness_m - 0.00025).abs() < 1e-12, "{}", case.wall.thickness_m);
+    }
 
     #[test]
     fn the_switch_box_is_measured_and_warms_its_knob() {

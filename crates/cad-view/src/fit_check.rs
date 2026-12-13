@@ -201,7 +201,7 @@ fn export_measured_samples(
         )
         .save_file()?;
     let path = path.with_extension(format);
-    Some(match std::fs::write(&path, bytes) {
+    Some(match crate::recovery::write_export(&path, &bytes, None) {
         Ok(()) => format!(
             "Exported three samples to {}. Your model is unchanged.",
             path.display()
