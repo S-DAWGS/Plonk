@@ -5,7 +5,7 @@ use cad_pcb::{NetId, PadKind, Pcb, Side, Xy};
 use cad_sch::{fab, route, Schematic};
 use egui::{Color32, Sense, Stroke, Vec2};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -321,7 +321,6 @@ struct Editor {
     status: String,
     undo: Vec<Undo>,
     checks: Option<Checks>,
-    lcsc: BTreeMap<String, String>,
     size: Xy,
     adding: String,
     search: String,
@@ -361,6 +360,7 @@ struct Undo {
 
 struct Checks {
     issues: Vec<route::Issue>,
+    selected_issue: Option<usize>,
     links: Vec<route::Airwire>,
     outline: Vec<Vec<Xy>>,
 }
@@ -378,7 +378,6 @@ impl Default for Editor {
             status: String::new(),
             undo: Vec::new(),
             checks: None,
-            lcsc: BTreeMap::new(),
             size: [70., 55.],
             adding: "MountingHole_M3".into(),
             search: String::new(),
@@ -599,6 +598,17 @@ impl Editor {
         self.checks = None;
     }
 
+    fn set_lcsc(&mut self, pcb: &mut Pcb, index: usize, code: String) {
+        if pcb.footprints[index].lcsc == code {
+            return;
+        }
+        self.checkpoint(pcb.clone());
+        pcb.footprints[index].lcsc = code;
+        if let Some(checks) = &mut self.checks {
+            checks.selected_issue = None;
+        }
+    }
+
     fn show(
         &mut self,
         ctx: &egui::Context,
@@ -611,6 +621,7 @@ impl Editor {
             .checks
             .get_or_insert_with(|| Checks {
                 issues: route::drc(pcb),
+                selected_issue: None,
                 links: route::ratsnest(pcb),
                 outline: route::outline(pcb).unwrap_or_default(),
             })
@@ -664,6 +675,7 @@ impl Editor {
                 }
             });
         });
+        let mut jump = None;
         egui::SidePanel::right("board-settings")
             .default_width(235.)
             .show(ctx, |ui| {
@@ -708,18 +720,22 @@ impl Editor {
                         self.add_part(pcb);
                     }
                 });
-                if let Some(part) = self.selected.and_then(|i| pcb.footprints.get(i)) {
+                if let Some((index, part)) = self.selected
+                    .and_then(|i| pcb.footprints.get(i).map(|part| (i, part)))
+                {
                     ui.separator();
                     ui.label(format!("{} · {}", part.reference, part.value));
                     if !part.purpose.is_empty() {
                         ui.label(egui::RichText::new(format!("Used for: {}", part.purpose)).color(crate::schematic::PURPOSE));
                     }
-                    let code = self.lcsc.entry(part.reference.clone()).or_default();
-                    ui.horizontal(|ui| {
+                    let mut code = part.lcsc.clone();
+                    let code_edit = ui.horizontal(|ui| {
                         ui.label("LCSC");
-                        ui.add(egui::TextEdit::singleline(code).hint_text("C123456"));
-                    });
-                    let index = self.selected.unwrap();
+                        ui.add(egui::TextEdit::singleline(&mut code).hint_text("C123456"))
+                    }).inner;
+                    if code_edit.changed() {
+                        self.set_lcsc(pcb, index, code);
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Rotate 90°").clicked() {
                             self.rotate_part(pcb, index);
@@ -754,14 +770,26 @@ impl Editor {
                     }
                 }
                 ui.separator();
-                if let Some(checks) = &self.checks {
+                if let Some(checks) = &mut self.checks {
                     ui.strong(format!("Design rules · {}", checks.issues.len()));
                     ui.weak(format!("{} connections left", checks.links.len()));
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for issue in &checks.issues {
+                        for (index, issue) in checks.issues.iter().enumerate() {
                             let [x, y] = issue.at;
-                            ui.colored_label(AMBER, &issue.detail)
-                                .on_hover_text(format!("X {x:.2} · Y {y:.2} mm"));
+                            if ui.selectable_label(
+                                checks.selected_issue == Some(index),
+                                egui::RichText::new(&issue.detail).color(AMBER),
+                            )
+                            .on_hover_text(format!("Jump to X {x:.2} · Y {y:.2} mm"))
+                            .clicked()
+                            {
+                                checks.selected_issue = Some(index);
+                                jump = Some(issue.at);
+                                if let Some(side) = issue.side.filter(|&side| side != self.side) {
+                                    self.side = side;
+                                    self.anchor = None;
+                                }
+                            }
                         }
                     });
                 }
@@ -774,7 +802,7 @@ impl Editor {
                 }
             }else{&self.status});
         });
-        egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, pcb, synced, schematic));
+        egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, pcb, synced, schematic, jump));
         if self.checks.is_none() {
             ctx.request_repaint();
         }
@@ -802,7 +830,7 @@ impl Editor {
     }
 
     fn export(&mut self, pcb: &Pcb) {
-        let files = match fab::files(pcb, &self.lcsc) {
+        let files = match fab::files(pcb) {
             Ok(files) => files,
             Err(error) => {
                 self.status = error;
@@ -845,18 +873,22 @@ impl Editor {
         board: &mut Pcb,
         synced: &mut Option<Schematic>,
         schematic: &mut schematic::Editor,
+        jump: Option<Xy>,
     ) {
         let (response, painter) = ui.allocate_painter(
             ui.available_size().max(Vec2::splat(2.)),
             Sense::click_and_drag(),
         );
-        let canvas = Canvas::new(
+        let mut canvas = Canvas::new(
             ui,
             &response,
             board.bounds().unwrap_or(([0., 0.], [70., 55.])),
             &mut self.camera_zoom,
             &mut self.pan,
         );
+        if let Some(at) = jump {
+            canvas.center_on(at, response.rect.center(), &mut self.pan);
+        }
         canvas.grid(&painter, response.rect);
         let mouse = response
             .hover_pos()
@@ -1107,6 +1139,10 @@ impl Editor {
             {
                 painter.circle_stroke(canvas.screen(issue.at), 5., Stroke::new(1.2, AMBER));
             }
+            if let Some(index) = checks.selected_issue {
+                let at = canvas.screen(checks.issues[index].at);
+                painter.circle_stroke(at, 9., Stroke::new(2.5, AMBER));
+            }
         }
     }
 
@@ -1349,6 +1385,125 @@ fn copper_anchor(pcb: &Pcb, side: Side, p: Xy, tolerance: f64) -> Option<Anchor>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.pos + text.galley.size() / 2.)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn clicking_design_rules_centres_and_highlights_the_issue_until_a_board_edit() {
+        let mut board = Pcb::rectangle(40., 30.);
+        let net = board.net("Signal");
+        board.tracks.extend([
+            cad_pcb::Track { start: [4., 5.], end: [8., 5.], width: 0.08, side: Side::Top, net },
+            cad_pcb::Track { start: [28., 22.], end: [34., 22.], width: 0.10, side: Side::Bottom, net },
+        ]);
+        let before = board.clone();
+        let issues = route::drc(&board);
+        assert_eq!(issues.len(), 2);
+        let mut editor = Editor {
+            camera_zoom: 4.,
+            pan: Vec2::splat(5000.),
+            ..Editor::default()
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000., 700.));
+        let frame = |editor: &mut Editor, board: &mut Pcb, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| editor.show(ctx, board, false, &mut None, &mut schematic::Editor::default()),
+            )
+        };
+        let highlight = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(ring) if ring.stroke.width == 2.5 && ring.stroke.color == AMBER => {
+                    Some(ring.center)
+                }
+                _ => None,
+            })
+        };
+        frame(&mut editor, &mut board, Vec::new());
+        let mut output = frame(&mut editor, &mut board, Vec::new());
+        assert_eq!(highlight(&output), None);
+        for index in [1, 0] {
+            let row = output.shapes.iter()
+                .find_map(|shape| text_position(&shape.shape, &issues[index].detail))
+                .unwrap();
+            let click = |pressed| egui::Event::PointerButton {
+                pos: row, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut editor, &mut board, vec![egui::Event::PointerMoved(row), click(true)]);
+            output = frame(&mut editor, &mut board, vec![click(false)]);
+
+            let center = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == schematic::BG => Some(rect.rect.center()),
+                _ => None,
+            }).unwrap();
+            assert!(highlight(&output).unwrap().distance(center) < 0.01);
+            assert_eq!(editor.camera_zoom, 4.);
+            assert_eq!(editor.side, issues[index].side.unwrap());
+            assert_eq!(editor.checks.as_ref().unwrap().selected_issue, Some(index));
+            assert_eq!(board, before);
+            assert!(editor.undo.is_empty());
+
+            output = frame(&mut editor, &mut board, Vec::new());
+            assert!(highlight(&output).unwrap().distance(center) < 0.01);
+        }
+
+        editor.add_part(&mut board);
+        let output = frame(&mut editor, &mut board, Vec::new());
+        assert_eq!(highlight(&output), None);
+    }
+
+    #[test]
+    fn editing_a_parts_lcsc_saves_it_with_the_scene_and_supports_undo() {
+        let mut workspace = Workspace { tab: Some(Tab::Board), ..Workspace::default() };
+        workspace.pcb.footprints.push(
+            cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap(),
+        );
+        let mut doc = cad_model::Document::default();
+        let kernel = cad_occt::OcctKernel::default();
+        workspace.sync_board(&mut doc, &kernel).unwrap();
+        workspace.board.selected = Some(0);
+        let ctx = egui::Context::default();
+        let frame = |workspace: &mut Workspace, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| workspace.show(ctx, None),
+            )
+        };
+        frame(&mut workspace, Vec::new());
+        let output = frame(&mut workspace, Vec::new());
+        let pos = output.shapes.iter()
+            .find_map(|shape| text_position(&shape.shape, "C123456"))
+            .unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut workspace, vec![egui::Event::PointerMoved(pos), click(true)]);
+        frame(&mut workspace, vec![click(false)]);
+        frame(&mut workspace, vec![egui::Event::Text("C98765".into())]);
+
+        assert_eq!(workspace.pcb.footprint("R1").unwrap().lcsc, "C98765");
+        assert!(workspace.board_dirty());
+        assert!(workspace.sync_board(&mut doc, &kernel).unwrap().is_some());
+        let mut reopened = Workspace::default();
+        reopened.reset_scene_board(&doc);
+        assert_eq!(reopened.pcb.footprint("R1").unwrap().lcsc, "C98765");
+
+        workspace.edit_command(7);
+        assert!(workspace.pcb.footprint("R1").unwrap().lcsc.is_empty());
+    }
 
     #[test]
     fn opening_a_scene_resets_board_undo_even_for_an_identical_board() {
@@ -2069,19 +2224,10 @@ mod tests {
         };
         frame(&mut workspace, Vec::new());
         let output = frame(&mut workspace, Vec::new());
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.job.text == label => {
-                    Some(text.pos + text.galley.size() / 2.)
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
-                _ => None,
-            }
-        }
         let button = output
             .shapes
             .iter()
-            .find_map(|s| find(&s.shape, "Show in 3D"))
+            .find_map(|s| text_position(&s.shape, "Show in 3D"))
             .expect("a Show in 3D button");
         let press = |pressed| egui::Event::PointerButton {
             pos: button,

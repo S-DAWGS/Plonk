@@ -98,6 +98,8 @@ pub struct Footprint {
     /// What the part does in this project ("Fixer pump"), or empty. Kept in
     /// KiCad files as a "Used for" property.
     pub purpose: String,
+    /// The LCSC part number for assembly, or empty.
+    pub lcsc: String,
     /// KiCad library and name, "Connector_USB:USB_C_Receptacle_GCT_USB4105".
     pub lib_id: String,
     pub at: Xy,
