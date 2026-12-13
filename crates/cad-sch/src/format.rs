@@ -1,6 +1,6 @@
-use super::{check_point, rail, Point, Schematic, Symbol, WireColour};
+use super::{check_point, prefix, rail, Point, Schematic, Symbol, WireColour};
 use cad_pcb::library;
-use std::{collections::BTreeSet, fmt::Write};
+use std::fmt::Write;
 
 pub fn encode(schematic: &Schematic) -> String {
     let mut text = "cassch 1\n".to_owned();
@@ -49,6 +49,10 @@ pub fn encode(schematic: &Schematic) -> String {
 }
 
 pub fn decode(text: &str) -> Result<Schematic, String> {
+    decode_with_notice(text).map(|(schematic, _)| schematic)
+}
+
+pub fn decode_with_notice(text: &str) -> Result<(Schematic, Option<String>), String> {
     let mut lines = text
         .lines()
         .enumerate()
@@ -58,7 +62,6 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
         return Err("Expected cassch 1".into());
     }
     let mut schematic = Schematic::default();
-    let mut refs = BTreeSet::new();
     for (line, record) in lines {
         let fields: Vec<_> = record.split_ascii_whitespace().collect();
         let result = (|| {
@@ -69,8 +72,8 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                     if !rail(&part) && library::info_for(&part).is_none() {
                         return Err(format!("Unknown part {part}"));
                     }
-                    if reference.is_empty() || !refs.insert(reference.clone()) {
-                        return Err("Empty or duplicate reference designator".into());
+                    if reference.is_empty() {
+                        return Err("Empty reference designator".into());
                     }
                     let mut symbol = Symbol::new(&part, &reference, &value, point(x, y)?);
                     if let Some(orient) = orient.first() {
@@ -135,7 +138,10 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
         })();
         result.map_err(|error| format!("Line {line}: {error}"))?;
     }
-    Ok(schematic)
+    let notice = cad_pcb::references::repair(
+        schematic.symbols.iter_mut().map(|s| (&mut s.reference, prefix(&s.part))),
+    );
+    Ok((schematic, notice))
 }
 
 fn point(x: &str, y: &str) -> Result<Point, String> {
@@ -180,4 +186,37 @@ fn unword(mut text: &str) -> Result<String, String> {
         }
     }
     String::from_utf8(out).map_err(|_| "Invalid UTF-8 text escape".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repairs_references_after_reading_part_details() {
+        let text = "cassch 1\n\
+            symbol R_0805 R1 0 0 10k\n\
+            symbol R_0805 R1 20 0 22k\n\
+            symbol R_0805 R? 40 0 33k\n\
+            symbol C_0805 ? 60 0 100n\n\
+            symbol R_0805 R3 80 0 47k\n\
+            use R1 Pull-up\n\
+            offboard ?\n";
+        let (schematic, notice) = decode_with_notice(text).unwrap();
+        let refs: Vec<_> = schematic.symbols.iter().map(|s| s.reference.as_str()).collect();
+        assert_eq!(refs, ["R1", "R1_2", "R2", "C1", "R3"]);
+        assert_eq!(notice.unwrap(), "Renamed references: R1 → R1_2, R? → R2, ? → C1.");
+        assert_eq!(schematic.symbols[0].purpose, "Pull-up");
+        assert!(schematic.symbols[1].purpose.is_empty());
+        assert!(schematic.symbols[3].off_board);
+        assert_eq!(decode(text), Ok(schematic));
+    }
+
+    #[test]
+    fn leaves_clean_schematic_unchanged() {
+        let text = "cassch 1\nsymbol R_0805 R1 0 0 10k\nsymbol C_0805 C3 20 0 100n\n";
+        let (schematic, notice) = decode_with_notice(text).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(encode(&schematic), text);
+    }
 }

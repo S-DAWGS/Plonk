@@ -8,7 +8,7 @@
 //! and courtyards, and top/bottom tracks and vias. Inner layers, copper pours
 //! and text are left out, with a note saying so.
 use crate::library::height_for;
-use crate::sexpr::{num, parse, write as write_sexp, Sexp};
+use crate::sexpr::{num, parse_with_atoms, quoted, write as write_sexp, Sexp, MAX_DEPTH};
 use crate::{
     arc_points, Edge, Footprint, NetId, Pad, PadKind, PadShape, Pcb, Side, Track, Via, Xy,
 };
@@ -19,11 +19,13 @@ const OLDEST: u64 = 20211014;
 /// KiCad 8's format: every newer KiCad opens it and upgrades it.
 const WRITTEN: u64 = 20240108;
 
-/// A board read from KiCad, and what was left out.
+/// A board read from KiCad, and any changes made on import.
 #[derive(Debug)]
 pub struct Import {
     pub pcb: Pcb,
     pub notes: Vec<String>,
+    /// The KiCad file with repaired references, if any changed.
+    pub repaired_text: Option<String>,
 }
 
 fn xy(s: &Sexp) -> Option<Xy> {
@@ -41,7 +43,22 @@ fn layer(s: &Sexp) -> Option<&str> {
 
 /// Read a `.kicad_pcb` file.
 pub fn read(text: &str) -> Result<Import, String> {
-    let root = parse(text)?;
+    // Keep the source ranges so a repair can leave the rest of the file alone.
+    let mut reference_ranges = HashMap::new();
+    let root = parse_with_atoms(text, MAX_DEPTH, |stack, range| {
+        if let [root, footprint, field] = stack {
+            let word = |i: usize| field.get(i).and_then(Sexp::text);
+            if matches!(footprint.first().and_then(Sexp::text), Some("footprint" | "module"))
+                && field.len() == 2
+                && matches!(
+                    (word(0), word(1)),
+                    (Some("property"), Some("Reference")) | (Some("fp_text"), Some("reference"))
+                )
+            {
+                reference_ranges.insert((root.len(), footprint.len()), range);
+            }
+        }
+    })?;
     if root.head() != Some("kicad_pcb") {
         return Err("This isn't a KiCad board file.".into());
     }
@@ -145,6 +162,31 @@ pub fn read(text: &str) -> Result<Import, String> {
             _ => {}
         }
     }
+    let repaired_text = crate::references::repair(
+        pcb.footprints
+            .iter_mut()
+            .map(|fp| (&mut fp.reference, reference_prefix(&fp.lib_id))),
+    )
+    .map(|notice| {
+        notes.push(notice);
+        let mut repaired = String::with_capacity(text.len());
+        let mut end = 0;
+        let footprints = root.rest().iter().enumerate()
+            .filter(|(_, item)| matches!(item.head(), Some("footprint" | "module")));
+        for ((i, item), fp) in footprints.zip(&pcb.footprints) {
+            let Some(field) = reference_field(item) else {
+                continue;
+            };
+            if item.rest()[field].arg(1) != Some(&fp.reference) {
+                let range = &reference_ranges[&(i + 1, field + 1)];
+                repaired.push_str(&text[end..range.start]);
+                repaired.push_str(&quoted(&fp.reference));
+                end = range.end;
+            }
+        }
+        repaired.push_str(&text[end..]);
+        repaired
+    });
     if inner > 0 {
         notes.push(format!(
             "{inner} track pieces on inner layers were left out: Plonk handles two-layer boards."
@@ -163,7 +205,37 @@ pub fn read(text: &str) -> Result<Import, String> {
     if pcb.outline.is_empty() {
         notes.push("The board has no outline (Edge.Cuts).".into());
     }
-    Ok(Import { pcb, notes })
+    Ok(Import {
+        pcb,
+        notes,
+        repaired_text,
+    })
+}
+
+fn reference_field(item: &Sexp) -> Option<usize> {
+    let find = |head, name| {
+        item.rest()
+            .iter()
+            .position(|field| field.head() == Some(head) && field.arg(0) == Some(name))
+            .filter(|&i| item.rest()[i].arg(1).is_some())
+    };
+    find("property", "Reference").or_else(|| find("fp_text", "reference"))
+}
+
+fn reference_prefix(lib_id: &str) -> &'static str {
+    let name = lib_id.rsplit(':').next().unwrap_or(lib_id);
+    match name.split('_').next().unwrap_or(name) {
+        "R" => "R",
+        "C" | "CP" => "C",
+        "L" => "L",
+        "D" | "LED" => "D",
+        "Q" => "Q",
+        "SW" | "Button" => "SW",
+        "F" | "Fuse" => "F",
+        "J" | "JST" | "USB" | "BarrelJack" | "PinHeader" | "PinSocket" | "TerminalBlock" => "J",
+        "MountingHole" => "H",
+        _ => "U",
+    }
 }
 
 impl Sexp {
@@ -322,7 +394,10 @@ fn footprint(
         })
         .collect();
     Footprint {
-        reference: field("Reference", "reference"),
+        reference: reference_field(item)
+            .and_then(|i| item.rest()[i].arg(1))
+            .unwrap_or("")
+            .to_owned(),
         value: field("Value", "value"),
         purpose: field("Used for", "user"),
         height_mm: height_for(&lib_id),
@@ -635,7 +710,8 @@ mod tests {
 
     #[test]
     fn reads_a_kicad_board() {
-        let Import { pcb, notes } = read(BOARD).unwrap();
+        let Import { pcb, notes, repaired_text } = read(BOARD).unwrap();
+        assert!(repaired_text.is_none());
         assert_eq!(pcb.thickness_mm, 1.2);
         // Y is flipped: KiCad's 100..130 down becomes -130..-100 up.
         let (lo, hi) = pcb.bounds().unwrap();
@@ -664,6 +740,34 @@ mod tests {
         assert_eq!(pcb.net_name(pcb.tracks[0].net), "GND");
         assert_eq!(pcb.vias.len(), 1);
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[test]
+    fn repairs_references_and_keeps_other_kicad_fields() {
+        let text = r#"(kicad_pcb (version 20240108)
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R1"))
+            (module "Resistor_SMD:R_0805" (fp_text reference R1))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R?"))
+            (footprint "Capacitor_SMD:C_0805" (property "Reference" "?"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R1_2"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R2"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "?"))
+            (zone (name "Cuivré\q") (net 1) (layer "B.Cu")))"#;
+        let imported = read(text).unwrap();
+        let refs: Vec<_> = imported.pcb.footprints.iter().map(|fp| fp.reference.as_str()).collect();
+        assert_eq!(refs, ["R1", "R1_3", "R3", "C1", "R1_2", "R2", "R4"]);
+        assert_eq!(imported.notes[0], "Renamed references: R1 → R1_3, R? → R3, ? → C1, ? → R4.");
+
+        let repaired = imported.repaired_text.unwrap();
+        let reopened = read(&repaired).unwrap();
+        assert_eq!(reopened.pcb.footprints, imported.pcb.footprints);
+        assert!(reopened.repaired_text.is_none());
+        let expected = text
+            .replace("(fp_text reference R1)", "(fp_text reference \"R1_3\")")
+            .replace("\"R?\"", "\"R3\"")
+            .replacen("\"?\"", "\"C1\"", 1)
+            .replace("\"?\"", "\"R4\"");
+        assert_eq!(repaired, expected);
     }
 
     #[test]
@@ -729,7 +833,7 @@ mod tests {
         for path in boards {
             let text = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
-            let Import { pcb, notes } = read(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let Import { pcb, notes, .. } = read(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
             println!(
                 "{name}: {} parts, {pads} pads, {} nets, {} tracks, {} vias, {} outline loops {:?}",

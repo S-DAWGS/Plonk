@@ -3,6 +3,8 @@
 //! `(at 10 5 90)` is a list of the atoms `at`, `10`, `5` and `90`. Lists nest,
 //! and strings with spaces are quoted: `(property "Value" "10k")`.
 
+use std::ops::Range;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sexp {
     /// A bare word or number: `smd`, `1.6`.
@@ -81,17 +83,28 @@ impl Sexp {
     }
 }
 
-/// Deepest bracket nesting [`parse`] accepts. KiCad boards nest about a dozen
+/// Deepest bracket nesting the parser accepts. KiCad boards nest about a dozen
 /// levels; the limit keeps code that walks the tree from running out of stack.
 pub const MAX_DEPTH: usize = 256;
 
 /// Read one S-expression nested at most [`MAX_DEPTH`] deep.
+#[cfg(test)]
 pub fn parse(text: &str) -> Result<Sexp, String> {
     parse_with_depth(text, MAX_DEPTH)
 }
 
 /// Read one S-expression nested at most `max_depth` deep.
+#[cfg(test)]
 pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
+    parse_with_atoms(text, max_depth, |_, _| {})
+}
+
+/// Visit text tokens with their source range before adding them to the tree.
+pub(crate) fn parse_with_atoms(
+    text: &str,
+    max_depth: usize,
+    mut visit: impl FnMut(&[Vec<Sexp>], Range<usize>),
+) -> Result<Sexp, String> {
     let mut chars = text.char_indices().peekable();
     let mut stack: Vec<Vec<Sexp>> = Vec::new();
     let mut done: Option<Sexp> = None;
@@ -130,6 +143,7 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
                         None => return Err("Unfinished string".into()),
                     }
                 }
+                visit(&stack, at..chars.peek().map_or(text.len(), |&(end, _)| end));
                 stack
                     .last_mut()
                     .ok_or("Text outside brackets")?
@@ -145,6 +159,7 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
                     s.push(next);
                     chars.next();
                 }
+                visit(&stack, at..chars.peek().map_or(text.len(), |&(end, _)| end));
                 stack
                     .last_mut()
                     .ok_or("Text outside brackets")?
@@ -205,7 +220,7 @@ fn quote(s: &str) -> String {
     }
 }
 
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

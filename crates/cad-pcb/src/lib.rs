@@ -15,6 +15,7 @@
 //! counter-clockwise.
 pub mod kicad;
 pub mod library;
+pub mod references;
 mod sexpr;
 
 pub type Xy = [f64; 2];
