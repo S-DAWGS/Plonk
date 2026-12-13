@@ -36,8 +36,7 @@ inline fuse and a through-hole resistor.
   Shift.
 
 Click a part to see its card: what it is, its size, its ratings, whether
-**Test circuit** checks it, and every pin with the net it's on. Hover a
-pin in the list and it lights up on the sheet.
+**Test circuit** checks it, and every pin with the net it's on.
 
 ### Used for
 
@@ -64,6 +63,10 @@ Wires that cross without connecting hop over each other with a small
 bridge. Wherever wires do join there's a dot: at a T, where three or more
 wire ends meet, or where you placed a junction with **J**. A crossing with
 a dot is joined; a crossing with a bridge isn't.
+
+In **Select**, click a wire to trace its net in amber, including branches
+and pins connected by matching labels. You can also hover over a pin in
+a part's card to trace its net. Click empty space to clear a wire trace.
 
 ### Colours
 

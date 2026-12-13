@@ -205,6 +205,20 @@ impl Schematic {
             .collect()
     }
 
+    /// The points on the same net as a pin, label or wire endpoint.
+    /// Use a wire's endpoint to pick a side at an unjoined crossing.
+    pub fn trace_net(&self, anchor: Point) -> BTreeSet<Point> {
+        let mut connected = self.connect();
+        let Some(net) = connected.net_of(anchor) else {
+            return BTreeSet::new();
+        };
+        connected
+            .points
+            .into_iter()
+            .filter_map(|(point, id)| (connected.sets.root(id) == net).then_some(point))
+            .collect()
+    }
+
     /// How each wire is painted: a picked colour for its net wins, then the
     /// automatic colour if that's on.
     pub fn wire_paint(&self) -> Vec<Paint> {
@@ -443,6 +457,38 @@ mod tests {
         assert!(s.crossings().is_empty());
         let nets = s.wire_nets();
         assert_eq!(nets[0], nets[1]);
+    }
+
+    #[test]
+    fn trace_follows_power_symbols_and_labels_but_stops_at_unjoined_crossings() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [24, 0]).unwrap();
+        s.place("GND", [0, 0]).unwrap();
+        s.place("GND", [0, 20]).unwrap();
+        s.wire([0, 0], [20, 0]);
+        s.wire([10, -5], [10, 5]);
+        s.wire([0, 20], [20, 20]);
+        s.labels.insert([20, 20], "RETURN".into());
+        s.labels.insert([30, 20], "RETURN".into());
+
+        let expected = BTreeSet::from([[0, 0], [20, 0], [0, 20], [20, 20], [30, 20]]);
+        assert_eq!(s.trace_net([20, 0]), expected);
+        assert_eq!(s.trace_net([30, 20]), expected);
+        assert_eq!(
+            s.trace_net([10, -5]),
+            BTreeSet::from([[10, -5], [10, 5]])
+        );
+        assert!(s.trace_net([10, 0]).is_empty());
+        assert_eq!(s.trace_net([28, 0]), BTreeSet::from([[28, 0]]));
+
+        s.junctions.insert([10, 0]);
+        assert_eq!(
+            s.trace_net([20, 0]),
+            expected
+                .into_iter()
+                .chain([[10, -5], [10, 0], [10, 5]])
+                .collect()
+        );
     }
 
     #[test]
