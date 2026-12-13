@@ -22,6 +22,8 @@ pub use threemf::{write_3mf, ThreeMf};
 pub use drill_template::write_drill_template_svg;
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
 mod workplane;
+mod csv_points;
+pub use csv_points::{read_xy_csv, MAX_XY_CSV_BYTES};
 pub use stl::{
     check_stl, open_mesh_name, prepare_stl, prepare_stl_checked, read_stl, write_stl, StlCheck,
     StlPrepareError,

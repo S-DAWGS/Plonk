@@ -345,6 +345,12 @@ const COMMANDS: &[Command] = &[
         "laser drawing 2d outline open",
     ),
     command(
+        Request(File::ImportCsv),
+        "Import XY CSV as sketch…",
+        "",
+        "spreadsheet measured hole centres jig coordinates points",
+    ),
+    command(
         Request(File::ImportKicad),
         "Import KiCad board…",
         "",

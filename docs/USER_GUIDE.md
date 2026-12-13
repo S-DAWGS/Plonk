@@ -69,6 +69,10 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
+## Import measured coordinates
+
+Choose **File → Import XY CSV as Sketch…** and select a CSV with one X,Y pair per row, in millimetres. An optional `X,Y` header and blank lines are allowed. Each coordinate becomes a 1 mm diameter circular marker on the XY plane, so the centres preserve the spreadsheet coordinates and remain editable as sketch geometry. The import is limited to 1 MiB and 50,000 coordinate rows.
+
 ## Organize bodies and sketches
 
 The outliner on the left starts with **Parts** and **Sketches**. Use **+ Layer** for more groups. Click a body name to select it and use the layer dropdown on a row to move the item.
