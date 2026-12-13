@@ -9,7 +9,7 @@ use crate::camera::{self, Projection, View};
 use crate::shape_tools::{ShapeKind, ShapeTool};
 use crate::snapping::{self, SnapKind, Snapped, Target};
 use cad_model::{
-    closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
+    closed_loop_perimeter, closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
 };
 use cad_occt::{EdgeKind, OcctKernel, Plane};
 use egui::{Color32, Pos2, Stroke};

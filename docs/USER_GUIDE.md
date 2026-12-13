@@ -79,6 +79,10 @@ The outliner on the left starts with **Parts** and **Sketches**. Use **+ Layer**
 
 Open `layered-spacers.cadscene` to try unlocking **Reference spacer** and showing **Sketches**.
 
+## Check a sketch perimeter
+
+Choose **Extrude** to see the number of closed sketch outlines and their combined perimeter in millimetres. Circles and circular arcs are included; open sketch strokes do not add to the total.
+
 ## Make your first part
 
 Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-plate.cadscene` as a reference for the finished plate's size and bolt pattern.

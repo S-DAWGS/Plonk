@@ -13,7 +13,7 @@ pub use animation::{Animation, AnimationKey, AnimationPose, MAX_TIME_MS};
 pub use bore::{Cylinder, ThroughHole};
 pub use motion::Motion;
 pub use profile_solid::{sweep_start, ProfileSolid};
-pub use sketch::{closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
+pub use sketch::{closed_loop_perimeter, closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
 pub use thread::Thread;
 pub use workplane::{PlaneAxis, Workplane};
 
