@@ -6,6 +6,7 @@ use crate::{
 };
 use cad_model::{Body, BodyId, Document, Point};
 use cad_occt::OcctKernel;
+use cad_sim::external::fan_sweep_l_min;
 use egui::{Color32, RichText};
 use glam::DVec3;
 
@@ -143,6 +144,18 @@ impl Preview {
             .get_or_insert_with(|| default_inlet(doc, selected));
         ui.heading("Inlet conditions");
         ui.weak("See where incoming air or water first contacts your part.");
+        ui.weak("Quick fan check (air): compare a gentle and a stronger setting.");
+        ui.horizontal(|ui| {
+            if ui.button("Gentle · 1.5 m/s").clicked() {
+                inlet.speed = 1.5;
+            }
+            if ui.button("Strong · 3 m/s").clicked() {
+                inlet.speed = 3.;
+            }
+        });
+        if let Ok([gentle, strong]) = fan_sweep_l_min(inlet.diameter, [1.5, 3.]) {
+            ui.label(format!("Estimated inlet airflow: {gentle:.1} vs {strong:.1} L/min"));
+        }
         ui.add_space(6.);
         egui::ComboBox::from_id_source("inlet-fluid")
             .selected_text(match self.fluid {
