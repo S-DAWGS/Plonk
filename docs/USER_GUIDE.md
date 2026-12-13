@@ -50,7 +50,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. Pick a screw preset (M2 to M5, clearance, tap or heat-set insert) to fill in the diameter for 3D printing. For a blind pocket, use Circle and Extrude. |
 | Fillet | L | Point to a straight edge until it highlights, click it, then set the radius. If the radius fails, try the smaller value shown by the tool. |
 | Chamfer | K | Pick a straight edge and set the bevel distance. |
-| Shell | W | Pick a flat face to leave open and set the wall thickness. |
+| Shell | W | Pick a flat face to leave open and set the wall thickness. The panel shows the face normal as X/Y/Z components; click **Copy** to reuse the direction in a sketch or another CAD tool. |
 | Move | M | Select a body and drag an axis arrow, or type X, Y and Z offsets and press Enter. |
 | Center on XY origin | Shift+C | Select an unlocked body, then move its bounding-box centre to X = 0 and Y = 0 at its current height. Undo with Z. |
 | Rotate | T | Select a body, pick its axis and turn it with the ±90° buttons or a typed angle. The turn pivots about the body's centre. To change its overall size with Pull, do that before turning it. |
