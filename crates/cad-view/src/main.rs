@@ -1654,6 +1654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let palette_was_open = palette.is_open();
+                    palette.layouts = shelf.layout_names();
                     selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick);
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
@@ -1760,6 +1761,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = display_mode.next();
                     } else if action == Action::CustomiseToolbar {
                         shelf.customising = true;
+                    } else if let Action::SwitchLayout(k) = action {
+                        shelf.apply_layout(k as usize);
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -2534,7 +2537,7 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::SwitchLayout(_) | Action::ExportRender => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

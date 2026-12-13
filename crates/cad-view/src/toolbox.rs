@@ -29,6 +29,23 @@ impl Group {
         Group::Print,
     ];
 
+    /// Saved in the `hidden` line of `toolbar.txt`; never change one.
+    pub fn id(self) -> &'static str {
+        match self {
+            Group::Sketch => "sketch",
+            Group::Solid => "solid",
+            Group::Edit => "edit",
+            Group::Arrange => "arrange",
+            Group::Make => "make",
+            Group::Check => "check",
+            Group::Print => "print",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.id() == id)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Group::Sketch => "Sketch",
@@ -218,6 +235,8 @@ pub struct Settings {
     pub labels: Labels,
     /// Show tool names and hints on hover.
     pub tooltips: bool,
+    /// Tool groups hidden from the shelf (still reachable in All tools and ⌘K).
+    pub hidden: Vec<Group>,
 }
 
 pub const DEFAULT_PINNED: [&str; 9] =
@@ -233,6 +252,7 @@ impl Default for Settings {
             smart: true,
             labels: Labels::Icons,
             tooltips: true,
+            hidden: Vec::new(),
         }
     }
 }
@@ -272,6 +292,10 @@ impl Settings {
                     "off" => s.tooltips = false,
                     _ => {}
                 },
+                "hidden" => {
+                    s.hidden = value.split(',').filter_map(|g| Group::from_id(g.trim())).collect();
+                    s.hidden.dedup();
+                }
                 "labels" => {
                     s.labels = match value {
                         "both" => Labels::Both,
@@ -287,7 +311,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\ntooltips {}\n",
+            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\ntooltips {}\nhidden {}\n",
             self.pinned.join(","),
             match self.size {
                 Size::Small => "small",
@@ -306,8 +330,44 @@ impl Settings {
                 Labels::Both => "both",
                 Labels::Names => "names",
             },
-            if self.tooltips { "on" } else { "off" }
+            if self.tooltips { "on" } else { "off" },
+            self.hidden.iter().map(|g| g.id()).collect::<Vec<_>>().join(",")
         )
+    }
+
+    /// Like `parse`, but a file that is not a toolbar layout at all is an error.
+    pub fn parse_strict(text: &str) -> Result<Self, String> {
+        let known = ["pinned", "size", "place", "length", "smart", "labels", "tooltips", "hidden"];
+        let mut lines = 0;
+        let mut recognised = 0;
+        let mut has_pinned = false;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            lines += 1;
+            if let Some((key, _)) = line.split_once(' ') {
+                if known.contains(&key) {
+                    recognised += 1;
+                    has_pinned |= key == "pinned";
+                }
+            }
+        }
+        if lines == 0 {
+            return Err("the file is empty".into());
+        }
+        if recognised == 0 || !has_pinned {
+            return Err("it has no \"pinned\" line, so it is not a toolbar layout".into());
+        }
+        Ok(Self::parse(text))
+    }
+
+    pub fn group_hidden(&self, group: Group) -> bool {
+        self.hidden.contains(&group)
+    }
+
+    pub fn set_group_hidden(&mut self, group: Group, hide: bool) {
+        self.hidden.retain(|g| *g != group);
+        if hide {
+            self.hidden.push(group);
+        }
     }
 
     fn file() -> std::path::PathBuf {
@@ -394,19 +454,186 @@ pub fn suggestions(picked: Picked) -> Vec<&'static str> {
     }
 }
 
+/// A named toolbar layout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub name: String,
+    pub settings: Settings,
+    /// Built-in layouts are always there; Reset restores them.
+    pub builtin: bool,
+}
+
+pub const BUILT_IN_NAMES: [&str; 3] = ["Full", "Printing", "Electronics"];
+
+fn pins(ids: &[&'static str]) -> Vec<&'static str> {
+    ids.iter().copied().filter(|id| find(id).is_some()).collect()
+}
+
+/// The three layouts that ship with Plonk.
+pub fn built_in_layouts() -> Vec<Layout> {
+    let full = Settings::default();
+    let printing = Settings {
+        pinned: pins(&["select", "block", "extrude", "fillet", "shell", "split", "measure", "slice", "test-kit", "export-3mf", "export-stl"]),
+        length: 11,
+        hidden: vec![Group::Sketch],
+        ..Settings::default()
+    };
+    let electronics = Settings {
+        pinned: pins(&["select", "block", "extrude", "hole", "enclosure", "measure", "fit-check", "section", "export-step"]),
+        length: 9,
+        hidden: vec![Group::Print],
+        ..Settings::default()
+    };
+    [("Full", full), ("Printing", printing), ("Electronics", electronics)]
+        .into_iter()
+        .map(|(name, settings)| Layout { name: name.into(), settings, builtin: true })
+        .collect()
+}
+
+/// Turn what the user typed into a safe file name, or say why not.
+pub fn clean_layout_name(name: &str) -> Result<String, String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("Give the layout a name".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("Keep the name under 40 letters".into());
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')) {
+        return Err("Use letters, numbers, spaces, - and _ only".into());
+    }
+    if BUILT_IN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
+        return Err(format!("\"{name}\" is a built-in layout; pick another name to save your copy"));
+    }
+    Ok(name)
+}
+
+pub fn layouts_dir() -> std::path::PathBuf {
+    crate::recovery::application_data().join("layouts")
+}
+
+/// Built-ins first, then the user's, by name. Files that can't be read are
+/// skipped, each with a note saying why.
+pub fn load_layouts(dir: &std::path::Path) -> (Vec<Layout>, Vec<String>) {
+    let mut all = built_in_layouts();
+    let mut notes = Vec::new();
+    let mut mine = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for item in read.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                continue;
+            }
+            let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+            let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let name = match clean_layout_name(&stem) {
+                Ok(n) => n,
+                Err(why) => {
+                    notes.push(format!("Skipped {file}: {why}"));
+                    continue;
+                }
+            };
+            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Settings::parse_strict(&t)) {
+                Ok(settings) => mine.push(Layout { name, settings, builtin: false }),
+                Err(why) => notes.push(format!("Skipped {file}: {why}")),
+            }
+        }
+    }
+    mine.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    all.extend(mine);
+    (all, notes)
+}
+
+pub fn save_layout(dir: &std::path::Path, name: &str, settings: &Settings) -> Result<String, String> {
+    let name = clean_layout_name(name)?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(format!("{name}.txt")), settings.format()).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+pub fn delete_layout(dir: &std::path::Path, name: &str) -> Result<(), String> {
+    let name = clean_layout_name(name)?;
+    std::fs::remove_file(dir.join(format!("{name}.txt"))).map_err(|e| e.to_string())
+}
+
+/// Read a layout file someone shared, and keep a copy in `dir` under `name`
+/// (the file's own name unless that is a built-in, then "<name> copy").
+pub fn import_layout(dir: &std::path::Path, file: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("Can't read that file: {e}"))?;
+    let settings = Settings::parse_strict(&text).map_err(|why| format!("Not imported: {why}"))?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
+    let name = match clean_layout_name(stem) {
+        Ok(n) => n,
+        Err(_) => {
+            let simple: String = stem.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).collect();
+            let base = if simple.trim().is_empty() { "Imported".to_string() } else { simple };
+            clean_layout_name(&format!("{} copy", base.trim()))?
+        }
+    };
+    save_layout(dir, &name, &settings)
+}
+
+pub fn export_layout(settings: &Settings, file: &std::path::Path) -> Result<(), String> {
+    std::fs::write(file, settings.format()).map_err(|e| e.to_string())
+}
+
 /// The shelf and its Customise window.
 pub struct Shelf {
     pub settings: Settings,
     pub customising: bool,
+    pub layouts: Vec<Layout>,
+    /// Plain-English result of the last layout action, shown in Customise.
+    pub note: String,
+    new_name: String,
 }
 
 impl Default for Shelf {
     fn default() -> Self {
-        Self { settings: Settings::load(), customising: false }
+        let mut shelf = Self { settings: Settings::load(), ..Self::bare() };
+        shelf.refresh_layouts();
+        shelf
     }
 }
 
 impl Shelf {
+    /// A shelf that has not read anything from disk (built-in layouts only).
+    pub fn bare() -> Self {
+        Self {
+            settings: Settings::default(),
+            customising: false,
+            layouts: built_in_layouts(),
+            note: String::new(),
+            new_name: String::new(),
+        }
+    }
+
+    /// Re-read the layouts folder; bad files are skipped with a note.
+    pub fn refresh_layouts(&mut self) {
+        let (layouts, notes) = load_layouts(&layouts_dir());
+        self.layouts = layouts;
+        if !notes.is_empty() {
+            self.note = notes.join("\n");
+        }
+    }
+
+    pub fn layout_names(&self) -> Vec<String> {
+        self.layouts.iter().map(|l| l.name.clone()).collect()
+    }
+
+    /// Switch the shelf to layout number `index` (the order of `layout_names`).
+    pub fn apply_layout(&mut self, index: usize) {
+        if let Some(layout) = self.layouts.get(index) {
+            self.settings = layout.settings.clone();
+            self.settings.save();
+            self.note = format!("Switched to {}", layout.name);
+        }
+    }
+
+    /// Name of the layout the shelf matches right now, if any.
+    pub fn current_layout(&self) -> Option<&str> {
+        self.layouts.iter().find(|l| l.settings == self.settings).map(|l| l.name.as_str())
+    }
+
     /// Draw the shelf in `viewport`. `active` is the tool running now.
     /// Returns the tool clicked.
     pub fn show(
@@ -424,13 +651,15 @@ impl Shelf {
         let room = if vertical { viewport.height() - 120. } else { viewport.width() - 40. };
         let fits = ((room / s.slot(vertical)).floor() as usize).saturating_sub(3).max(2);
         let shown = s.length.min(fits);
-        let pinned: Vec<&Entry> = s.pinned.iter().filter_map(|id| find(id)).collect();
+        let pinned: Vec<&Entry> =
+            s.pinned.iter().filter_map(|id| find(id)).filter(|e| !s.group_hidden(e.group)).collect();
         let (on_shelf, overflow) = pinned.split_at(shown.min(pinned.len()));
         let smart: Vec<&Entry> = if s.smart {
             suggestions(picked)
                 .into_iter()
                 .filter(|id| !on_shelf.iter().any(|e| e.id == *id))
                 .filter_map(find)
+                .filter(|e| !s.group_hidden(e.group))
                 .take(4)
                 .collect()
         } else {
@@ -448,6 +677,8 @@ impl Shelf {
         };
         let (labels, scale, size) = (s.labels, s.icon_scale(), s.icon_button());
         let mut customise = false;
+        let mut toggled: Option<(Group, bool)> = None;
+        let hidden = s.hidden.clone();
         egui::Area::new(egui::Id::new("tool-shelf"))
             .order(egui::Order::Middle)
             .pivot(anchor)
@@ -526,8 +757,18 @@ impl Shelf {
                                 ui.separator();
                             }
                             for group in Group::ALL {
-                                ui.menu_button(group.label(), |ui| {
+                                let label = if hidden.contains(&group) {
+                                    format!("{} (hidden)", group.label())
+                                } else {
+                                    group.label().to_string()
+                                };
+                                ui.menu_button(label, |ui| {
                                     ui.set_min_width(190.);
+                                    let mut on = !hidden.contains(&group);
+                                    if ui.checkbox(&mut on, "Show on toolbar").changed() {
+                                        toggled = Some((group, !on));
+                                    }
+                                    ui.separator();
                                     for e in ENTRIES.iter().filter(|e| e.group == group) {
                                         if menu_item(ui, e, active, s.tooltips) {
                                             chosen = Some(e.action);
@@ -553,6 +794,10 @@ impl Shelf {
         if customise {
             self.customising = true;
         }
+        if let Some((group, hide)) = toggled {
+            self.settings.set_group_hidden(group, hide);
+            self.settings.save();
+        }
         self.customise_window(ctx);
         chosen
     }
@@ -568,7 +813,84 @@ impl Shelf {
             .default_width(380.)
             .collapsible(false)
             .show(ctx, |ui| {
+                ui.strong("Layouts");
+                ui.horizontal(|ui| {
+                    ui.label("Using");
+                    ui.label(self.current_layout().unwrap_or("Custom").to_string());
+                });
+                let mut apply = None;
+                let mut delete = None;
+                ui.horizontal_wrapped(|ui| {
+                    let current = self.layouts.iter().position(|l| l.settings == self.settings);
+                    for (k, l) in self.layouts.iter().enumerate() {
+                        if ui.selectable_label(current == Some(k), &l.name).on_hover_text(if l.builtin { "Built in" } else { "Click to use" }).clicked() {
+                            apply = Some(k);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Name for this layout").desired_width(150.));
+                    if ui.button("Save as layout").on_hover_text("Keeps the toolbar as it is now; switch back any time").clicked() {
+                        self.note = match save_layout(&layouts_dir(), &self.new_name, &self.settings) {
+                            Ok(name) => {
+                                self.new_name.clear();
+                                format!("Saved layout {name}")
+                            }
+                            Err(why) => why,
+                        };
+                        self.refresh_layouts();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Import layout…").clicked() {
+                        if let Some(file) = rfd::FileDialog::new().add_filter("Toolbar layout", &["txt"]).pick_file() {
+                            self.note = match import_layout(&layouts_dir(), &file) {
+                                Ok(name) => format!("Imported layout {name}"),
+                                Err(why) => why,
+                            };
+                            self.refresh_layouts();
+                        }
+                    }
+                    if ui.button("Export layout…").clicked() {
+                        if let Some(file) = rfd::FileDialog::new().set_file_name("layout.txt").save_file() {
+                            self.note = match export_layout(&self.settings, &file) {
+                                Ok(()) => "Layout exported".to_string(),
+                                Err(why) => format!("Couldn't export: {why}"),
+                            };
+                        }
+                    }
+                    if let Some(l) = self.layouts.iter().find(|l| l.settings == self.settings && !l.builtin) {
+                        if ui.button("Delete this layout").clicked() {
+                            delete = Some(l.name.clone());
+                        }
+                    }
+                });
+                if !self.note.is_empty() {
+                    ui.weak(self.note.clone());
+                }
+                if let Some(name) = delete {
+                    self.note = match delete_layout(&layouts_dir(), &name) {
+                        Ok(()) => format!("Deleted layout {name}"),
+                        Err(why) => why,
+                    };
+                    self.refresh_layouts();
+                }
+                if let Some(k) = apply {
+                    self.settings = self.layouts[k].settings.clone();
+                    self.note = format!("Switched to {}", self.layouts[k].name);
+                }
+                ui.separator();
                 let s = &mut self.settings;
+                ui.strong("Tool groups on the toolbar");
+                ui.horizontal_wrapped(|ui| {
+                    for group in Group::ALL {
+                        let mut on = !s.group_hidden(group);
+                        if ui.checkbox(&mut on, group.label()).changed() {
+                            s.set_group_hidden(group, !on);
+                        }
+                    }
+                });
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Where");
                     ui.selectable_value(&mut s.place, Place::Top, "Top");
@@ -649,8 +971,9 @@ impl Shelf {
                     }
                 });
                 ui.separator();
-                if ui.button("Reset to default").clicked() {
+                if ui.button("Reset to default").on_hover_text("Back to the Full layout. Your saved layouts stay").clicked() {
                     *s = Settings::default();
+                    self.note = "Toolbar reset to the Full layout".to_string();
                 }
             });
         if self.settings != before {
@@ -819,6 +1142,7 @@ mod tests {
             smart: false,
             labels: Labels::Names,
             tooltips: false,
+            hidden: vec![Group::Make, Group::Print],
         };
         assert_eq!(Settings::parse(&s.format()), s);
         let odd = Settings::parse("pinned hole,laser-cannon,move\nlength 999\nsize huge\n");
@@ -834,6 +1158,7 @@ mod tests {
         let mut shelf = Shelf {
             settings: Settings { place: Place::Left, ..Settings::default() },
             customising: false,
+            ..Shelf::bare()
         };
         for frame in 0..2 {
             let input = egui::RawInput {
@@ -856,7 +1181,7 @@ mod tests {
             let ctx = egui::Context::default();
             let settings = Settings { place: Place::Left, labels, ..Settings::default() };
             let tile_width = settings.icon_button().x;
-            let mut shelf = Shelf { settings, customising: false };
+            let mut shelf = Shelf { settings, ..Shelf::bare() };
             for frame in 0..2 {
                 let input = egui::RawInput {
                     screen_rect: Some(viewport),
@@ -936,6 +1261,7 @@ mod tests {
             let mut shelf = Shelf {
                 settings: Settings::parse(&format!("place left\npinned extrude\nsmart off\ntooltips {state}")),
                 customising: false,
+                ..Shelf::bare()
             };
             let mut visible = false;
             for (frame, time) in [0., 0.1, 0.2, 0.6, 1.0, 1.4].into_iter().enumerate() {
@@ -1073,5 +1399,105 @@ mod tests {
         ] {
             assert!(list.iter().all(|id| find(id).is_some()));
         }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("plonk-layouts-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_named_layout_round_trips() {
+        let dir = scratch("round");
+        let mine = Settings { pinned: vec!["hole", "text"], length: 2, hidden: vec![Group::Solid], ..Settings::default() };
+        assert_eq!(save_layout(&dir, "  My  bench ", &mine).unwrap(), "My bench");
+        let (all, notes) = load_layouts(&dir);
+        assert!(notes.is_empty());
+        let found = all.iter().find(|l| l.name == "My bench").unwrap();
+        assert_eq!(found.settings, mine);
+        assert!(!found.builtin);
+        delete_layout(&dir, "My bench").unwrap();
+        assert!(load_layouts(&dir).0.iter().all(|l| l.name != "My bench"));
+    }
+
+    #[test]
+    fn built_ins_are_always_there_and_cannot_be_overwritten() {
+        let dir = scratch("builtin");
+        let names: Vec<_> = load_layouts(&dir).0.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names, BUILT_IN_NAMES);
+        assert_eq!(built_in_layouts()[0].settings, Settings::default());
+        for l in built_in_layouts() {
+            assert!(l.settings.pinned.iter().all(|id| find(id).is_some()));
+            assert!(!l.settings.pinned.is_empty());
+        }
+        assert!(save_layout(&dir, "printing", &Settings::default()).is_err());
+        // A file dropped in by hand under a built-in name is ignored, not shown twice.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Full.txt"), "pinned hole\n").unwrap();
+        let (all, notes) = load_layouts(&dir);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].settings, Settings::default());
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_layout_file_is_skipped_with_a_note() {
+        let dir = scratch("bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Junk.txt"), "hello there\nnot a layout\n").unwrap();
+        std::fs::write(dir.join("Empty.txt"), "").unwrap();
+        std::fs::write(dir.join("Binary.txt"), [0xff, 0xfe, 0x00, 0x9f]).unwrap();
+        save_layout(&dir, "Good", &Settings::default()).unwrap();
+        let (all, notes) = load_layouts(&dir);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[3].name, "Good");
+        assert_eq!(notes.len(), 3);
+        assert!(notes.iter().any(|n| n.contains("Junk.txt")));
+    }
+
+    #[test]
+    fn import_and_export_share_a_layout() {
+        let dir = scratch("share");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("friend.txt");
+        let theirs = Settings { pinned: vec!["thread"], length: 1, hidden: vec![Group::Check], ..Settings::default() };
+        export_layout(&theirs, &file).unwrap();
+        let mine = dir.join("mine");
+        assert_eq!(import_layout(&mine, &file).unwrap(), "friend");
+        assert_eq!(load_layouts(&mine).0.last().unwrap().settings, theirs);
+        std::fs::write(&file, "nonsense").unwrap();
+        assert!(import_layout(&mine, &file).is_err());
+        let printing = dir.join("Printing.txt");
+        export_layout(&theirs, &printing).unwrap();
+        assert_eq!(import_layout(&mine, &printing).unwrap(), "Printing copy");
+    }
+
+    #[test]
+    fn hiding_a_group_is_saved_and_removes_its_tools_from_the_shelf() {
+        let mut s = Settings::default();
+        assert!(!s.group_hidden(Group::Edit));
+        s.set_group_hidden(Group::Edit, true);
+        s.set_group_hidden(Group::Edit, true);
+        assert_eq!(s.hidden, vec![Group::Edit]);
+        assert_eq!(Settings::parse(&s.format()).hidden, vec![Group::Edit]);
+        // Old files without a hidden line still load with nothing hidden.
+        assert!(Settings::parse("pinned hole\n").hidden.is_empty());
+        s.set_group_hidden(Group::Edit, false);
+        assert!(s.hidden.is_empty());
+    }
+
+    #[test]
+    fn reset_restores_the_full_layout_and_layouts_appear_in_the_palette() {
+        let mut shelf = Shelf::bare();
+        shelf.apply_layout(1);
+        assert_eq!(shelf.current_layout(), Some("Printing"));
+        assert!(shelf.settings.group_hidden(Group::Sketch));
+        shelf.settings = Settings::default();
+        assert_eq!(shelf.current_layout(), Some("Full"));
+        let rows = crate::commands::layout_commands(&shelf.layout_names(), "layout print");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "Layout: Printing");
+        assert_eq!(rows[0].2, Action::SwitchLayout(1));
     }
 }

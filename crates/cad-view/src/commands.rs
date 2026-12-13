@@ -63,6 +63,8 @@ pub enum Action {
     Text,
     TestKit,
     CustomiseToolbar,
+    /// Switch the toolbar to saved layout number n (see `toolbox::Shelf::layout_names`).
+    SwitchLayout(u8),
     ExportRender,
     Snapshot,
     Obj,
@@ -448,8 +450,23 @@ fn matches(command: &Command, query: &str) -> bool {
         .all(|word| searchable.contains(word))
 }
 
+/// "Layout: Printing" rows for the palette.
+pub fn layout_commands<'a>(names: &[String], query: &str) -> Vec<(String, &'a str, Action)> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| (format!("Layout: {n}"), "", Action::SwitchLayout(k.min(255) as u8)))
+        .filter(|(title, _, _)| {
+            let searchable = format!("{} toolbar shelf layout preset", title.to_lowercase());
+            query.split_whitespace().all(|w| searchable.contains(w))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Palette {
+    /// Names of the toolbar layouts, listed as "Layout: <name>".
+    pub layouts: Vec<String>,
     open: bool,
     first_frame: bool,
     query: String,
@@ -524,10 +541,12 @@ impl Palette {
                         self.choice = 0;
                     }
                     let query = self.query.to_lowercase();
-                    let results: Vec<_> = COMMANDS
+                    let mut results: Vec<(String, &str, Action)> = COMMANDS
                         .iter()
                         .filter(|command| matches(command, &query))
+                        .map(|c| (c.title.to_string(), c.keys, c.action))
                         .collect();
+                    results.extend(layout_commands(&self.layouts, &query));
                     if results.is_empty() {
                         ui.weak("No matching commands");
                         return;
@@ -541,7 +560,7 @@ impl Palette {
                         self.choice = (self.choice + 1) % results.len();
                     }
                     if enter {
-                        run = Some(results[self.choice].action);
+                        run = Some(results[self.choice].2);
                     }
                     egui::ScrollArea::vertical()
                         .max_height((screen.height() - 150.).clamp(80., 280.))
@@ -551,15 +570,15 @@ impl Palette {
                                     index == self.choice,
                                     format!(
                                         "{}    {}",
-                                        command.title,
-                                        shortcut_label(command.keys)
+                                        command.0,
+                                        shortcut_label(command.1)
                                     ),
                                 );
                                 if (up || down || search.changed()) && index == self.choice {
                                     row.scroll_to_me(None);
                                 }
                                 if row.clicked() {
-                                    run = Some(command.action);
+                                    run = Some(command.2);
                                 }
                             }
                         });
