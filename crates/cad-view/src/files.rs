@@ -17,6 +17,7 @@ const MAX_KICAD_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) enum FaceExport {
     Dxf,
     DrillTemplate,
+    HoleCoordinatesCsv,
 }
 
 pub struct Files {
@@ -735,6 +736,11 @@ impl Files {
                 "That face is curved. Select a flat face for the drill template.",
                 "This drill template",
             ),
+            FaceExport::HoleCoordinatesCsv => (
+                "Select one flat face first (Face selection, key 3).",
+                "That face is curved. Select a flat face for hole coordinates.",
+                "This hole coordinate CSV",
+            ),
         };
         let Some((id, face)) = selected else {
             return (Some(pick_face.into()), Vec::new());
@@ -825,6 +831,25 @@ impl Files {
                     path.display()
                 ),
                 Err(error) => format!("Couldn't save the drill template: {error}"),
+            };
+            return (Some(message), Vec::new());
+        }
+        if let FaceExport::HoleCoordinatesCsv = format {
+            let csv = match cad_io::write_hole_coordinates_csv(&loops, plane.normal) {
+                Ok(csv) => csv,
+                Err(error) => return (Some(error), Vec::new()),
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Export hole coordinates (CSV)")
+                .set_directory(self.start())
+                .set_file_name(format!("{name} hole coordinates.csv"))
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            else { return (None, Vec::new()); };
+            let path = with_extension(path, "csv");
+            let message = match self.write_export(&path, csv.as_bytes()) {
+                Ok(()) => format!("Exported hole coordinates to {}", path.display()),
+                Err(error) => format!("Hole coordinate CSV export failed: {error}"),
             };
             return (Some(message), Vec::new());
         }

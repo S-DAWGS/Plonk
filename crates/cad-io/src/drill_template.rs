@@ -6,6 +6,42 @@ use std::{
     fmt::Write,
 };
 
+/// Write round hole centres and diameters in millimetres, from the lower-left
+/// corner of the selected face's outside outline.
+pub fn write_hole_coordinates_csv(loops: &[Vec<Curve>], normal: Point) -> Result<String, String> {
+    let Some(outer) = loops.first() else {
+        return Err("This face has no usable outline.".into());
+    };
+    let (project, _) = face_projection(loops, normal);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    for curve in outer {
+        match *curve {
+            Curve::Circle { centre, radius, .. } => {
+                let (x, y) = project(centre);
+                min_x = min_x.min(x - radius);
+                min_y = min_y.min(y - radius);
+            }
+            _ => for point in curve.samples() {
+                let (x, y) = project(point);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+            },
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Err("This face has no usable outline.".into());
+    }
+    let mut out = String::from("x_mm,y_mm,diameter_mm\n");
+    for hole in loops.iter().skip(1) {
+        if let Some((centre, radius)) = round_hole(hole) {
+            let (x, y) = project(centre);
+            let _ = writeln!(out, "{:.3},{:.3},{:.3}", x - min_x, y - min_y, 2. * radius);
+        }
+    }
+    Ok(out)
+}
+
 /// Draw the face as seen from outside, with the outer loop first.
 pub fn write_drill_template_svg(
     loops: &[Vec<Curve>],
@@ -193,6 +229,23 @@ mod tests {
         let svg = write_drill_template_svg(&[rectangle(260., 100.)], UP, "Strip").unwrap();
         assert!(svg.contains("M 155 278 L 155 18"));
         assert!(svg.contains("M 155 18 L 55 18"));
+    }
+
+    #[test]
+    fn hole_coordinates_are_face_local_and_include_diameter() {
+        let outline = rectangle(30., 25.)
+            .iter()
+            .map(|c| c.map_points(|[x, y, z]| [x + 100., y + 40., z]))
+            .collect();
+        let hole = vec![Curve::Circle {
+            centre: [110., 50., 0.],
+            normal: UP,
+            radius: 2.,
+        }];
+        let csv = write_hole_coordinates_csv(&[outline, hole], UP).unwrap();
+        assert_eq!(csv, "x_mm,y_mm,diameter_mm\n10.000,10.000,4.000\n");
+        assert_eq!(write_hole_coordinates_csv(&[rectangle(10., 10.)], UP).unwrap(), "x_mm,y_mm,diameter_mm\n");
+        assert!(write_hole_coordinates_csv(&[], UP).is_err());
     }
 
     #[test]

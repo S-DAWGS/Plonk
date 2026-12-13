@@ -370,6 +370,12 @@ const COMMANDS: &[Command] = &[
         "",
         "export print drilling holes a4 full scale",
     ),
+    command(
+        Request(File::ExportHoleCoordinatesCsv),
+        "Export hole coordinates as CSV…",
+        "",
+        "holes centres diameters hand drill",
+    ),
 ];
 
 const fn command(
