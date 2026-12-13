@@ -149,7 +149,7 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 
 ## Print a part
 
-After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time. Enter the filament remaining on your spool in **Filament left on spool (g)** to check whether the job fits. Plonk warns when the spool is short or the estimated remainder is below the 10 g reserve.
 
 The print profile also shows a reminder for warm rooms (30 °C and above) to watch first-layer adhesion. It is informational; Plonk keeps the selected material's bed target in the Cura settings unchanged.
 Under the cost, **Start at** shows when the print will finish, such as "Done by about 2:45 AM tomorrow (Sun)", from your computer's clock. It starts from **Now**; choose **A set time** and enter an hour and minute (24-hour) to see when it would finish if you start then. If that time has already passed today, Plonk uses tomorrow. When the finish falls between 11 PM and 7 AM you also get "Finishes overnight — check your printer is safe to leave."
