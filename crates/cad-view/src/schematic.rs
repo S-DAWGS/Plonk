@@ -168,6 +168,7 @@ impl Multimeter {
 pub(crate) struct Editor {
     design: Schematic,
     saved: Schematic,
+    references_repaired: bool,
     path: Option<PathBuf>,
     revision: Option<Revision>,
     diagnostics: Diagnostics,
@@ -247,6 +248,7 @@ impl Default for Editor {
         Self {
             design: Schematic::default(),
             saved: Schematic::default(),
+            references_repaired: false,
             path: None,
             revision: None,
             diagnostics: Diagnostics::default(),
@@ -315,13 +317,14 @@ impl Editor {
             document_save::open(&path, |path| {
                 const MAX_SCHEMATIC_BYTES: u64 = 16 * 1024 * 1024;
                 cad_io::read_text_limited(path, MAX_SCHEMATIC_BYTES)
-                    .and_then(|data| cad_sch::decode(&data))
-            }).map(|(design, revision)| (path, design, revision))
+                    .and_then(|data| cad_sch::decode_with_notice(&data))
+            }).map(|((design, notice), revision)| (path, design, notice, revision))
         });
         match result {
-            Ok((path, design, revision)) => {
+            Ok((path, design, notice, revision)) => {
                 self.revision = Some(revision);
                 self.saved = design.clone();
+                self.references_repaired = notice.is_some();
                 self.design = design;
                 self.multimeter = Multimeter::default();
                 self.path = Some(path);
@@ -330,7 +333,10 @@ impl Editor {
                 self.clear_selection();
                 self.tool = Tool::Inspect;
                 self.fit_view();
-                self.status = "Schematic opened.".into();
+                self.status = match notice {
+                    Some(notice) => format!("Schematic opened. {notice}"),
+                    None => "Schematic opened.".into(),
+                };
             }
             Err(error) => self.status = format!("Could not open schematic. {error}"),
         }
@@ -962,13 +968,14 @@ impl Editor {
         crate::recovery::replace_file(&path, encoded.as_bytes())?;
         self.revision = Revision::at(&path).ok().flatten();
         self.saved = self.design.clone();
+        self.references_repaired = false;
         self.status = format!("Saved {}", path.display());
         self.path = Some(path);
         Ok(())
     }
 
     fn dirty(&self) -> bool {
-        self.design != self.saved
+        self.references_repaired || self.design != self.saved
     }
 
     /// The window title while the schematic shows: its file name, with a
@@ -1180,7 +1187,7 @@ impl Editor {
                                 p.to_string_lossy().into_owned()
                             }),
                     );
-                    if self.design != self.saved {
+                    if self.dirty() {
                         ui.weak("Unsaved edits");
                     }
                     if ui
@@ -2100,6 +2107,26 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
 mod tests {
     use std::fs;
     use super::*;
+
+    #[test]
+    fn opening_a_repaired_schematic_reports_renames_and_needs_save() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Circuit.cassch");
+        let text = "cassch 1\nsymbol R_0805 R? 0 0 10k\n";
+        fs::write(&path, text).unwrap();
+        let mut editor = Editor::default();
+        editor.use_file(path.clone());
+        assert_eq!(editor.status, "Schematic opened. Renamed references: R? → R1.");
+        assert_eq!(editor.design.symbols[0].reference, "R1");
+        assert!(editor.dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+        editor.save_to(path.clone()).unwrap();
+        assert!(!editor.dirty());
+        editor.use_file(path);
+        assert_eq!(editor.status, "Schematic opened.");
+        assert_eq!(editor.design.symbols[0].reference, "R1");
+    }
 
     #[test]
     fn schematic_dirty_state_only_clears_after_a_successful_save() {

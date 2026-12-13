@@ -119,6 +119,8 @@ fn in_source_order(
 pub struct Import {
     pub pcb: Pcb,
     pub notes: Vec<String>,
+    /// The board rewritten with unique references, when any had to change.
+    pub repaired_text: Option<String>,
 }
 
 fn xy(s: &Sexp) -> Option<Xy> {
@@ -295,7 +297,36 @@ pub fn read(text: &str) -> Result<Import, String> {
     if pcb.outline.is_empty() {
         notes.push("The board has no outline (Edge.Cuts).".into());
     }
-    Ok(Import { pcb, notes })
+    let renamed = crate::references::repair(
+        pcb.footprints
+            .iter_mut()
+            .map(|fp| (&mut fp.reference, reference_prefix(&fp.lib_id))),
+    );
+    let repaired_text = renamed.is_some().then(|| write(&pcb));
+    if let Some(note) = renamed {
+        notes.insert(0, note);
+    }
+    Ok(Import {
+        pcb,
+        notes,
+        repaired_text,
+    })
+}
+
+fn reference_prefix(lib_id: &str) -> &'static str {
+    let name = lib_id.rsplit(':').next().unwrap_or(lib_id);
+    match name.split('_').next().unwrap_or(name) {
+        "R" => "R",
+        "C" | "CP" => "C",
+        "L" => "L",
+        "D" | "LED" => "D",
+        "Q" => "Q",
+        "SW" | "Button" => "SW",
+        "F" | "Fuse" => "F",
+        "J" | "JST" | "USB" | "BarrelJack" | "PinHeader" | "PinSocket" | "TerminalBlock" => "J",
+        "MountingHole" => "H",
+        _ => "U",
+    }
 }
 
 impl Sexp {
@@ -875,7 +906,7 @@ mod tests {
 
     #[test]
     fn reads_a_kicad_board() {
-        let Import { pcb, notes } = read(BOARD).unwrap();
+        let Import { pcb, notes, .. } = read(BOARD).unwrap();
         assert_eq!(pcb.thickness_mm, 1.2);
         // Y is flipped: KiCad's 100..130 down becomes -130..-100 up.
         let (lo, hi) = pcb.bounds().unwrap();
@@ -926,6 +957,35 @@ mod tests {
         let reopened = read(&text).unwrap().pcb;
         assert_eq!(reopened.footprint("R1").unwrap().lcsc, "C123456");
         assert!(reopened.footprint("H1").unwrap().lcsc.is_empty());
+    }
+
+    #[test]
+    fn repairs_references_and_keeps_other_kicad_fields() {
+        let text = r#"(kicad_pcb (version 20240108)
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R1"))
+            (module "Resistor_SMD:R_0805" (fp_text reference R1))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R?"))
+            (footprint "Capacitor_SMD:C_0805" (property "Reference" "?"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R1_2"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "R2"))
+            (footprint "Resistor_SMD:R_0805" (property "Reference" "?"))
+            (zone (name "Cuivré\q") (net 1) (layer "B.Cu")))"#;
+        let imported = read(text).unwrap();
+        let refs: Vec<_> = imported.pcb.footprints.iter().map(|fp| fp.reference.as_str()).collect();
+        assert_eq!(refs, ["R1", "R1_3", "R3", "C1", "R1_2", "R2", "R4"]);
+        assert_eq!(imported.notes[0], "Renamed references: R1 → R1_3, R? → R3, ? → C1, ? → R4.");
+
+        let repaired = imported.repaired_text.unwrap();
+        let reopened = read(&repaired).unwrap();
+        let key = |pcb: &Pcb| {
+            pcb.footprints
+                .iter()
+                .map(|fp| (fp.reference.clone(), fp.lib_id.clone(), fp.side))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(&reopened.pcb), key(&imported.pcb));
+        assert!(reopened.repaired_text.is_none());
+        assert!(repaired.contains("(zone"), "{repaired}");
     }
 
     #[test]
@@ -1077,7 +1137,7 @@ mod tests {
         for path in boards {
             let text = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
-            let Import { pcb, notes } = read(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let Import { pcb, notes, .. } = read(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
             println!(
                 "{name}: {} parts, {pads} pads, {} nets, {} tracks, {} vias, {} outline loops {:?}",

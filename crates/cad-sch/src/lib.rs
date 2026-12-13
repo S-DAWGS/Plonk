@@ -927,7 +927,7 @@ mod wires;
 pub use edit::{search, BomLine, PartMatch};
 pub use layout::{tidy_board, Spacing, Tidied};
 pub use wires::{elbow, Crossing, Paint, WireColour};
-pub use format::{decode, encode};
+pub use format::{decode, decode_with_notice, encode};
 
 // cad-pcb's module list belongs to the PCB branch. Keep this registration
 // here until route and fab are registered in that crate during integration.

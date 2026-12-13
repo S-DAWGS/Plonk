@@ -196,6 +196,8 @@ Press **?** on the sheet for this list.
 
 ## Files
 
+When you import a KiCad board or open a Plonk schematic, the status line lists any references renamed to fix duplicates or replace question marks.
+
 Schematics save as `.cassch` text files. Turned parts, Used for names and
 wire colours are written only when you use them, so a plain schematic
 still opens in older versions of Plonk. Older versions can't open a
