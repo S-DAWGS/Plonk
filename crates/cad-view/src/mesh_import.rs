@@ -32,6 +32,15 @@ fn triangle_count(body: &Body) -> usize {
     }
 }
 
+fn bounds_label(lo: [f64; 3], hi: [f64; 3]) -> String {
+    let size = std::array::from_fn::<_, 3, _>(|i| (hi[i] - lo[i]).max(0.));
+    let longest = size.into_iter().fold(0., f64::max);
+    format!(
+        "X {:.2} × Y {:.2} × Z {:.2} mm · longest {:.2} mm",
+        size[0], size[1], size[2], longest
+    )
+}
+
 pub fn remaining(doc: &Document) -> usize {
     MAX_SCENE_MESH_TRIANGLES.saturating_sub(doc.bodies().iter().map(triangle_count).sum())
 }
@@ -133,6 +142,7 @@ pub fn apply(batch: LoadedBatch, doc: &mut Document, camera: &mut Camera) -> (Ve
         doc.set_body_info(id, info);
     }
     let mut status = format!("Imported {imported} (mm)");
+    status.push_str(&format!(" · {}", bounds_label(lo, hi)));
     if open_meshes > 0 {
         status.push_str(". Some mesh surfaces need repair before printing.");
     }
@@ -173,6 +183,12 @@ pub fn drop_hint(ctx: &egui::Context, canvas: egui::Rect, supported: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounds_label_reports_each_axis_and_longest_dimension() {
+        assert_eq!(bounds_label([-2., 1., 0.], [4., 5., 2.]), "X 6.00 × Y 4.00 × Z 2.00 mm · longest 6.00 mm");
+        assert_eq!(bounds_label([0.; 3], [0.; 3]), "X 0.00 × Y 0.00 × Z 0.00 mm · longest 0.00 mm");
+    }
+
     #[test]
     fn imports_into_current_scene_with_one_undo_and_round_trips_for_print() {
         let path = std::env::temp_dir().join(format!("plonk-drop-{}.STL", std::process::id()));

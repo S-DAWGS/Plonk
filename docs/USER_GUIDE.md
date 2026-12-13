@@ -67,6 +67,10 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Open / Save / Save As | ⌘O / ⌘S / ⇧⌘S | Use the macOS file dialogs. |
 | Import / Export STEP | ⇧I / ⇧E | Exchange exact solids with other CAD apps. |
 
+### Importing a scanned mesh
+
+Choose **File → Import STL** or drop an STL file into the 3D view. STL coordinates are interpreted as millimetres. After import, the status bar reports the mesh's X, Y and Z bounds and its longest overall dimension; use these dimensions to check scan scale before positioning the part.
+
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
 ## Organize bodies and sketches
