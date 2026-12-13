@@ -129,7 +129,7 @@ impl Modeling {
             let plane = self
                 .sketch_plane()
                 .unwrap_or_else(|| sketch_plane_at(pos, display, doc, kernel));
-            let Some(point) = self.snapped_at(pos).map(|s| s.point).or_else(|| {
+            let Some(mut point) = self.snapped_at(pos).map(|s| s.point).or_else(|| {
                 snapping::on_plane(
                     pos,
                     view,
@@ -145,6 +145,16 @@ impl Modeling {
                 self.error = Some("Orbit so the sketch plane is not edge-on.".into());
                 return;
             };
+            if matches!(self.tool, Tool::SketchLine { .. } | Tool::SketchSpline { .. })
+                && self.sketch_points.len() >= 3
+            {
+                if let Some(&first) = self.sketch_points.first() {
+                    let (viewport, threshold) = self.reach;
+                    if endpoint_within_snap_reach(point, first, view, viewport, threshold) {
+                        point = first;
+                    }
+                }
+            }
             let same = |a: Point, b: Point| distance(a, b) < 1e-9;
             match self.tool {
                 Tool::SketchLine { .. } => {
@@ -1160,5 +1170,46 @@ impl Modeling {
             }
             Err(error) => self.error = Some(error),
         }
+    }
+}
+
+fn endpoint_within_snap_reach(
+    point: Point,
+    endpoint: Point,
+    view: View,
+    viewport: [f32; 2],
+    threshold: f32,
+) -> bool {
+    let screen = |p: Point| {
+        let p = view.project(p);
+        [p[0] * viewport[0] * 0.5, p[1] * viewport[1] * 0.5]
+    };
+    let a = screen(point);
+    let b = screen(endpoint);
+    (a[0] - b[0]).hypot(a[1] - b[1]) <= threshold
+}
+
+#[cfg(test)]
+mod endpoint_snap_tests {
+    use super::*;
+    use crate::camera::Camera;
+
+    #[test]
+    fn endpoint_snap_uses_the_viewport_reach() {
+        let view = View::new(&[], &Camera::default(), 1.5);
+        let viewport = [1200., 800.];
+        let endpoint = [0., 0., 0.];
+        let close = [0.01, 0., 0.];
+        let distant = [10., 0., 0.];
+
+        assert!(endpoint_within_snap_reach(
+            close, endpoint, view, viewport, 12.
+        ));
+        assert!(!endpoint_within_snap_reach(
+            distant, endpoint, view, viewport, 12.
+        ));
+        assert!(endpoint_within_snap_reach(
+            endpoint, endpoint, view, viewport, 0.
+        ));
     }
 }
