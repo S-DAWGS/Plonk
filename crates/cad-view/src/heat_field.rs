@@ -727,7 +727,10 @@ meta 0 1 Heater
             .as_ref()
             .unwrap()
             .receiver
-            .recv_timeout(Duration::from_secs(60))
+            // The solve takes seconds alone but tens of seconds when the whole
+            // suite shares the cores, so wait on the job itself with a deadline
+            // that only a real hang can reach.
+            .recv_timeout(Duration::from_secs(600))
             .unwrap()
             .unwrap();
         assert_eq!(result.field.shape, [30, 20, 15]);
