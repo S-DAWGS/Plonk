@@ -617,6 +617,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let request = match action {
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
+                FileCommand::ExportSketchSvg => Some(Request::ExportSketchSvg),
                 FileCommand::ExportDrillTemplate
                     if electronics.tab.is_some() || print_panel.workspace => None,
                 FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
@@ -1980,6 +1981,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             modeling.dxf_problems = problems;
                             message
                         }
+                        Request::ExportSketchSvg => files.export_sketch_svg(&doc, modeling.selected_curve),
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
                         Request::ImportStl if stl_loading =>
                             Some("An STL import is already running.".into()),

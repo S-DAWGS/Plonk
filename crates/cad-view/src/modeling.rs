@@ -555,6 +555,7 @@ pub enum Request {
     ExportUsdz,
     /// Write the selected flat face's outline and holes as a 1:1 DXF.
     ExportFaceDxf,
+    ExportSketchSvg,
     ExportDrillTemplate,
     CommandPalette,
     Simulation,

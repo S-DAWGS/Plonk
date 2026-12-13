@@ -16,11 +16,13 @@ pub use dxf_read::{read_dxf, DxfImport};
 mod profile_solid;
 mod stl;
 mod stl_import;
+mod svg;
 pub use stl_import::{import_stl, import_stl_with_budget};
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use drill_template::write_drill_template_svg;
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
+pub use svg::{write_profile_svg, SvgSummary};
 mod workplane;
 pub use stl::{
     check_stl, open_mesh_name, prepare_stl, prepare_stl_checked, read_stl, write_stl, StlCheck,

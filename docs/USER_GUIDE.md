@@ -54,6 +54,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Grid | G | Show or hide the workplane and planar face grids. In Face mode (3), hover or select a flat face. The grid follows the face up to its edges and holes. |
 | Snap | Toolbar, Shift | Set the step in millimetres. Nearby corners, midpoints and centres can provide precise placement. Hold Shift to temporarily flip the Snap setting. |
 | Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
+| Export sketch profile | Select a curve in the sketch, then choose **File → Export → Sketch as SVG…** | Saves that closed profile as SVG with millimetre dimensions at 1:1 scale. Also available in ⌘K as **Export sketch as SVG**. |
 | Inspect print layers | Slice & Export → Preview → Slice preview | Click **First layer** to jump to the bottom, or choose a layer with the slider and tick **This layer only** to isolate its toolpaths. **Print Z** shows the nozzle height in millimetres. |
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
