@@ -618,7 +618,11 @@ pub fn import(
     text: &str,
     name: &str,
 ) -> Result<String, String> {
-    let kicad::Import { pcb, notes } = kicad::read(text)?;
+    let kicad::Import {
+        pcb,
+        notes,
+        repaired_text,
+    } = kicad::read(text)?;
     let Built {
         pieces,
         notes: built,
@@ -639,7 +643,12 @@ pub fn import(
         &old,
         pieces,
         &motion,
-        text.split_terminator('\n').map(str::to_string).collect(),
+        repaired_text
+            .as_deref()
+            .unwrap_or(text)
+            .split_terminator('\n')
+            .map(str::to_string)
+            .collect(),
     )?;
     let (lo, hi) = pcb.bounds().unwrap_or(([0.; 2], [0.; 2]));
     let mut message = format!(
@@ -803,6 +812,22 @@ mod tests {
         assert!(doc.bodies().is_empty());
         assert!(doc.pcb().is_empty());
         assert!(import(&mut doc, &kernel, "(kicad_pcb (version 2017))", "old").is_err());
+    }
+
+    #[test]
+    fn importing_reports_renames_and_saves_them_with_the_scene() {
+        let mut pcb = sample();
+        pcb.footprints[0].reference = "R1".into();
+        pcb.footprints[2].reference = "R?".into();
+        let text = kicad::write(&pcb);
+        let mut doc = Document::default();
+        let kernel = OcctKernel::default();
+        let message = import(&mut doc, &kernel, &text, "demo.kicad_pcb").unwrap();
+        assert!(message.contains("Renamed references: R1 → R1_2, R? → R2"), "{message}");
+        let exported = kicad::read(&export_text(&doc).unwrap()).unwrap();
+        assert!(exported.repaired_text.is_none());
+        assert!(exported.pcb.footprint("R1_2").is_some());
+        assert!(exported.pcb.footprint("R2").is_some());
     }
 
     #[test]
