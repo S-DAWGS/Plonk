@@ -124,6 +124,37 @@ fn zoom_at(zoom: &mut f32, pan: &mut Vec2, factor: f32, anchor: Vec2) {
     *pan += (anchor - *pan) * (1. - *zoom / old);
 }
 
+/// Encode rows as RFC 4180 CSV. Quote only fields that need it, doubling
+/// embedded quotes; CRLF keeps the export friendly to spreadsheet apps.
+fn csv_field(field: &str) -> String {
+    if field.chars().any(|c| matches!(c, ',' | '"' | '\r' | '\n')) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+fn bom_csv_rows(rows: &[Vec<String>]) -> String {
+    let mut csv = String::new();
+    for row in rows {
+        csv.push_str(&row.iter().map(|field| csv_field(field)).collect::<Vec<_>>().join(","));
+        csv.push_str("\r\n");
+    }
+    csv
+}
+
+fn bom_csv(design: &Schematic) -> String {
+    let mut rows = vec![vec!["Qty".into(), "Part".into(), "Value".into(), "References".into(), "Used for".into()]];
+    rows.extend(design.bom().into_iter().map(|line| vec![
+        line.references.len().to_string(),
+        if line.title.is_empty() { line.part } else { line.title.to_owned() },
+        line.value,
+        line.references.join(", "),
+        line.uses.join("; "),
+    ]));
+    bom_csv_rows(&rows)
+}
+
 const EMPTY_FRAME: ([f64; 2], [f64; 2]) = ([-34., -23.], [34., 23.]);
 
 /// What the schematic asks the electronics workspace to do this frame.
@@ -863,6 +894,19 @@ impl Editor {
             {
                 ui.output_mut(|o| o.copied_text = self.design.bom_text());
                 self.status = "Copied the parts list.".into();
+            }
+            if ui.button("Save CSV…").on_hover_text("Save the parts list as a CSV file for Numbers and other spreadsheets.").clicked() {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save parts list")
+                    .set_file_name("Parts list.csv")
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                else { return; };
+                let path = if path.extension().is_none() { path.with_extension("csv") } else { path };
+                match std::fs::write(&path, bom_csv(&self.design)) {
+                    Ok(()) => self.status = format!("Saved parts list to {}.", path.display()),
+                    Err(error) => self.status = format!("Could not save parts list. {error}"),
+                }
             }
         });
         if ui
@@ -2562,6 +2606,19 @@ mod tests {
         );
         toolbar_label(&output, "Copied 19 connections. Paste into a spreadsheet.");
         assert!(!editor.dirty());
+    }
+
+    #[test]
+    fn parts_list_csv_quotes_special_fields_and_keeps_empty_fields() {
+        let rows = vec![
+            vec!["Qty".into(), "Part".into(), "Value".into(), "References".into(), "Used for".into()],
+            vec!["2".into(), "Widget, deluxe".into(), "say \"hi\"".into(), "R1, R2".into(), "line one\nline two".into()],
+            vec!["1".into(), "Plain".into(), "".into(), "U1".into(), "".into()],
+        ];
+        assert_eq!(
+            bom_csv_rows(&rows),
+            "Qty,Part,Value,References,Used for\r\n2,\"Widget, deluxe\",\"say \"\"hi\"\"\",\"R1, R2\",\"line one\nline two\"\r\n1,Plain,,U1,\r\n"
+        );
     }
 
     /// Where a sheet point is on screen, as last drawn.
