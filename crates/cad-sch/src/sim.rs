@@ -1552,6 +1552,46 @@ pub fn amps_text(a: f64) -> String {
     }
 }
 
+/// Total current the supplies and batteries put out, in amps, from a test.
+pub fn supply_amps(schematic: &Schematic, report: &Report) -> f64 {
+    schematic
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.part.as_str(),
+                "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12"
+            )
+        })
+        .filter_map(|s| report.part(&s.reference))
+        .map(|p| p.amps.max(0.))
+        .sum()
+}
+
+/// How long a battery lasts: "About 18 h (110 mA average)". Only 80% of the
+/// rated capacity is counted as usable. `duty_percent` is the share of the
+/// time the circuit is on (0–100).
+pub fn battery_life(supply_amps: f64, capacity_mah: f64, duty_percent: f64) -> String {
+    let average_ma = supply_amps.max(0.) * 1e3 * (duty_percent / 100.).clamp(0., 1.);
+    if average_ma < 1e-3 {
+        return "Runs indefinitely (no current drawn)".into();
+    }
+    if capacity_mah <= 0. {
+        return "Enter a battery capacity above 0 mAh".into();
+    }
+    let hours = capacity_mah * 0.8 / average_ma;
+    let average = if average_ma >= 10. {
+        format!("{average_ma:.0} mA")
+    } else {
+        format!("{average_ma:.2} mA")
+    };
+    if hours > 48. {
+        format!("About {:.1} days ({average} average)", hours / 24.)
+    } else {
+        format!("About {hours:.0} h ({average} average)")
+    }
+}
+
 pub fn watts_text(w: f64) -> String {
     if w >= 1. {
         format!("{w:.2} W")
@@ -1628,6 +1668,29 @@ mod tests {
         assert_eq!(e12_up(150.), 150.);
         assert_eq!(e12_up(151.), 180.);
         assert_eq!(e12_up(9.5), 10.);
+    }
+
+    #[test]
+    fn battery_life_text() {
+        assert_eq!(battery_life(0.110, 2000., 100.), "About 15 h (110 mA average)");
+        assert_eq!(battery_life(0.1, 2500., 100.), "About 20 h (100 mA average)");
+        assert_eq!(battery_life(0., 2000., 100.), "Runs indefinitely (no current drawn)");
+        assert_eq!(battery_life(0.1, 2000., 0.), "Runs indefinitely (no current drawn)");
+        // 10% duty: 10 mA average, 160 h = 6.7 days.
+        assert_eq!(battery_life(0.1, 2000., 10.), "About 6.7 days (10 mA average)");
+        assert_eq!(battery_life(0.05, 2000., 100.), "About 32 h (50 mA average)");
+        assert_eq!(battery_life(0.1, 0., 100.), "Enter a battery capacity above 0 mAh");
+    }
+
+    #[test]
+    fn supply_current_is_read_from_the_source() {
+        let s = usb_led("330");
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        let led = report.part("D1").unwrap().amps;
+        let supply = supply_amps(&s, &report);
+        assert!((supply - led).abs() < 1e-4, "{supply} vs {led}");
+        assert!(supply > 0.008);
+        assert!(battery_life(supply, 2000., 100.).starts_with("About "));
     }
 
     #[test]

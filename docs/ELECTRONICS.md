@@ -88,7 +88,9 @@ Sheets.
 **⚡ Test circuit** (or **T**) works out the DC voltage on every net and
 checks each part against its ratings. Click a button symbol to press it
 while testing. Parts the test can't model yet are listed on their card as
-"Test circuit leaves this part out for now".
+"Test circuit leaves this part out for now". Under the verdict, enter a
+battery capacity (mAh) and how much of the time the circuit is on (%) to see
+roughly how long it runs, like "About 18 h (110 mA average)".
 
 ## Board and 3D
 

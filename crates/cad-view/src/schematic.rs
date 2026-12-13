@@ -172,6 +172,10 @@ pub(crate) struct Editor {
     pressed: BTreeSet<String>,
     /// The last test and what it was run on.
     test: Option<Tested>,
+    /// Battery capacity for the battery-life readout, in mAh.
+    battery_mah: f64,
+    /// Share of the time the circuit is on, in percent.
+    duty_percent: f64,
     tool: Tool,
     label: String,
     /// The wire being drawn, corner by corner.
@@ -230,6 +234,8 @@ impl Default for Editor {
             testing: false,
             pressed: BTreeSet::new(),
             test: None,
+            battery_mah: 2000.,
+            duty_percent: 100.,
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
             wire: None,
@@ -1360,6 +1366,22 @@ impl Editor {
                     _ => (MINT, "✓ Every part is within its ratings".into()),
                 };
                 ui.colored_label(colour, egui::RichText::new(headline).strong());
+                let supply = sim::supply_amps(&self.design, report);
+                ui.horizontal(|ui| {
+                    ui.label("Battery");
+                    ui.add(
+                        egui::DragValue::new(&mut self.battery_mah)
+                            .clamp_range(1.0..=1_000_000.0)
+                            .suffix(" mAh"),
+                    );
+                    ui.label("On");
+                    ui.add(
+                        egui::DragValue::new(&mut self.duty_percent)
+                            .clamp_range(0.0..=100.0)
+                            .suffix(" %"),
+                    );
+                });
+                ui.label(sim::battery_life(supply, self.battery_mah, self.duty_percent));
                 egui::ScrollArea::vertical()
                     .id_source("circuit-test")
                     .max_height(260.)
