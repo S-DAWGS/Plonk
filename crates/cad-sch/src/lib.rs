@@ -34,6 +34,44 @@ pub struct Symbol {
     /// Kept in the schematic but left off the circuit board, so sending the
     /// schematic to the board doesn't put it back.
     pub off_board: bool,
+    /// Unit price in thousandths of a Singapore dollar, if known.
+    pub price_milli: Option<u32>,
+}
+
+/// A parts cost in thousandths of a Singapore dollar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub total_milli: u64,
+    /// Parts on the board that have a price.
+    pub priced: usize,
+    /// Parts on the board with no price yet.
+    pub unpriced: usize,
+}
+
+/// Read "0.25" or "1.5" as thousandths of a dollar; None if it isn't a
+/// non-negative price (or has more than three decimals).
+pub fn parse_price(text: &str) -> Option<u32> {
+    let text = text.trim().trim_start_matches('$');
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if frac.len() > 3
+        || (whole.is_empty() && frac.is_empty())
+        || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let frac: u32 = format!("{frac:0<3}").parse().ok()?;
+    whole.checked_mul(1000)?.checked_add(frac)
+}
+
+/// "1.250" style text for a price in thousandths, trailing zeros trimmed to
+/// at least cents ("1.25", "0.003").
+pub fn format_price(milli: u64) -> String {
+    let mut text = format!("{}.{:03}", milli / 1000, milli % 1000);
+    if text.ends_with('0') {
+        text.pop();
+    }
+    text
 }
 
 pub fn rail(part: &str) -> bool {
@@ -71,6 +109,7 @@ impl Symbol {
             mirrored: false,
             purpose: String::new(),
             off_board: false,
+            price_milli: None,
         }
     }
 
@@ -460,6 +499,22 @@ impl Schematic {
             }
             None => false,
         }
+    }
+
+    /// What the parts cost for `boards` boards, skipping parts left off the
+    /// board. Parts without a price are counted in `unpriced`, not charged.
+    pub fn cost(&self, boards: u32) -> Cost {
+        let mut cost = Cost::default();
+        for s in self.symbols.iter().filter(|s| !rail(&s.part) && !s.off_board) {
+            match s.price_milli {
+                Some(p) => {
+                    cost.total_milli += u64::from(p) * u64::from(boards);
+                    cost.priced += 1;
+                }
+                None => cost.unpriced += 1,
+            }
+        }
+        cost
     }
 
     /// The parts kept in the schematic but left off the board.
@@ -1111,6 +1166,56 @@ mod tests {
         assert!(board.footprint(&reference).is_some());
         assert_eq!(board.footprints.len(), count);
         assert!(back.matches_board(&board));
+    }
+
+    #[test]
+    fn prices_read_and_write() {
+        assert_eq!(parse_price("0.25"), Some(250));
+        assert_eq!(parse_price("$1.5"), Some(1500));
+        assert_eq!(parse_price("3"), Some(3000));
+        assert_eq!(parse_price("0.003"), Some(3));
+        for bad in ["", ".", "-1", "1.2345", "abc", "1e3", "9999999999"] {
+            assert_eq!(parse_price(bad), None, "{bad}");
+        }
+        assert_eq!(format_price(250), "0.25");
+        assert_eq!(format_price(3), "0.003");
+        assert_eq!(format_price(1500), "1.50");
+        assert_eq!(format_price(12_340_000), "12340.00");
+    }
+
+    #[test]
+    fn old_files_load_without_prices_and_unpriced_files_write_the_same() {
+        let old = "cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R1\n";
+        let s = decode(old).unwrap();
+        assert_eq!(s.symbols[0].price_milli, None);
+        assert_eq!(encode(&s), encode(&decode(&encode(&s)).unwrap()));
+        assert!(!encode(&s).contains("price"));
+    }
+
+    #[test]
+    fn prices_survive_saving_and_totals_skip_parts_left_off() {
+        let mut s = Schematic::default();
+        for at in [[0, 0], [10, 0], [20, 0], [30, 0]] {
+            s.place("R_0805", at).unwrap();
+        }
+        s.place("GND", [0, 20]).unwrap();
+        s.symbols[0].price_milli = Some(250);
+        s.symbols[1].price_milli = Some(3);
+        s.symbols[2].price_milli = Some(1000);
+        // The fourth has no price. A rail never counts.
+        s.symbols[2].off_board = true;
+        let text = encode(&s);
+        assert!(text.contains(&format!("price {} 0.25", s.symbols[0].reference)));
+        let back = decode(&text).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.symbols[1].price_milli, Some(3));
+        let one = s.cost(1);
+        assert_eq!((one.total_milli, one.priced, one.unpriced), (253, 2, 1));
+        assert_eq!(s.cost(10).total_milli, 2530);
+        assert_eq!(s.cost(0).total_milli, 0);
+        assert_eq!(Schematic::default().cost(5), Cost::default());
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\nprice R2 1.00\n").is_err());
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\nprice R1 x\n").is_err());
     }
 
     #[test]

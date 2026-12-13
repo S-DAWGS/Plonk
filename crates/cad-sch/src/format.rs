@@ -45,6 +45,15 @@ pub fn encode(schematic: &Schematic) -> String {
     for s in schematic.symbols.iter().filter(|s| s.off_board) {
         writeln!(text, "offboard {}", word(&s.reference)).unwrap();
     }
+    for s in schematic.symbols.iter().filter(|s| s.price_milli.is_some()) {
+        writeln!(
+            text,
+            "price {} {}",
+            word(&s.reference),
+            crate::format_price(u64::from(s.price_milli.unwrap()))
+        )
+        .unwrap();
+    }
     text
 }
 
@@ -128,6 +137,16 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                         .find(|s| s.reference == reference && !rail(&s.part))
                         .ok_or_else(|| format!("No part {reference} to leave off the board"))?;
                     symbol.off_board = true;
+                }
+                ["price", reference, price] => {
+                    let reference = unword(reference)?;
+                    let price = crate::parse_price(price).ok_or("Invalid price")?;
+                    let symbol = schematic
+                        .symbols
+                        .iter_mut()
+                        .find(|s| s.reference == reference && !rail(&s.part))
+                        .ok_or_else(|| format!("No part {reference} to price"))?;
+                    symbol.price_milli = Some(price);
                 }
                 _ => return Err("Invalid schematic record".into()),
             }
