@@ -122,6 +122,15 @@ Press ⌘K, choose **Battery holder**, pick the cell (AA, AAA, 18650 or CR2032 c
 
 ## Browse the gallery
 
+## Read an Excellon drill pattern
+
+The CAD I/O library can read common ASCII Excellon drill files with `METRIC` or
+`INCH` units, tool diameter declarations and X/Y drill coordinates. It returns
+each hole centre in millimetres together with its tool number and diameter, so
+an app workflow can turn the locations into editable holes for an enclosure.
+Binary drill files and Excellon variants without a units declaration are not
+supported.
+
 All files below are in `examples/parts/`. Each one has a volume calculation directly below the scene header.
 
 | File | What to look for |
