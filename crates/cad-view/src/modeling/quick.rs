@@ -118,7 +118,7 @@ impl Modeling {
 
     /// Enter in the Tab box. Tools that draw by clicking finish the shape
     /// from the typed sizes; the rest apply as usual.
-    pub(super) fn apply_typed(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub(super) fn apply_typed(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let [w, d] = self.typed_size;
         match self.tool {
             Tool::Corner { start, end } => {
@@ -185,7 +185,7 @@ impl Modeling {
         &mut self,
         ctx: &egui::Context,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         workspace: egui::Rect,
     ) {
         if !self.has_quick_values() {
@@ -547,7 +547,7 @@ impl Modeling {
     }
 
     /// A click in the viewport while the box is open applies the typed values.
-    pub(super) fn click_applies(&mut self, doc: &mut Document, kernel: &OcctKernel) -> bool {
+    pub(super) fn click_applies(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) -> bool {
         if self.quick.take().is_none() {
             return false;
         }
@@ -709,7 +709,7 @@ mod tests {
         ctx: &egui::Context,
         model: &mut Modeling,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         events: Vec<egui::Event>,
     ) {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.));
