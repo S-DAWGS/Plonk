@@ -78,6 +78,9 @@ Terminal launches write snapshots into the launch directory. Finder launches wri
 ## Import a DXF drawing
 
 Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.
+## Area and perimeter of a sketch
+
+Draw a closed shape (a rectangle, circle, closed polyline, or lines and arcs that meet end to end) and the side panel shows its size, for example **Area 1,250.0 mm² · Perimeter 150.0 mm**. It appears under **Tool** while a tool is active and under **Inspector** otherwise. With several shapes you also get a count such as **3 closed shapes**. A shape drawn inside another counts as a hole and is taken off the area. The second line, **≈ 1.25 cm³ per mm of thickness**, is the material in a cut-out 1 mm thick, handy for estimating. Open sketches show nothing.
 
 ## Organize bodies and sketches
 

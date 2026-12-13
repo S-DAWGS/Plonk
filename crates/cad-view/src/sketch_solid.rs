@@ -215,6 +215,20 @@ pub fn paint_fills(painter: &egui::Painter, screen: &impl Fn(Point) -> egui::Pos
     }
 }
 
+/// Area and perimeter of the sketch's closed shapes, shown in the side panel.
+/// Nothing is shown when the sketch has no closed shape.
+pub fn area_readout(ui: &mut egui::Ui, curves: &[Curve]) {
+    let Some(measure) = cad_model::measure_sketch(curves) else {
+        return;
+    };
+    ui.group(|ui| {
+        for (i, line) in cad_model::sketch_readout(&measure).into_iter().enumerate() {
+            let text = egui::RichText::new(line);
+            ui.label(if i == 0 { text.strong() } else { text.weak() });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1494,11 +1494,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     } else if modeling.active() {
                                         ui.heading("Tool");
                                         ui.separator();
+                                        sketch_solid::area_readout(ui, &doc.visible_curves());
                                         preview_error = modeling.controls(ui, &mut doc, &kernel);
                                     } else {
                                         preview_error = None;
                                         ui.heading("Inspector");
                                         ui.separator();
+                                        sketch_solid::area_readout(ui, &doc.visible_curves());
                                         if let Some(curve) = modeling.selected_curve {
                                             constraint_panel.ui(ui, &mut doc, &kernel, curve, modeling.paired_curve);
                                         }
