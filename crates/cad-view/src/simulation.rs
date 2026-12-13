@@ -75,6 +75,7 @@ pub struct Panel {
     speed_m_s: f64,
     pressure_pa: f64,
     rings: usize,
+    bends_90: usize,
     flow_preview: Option<(Pipe, Result<PipeResult, &'static str>)>,
 }
 
@@ -98,6 +99,7 @@ impl Default for Panel {
             speed_m_s: 0.053,
             pressure_pa: 17.,
             rings: 32,
+            bends_90: 0,
             flow_preview: None,
         }
     }
@@ -274,8 +276,11 @@ impl Panel {
                 ui.label("Radial rings");
                 ui.add(egui::DragValue::new(&mut self.rings).clamp_range(4..=256));
                 ui.end_row();
+                ui.label("90° bends");
+                ui.add(egui::DragValue::new(&mut self.bends_90).clamp_range(0..=100));
+                ui.end_row();
             });
-        ui.weak("Use the fluid properties at your operating temperature. Walls are no-slip.");
+        ui.weak("Use fluid properties at operating temperature. Each 90° bend adds an estimated K = 0.9 loss.");
         let case = Pipe {
             diameter_m: self.diameter_mm * 0.001,
             length_m: self.length_mm * 0.001,
@@ -288,6 +293,7 @@ impl Panel {
                 DriveMode::Pressure => Drive::PressureDrop(self.pressure_pa),
             },
             rings: self.rings,
+            bends_90: self.bends_90,
         };
         if ui.button("Run flow preview").clicked() {
             self.flow_preview = Some((case, case.run()));

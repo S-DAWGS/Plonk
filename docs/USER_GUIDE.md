@@ -151,6 +151,6 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 1. Choose **Inlet** and select **Air** or **Water** to visualize a circular inlet.
 2. Click **Show preview** to see the default inlet. Use **Pick inlet** to place it and **Pick target** to aim at a surface or the active grid plane. The target sets travel distance as well as direction. Press **Esc** if you want to cancel a pick.
 3. Type exact inlet XYZ coordinates, yaw from +X, pitch from the XY plane, and speed in m/s. Set the inlet diameter and travel distance in millimetres. The animation shows straight incident paths through open space up to their first contact with visible solids. Playback is slowed for readability.
-4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
+4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Set **90° bends** to estimate fitting losses; each bend uses a fixed loss coefficient K = 0.9. This is a rough estimate because actual losses depend on elbow geometry. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
