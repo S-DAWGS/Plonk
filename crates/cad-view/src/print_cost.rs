@@ -47,6 +47,25 @@ pub fn estimate(grams: f64, seconds: u64, settings: &CostSettings) -> Cost {
     }
 }
 
+/// Allocate the rounded filament total across parts by their sliced filament weights.
+/// Remainder cents go to the parts with the largest fractional cent, so the
+/// displayed per-part costs always add up to the whole-print filament cost.
+pub fn part_filament_costs(weights_g: &[f64], settings: &CostSettings) -> Vec<f64> {
+    let total_g: f64 = weights_g.iter().map(|g| g.max(0.)).sum();
+    if total_g <= 0. {
+        return vec![0.; weights_g.len()];
+    }
+    let total_cents = (cents(total_g / 1000. * settings.price_per_kg.max(0.)) * 100.) as i64;
+    let exact: Vec<f64> = weights_g.iter().map(|g| g.max(0.) / total_g * total_cents as f64).collect();
+    let mut allocated: Vec<i64> = exact.iter().map(|c| c.floor() as i64).collect();
+    let mut order: Vec<usize> = (0..exact.len()).collect();
+    order.sort_by(|&a, &b| (exact[b] - allocated[b] as f64).total_cmp(&(exact[a] - allocated[a] as f64)));
+    for i in order.into_iter().take((total_cents - allocated.iter().sum::<i64>()).max(0) as usize) {
+        allocated[i] += 1;
+    }
+    allocated.into_iter().map(|c| c as f64 / 100.).collect()
+}
+
 impl Cost {
     /// "About S$1.84 (filament S$1.60, power S$0.24)".
     pub fn summary(&self) -> String {
@@ -152,6 +171,15 @@ mod tests {
         assert_eq!(estimate(0., 0, &CostSettings::default()).total, 0.);
         let bad = CostSettings { price_per_kg: -5., printer_watts: -1., price_per_kwh: -1. };
         assert_eq!(estimate(50., 3600, &bad).total, 0.);
+    }
+
+    #[test]
+    fn part_costs_add_to_total_and_zero_weight_parts_cost_zero() {
+        let weights = [20., 0., 10.];
+        let costs = part_filament_costs(&weights, &CostSettings::default());
+        assert_eq!(costs, [0.50, 0., 0.25]);
+        assert_eq!(costs.iter().sum::<f64>(), estimate(30., 0, &CostSettings::default()).filament);
+        assert_eq!(part_filament_costs(&[0., 0.], &CostSettings::default()), [0., 0.]);
     }
 
     #[test]
