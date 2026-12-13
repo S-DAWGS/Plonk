@@ -842,6 +842,15 @@ impl Modeling {
             }
             Tool::Shell { normal, .. } => {
                 ui.label(format!("Open face   {}", facing(*normal)));
+                if let Some(direction) = crate::shape_tools::format_face_normal(*normal) {
+                    ui.horizontal(|ui| {
+                        ui.label("Normal");
+                        ui.add(egui::Label::new(direction.clone()).selectable(true));
+                        if ui.small_button("Copy").clicked() {
+                            ui.output_mut(|output| output.copied_text = direction);
+                        }
+                    });
+                }
                 numeric(ui, "Wall", &mut self.thickness, true);
             }
             Tool::ExtrudePick => {

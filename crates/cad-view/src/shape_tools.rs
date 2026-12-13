@@ -5,6 +5,15 @@ use cad_model::{
 use cad_occt::OcctKernel;
 use glam::DVec3;
 
+/// Format a face normal as a normalized, readable X/Y/Z direction.
+/// Zero-length and non-finite vectors have no direction.
+pub fn format_face_normal(normal: [f64; 3]) -> Option<String> {
+    let normal = DVec3::from_array(normal).try_normalize()?;
+    normal.is_finite().then(|| {
+        format!("X {:+.3} · Y {:+.3} · Z {:+.3}", normal.x, normal.y, normal.z)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
     Revolve,
@@ -500,5 +509,25 @@ mod pipe_tests {
         assert!(pipe_path(broken, 4.)
             .unwrap_err()
             .contains("gap after segment 1"));
+    }
+}
+
+#[cfg(test)]
+mod face_normal_tests {
+    use super::format_face_normal;
+
+    #[test]
+    fn formats_axis_aligned_face_normal() {
+        assert_eq!(format_face_normal([0., 0., 1.]).as_deref(), Some("X +0.000 · Y +0.000 · Z +1.000"));
+    }
+
+    #[test]
+    fn normalizes_and_formats_an_angled_face_normal() {
+        assert_eq!(format_face_normal([1., 1., 0.]).as_deref(), Some("X +0.707 · Y +0.707 · Z +0.000"));
+    }
+
+    #[test]
+    fn zero_length_normal_has_no_direction() {
+        assert_eq!(format_face_normal([0., 0., 0.]), None);
     }
 }
