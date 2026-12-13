@@ -81,6 +81,9 @@ Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` 
 ## Area and perimeter of a sketch
 
 Draw a closed shape (a rectangle, circle, closed polyline, or lines and arcs that meet end to end) and the side panel shows its size, for example **Area 1,250.0 mm² · Perimeter 150.0 mm**. It appears under **Tool** while a tool is active and under **Inspector** otherwise. With several shapes you also get a count such as **3 closed shapes**. A shape drawn inside another counts as a hole and is taken off the area. The second line, **≈ 1.25 cm³ per mm of thickness**, is the material in a cut-out 1 mm thick, handy for estimating. Open sketches show nothing.
+## Import measured coordinates
+
+Choose **File → Import XY CSV as Sketch…** and select a CSV with one X,Y pair per row, in millimetres. An optional `X,Y` header and blank lines are allowed. Each coordinate becomes a 1 mm diameter circular marker on the XY plane, so the centres preserve the spreadsheet coordinates and remain editable as sketch geometry. The import is limited to 1 MiB and 50,000 coordinate rows.
 
 ## Organize bodies and sketches
 

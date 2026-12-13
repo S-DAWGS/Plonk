@@ -624,6 +624,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if electronics.tab.is_some() || print_panel.workspace => None,
                 FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
+                FileCommand::ImportCsv => Some(Request::ImportCsv),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
@@ -1995,6 +1996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             paths, &doc, scene_generation, &mut stl_loading, &native_events,
                         )),
                         Request::ImportDxf => files.import_dxf(&mut doc),
+                        Request::ImportCsv => files.import_xy_csv(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),
                         Request::Duplicate => {

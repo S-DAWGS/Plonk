@@ -738,6 +738,32 @@ impl Files {
         Some(import_dxf_text_with_scale(doc, &text, &path, scale))
     }
 
+    /// Import spreadsheet X,Y coordinates as small circular sketch markers on XY.
+    pub fn import_xy_csv(&self, doc: &mut Document) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import X,Y coordinates as a sketch")
+            .set_directory(self.start())
+            .add_filter("CSV coordinates", &["csv", "CSV"])
+            .pick_file()?;
+        let result = cad_io::read_text_limited(&path, cad_io::MAX_XY_CSV_BYTES as u64)
+            .and_then(|text| cad_io::read_xy_csv(&text));
+        Some(match result {
+            Ok(points) => {
+                let count = points.len();
+                let curves = points.into_iter().map(|centre| Curve::Circle {
+                    centre,
+                    normal: [0., 0., 1.],
+                    radius: 0.5,
+                }).collect();
+                match doc.sketch(curves) {
+                    Ok(()) => format!("Imported {count} coordinate marker{} from {} (1 mm diameter)", if count == 1 { "" } else { "s" }, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())),
+                    Err(error) => format!("CSV import failed: {error}"),
+                }
+            }
+            Err(error) => format!("CSV import failed: {error}"),
+        })
+    }
+
     /// Export the exact outline and return any edges that need highlighting.
     pub fn export_face(
         &self,

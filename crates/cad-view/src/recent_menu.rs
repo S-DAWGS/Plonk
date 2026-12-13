@@ -11,6 +11,7 @@ pub enum FileCommand {
     ExportDxf,
     ExportDrillTemplate,
     ImportDxf,
+    ImportCsv,
     ImportKicad,
     ExportKicad,
     Recent(usize),
@@ -60,6 +61,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         10 => FileCommand::ImportKicad,
         11 => FileCommand::ExportKicad,
         12 => FileCommand::ExportDrillTemplate,
+        13 => FileCommand::ImportCsv,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -169,10 +171,15 @@ impl RecentMenu {
                 send!(dxf, c"setTag:" => (), 9_isize => isize);
                 send!(file, c"insertItem:atIndex:" => (), dxf => Object, step + 1 => isize);
                 send!(dxf, c"release" => ());
+                let csv = item("Import XY CSV as Sketch…", Some(c"cascadeChoose:"), "");
+                send!(csv, c"setTarget:" => (), target => Object);
+                send!(csv, c"setTag:" => (), 13_isize => isize);
+                send!(file, c"insertItem:atIndex:" => (), csv => Object, step + 2 => isize);
+                send!(csv, c"release" => ());
                 let kicad = item("Import KiCad Board…", Some(c"cascadeChoose:"), "");
                 send!(kicad, c"setTarget:" => (), target => Object);
                 send!(kicad, c"setTag:" => (), 10_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 2 => isize);
+                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 3 => isize);
                 send!(kicad, c"release" => ());
             }
 
