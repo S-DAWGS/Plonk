@@ -1,4 +1,5 @@
-use super::{apply_features, Allowance, Document, FacePlane, Feature, OcctKernel, Screw, Target};
+use super::{apply_features, Allowance, Document, FacePlane, Feature, Screw, Target};
+use cad_plop::Plop;
 use cad_model::{Curve, Profile};
 use egui::DragValue;
 use std::f64::consts::TAU;
@@ -22,7 +23,7 @@ impl Panel {
         ui: &mut egui::Ui,
         doc: &mut Document,
         target: Option<&Target>,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         allowance: Allowance,
     ) -> Option<Result<String, String>> {
         egui::CollapsingHeader::new("Hex nut pocket")
@@ -125,7 +126,7 @@ fn recess(face: &FacePlane, offset: [f64; 2], width: f64, depth: f64) -> Feature
 
 fn apply(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     target: &Target,
     offset: [f64; 2],
     [width, depth]: [f64; 2],
@@ -147,12 +148,7 @@ fn apply(
     }
     let body = &doc.bodies()[doc.index_of(target.body).ok_or("Pick a part to cut.")?];
     let volume = |body| {
-        kernel
-            .evaluate(body)
-            .as_ref()
-            .as_ref()
-            .map(|e| e.facts.volume)
-            .map_err(Clone::clone)
+        kernel.facts(body).map(|f| f.volume)
     };
 
     // Check just beyond the pocket to make sure all six walls and the seat remain.
@@ -180,7 +176,7 @@ mod tests {
     use cad_model::Body;
     use glam::DVec3;
 
-    fn block(kernel: &OcctKernel, height: f64, normal: [f64; 3]) -> (Document, Target) {
+    fn block(kernel: &cad_occt::OcctKernel, height: f64, normal: [f64; 3]) -> (Document, Target) {
         let body = Body::extrude_rectangle([0.; 3], 20., 20., height).unwrap();
         let doc = Document::from_bodies(vec![body]);
         let built = kernel.evaluate(&doc.bodies()[0]);
@@ -205,7 +201,7 @@ mod tests {
 
     #[test]
     fn recess_measures_across_flats_on_the_face() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let (_, target) = block(&kernel, 10., [1., 0., 0.]);
         let offset = [1., 2.];
         let Feature::Extrude { profile, distance } = recess(&target.face, offset, 7.3, 3.4) else {
@@ -227,7 +223,7 @@ mod tests {
 
     #[test]
     fn pocket_and_bore_cut_exactly_and_undo_together() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let (mut doc, target) = block(&kernel, 8., [0., 0., 1.]);
         let original = doc.bodies()[0].clone();
         let before = doc.history_depth();
@@ -261,7 +257,7 @@ mod tests {
 
     #[test]
     fn slip_off_edge_or_through_wall_leaves_the_part_intact() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let (mut doc, target) = block(&kernel, 3., [0., 0., 1.]);
         let before = doc.bodies()[0].clone();
         let history = doc.history_depth();

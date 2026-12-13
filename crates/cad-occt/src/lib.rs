@@ -1552,6 +1552,8 @@ impl cad_plop::Plop for OcctKernel {
                             radius: c.radius,
                         })
                         .collect(),
+                    manifold: evaluated.mesh.manifold,
+                    version: f.version.clone(),
                 })
             }
             Err(error) => Err(error.clone()),

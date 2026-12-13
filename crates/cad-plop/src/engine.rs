@@ -60,6 +60,12 @@ pub struct Facts {
     /// Corner of the bounding box with the largest coordinates.
     pub upper: [f64; 3],
     pub cylinders: Vec<CylinderFace>,
+    /// The body's mesh is closed and every edge is shared by exactly two
+    /// triangles, so it can be treated as a watertight surface.
+    pub manifold: bool,
+    /// The engine's own name and version for the solid, e.g. "7.8.1", or
+    /// "STL" for an imported mesh. Shown in the Inspector.
+    pub version: String,
 }
 
 /// What kind of curve an edge follows.
@@ -220,6 +226,15 @@ mod tests {
         assert_eq!(ok.facts(&block()).unwrap().volume, 5.);
         let bad = Fake { mesh: None, calls: Cell::new(0) };
         assert_eq!(bad.facts(&block()).unwrap_err(), "no shape");
+    }
+
+    #[test]
+    fn facts_carry_the_manifold_flag_and_version_text() {
+        let facts = Facts { manifold: true, version: "9.9".into(), ..Facts::default() };
+        assert!(facts.manifold);
+        assert_eq!(facts.version, "9.9");
+        let blank = Facts::default();
+        assert!(!blank.manifold && blank.version.is_empty());
     }
 
     #[test]

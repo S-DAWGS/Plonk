@@ -1,6 +1,6 @@
 //! Background enclosure solve and interactive temperature slices for Simulate.
+use cad_plop::Plop;
 use cad_model::{Body, BodyId, Document, Mesh};
-use cad_occt::OcctKernel;
 use cad_sim::{
     convection::{self, Field, Settings},
     external::index,
@@ -90,7 +90,7 @@ impl Panel {
         self.job = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &dyn Plop) {
         let visible = || {
             doc.ids()
                 .zip(doc.bodies())
@@ -337,7 +337,7 @@ impl Panel {
     fn start(
         &self,
         enclosure: BodyId,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         ctx: &egui::Context,
     ) -> Result<Job, String> {
         // OCCT and its mesh cache stay on the UI thread, as in Airflow.
@@ -345,15 +345,15 @@ impl Panel {
         let mut watts = vec![0.];
         let mut materials = vec![None];
         for (id, body) in &self.scene {
-            let evaluated = kernel.evaluate(body);
-            let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
-            if !solid.facts.valid || !solid.mesh.manifold {
+            let facts = kernel.facts(body)?;
+            let mesh = kernel.mesh(body)?;
+            if !facts.valid || !facts.manifold {
                 return Err(
                     "The temperature field needs closed meshes for the enclosure and its contents."
                         .into(),
                 );
             }
-            meshes.push(TriangleMesh::new(&solid.mesh.mesh)?);
+            meshes.push(TriangleMesh::new(&mesh)?);
             materials.push((Some(*id) == self.pcb).then_some(self.pcb_conductivity));
             watts.push(if *id == enclosure {
                 0.
@@ -774,7 +774,7 @@ meta 0 1 Heater
         };
         panel.job = Some(
             panel
-                .start(enclosure, &OcctKernel::default(), &egui::Context::default())
+                .start(enclosure, &cad_occt::OcctKernel::default(), &egui::Context::default())
                 .unwrap(),
         );
         let result = panel

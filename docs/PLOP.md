@@ -185,7 +185,22 @@ First slice (done):
   - Uses went from 292 to 287. Tests untouched except an import in `scan.rs`
     and `shape_tools.rs`.
 
-### What's left (after slice 10: 287 lines)
+- Eleventh slice (done): `Facts` gains `manifold` (the mesh is closed and
+  every edge is shared by exactly two triangles) and `version` (the engine's
+  name text for the solid, "STL" for an imported mesh). `OcctKernel` fills both
+  from the build it already cached; no new work.
+  - `wind.rs`, `heat_field.rs` (`start`, `show`) and `inspector::solid_summary`
+    now take `&dyn Plop` and use `facts` plus `mesh`.
+  - `enclosure.rs` (`apply_features`, `build_with_features`, now `check`) and
+    `enclosure/nut_pocket.rs` (volume from `facts`) moved to `&dyn Plop`.
+  - Editing calls (`shell`, `fillet`, `cut`, `placed`) are NOT on the trait yet:
+    in `cad-occt` they act on `Solid`, an Open CASCADE handle, not a `Body`, so
+    they have no engine-neutral signature. `nut_pocket` did not need them, only
+    `facts` and `check`. Next step: decide the neutral shape type first.
+  - Uses went from 287 to 275. Tests build `OcctKernel` as `cad_occt::OcctKernel`
+    inline. New test: `facts_carry_the_manifold_flag_and_version_text`.
+
+### What's left (after slice 11: 275 lines)
 
 Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`, about 47 in
 program code and about 256 in tests (tests build their own `OcctKernel`).
@@ -205,8 +220,7 @@ program code and about 256 in tests (tests build their own `OcctKernel`).
 | `main.rs`, `engine_setting.rs` | 0 and 2 | Done in slice 9. `main.rs` still passes the concrete `Kernel` to files not yet moved; `engine_setting.rs` keeps the alias and the tests' construction |
 
 Next sessions, in order of payoff:
-1. (Done in slice 10 for what the four methods can carry. Next: add
-   `manifold` to the mesh answer, which frees `wind` and `heat_field`.)
+1. (Done in slices 10 and 11: the read-only callers, `manifold` and `version` included.)
 2. (Done in slice 9: `engine_setting::make_engine`.)
 3. Widen the trait with the editing calls (`fillet`, `shell`, booleans,
    `placed`) and STEP files, then the remaining big files.

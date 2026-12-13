@@ -1,4 +1,5 @@
 use crate::selection::EdgeHit;
+use cad_plop::Plop;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Point, Surface};
 use cad_occt::OcctKernel;
 
@@ -532,7 +533,7 @@ pub(crate) fn balance_point(facts: &cad_plop::Facts) -> Option<Point> {
 }
 
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.
-pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
+pub fn solid_summary(body: &Body, kernel: &dyn Plop) -> Vec<String> {
     if let Body::ImportedMesh { facets, .. } = body {
         return vec![
             format!("Imported STL mesh: {} triangles", facets.triangles().len()),
@@ -541,11 +542,10 @@ pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
         ];
     }
     let yes_no = |flag: bool| if flag { "yes" } else { "no" };
-    match kernel.evaluate(body).as_ref() {
+    match kernel.facts(body).and_then(|f| kernel.mesh(body).map(|m| (f, m))) {
         Err(error) => vec![format!("Open CASCADE error: {error}")],
-        Ok(evaluated) => {
-            let f = &evaluated.facts;
-            let mesh = &evaluated.mesh;
+        Ok((f, mesh)) => {
+            let f = &f;
             let mut faces = format!(
                 "Faces {}: {} planar, {} cylindrical",
                 f.faces, f.planar_faces, f.cylindrical_faces
@@ -561,8 +561,8 @@ pub fn solid_summary(body: &Body, kernel: &OcctKernel) -> Vec<String> {
                 format!("Valid solid: {}", yes_no(f.valid && f.solids == 1)),
                 format!(
                     "Mesh manifold: {} ({} triangles)",
-                    yes_no(mesh.manifold),
-                    mesh.mesh.triangles.len()
+                    yes_no(f.manifold),
+                    mesh.triangles.len()
                 ),
             ]
         }

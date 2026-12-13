@@ -2,6 +2,7 @@
 mod forces;
 mod inspection;
 mod recording;
+use cad_plop::Plop;
 use recording::{solve, Recording};
 
 use crate::{
@@ -9,7 +10,6 @@ use crate::{
     simulation::input,
 };
 use cad_model::{Body, BodyId, Document};
-use cad_occt::OcctKernel;
 use cad_sim::external::{Settings, MAX_STEPS};
 use egui::{Color32, RichText};
 use glam::{DVec3, Vec3};
@@ -398,7 +398,7 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         inlet_angles: Option<[f64; 2]>,
         selected: Option<BodyId>,
     ) {
@@ -665,18 +665,17 @@ impl Panel {
         }
     }
 
-    fn start(&self, kernel: &OcctKernel, scene: &Scene) -> Result<Job, Diagnostic> {
+    fn start(&self, kernel: &dyn Plop, scene: &Scene) -> Result<Job, Diagnostic> {
         let shapes: Shapes = scene
             .iter()
             .map(|(_, body)| {
-                let evaluated = kernel.evaluate(body);
-                let solid = evaluated.as_ref().as_ref().map_err(Diagnostic::message)?;
-                if !solid.facts.valid || !solid.mesh.manifold {
+                let facts = kernel.facts(body).map_err(Diagnostic::message)?;
+                let mesh = kernel.mesh(body).map_err(Diagnostic::message)?;
+                if !facts.valid || !facts.manifold {
                     return Err(Diagnostic::message(
                         "Airflow needs visible solids with closed triangle meshes.",
                     ));
                 }
-                let mesh = &solid.mesh.mesh;
                 Ok(mesh
                     .triangles
                     .iter()
@@ -829,7 +828,7 @@ mod tests {
     #[test]
     fn drilled_block_retains_an_open_bore_and_solves() {
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let evaluated = kernel.evaluate(&doc.bodies()[0]);
         let mesh = &evaluated.as_ref().as_ref().unwrap().mesh.mesh;
         let shapes = vec![mesh

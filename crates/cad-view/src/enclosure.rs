@@ -13,6 +13,7 @@ use cad_fit::enclosure::{
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
 use cad_occt::OcctKernel;
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 use glam::DVec3;
 
@@ -648,7 +649,7 @@ fn apply_bosses(
 /// Add `features` to body `id` as one undo step, if the kernel can build it.
 fn apply_features(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     id: BodyId,
     features: Result<Vec<Feature>, String>,
     what: &str,
@@ -660,7 +661,7 @@ fn apply_features(
 
 fn build_with_features(
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     id: BodyId,
     features: Vec<Feature>,
     what: &str,
@@ -673,9 +674,7 @@ fn build_with_features(
         changed = changed.with_feature(feature).map_err(str::to_owned)?;
     }
     kernel
-        .evaluate(&changed)
-        .as_ref()
-        .as_ref()
+        .check(&changed)
         .map_err(|e| format!("Couldn't add {what}: {e}"))?;
     Ok(changed)
 }
