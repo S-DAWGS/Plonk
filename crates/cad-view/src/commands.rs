@@ -313,6 +313,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(Request(File::ExportStl), "Export STL…", "", "mesh print"),
     command(Request(File::Export3mf), "Export 3MF…", "", "mesh print 3mf slicer cura prusa bambu"),
+    command(Request(File::ExportManifest), "Export body name manifest…", "", "csv parts labels manifest"),
     command(
         Request(File::ExportUsdz),
         "Export USDZ for iPhone AR…",

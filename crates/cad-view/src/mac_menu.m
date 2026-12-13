@@ -98,6 +98,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeMatcha = 44,
     PlonkMenuThemeHighContrast = 45,
     PlonkMenuThemeCustom = 46,
+    PlonkMenuExportManifest = 56,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
     PlonkMenuShowSchematic = 80,
@@ -167,6 +168,7 @@ void cascade_install_menu(void) {
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, PlonkMenuExportStl);
     command(export, @"3MF…", @"", 0, PlonkMenuExport3mf);
+    command(export, @"Body name manifest (CSV)…", @"", 0, PlonkMenuExportManifest);
     command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
     command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
     command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);

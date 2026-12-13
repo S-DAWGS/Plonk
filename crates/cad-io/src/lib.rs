@@ -7,6 +7,8 @@ use std::io::{self, Write};
 mod drill_template;
 mod dxf;
 mod limits;
+mod manifest;
+pub use manifest::write_body_manifest;
 pub use limits::{
     read_scene, read_scene_with, read_text_limited, Limits, MAX_BOOLEAN_DEPTH, MAX_SCENE_BYTES,
     MAX_STEP_BYTES,
