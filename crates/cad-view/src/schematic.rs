@@ -932,6 +932,13 @@ impl Editor {
             }
             ui.strong(text).on_hover_text("Unit prices times boards. Parts left off the board are skipped.");
         });
+        let segment_count = self.design.wires.len();
+        let path_length = cad_sch::wire_length(&self.design);
+        let connections = cad_sch::jumper_connections(&self.design.netlist());
+        let metres = connections as f64 * 0.1;
+        ui.label(format!(
+            "Wires: {segment_count} segments ({path_length} grid units), about {metres:.1} m of jumper wire if built on a breadboard ({connections} connections at 10 cm each)"
+        ));
         egui::ScrollArea::vertical()
             .id_source("parts-list")
             .max_height(340.)
