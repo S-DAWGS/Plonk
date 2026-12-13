@@ -552,6 +552,10 @@ impl Files {
         Ok(warning)
     }
 
+    fn write_export(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        recovery::write_export(path, bytes, self.path.as_deref())
+    }
+
     fn export_path(&self, title: &str, kind: &str, extensions: &[&str]) -> Option<PathBuf> {
         let path = rfd::FileDialog::new()
             .set_title(title)
@@ -592,7 +596,7 @@ impl Files {
             Err(error) => return Some(format!("STL export failed: {error}")),
         };
         let path = self.export_path("Export visible bodies as STL", "STL mesh", &["stl"])?;
-        Some(match fs::write(&path, bytes) {
+        Some(match self.write_export(&path, &bytes) {
             Ok(()) => {
                 format!(
                 "Exported {} ({} triangles, closed, volume {:.3} mm³ vs {:.3} mm³ in the model)",
@@ -610,7 +614,7 @@ impl Files {
             Err(error) => return Some(format!("3MF export failed: {error}")),
         };
         let path = self.export_path("Export 3MF for 3D printing", "3MF", &["3mf"])?;
-        Some(match fs::write(&path, &file.bytes) {
+        Some(match self.write_export(&path, &file.bytes) {
             Ok(()) => format!(
                 "Exported {} ({} part{}, {} triangles, in mm)",
                 path.display(),
@@ -686,7 +690,7 @@ impl Files {
             );
         };
         let path = self.export_path("Export KiCad board", "KiCad board", &["kicad_pcb"])?;
-        Some(match std::fs::write(&path, text) {
+        Some(match self.write_export(&path, text.as_bytes()) {
             Ok(()) => format!("Exported the board to {}", path.display()),
             Err(error) => format!("KiCad export failed: {error}"),
         })
@@ -806,7 +810,7 @@ impl Files {
         };
         let path = with_extension(path, "dxf");
         let (text, s) = cad_io::write_face_dxf(&loops, plane.normal);
-        let message = match std::fs::write(&path, text) {
+        let message = match self.write_export(&path, text.as_bytes()) {
             Ok(()) => format!(
                 "Exported the face, {} × {} mm with {} hole{} ({} lines, {} arcs, {} circles), to {}",
                 round3(s.width),
@@ -1129,7 +1133,7 @@ mod dxf_import_tests {
 
         assert_eq!(files.autosave(&doc, files.unsaved(&doc), now), (Some(due), None));
         assert!(matches!(files.autosave_status(), AutosaveStatus::Pending));
-        assert_eq!(files.autosave(&doc, true, due - std::time::Duration::from_secs(1)), (Some(due), None));
+        assert_eq!(files.autosave(&doc, true, now + (AUTOSAVE_INTERVAL - Duration::from_secs(1))), (Some(due), None));
         assert!(files.backup.is_none());
 
         assert_eq!(files.autosave(&doc, true, due), (Some(due + AUTOSAVE_INTERVAL), None));
@@ -1165,7 +1169,7 @@ mod dxf_import_tests {
         assert!(error.is_some());
         assert_eq!(fs::read(&path).unwrap(), saved_bytes);
         assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
-        assert_eq!(files.autosave(&doc, true, retry_due - std::time::Duration::from_secs(1)).1, None);
+        assert_eq!(files.autosave(&doc, true, failed_due + (AUTOSAVE_INTERVAL - Duration::from_secs(1))).1, None);
         assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
         assert_eq!(files.autosave(&doc, true, retry_due), (Some(retry_due + AUTOSAVE_INTERVAL), None));
         assert!(matches!(files.autosave_status(), AutosaveStatus::Saved { at } if *at == retry_due));
@@ -1510,5 +1514,25 @@ mod dxf_import_tests {
         assert_eq!(cad_model::closed_loops(&doc.visible_curves()).len(), 5);
         let bad = import_dxf_text(&mut doc, &Ok("junk".into()), std::path::Path::new("x.dxf"));
         assert!(bad.starts_with("DXF import failed"), "{bad}");
+    }
+
+    #[test]
+    fn exporting_to_the_open_scene_or_its_alias_is_refused() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(&scratch.path().join("data"), &doc);
+        let scene = scratch.path().join("Part.cadscene");
+        doc.add(Body::new([0.; 3], [3.; 3]).unwrap());
+        files.save_to(&doc, &scene, "Saved").unwrap();
+        let saved = fs::read(&scene).unwrap();
+
+        let link = scratch.path().join("Link.stl");
+        std::os::unix::fs::symlink(&scene, &link).unwrap();
+        for destination in [&scene, &link] {
+            let error = files.write_export(destination, b"solid stl").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&scene).unwrap(), saved);
+        assert_eq!(cad_io::read_scene(&scene).unwrap().bodies(), doc.bodies());
     }
 }

@@ -162,7 +162,16 @@ impl Solid {
     }
 
     /// A copy placed by a matrix and shift.
+    /// The matrix must describe a rotation or mirror.
     pub fn placed(&self, placement: &cad_model::Placement) -> Result<Self, String> {
+        let rows = [0, 1, 2].map(|i| [placement[3 * i], placement[3 * i + 1], placement[3 * i + 2]]);
+        let dot = |a: Point, b: Point| (0..3).map(|i| a[i] * b[i]).sum::<f64>();
+        let rigid = (0..3).all(|i| {
+            (0..3).all(|j| (dot(rows[i], rows[j]) - if i == j { 1. } else { 0. }).abs() <= 1e-6)
+        });
+        if !rigid || placement.iter().any(|v| !v.is_finite()) {
+            return Err("The imported solid has an invalid placement.".into());
+        }
         Self::wrap(bridge::transform(&self.0, placement))
     }
 
@@ -2070,10 +2079,32 @@ mod tests {
     }
 
     #[test]
+    fn step_placements_reject_scale_and_invalid_numbers() {
+        let solid = Solid::cuboid([0.; 3], [5.; 3]).unwrap();
+        for placement in [
+            [f64::NAN; 12],
+            [2., 0., 0., 0., 2., 0., 0., 0., 2., 0., 0., 0.],
+            [1., 1., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.],
+            [0.; 12],
+            [1., 0., 0., 0., 1., 0., 0., 0., 1., f64::INFINITY, 0., 0.],
+        ] {
+            assert!(solid.placed(&placement).is_err(), "{placement:?}");
+        }
+        for motion in [
+            cad_model::Motion::rotation(2, 30., [1., 2., 3.]),
+            cad_model::Motion::mirror(0, 4.),
+        ] {
+            assert!(solid.placed(&motion.placement()).is_ok());
+        }
+    }
+
+    #[test]
     fn step_import_refuses_text_that_cannot_be_read_back() {
         let (lower, upper) = ([0.; 3], [1.; 3]);
-        let error = checked_step_body("not STEP".into(), lower, upper).unwrap_err();
-        assert!(error.contains("can't be read back"), "{error}");
+        for text in ["not STEP", "ISO-10303-21;\nHEADER;\n"] {
+            let error = checked_step_body(text.into(), lower, upper).unwrap_err();
+            assert!(error.contains("can't be read back"), "{error}");
+        }
         assert!(checked_step_body("not STEP".into(), lower, lower)
             .unwrap_err()
             .contains("invalid bounds"));

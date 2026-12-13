@@ -69,12 +69,12 @@ pub fn choose(saved: Option<Placement>, screens: &[Screen]) -> Option<Placement>
         if let Some(s) = screens.iter().find(|s| {
             (s.x..s.x + s.width).contains(&grab.0) && (s.y..s.y + s.height).contains(&grab.1)
         }) {
-            // Shrink it to the screen if needed, and keep it all on that screen.
-            let width = p.width.clamp(MIN_SIZE[0], s.width);
-            let height = p.height.clamp(MIN_SIZE[1], s.height);
+            // Clamp to the screen even when it is smaller than the window minimum.
+            let width = p.width.max(MIN_SIZE[0]).min(s.width);
+            let height = p.height.max(MIN_SIZE[1]).min(s.height);
             return Some(Placement {
-                x: p.x.clamp(s.x, s.x + s.width - width),
-                y: p.y.clamp(s.y, s.y + s.height - height),
+                x: p.x.clamp(s.x, s.x + (s.width - width)),
+                y: p.y.clamp(s.y, s.y + (s.height - height)),
                 width,
                 height,
                 ..p
@@ -103,6 +103,14 @@ mod tests {
         width: 1512.,
         height: 945.,
     };
+
+    #[test]
+    fn a_screen_smaller_than_the_minimum_window_does_not_crash() {
+        let small = Screen { x: 0.3, y: 0.4, width: 540., height: 400. };
+        let saved = Placement { x: 10., y: 10., width: 500., height: 300., maximised: false };
+        let p = choose(Some(saved), &[small]).unwrap();
+        assert_eq!((p.x, p.y, p.width, p.height), (small.x, small.y, 540., 400.));
+    }
 
     #[test]
     fn first_time_it_fills_most_of_the_screen() {

@@ -660,6 +660,14 @@ fn imported_body(v: [f64; 18], line: usize, text: String) -> Result<Body, String
     if text.trim().is_empty() {
         return Err(format!("line {line}: import needs | STEP lines after it"));
     }
+    if v.iter().any(|n| !n.is_finite())
+        || v[3..6].iter().any(|n| *n <= 0.)
+        || (0..3).any(|i| !(v[i] + v[i + 3]).is_finite())
+    {
+        return Err(format!(
+            "line {line}: import needs finite bounds and placement, and a positive size"
+        ));
+    }
     let Body::Imported { block, step, .. } =
         Body::imported(text, [v[0], v[1], v[2]], [v[3], v[4], v[5]])
     else {
@@ -1485,6 +1493,25 @@ mod tests {
         assert!(
             decode("cadscene 9 mm\nextrude-rect 0 0 0 1 1 1\nround melt 1 0 0 0 0 0 1").is_err()
         );
+    }
+
+    #[test]
+    fn imported_scene_rejects_invalid_bounds_and_non_finite_placement() {
+        assert!(decode("cadscene 9 mm\nimport 0 0").is_err());
+        assert!(decode("cadscene 9 mm\nimport garbage").is_err());
+        for (bounds, shift) in [
+            ("NaN 0 0 1 1 1", "0"),
+            ("0 0 0 inf 1 1", "0"),
+            ("0 0 0 0 1 1", "0"),
+            ("0 0 0 -1 1 1", "0"),
+            ("1e308 0 0 1e308 1 1", "0"),
+            ("0 0 0 1 1 1", "inf"),
+        ] {
+            let scene = format!(
+                "cadscene 9 mm\nimport {bounds} 1 0 0 0 1 0 0 0 1 {shift} 0 0\n| STEP\n"
+            );
+            assert!(decode(&scene).unwrap_err().starts_with("line 2:"));
+        }
     }
 
     /// Files with sketches are written as version 8; reading one back gives the same

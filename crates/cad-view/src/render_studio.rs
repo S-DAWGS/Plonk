@@ -476,7 +476,7 @@ impl Panel {
             return;
         };
         self.message = Some(
-            std::fs::write(&path, png)
+            crate::recovery::write_export(&path, png, None)
                 .map(|()| format!("Saved {}", path.display()))
                 .map_err(|e| format!("Couldn't save: {e}")),
         );
