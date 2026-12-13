@@ -971,4 +971,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn tidy_edge_cases_do_not_panic() {
+        for spacing in [Spacing::Spread, Spacing::Compact] {
+            // One symbol, nothing wired.
+            let mut s = Schematic::default();
+            s.place("R_0805", [0, 0]).unwrap();
+            s.tidy(spacing).unwrap();
+            // A single-pin named net.
+            let mut s = Schematic::default();
+            s.place("R_0805", [0, 0]).unwrap();
+            let a = pin(&s, "R1", 0);
+            s.labels.insert(a, "LONE".into());
+            s.tidy(spacing).unwrap();
+            // Same label on both pins of one part, plus a wire.
+            let mut s = Schematic::default();
+            s.place("R_0805", [0, 0]).unwrap();
+            let (a, b) = (pin(&s, "R1", 0), pin(&s, "R1", 1));
+            s.labels.insert(a, "X".into());
+            s.labels.insert(b, "X".into());
+            s.tidy(spacing).unwrap();
+            // A wire shorting two pins of one part.
+            let mut s = Schematic::default();
+            s.place("R_0805", [0, 0]).unwrap();
+            let (a, b) = (pin(&s, "R1", 0), pin(&s, "R1", 1));
+            s.wire(a, b);
+            s.tidy(spacing).unwrap();
+        }
+        // Empty is a clean error.
+        assert!(Schematic::default().tidy(Spacing::Spread).is_err());
+    }
+
+    #[test]
+    fn tidy_big_design_is_quick() {
+        let mut s = Schematic::default();
+        for k in 0..120 {
+            s.place("R_0805", [(k % 12) * 20, (k / 12) * 20]).unwrap();
+        }
+        for k in 0..119 {
+            let (a, b) = (pin(&s, &format!("R{}", k + 1), 1), pin(&s, &format!("R{}", k + 2), 0));
+            s.wire(a, b);
+        }
+        for k in (0..100).step_by(7) {
+            let (a, b) = (pin(&s, &format!("R{}", k + 1), 0), pin(&s, &format!("R{}", 120 - k), 1));
+            s.wire(a, b);
+        }
+        let nets = crate::edit::groups(&s.netlist());
+        let start = std::time::Instant::now();
+        s.tidy(Spacing::Spread).unwrap();
+        let took = start.elapsed();
+        println!("big tidy {took:?}");
+        assert_eq!(crate::edit::groups(&s.netlist()), nets);
+        assert!(took.as_secs_f64() < 2.0, "{took:?}");
+    }
 }

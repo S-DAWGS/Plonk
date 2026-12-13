@@ -500,7 +500,7 @@ fn footprint(
                 // The outline gives us a bounding box, but KiCad needs the actual shapes.
                 "court" if courtyard.is_some() => Slot::Replaces("court", source.into()),
                 "uuid" => Slot::Replaces("uuid", source.into()),
-                kind @ ("layer" | "at" | "reference" | "value" | "purpose" | "pad") => {
+                kind @ ("layer" | "at" | "reference" | "value" | "purpose" | "lcsc" | "pad") => {
                     Slot::Generated(kind, 1)
                 }
                 _ => raw(source),
@@ -530,6 +530,7 @@ fn footprint_key(item: &Sexp) -> &'static str {
         (Some("property"), Some("Reference")) | (Some("fp_text"), Some("reference")) => "reference",
         (Some("property"), Some("Value")) | (Some("fp_text"), Some("value")) => "value",
         (Some("property"), Some("Used for")) => "purpose",
+        (Some("property"), Some("LCSC")) => "lcsc",
         (Some("layer"), _) => "layer",
         (Some("at"), _) => "at",
         (Some("pad"), _) => "pad",
@@ -935,6 +936,28 @@ mod tests {
         assert_eq!(pcb.net_name(pcb.tracks[0].net), "GND");
         assert_eq!(pcb.vias.len(), 1);
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[test]
+    fn lcsc_survives_repeated_saves_without_duplicating_or_going_stale() {
+        let count = |text: &str| text.matches("\"LCSC\"").count();
+        let mut pcb = read(BOARD).unwrap().pcb;
+        pcb.footprints[0].lcsc = "C111".into();
+        let mut text = write(&pcb);
+        for _ in 0..3 {
+            pcb = read(&text).unwrap().pcb;
+            text = write(&pcb);
+            assert_eq!(count(&text), 1, "{text}");
+        }
+        pcb.footprints[0].lcsc = "C222".into();
+        let text = write(&pcb);
+        assert_eq!(count(&text), 1);
+        assert_eq!(read(&text).unwrap().pcb.footprint("R1").unwrap().lcsc, "C222");
+        let mut pcb = read(&text).unwrap().pcb;
+        pcb.footprints[0].lcsc.clear();
+        let text = write(&pcb);
+        assert_eq!(count(&text), 0);
+        assert!(read(&text).unwrap().pcb.footprint("R1").unwrap().lcsc.is_empty());
     }
 
     #[test]
