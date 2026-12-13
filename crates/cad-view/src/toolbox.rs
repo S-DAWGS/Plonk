@@ -6,6 +6,125 @@
 //! `toolbar.txt`.
 use crate::commands::Action;
 use crate::modeling::Request as File;
+use cad_model::{Body, BodyId, Curve, Document, ItemInfo, Profile};
+use cad_occt::OcctKernel;
+
+/// Dimensions for a compact row of snap-in cable guides, in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CableClipSettings {
+    pub cable_diameter: f64,
+    pub count: u32,
+    pub spacing: f64,
+    pub depth: f64,
+}
+
+impl Default for CableClipSettings {
+    fn default() -> Self {
+        Self { cable_diameter: 5., count: 4, spacing: 12., depth: 10. }
+    }
+}
+
+/// The snap opening is slightly smaller than the nominal cable diameter.
+pub fn cable_clip_opening(diameter: f64) -> Result<f64, String> {
+    if !diameter.is_finite() || !(2. ..=12.).contains(&diameter) {
+        return Err("Cable diameter must be between 2 and 12 mm.".into());
+    }
+    Ok(diameter * 0.78)
+}
+
+fn cable_clip(s: CableClipSettings, index: u32) -> Result<Body, String> {
+    let opening = cable_clip_opening(s.cable_diameter)?;
+    let width = s.cable_diameter + 2.4;
+    if !(1..=8).contains(&s.count) || !s.spacing.is_finite() || s.spacing < width + 1.
+        || !s.depth.is_finite() || !(4. ..=30.).contains(&s.depth)
+    {
+        return Err("Use 1–8 clips, spacing at least the clip width plus 1 mm, and depth 4–30 mm.".into());
+    }
+    let wall = 1.2;
+    let height = s.cable_diameter + 2.;
+    let half = width / 2.;
+    let lip = opening / 2.;
+    let x = cable_clip_centre(s, index);
+    let points = [
+        [-half, 0.], [half, 0.], [half, height], [lip, height],
+        [lip, height - wall], [half - wall, height - wall],
+        [half - wall, wall], [-half + wall, wall],
+        [-half + wall, height - wall], [-lip, height - wall],
+        [-lip, height], [-half, height],
+    ];
+    let profile = Profile {
+        curves: (0..points.len()).map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            Curve::Line { a: [a[0] + x, 0., a[1]], b: [b[0] + x, 0., b[1]] }
+        }).collect(),
+        normal: [0., -1., 0.],
+    };
+    Body::extrude_profile(profile, s.depth).map_err(str::to_owned)
+}
+
+fn cable_clip_centre(s: CableClipSettings, index: u32) -> f64 {
+    (index as f64 - (s.count - 1) as f64 / 2.) * s.spacing
+}
+
+/// Build a row of clips, added together as one undoable operation.
+pub fn add_cable_clips(
+    doc: &mut Document,
+    kernel: &OcctKernel,
+    s: CableClipSettings,
+) -> Result<Vec<BodyId>, String> {
+    cable_clip_opening(s.cable_diameter)?;
+    if !(1..=8).contains(&s.count) || !s.spacing.is_finite() || s.spacing < s.cable_diameter + 3.4
+        || !s.depth.is_finite() || !(4. ..=30.).contains(&s.depth)
+    {
+        return Err("Use 1–8 clips, spacing at least the clip width plus 1 mm, and depth 4–30 mm.".into());
+    }
+    let bodies: Vec<_> = (0..s.count).map(|i| cable_clip(s, i)).collect::<Result<_, _>>()?;
+    for body in &bodies {
+        if !kernel.evaluate(body).as_ref().as_ref().is_ok_and(|solid| solid.facts.valid) {
+            return Err("A cable clip came out invalid. Try different dimensions.".into());
+        }
+    }
+    let ids = doc.add_all(bodies);
+    for &id in &ids {
+        let mut info: ItemInfo = doc.body_info(id);
+        info.name = format!("Cable clip Ø{}", s.cable_diameter);
+        doc.set_body_info(id, info);
+    }
+    doc.name_last_step(format!("{} cable clips, {} mm spacing", s.count, s.spacing));
+    Ok(ids)
+}
+
+#[derive(Default)]
+pub struct CableClipPanel {
+    pub unfold: bool,
+    settings: Option<CableClipSettings>,
+    message: Option<Result<String, String>>,
+}
+
+impl CableClipPanel {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+        egui::CollapsingHeader::new("Cable clips")
+            .id_source("cable-clips-panel")
+            .open(std::mem::take(&mut self.unfold).then_some(true))
+            .show(ui, |ui| {
+                let s = self.settings.get_or_insert_with(CableClipSettings::default);
+                ui.add(egui::Slider::new(&mut s.cable_diameter, 2.0..=12.0).text("Cable Ø (mm)"));
+                ui.add(egui::Slider::new(&mut s.count, 1..=8).text("Clips"));
+                ui.add(egui::DragValue::new(&mut s.spacing).speed(0.2).prefix("Spacing ").suffix(" mm"));
+                ui.add(egui::DragValue::new(&mut s.depth).speed(0.2).prefix("Depth ").suffix(" mm"));
+                if let Ok(opening) = cable_clip_opening(s.cable_diameter) {
+                    ui.weak(format!("Snap opening {opening:.1} mm · row width {:.1} mm", (s.count.saturating_sub(1)) as f64 * s.spacing + s.cable_diameter + 2.4));
+                }
+                if ui.button("Add cable clips").clicked() {
+                    self.message = Some(add_cable_clips(doc, kernel, *s).map(|_| "Added cable clips".into()));
+                }
+                if let Some(message) = &self.message {
+                    match message { Ok(text) => { ui.weak(text); }, Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); } }
+                }
+            });
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -785,6 +904,31 @@ fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>, tooltips: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cable_clip_row_checks_opening_spacing_and_undoes_as_one_step() {
+        assert!((cable_clip_opening(5.).unwrap() - 3.9).abs() < 1e-9);
+        assert!(cable_clip_opening(1.99).is_err());
+        assert!(cable_clip_opening(f64::NAN).is_err());
+
+        let mut doc = Document::default();
+        let kernel = OcctKernel::default();
+        let settings = CableClipSettings { count: 4, spacing: 12., ..Default::default() };
+        let ids = add_cable_clips(&mut doc, &kernel, settings).unwrap();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(doc.history_depth(), 1);
+        let centres: Vec<_> = (0..settings.count).map(|i| cable_clip_centre(settings, i)).collect();
+        assert!((centres[0] + centres[3]).abs() < 1e-9);
+        assert!(centres.windows(2).all(|pair| (pair[1] - pair[0] - settings.spacing).abs() < 1e-9));
+        let xs: Vec<_> = doc.bodies().iter().map(|body| body.size()[0]).collect();
+        assert!(xs.iter().all(|width| (*width - 7.4).abs() < 1e-6));
+        assert!(add_cable_clips(&mut Document::default(), &kernel, CableClipSettings { spacing: 8., ..settings }).is_err());
+        assert!(add_cable_clips(&mut Document::default(), &kernel, CableClipSettings { count: 0, ..settings }).is_err());
+        assert!(add_cable_clips(&mut Document::default(), &kernel, CableClipSettings { depth: f64::INFINITY, ..settings }).is_err());
+        assert!(doc.undo());
+        assert!(doc.bodies().is_empty());
+        assert!(!doc.undo());
+    }
 
     #[test]
     fn every_tool_is_reachable_and_ids_are_unique() {

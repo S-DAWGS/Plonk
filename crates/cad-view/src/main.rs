@@ -2790,6 +2790,10 @@ fn execute_action(
             inspector.open_gear();
             modeling.status = Some("Set up the gear in the Inspector".into());
         }
+        Action::CableClips => {
+            inspector.open_cable_clips();
+            modeling.status = Some("Set up cable clips in the Inspector".into());
+        }
         Action::Mold => {
             inspector.open_mold();
             modeling.status = Some(if inspector.selected().is_some() {

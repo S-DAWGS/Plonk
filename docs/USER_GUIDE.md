@@ -126,6 +126,9 @@ Press ⌘K, choose **Spur gear**, set the module, teeth, face width, bore and pr
 ## Battery holder
 
 Press ⌘K, choose **Battery holder**, pick the cell (AA, AAA, 18650 or CR2032 coin), how many (1 to 8) and side by side or end to end (coin cells are side by side only). Wall, print clearance, contact slot and wire hole can stay as they are. The Inspector shows the finished size, for example "Holder 35.4 × 56.5 × 16.9 mm". Click **Add holder** to get one open-top body with a pocket per cell, a thin slot at each end for a spring or flat contact plate, and a wire exit hole. Undo removes it in one step.
+## Cable clips
+
+Press ⌘K and choose **Cable clips**. Set the cable diameter, number of clips, centre spacing and clip depth, then click **Add cable clips**. The opening is 78% of the cable diameter so the cable can press into the snap; leave at least 1 mm between adjacent clip walls. The default four-clip row suits a compact HDB desk setup for common USB and power leads. Each clip is a separate body, and the whole row is one undo step. Position the row on a separate screw-on mounting strip or desk bracket before exporting for printing.
 
 ## Browse the gallery
 

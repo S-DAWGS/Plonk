@@ -11,6 +11,7 @@ pub struct Inspector {
     mold: crate::mold::Panel,
     gear: crate::gear::Panel,
     battery_holder: crate::battery_holder::Panel,
+    cable_clips: crate::toolbox::CableClipPanel,
     text: crate::text::Panel,
     measured: crate::measured_scale::Panel,
     face: Option<(FaceId, Surface)>,
@@ -176,6 +177,8 @@ impl Inspector {
     /// Unfold the Battery holder section (the ⌘K command).
     pub fn open_battery_holder(&mut self) {
         self.battery_holder.unfold = true;
+    pub fn open_cable_clips(&mut self) {
+        self.cable_clips.unfold = true;
     }
 
     /// Unfold the Text section (the ⌘K command).
@@ -254,6 +257,7 @@ impl Inspector {
         self.gear.ui(ui, doc, kernel);
         ui.separator();
         self.battery_holder.ui(ui, doc, kernel);
+        self.cable_clips.ui(ui, doc, kernel);
         if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
             if all.len() == 1 {
                 ui.separator();
