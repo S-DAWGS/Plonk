@@ -739,6 +739,17 @@ impl Editor {
                 self.status = "Copied the parts list.".into();
             }
         });
+        if ui
+            .button("Copy wiring table")
+            .on_hover_text("Copy connected pins by net, ready to paste into a spreadsheet.")
+            .clicked()
+        {
+            let rows = self.design.wiring_table();
+            ui.output_mut(|o| o.copied_text = cad_sch::wiring_table_tsv(&rows));
+            let count = rows.len();
+            let noun = if count == 1 { "connection" } else { "connections" };
+            self.status = format!("Copied {count} {noun}. Paste into a spreadsheet.");
+        }
         egui::ScrollArea::vertical()
             .id_source("parts-list")
             .max_height(340.)
@@ -1111,7 +1122,7 @@ impl Editor {
                 });
             });
         egui::TopBottomPanel::bottom("schematic-status").show(ctx, |ui| {
-            ui.label(if self.tool == Tool::Pan {
+            ui.label(if self.tool == Tool::Pan && self.status.is_empty() {
                 "Drag to pan. Scroll or pinch to zoom."
             } else if self.testing && self.status.is_empty() {
                 "Testing: blue tags are voltages. Click a button symbol to press it."
@@ -2189,6 +2200,35 @@ mod tests {
         editor.design.rotate_symbol(0).unwrap();
         editor.design.mirror_symbol(1).unwrap();
         editor_frame(&ctx, &mut editor, Vec::new());
+    }
+
+    #[test]
+    fn parts_list_button_copies_wiring_table_and_shows_status() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor {
+            tool: Tool::Pan,
+            design: cad_sch::decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap(),
+            ..Editor::default()
+        };
+        editor.saved = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "Parts list (6)"));
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let button = toolbar_label(&output, "Copy wiring table");
+        editor_frame(
+            &ctx,
+            &mut editor,
+            vec![egui::Event::PointerMoved(button), primary_button(button, true)],
+        );
+        let output = editor_frame(&ctx, &mut editor, vec![primary_button(button, false)]);
+
+        assert_eq!(
+            output.platform_output.copied_text,
+            cad_sch::wiring_table_tsv(&editor.design.wiring_table())
+        );
+        toolbar_label(&output, "Copied 19 connections. Paste into a spreadsheet.");
+        assert!(!editor.dirty());
     }
 
     /// Where a sheet point is on screen, as last drawn.

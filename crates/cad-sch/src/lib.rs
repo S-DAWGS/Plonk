@@ -224,6 +224,31 @@ pub struct Schematic {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiringRow {
+    pub net: String,
+    pub part: String,
+    pub pin: String,
+    pub pin_name: &'static str,
+    pub used_for: String,
+}
+
+/// Format rows for a spreadsheet, keeping each field on one line.
+pub fn wiring_table_tsv(rows: &[WiringRow]) -> String {
+    let mut text = String::from("Net\tPart\tPin\tPin name\tUsed for\n");
+    for row in rows {
+        let fields = [&row.net, &row.part, &row.pin, row.pin_name, &row.used_for];
+        for (i, field) in fields.into_iter().enumerate() {
+            if i > 0 {
+                text.push('\t');
+            }
+            text.push_str(&field.replace(['\t', '\r', '\n'], " "));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rule {
     UnconnectedPin,
     SinglePinNet,
@@ -442,11 +467,15 @@ impl Schematic {
         self.symbols.iter().filter(|s| s.off_board)
     }
 
-    pub fn netlist(&self) -> Netlist {
-        let mut nets: Vec<_> = self
-            .groups()
+    fn netlist_groups(&self) -> impl Iterator<Item = Group<'_>> {
+        self.groups()
             .into_iter()
             .filter(|g| g.wired || !g.names.is_empty() || g.pins.len() > 1)
+    }
+
+    pub fn netlist(&self) -> Netlist {
+        let mut nets: Vec<_> = self
+            .netlist_groups()
             .map(|g| {
                 (
                     g.name(),
@@ -459,6 +488,29 @@ impl Schematic {
             .collect();
         nets.sort();
         Netlist { nets }
+    }
+
+    /// One row per connected pin, sorted by net name.
+    pub fn wiring_table(&self) -> Vec<WiringRow> {
+        let mut rows = Vec::new();
+        for group in self.netlist_groups() {
+            let net = group.name();
+            for Terminal { symbol, pin, .. } in group.pins {
+                rows.push(WiringRow {
+                    net: net.clone(),
+                    part: if symbol.off_board {
+                        format!("{} (off board)", symbol.reference)
+                    } else {
+                        symbol.reference.clone()
+                    },
+                    pin: pin.number,
+                    pin_name: pin.name,
+                    used_for: symbol.purpose.clone(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.net.cmp(&b.net));
+        rows
     }
 
     pub fn erc(&self) -> Vec<Issue> {
@@ -919,6 +971,51 @@ mod tests {
         let mut board = Pcb::default();
         assert!(s.update_board(&mut board).is_err());
         assert_eq!(board, Pcb::default());
+    }
+
+    #[test]
+    fn wiring_table_lists_each_usb_led_board_pin_once() {
+        let mut s = decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
+        assert!(s.set_off_board("J1", true));
+        let usb = s.symbols.iter_mut().find(|p| p.reference == "J1").unwrap();
+        usb.purpose = "USB power".into();
+
+        let rows = s.wiring_table();
+        let expected: BTreeMap<_, _> = s
+            .netlist()
+            .nets
+            .into_iter()
+            .flat_map(|(net, pins)| pins.into_iter().map(move |pin| (pin, net.clone())))
+            .collect();
+        let actual: BTreeMap<_, _> = rows
+            .iter()
+            .map(|row| {
+                let part = row.part.strip_suffix(" (off board)").unwrap_or(&row.part);
+                ((part.to_owned(), row.pin.clone()), row.net.clone())
+            })
+            .collect();
+        assert_eq!(rows.len(), 19);
+        assert_eq!(rows.len(), actual.len());
+        assert_eq!(actual, expected);
+        assert!(rows.windows(2).all(|pair| pair[0].net <= pair[1].net));
+        assert_eq!(
+            rows.iter().filter(|row| row.part == "J1 (off board)").count(),
+            7
+        );
+        assert!(wiring_table_tsv(&rows).contains("CC1\tJ1 (off board)\tA5\tCC1\tUSB power\n"));
+    }
+
+    #[test]
+    fn wiring_table_keeps_single_pin_nets_and_skips_unconnected_pins() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        s.place("GND", pin(&s, "R1", "1")).unwrap();
+        s.symbols[0].purpose = "Pull\tdown\nresistor".into();
+
+        assert_eq!(
+            wiring_table_tsv(&s.wiring_table()),
+            "Net\tPart\tPin\tPin name\tUsed for\nGND\tR1\t1\t\tPull down resistor\n"
+        );
     }
 
     #[test]
