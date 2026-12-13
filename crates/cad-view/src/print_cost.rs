@@ -57,7 +57,7 @@ pub fn remaining_filament(spool_g: &str, needed_g: f64) -> Result<Option<Remaini
     Ok(Some(RemainingFilament {
         remaining_g,
         fits: remaining_g >= 0.,
-        below_reserve: remaining_g >= 0. && remaining_g < FILAMENT_RESERVE_G,
+        below_reserve: (0. ..FILAMENT_RESERVE_G).contains(&remaining_g),
     }))
 }
 

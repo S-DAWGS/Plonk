@@ -188,9 +188,9 @@ impl Panel {
         });
         ui.horizontal(|ui| {
             ui.label("Space evenly");
-            for axis in 0..3 {
+            for (axis, name) in AXES.iter().enumerate().take(3) {
                 if ui
-                    .add_enabled(ids.len() >= 3, egui::Button::new(AXES[axis]))
+                    .add_enabled(ids.len() >= 3, egui::Button::new(*name))
                     .on_hover_text("Equal gaps between them; the two outer ones stay put")
                     .on_disabled_hover_text("Select at least three bodies")
                     .clicked()

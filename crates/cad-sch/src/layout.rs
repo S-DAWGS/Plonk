@@ -338,7 +338,7 @@ impl Board {
                 return Some(path);
             }
             let here = self.point(c);
-            for d2 in 0..4 {
+            for (d2, around) in AROUND.iter().enumerate() {
                 if d2 == (d + 2) % 4 {
                     continue;
                 }
@@ -347,7 +347,7 @@ impl Board {
                 if bend && c != start && self.foreign(c, me) {
                     continue;
                 }
-                let Some(c2) = self.at([here[0] + AROUND[d2][0], here[1] + AROUND[d2][1]]) else { continue };
+                let Some(c2) = self.at([here[0] + around[0], here[1] + around[1]]) else { continue };
                 if self.solid[c2] || (c2 != goal && self.node[c2] != NOBODY) {
                     continue;
                 }

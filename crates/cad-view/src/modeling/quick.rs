@@ -630,6 +630,7 @@ fn keypad(ui: &mut egui::Ui) -> Option<Pad> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 mod tests {
     use super::*;
 

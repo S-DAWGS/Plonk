@@ -89,6 +89,7 @@ impl Modeling {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 mod tests {
     use super::*;
 

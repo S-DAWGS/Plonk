@@ -45,7 +45,7 @@ pub fn finish_time(start_min: u32, weekday: u32, seconds: u64) -> Finish {
         time: clock_text(minute),
         day_offset,
         day,
-        overnight: minute >= QUIET_FROM || minute < QUIET_UNTIL,
+        overnight: !(QUIET_UNTIL..QUIET_FROM).contains(&minute),
     }
 }
 

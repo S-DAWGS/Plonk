@@ -210,43 +210,6 @@ pub fn grams(mm: f64, density_kg_m3: f64) -> f64 {
     mm * area_mm2 / 1000. * density_kg_m3 / 1000.
 }
 
-pub const FILAMENT_RESERVE_G: f64 = 10.;
-
-#[derive(Debug, PartialEq)]
-pub struct FilamentEstimate {
-    pub remaining_g: f64,
-    pub below_reserve: bool,
-}
-
-pub fn filament_estimate(
-    spool_now: &str,
-    spool_empty: &str,
-    print_g: f64,
-) -> Result<Option<FilamentEstimate>, &'static str> {
-    let parse = |text: &str| {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        text.parse::<f64>()
-            .ok()
-            .filter(|g| g.is_finite() && *g >= 0.)
-            .map(Some)
-            .ok_or("Enter a weight of zero or more in grams.")
-    };
-    let (Some(now), Some(empty)) = (parse(spool_now)?, parse(spool_empty)?) else {
-        return Ok(None);
-    };
-    if empty > now {
-        return Err("The empty spool weighs more than the spool now. Check both weights.");
-    }
-    let remaining_g = now - empty - print_g;
-    Ok(Some(FilamentEstimate {
-        remaining_g,
-        below_reserve: remaining_g < FILAMENT_RESERVE_G,
-    }))
-}
-
 /// "1 h 23 min" or "17 min".
 pub fn duration(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);
@@ -339,7 +302,9 @@ pub fn overhang_area(tris: &[[[f64; 3]; 3]]) -> f64 {
 }
 
 /// Where each layer cuts the model: (segment, on an overhang?).
-pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> (Vec<([[f64; 3]; 2], bool)>, usize) {
+pub type LayerLine = ([[f64; 3]; 2], bool);
+
+pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> (Vec<LayerLine>, usize) {
     let Some((low, high)) = bounds_of(tris) else {
         return (Vec::new(), 1);
     };
@@ -388,7 +353,7 @@ pub struct Preview {
     /// Kinds switched off in the legend.
     pub hidden: Vec<Kind>,
     /// Cached layer-line segments, for the bodies and layer height they're from.
-    cache: Option<(Vec<BodyId>, u64, Vec<([[f64; 3]; 2], bool)>)>,
+    cache: Option<(Vec<BodyId>, u64, Vec<LayerLine>)>,
     pub overhang_mm2: f64,
 }
 
@@ -559,8 +524,8 @@ G1 X110 Y105 E5
         let prepared = prepare(SAMPLE, Some(([0., 0., 0.], [20., 10., 5.])));
         assert_eq!(prepared.toolpath, parse(SAMPLE));
         let expected = [-100., -100., -0.1];
-        for k in 0..3 {
-            assert!((prepared.shift[k] - expected[k]).abs() < 1e-9, "{:?}", prepared.shift);
+        for (k, want) in expected.iter().enumerate() {
+            assert!((prepared.shift[k] - want).abs() < 1e-9, "{:?}", prepared.shift);
         }
         // Lifted models sit their first layer on the model's bottom.
         let lifted = prepare(SAMPLE, Some(([5., 5., 12.], [25., 15., 17.])));
@@ -675,37 +640,6 @@ G1 X110 Y105 E5
             (4., 3., 7.)
         );
         assert_eq!(path.layers[0][1].kind, Kind::Support);
-    }
-
-    #[test]
-    fn estimates_filament_left_and_flags_below_the_reserve() {
-        for (print_g, remaining_g, below_reserve) in [
-            (50., 70.5, false),
-            (110.5, 10., false),
-            (111., 9.5, true),
-            (120.5, 0., true),
-            (130., -9.5, true),
-        ] {
-            assert_eq!(
-                filament_estimate(" 320.5 ", "200", print_g),
-                Ok(Some(FilamentEstimate { remaining_g, below_reserve }))
-            );
-        }
-    }
-
-    #[test]
-    fn optional_weights_and_invalid_weights_are_handled() {
-        assert_eq!(filament_estimate("", "", 20.), Ok(None));
-        assert_eq!(filament_estimate("300", "", 20.), Ok(None));
-        assert_eq!(filament_estimate("", "200", 20.), Ok(None));
-        for bad in ["wrong", "-5", "NaN", "inf"] {
-            assert!(filament_estimate(bad, "200", 20.).is_err());
-            assert!(filament_estimate("300", bad, 20.).is_err());
-        }
-        assert_eq!(
-            filament_estimate("200", "210", 20.),
-            Err("The empty spool weighs more than the spool now. Check both weights.")
-        );
     }
 
     #[test]

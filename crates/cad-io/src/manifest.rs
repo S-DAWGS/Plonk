@@ -11,26 +11,10 @@ pub fn write_body_manifest(mut output: impl Write, doc: &Document) -> io::Result
             continue;
         }
         write!(output, "{},", id.number() + 1)?;
-        write_csv_field(&mut output, &info.name)?;
+        write!(output, "{}", crate::csv_field(&info.name))?;
         writeln!(output)?;
     }
     Ok(())
-}
-
-fn write_csv_field(output: &mut impl Write, value: &str) -> io::Result<()> {
-    if value.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
-        write!(output, "\"")?;
-        for ch in value.chars() {
-            if ch == '"' {
-                write!(output, "\"\"")?;
-            } else {
-                write!(output, "{ch}")?;
-            }
-        }
-        write!(output, "\"")
-    } else {
-        write!(output, "{value}")
-    }
 }
 
 #[cfg(test)]
@@ -49,7 +33,7 @@ mod tests {
         doc.set_body_info(ids[1], ItemInfo { name: "螺絲 \"M3\"".into(), visible: true, layer: 0 });
         let mut csv = Vec::new();
         write_body_manifest(&mut csv, &doc).unwrap();
-        assert_eq!(String::from_utf8(csv).unwrap(), concat!("body,name\n1,\"Bracket, left\"\n2,\"螺絲 \"\"M3\"\"\"\n"));
+        assert_eq!(String::from_utf8(csv).unwrap(), "body,name\n1,\"Bracket, left\"\n2,\"螺絲 \"\"M3\"\"\"\n");
     }
 
     #[test]

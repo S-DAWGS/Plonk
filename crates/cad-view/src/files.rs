@@ -1095,6 +1095,7 @@ fn round3(v: f64) -> String {
 }
 
 /// Add the curves of a DXF file's text as one sketch; the message says what came in.
+#[cfg(test)]
 fn import_dxf_text(
     doc: &mut Document,
     text: &Result<String, String>,

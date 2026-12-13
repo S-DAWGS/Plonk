@@ -2,20 +2,11 @@
 //! with calipers.
 use cad_model::{longest_axis, mesh_size, BodyId, Document};
 
+#[derive(Default)]
 pub struct Panel {
     axis: Option<usize>,
     text: String,
     message: Option<Result<String, String>>,
-}
-
-impl Default for Panel {
-    fn default() -> Self {
-        Self {
-            axis: None,
-            text: String::new(),
-            message: None,
-        }
-    }
 }
 
 /// Read a typed length in mm; commas and a trailing "mm" are fine.

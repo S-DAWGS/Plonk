@@ -126,18 +126,10 @@ fn zoom_at(zoom: &mut f32, pan: &mut Vec2, factor: f32, anchor: Vec2) {
 
 /// Encode rows as RFC 4180 CSV. Quote only fields that need it, doubling
 /// embedded quotes; CRLF keeps the export friendly to spreadsheet apps.
-fn csv_field(field: &str) -> String {
-    if field.chars().any(|c| matches!(c, ',' | '"' | '\r' | '\n')) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_owned()
-    }
-}
-
 fn bom_csv_rows(rows: &[Vec<String>]) -> String {
     let mut csv = String::new();
     for row in rows {
-        csv.push_str(&row.iter().map(|field| csv_field(field)).collect::<Vec<_>>().join(","));
+        csv.push_str(&row.iter().map(|field| cad_io::csv_field(field)).collect::<Vec<_>>().join(","));
         csv.push_str("\r\n");
     }
     csv
