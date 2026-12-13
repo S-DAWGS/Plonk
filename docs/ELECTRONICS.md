@@ -202,3 +202,13 @@ Schematics save as `.cassch` text files. Turned parts, Used for names and
 wire colours are written only when you use them, so a plain schematic
 still opens in older versions of Plonk. Older versions can't open a
 schematic that uses them.
+
+## Checking component spacing
+
+In the PCB Board editor, use the **courtyard spacing** control in the right
+panel to set the minimum gap in millimetres. Component pairs below that value
+appear in the Close courtyards list, ordered from the smallest gap upward, and
+their closest points are marked in red on the board. Touching or overlapping
+courtyards are reported as a 0 mm gap. This check uses each footprint's
+courtyard outline (or skips it when the footprint has none) and is a placement
+aid for hand assembly, not a substitute for electrical clearance checks.
