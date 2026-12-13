@@ -1872,27 +1872,23 @@ mod tests {
     use super::*;
 
     fn terminal(reference: &str, at: Xy, side: Side, net: NetId) -> Footprint {
-        Footprint {
-            reference: reference.into(),
-            value: "Test pad".into(),
-            purpose: String::new(),
-            lib_id: "test".into(),
-            at,
+        let mut part = cad_pcb::library::part("R_0805", reference, at, 0.).unwrap();
+        part.value = "Test pad".into();
+        part.lib_id = "test".into();
+        part.side = side;
+        part.courtyard = None;
+        part.height_mm = 0.;
+        part.pads = vec![Pad {
+            number: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Circle,
+            at: [0., 0.],
             rotation_deg: 0.,
-            side,
-            courtyard: None,
-            height_mm: 0.,
-            pads: vec![Pad {
-                number: "1".into(),
-                kind: PadKind::Smd,
-                shape: PadShape::Circle,
-                at: [0., 0.],
-                rotation_deg: 0.,
-                size: [1., 1.],
-                drill: None,
-                net,
-            }],
-        }
+            size: [1., 1.],
+            drill: None,
+            net,
+        }];
+        part
     }
 
     #[test]

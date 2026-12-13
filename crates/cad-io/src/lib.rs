@@ -64,8 +64,10 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     // STEP text across every imported body so far.
     let mut step_bytes = 0usize;
     let mut mesh_triangles = 0usize;
-    let mut lines = text.lines();
-    let version = match lines.next() {
+    let mut lines = text.split_terminator('\n');
+    let header = lines.next();
+    let crlf = header.is_some_and(|line| line.ends_with('\r'));
+    let version = match header.map(|line| line.strip_suffix('\r').unwrap_or(line)) {
         Some(HEADER) => 1,
         Some(EXTENDED) => 2,
         Some(RELATIVE) => 3,
@@ -112,6 +114,12 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         // Board lines keep their own spacing: they are a file inside the file.
         if version >= 17 && importing.is_none() {
             if let Some(rest) = line.trim_start().strip_prefix("pcb |") {
+                // LF scenes can contain a board that uses CRLF.
+                let rest = if crlf {
+                    rest.strip_suffix('\r').unwrap_or(rest)
+                } else {
+                    rest
+                };
                 pcb.push(rest.to_string());
                 continue;
             }
@@ -1336,7 +1344,7 @@ mod tests {
         let mut doc = decode("cadscene 15 mm\nbox 0 0 0 10 10 10\n").unwrap();
         let board = vec![
             "(kicad_pcb".to_string(),
-            "\t(net 1 \"GND\")  ".to_string(),
+            "\t(net 1 \"GND\")  \r".to_string(),
             ")".to_string(),
         ];
         doc.set_pcb(board.clone());
@@ -1344,9 +1352,9 @@ mod tests {
         encode(&doc, &mut text).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.starts_with("cadscene 17 mm\n"), "{text}");
-        assert!(text.contains("\npcb |\t(net 1 \"GND\")  \n"), "{text}");
+        assert!(text.contains("\npcb |\t(net 1 \"GND\")  \r\n"), "{text}");
         let back = decode(&text).unwrap();
-        // Tabs and trailing spaces survive: the board is kept verbatim.
+        // Tabs, trailing spaces and CRLF survive inside an LF scene.
         assert_eq!(back.pcb(), board);
         assert_eq!(back.bodies().len(), 1);
     }

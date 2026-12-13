@@ -153,6 +153,7 @@ the Board tab follows, so you can keep moving parts there too. Tilting a
 part off the board isn't possible, so that turns the whole board instead,
 and a move straight up or down off the board leaves the part where it is.
 Tracks stay put when a part moves; use Tidy wiring to reroute them.
+Board edits keep KiCad-only items such as copper zones and silkscreen text in the exported board.
 
 To cut a pocket for the board, join it to something, or export it, use
 **Layers → Circuit board → Copy board as one part**. That adds the board
