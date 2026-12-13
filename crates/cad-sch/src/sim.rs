@@ -38,6 +38,36 @@ pub struct PartResult {
     pub watts: f64,
 }
 
+/// First-order RC response to a voltage step, settling to within 1%.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RcStepResponse {
+    pub time_constant_seconds: f64,
+    pub settling_seconds: f64,
+}
+
+/// Estimate a first-order RC filter's response to a voltage step.
+/// The 1% settling estimate is `ln(100) × τ` (about 4.605 time constants).
+pub fn rc_step_response(
+    resistance_ohms: f64,
+    capacitance_farads: f64,
+) -> Result<RcStepResponse, &'static str> {
+    if !resistance_ohms.is_finite() || resistance_ohms <= 0. {
+        return Err("Resistance must be a finite value greater than zero.");
+    }
+    if !capacitance_farads.is_finite() || capacitance_farads <= 0. {
+        return Err("Capacitance must be a finite value greater than zero.");
+    }
+    let time_constant_seconds = resistance_ohms * capacitance_farads;
+    let settling_seconds = time_constant_seconds * 100f64.ln();
+    if !time_constant_seconds.is_finite() || !settling_seconds.is_finite() {
+        return Err("These values are too large to calculate.");
+    }
+    Ok(RcStepResponse {
+        time_constant_seconds,
+        settling_seconds,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     /// Volts on each net, from GND.
@@ -1679,6 +1709,30 @@ mod tests {
         let i = crate::led::series_resistor(&s, "D1").unwrap();
         assert_eq!(s.symbols[i].reference, "R1");
         assert_eq!(crate::led::series_resistor(&Schematic::default(), "D1"), None);
+    }
+
+    #[test]
+    fn rc_step_response_calculates_time_constant_and_one_percent_settling() {
+        let response = rc_step_response(10_000., 100e-9).unwrap();
+        assert!((response.time_constant_seconds - 1e-3).abs() < 1e-12);
+        assert!((response.settling_seconds - 1e-3 * 100f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rc_step_response_rejects_zero_negative_non_finite_and_overflow_values() {
+        for (resistance, capacitance) in [
+            (0., 1e-6),
+            (-1., 1e-6),
+            (f64::NAN, 1e-6),
+            (f64::INFINITY, 1e-6),
+            (1e3, 0.),
+            (1e3, -1e-6),
+            (1e3, f64::NAN),
+            (1e3, f64::INFINITY),
+            (f64::MAX, 2.),
+        ] {
+            assert!(rc_step_response(resistance, capacitance).is_err());
+        }
     }
 
     #[test]

@@ -98,6 +98,12 @@ while testing. Parts the test can't model yet are listed on their card as
 battery capacity (mAh) and how much of the time the circuit is on (%) to see
 roughly how long it runs, like "About 18 h (110 mA average)".
 
+The **RC step response** calculator estimates how quickly a first-order RC
+filter responds after a voltage step. Enter resistance in ohms and capacitance
+in farads; it shows the time constant (τ = RC) and the estimated time to settle
+within 1% of the final voltage (about 4.6τ). This is an ideal estimate and
+does not infer component connections or include source and load resistance.
+
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
