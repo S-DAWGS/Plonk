@@ -102,6 +102,13 @@ In **Multimeter**, choose **Red probe** and click a pin, then choose **Black pro
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
 
+Sensor, switch and chip cards also have a **Pull-up estimate** for I²C lines
+and long button leads. Enter the supply voltage, input-high threshold,
+input leakage and total bus capacitance. Plonk suggests the largest E12
+resistor that stays within the leakage limit, then estimates its 30–70% RC
+rise time. Treat this as a first pass: check the device's sink-current
+rating and the bus timing limit before wiring it up.
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the

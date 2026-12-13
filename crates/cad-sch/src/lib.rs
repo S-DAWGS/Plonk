@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [i32; 2];
 const LIMIT: i32 = 100_000;
 
+pub mod pullup;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinKind {
     Passive,
