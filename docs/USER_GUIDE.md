@@ -58,6 +58,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
+| Import OBJ | Command palette → Import OBJ… | OBJ has no reliable unit declaration. Choose millimetres or inches in the import prompt before adding the mesh; inch coordinates are multiplied by 25.4. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
 | Test block | B | Add a 12 mm test cube. |
 | Reset view | F | Restore the default camera. |

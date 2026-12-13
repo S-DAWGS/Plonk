@@ -1986,6 +1986,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ImportStl => files.choose_stl().map(|paths| start_stl_import(
                             paths, &doc, scene_generation, &mut stl_loading, &native_events,
                         )),
+                        Request::ImportObj => files.import_obj(&mut doc, &mut camera),
                         Request::ImportDxf => files.import_dxf(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),

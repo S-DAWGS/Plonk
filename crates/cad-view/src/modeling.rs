@@ -565,6 +565,7 @@ pub enum Request {
     PrintWorkspace,
     ImportStep,
     ImportStl,
+    ImportObj,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
     /// Add a KiCad `.kicad_pcb` board in 3D and keep its file with the scene.

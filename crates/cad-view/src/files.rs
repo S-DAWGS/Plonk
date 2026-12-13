@@ -641,6 +641,39 @@ impl Files {
             .pick_files()
     }
 
+    /// Ask for an OBJ's units before adding its mesh to the scene.
+    pub fn import_obj(&self, doc: &mut Document, camera: &mut crate::camera::Camera) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import OBJ mesh")
+            .set_directory(self.start())
+            .add_filter("OBJ mesh", &["obj", "OBJ"])
+            .pick_file()?;
+        let choice = rfd::MessageDialog::new()
+            .set_title("Choose OBJ units")
+            .set_description("OBJ has no reliable unit declaration. Choose the units for its coordinates before adding it to the scene.")
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                "Millimetres".into(), "Inches".into(), "Cancel".into(),
+            ))
+            .show();
+        let units = match choice {
+            rfd::MessageDialogResult::Custom(ref value) if value == "Millimetres" => crate::mesh_import::ObjUnits::Millimetres,
+            rfd::MessageDialogResult::Custom(ref value) if value == "Inches" => crate::mesh_import::ObjUnits::Inches,
+            _ => return Some("OBJ import cancelled.".into()),
+        };
+        Some(match crate::mesh_import::load_obj(&path, units) {
+            Ok(body) => {
+                let (low, high) = body.bounds();
+                *camera = crate::camera::Camera {
+                    focus: Some((std::array::from_fn(|i| (low[i] + high[i]) * 0.5), (0..3).map(|i| high[i] - low[i]).fold(1., f64::max) * 0.7)),
+                    ..Default::default()
+                };
+                doc.add(body);
+                format!("Imported OBJ in {}", if units == crate::mesh_import::ObjUnits::Inches { "inches converted to mm" } else { "mm" })
+            }
+            Err(error) => format!("Couldn't import OBJ: {error}"),
+        })
+    }
+
     /// Add every solid of a chosen STEP file as a body, as one undo step.
     pub fn import_step(&self, doc: &mut Document, kernel: &OcctKernel) -> Option<String> {
         let path = rfd::FileDialog::new()

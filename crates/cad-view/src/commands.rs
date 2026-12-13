@@ -319,6 +319,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(Request(File::ExportStep), "Export STEP…", "⇧E", "CAD solid"),
     command(Request(File::ImportStl), "Import STL…", "", "mesh print"),
+    command(Request(File::ImportObj), "Import OBJ…", "", "mesh print"),
     command(Request(File::ImportStep), "Import STEP…", "⇧I", "CAD solid"),
     command(
         Request(File::MotionStudio),
