@@ -400,8 +400,7 @@ pub struct Panel {
     preview_input: Option<PreviewInput>,
     preview_baseline: Option<PreviewBaseline>,
     preview_message: Option<String>,
-    spool_now: String,
-    spool_empty: String,
+    spool_remaining: String,
     /// Filament and electricity prices (SGD) for the cost estimate.
     pub cost: crate::print_cost::CostSettings,
     /// The ways up worked out for one body, best first.
@@ -1328,30 +1327,23 @@ impl Panel {
     }
 
     fn filament_ui(&mut self, ui: &mut egui::Ui, weight: f64) {
-        use crate::print_preview::{filament_estimate, FILAMENT_RESERVE_G};
-        for (label, value) in [
-            ("Spool weight now (g)", &mut self.spool_now),
-            ("Empty spool weight (g)", &mut self.spool_empty),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                ui.add(egui::TextEdit::singleline(value).hint_text("Optional").desired_width(65.));
-            });
-        }
+        ui.horizontal(|ui| {
+            ui.label("Filament left on spool (g)");
+            ui.add(egui::TextEdit::singleline(&mut self.spool_remaining).hint_text("Optional").desired_width(65.));
+        });
         let amber = if ui.visuals().dark_mode {
             egui::Color32::from_rgb(245, 176, 62)
         } else {
             egui::Color32::from_rgb(145, 86, 0)
         };
-        match filament_estimate(&self.spool_now, &self.spool_empty, weight) {
+        match crate::print_cost::remaining_filament(&self.spool_remaining, weight) {
             Ok(Some(estimate)) => {
-                let left = format!("About {:.1} g left after this print", estimate.remaining_g.max(0.));
-                if estimate.remaining_g < 0. {
-                    ui.colored_label(amber, format!("{left}. You’re about {:.1} g short.", -estimate.remaining_g));
+                if !estimate.fits {
+                    ui.colored_label(amber, format!("Doesn’t fit: about {:.1} g short.", -estimate.remaining_g));
                 } else if estimate.below_reserve {
-                    ui.colored_label(amber, format!("{left}. That’s below the {FILAMENT_RESERVE_G:.0} g reserve."));
+                    ui.colored_label(amber, format!("Fits, with about {:.1} g left. That’s below the {:.0} g reserve.", estimate.remaining_g, crate::print_cost::FILAMENT_RESERVE_G));
                 } else {
-                    ui.label(left);
+                    ui.label(format!("Fits, with about {:.1} g left.", estimate.remaining_g));
                 }
             }
             Ok(None) => {}

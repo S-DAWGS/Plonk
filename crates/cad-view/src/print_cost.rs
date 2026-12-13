@@ -31,6 +31,36 @@ pub struct Cost {
     pub total: f64,
 }
 
+/// Filament available after using `needed_g` from the spool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemainingFilament {
+    pub remaining_g: f64,
+    pub fits: bool,
+    pub below_reserve: bool,
+}
+
+pub const FILAMENT_RESERVE_G: f64 = 10.;
+
+/// Check a user-entered spool amount against a sliced job. Blank input is optional.
+pub fn remaining_filament(spool_g: &str, needed_g: f64) -> Result<Option<RemainingFilament>, &'static str> {
+    let text = spool_g.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let available = text.parse::<f64>().ok()
+        .filter(|g| g.is_finite() && *g >= 0.)
+        .ok_or("Enter a weight of zero or more in grams.")?;
+    if !needed_g.is_finite() || needed_g < 0. {
+        return Err("The sliced filament estimate is invalid.");
+    }
+    let remaining_g = available - needed_g;
+    Ok(Some(RemainingFilament {
+        remaining_g,
+        fits: remaining_g >= 0.,
+        below_reserve: remaining_g >= 0. && remaining_g < FILAMENT_RESERVE_G,
+    }))
+}
+
 fn cents(value: f64) -> f64 {
     (value * 100.).round() / 100.
 }
@@ -159,5 +189,16 @@ mod tests {
         let s = CostSettings { price_per_kg: 31.5, printer_watts: 200., price_per_kwh: 0.28 };
         assert_eq!(CostSettings::from_text(&s.to_text()), s);
         assert_eq!(CostSettings::from_text("junk\nprice_per_kg=abc\nprinter_watts=-3"), CostSettings::default());
+    }
+
+    #[test]
+    fn remaining_filament_reports_fit_shortage_and_reserve() {
+        assert_eq!(remaining_filament("50", 50.).unwrap(), Some(RemainingFilament { remaining_g: 0., fits: true, below_reserve: true }));
+        assert_eq!(remaining_filament("49", 50.).unwrap(), Some(RemainingFilament { remaining_g: -1., fits: false, below_reserve: false }));
+        assert_eq!(remaining_filament("60", 50.).unwrap(), Some(RemainingFilament { remaining_g: 10., fits: true, below_reserve: false }));
+        assert!(remaining_filament("NaN", 5.).is_err());
+        assert!(remaining_filament("-1", 5.).is_err());
+        assert!(remaining_filament("5", f64::NAN).is_err());
+        assert_eq!(remaining_filament("", 5.).unwrap(), None);
     }
 }
