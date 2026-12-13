@@ -497,7 +497,7 @@ fn tipping_panel(
     ui: &mut egui::Ui,
     doc: &Document,
     selected: Option<BodyId>,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
 ) -> Option<Verdict> {
     ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");
     ui.label("Ignores desk friction, cable pulls, attached mass and flexibility.");
@@ -510,16 +510,15 @@ fn tipping_panel(
         ui.label("Selected body is unavailable.");
         return None;
     };
-    let evaluated = kernel.evaluate(body);
-    let Ok(evaluated) = evaluated.as_ref() else {
+    let (Ok(facts), Ok(mesh)) = (kernel.facts(body), kernel.mesh(body)) else {
         ui.label("Could not evaluate the selected solid.");
         return None;
     };
-    let Some(com) = evaluated.balance_point() else {
+    let Some(com) = crate::inspector::balance_point(&facts) else {
         ui.label("A closed CAD solid is required for its uniform-density centre of mass.");
         return None;
     };
-    let vertices = &evaluated.mesh.mesh.vertices;
+    let vertices = &mesh.vertices;
     let mut lower = [f64::INFINITY; 3];
     let mut upper = [f64::NEG_INFINITY; 3];
     for point in vertices {

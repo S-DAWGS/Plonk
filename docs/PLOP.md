@@ -168,7 +168,24 @@ First slice (done):
     `Shown(&*engine)`; it no longer names Open CASCADE.
   - Uses went from 303 to 292. Same View > Geometry Engine behaviour.
 
-### What's left (after slice 9: 292 lines)
+- Tenth slice (done): the "does it build / what is its mesh / its facts"
+  callers that only needed the four trait methods.
+  - `scan.rs` (`inspector`), `shape_tools.rs` (`controls`), `print.rs`
+    (`steepest_overhang`, with `Shown` so a failed build still falls back to
+    the analytic mesh), `inspector.rs` (`balance_dot`), `simulation.rs`
+    (`tipping_panel`) now take `&dyn Plop`. `calibration.rs` uses
+    `Plop::check`.
+  - New `inspector::balance_point(&Facts)`: the old `Evaluated::balance_point`
+    rule (a built CAD solid with a positive, finite volume), using
+    `solids > 0` for "is a CAD solid" because imported meshes have 0 solids.
+  - Left on the concrete kernel on purpose: `wind.rs` and `heat_field.rs` read
+    `mesh.manifold`, and `solid_summary` reads the version text; neither is in
+    `Facts` yet. `modeling/input.rs`, `modeling/panel.rs`, `render_studio.rs`
+    hand the kernel on or use editing calls.
+  - Uses went from 292 to 287. Tests untouched except an import in `scan.rs`
+    and `shape_tools.rs`.
+
+### What's left (after slice 10: 287 lines)
 
 Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`, about 47 in
 program code and about 256 in tests (tests build their own `OcctKernel`).
@@ -176,20 +193,20 @@ program code and about 256 in tests (tests build their own `OcctKernel`).
 | File | Lines | What it needs |
 |---|---|---|
 | `modeling/tests.rs` | 60 | Tests only. Need a `Plop` test engine builder, one helper instead of 60 `OcctKernel::default()` |
-| `print.rs` | 29 | 2 in code (`steepest_overhang`: only `evaluate` for the mesh, can use `Plop::mesh` now); the rest tests |
+| `print.rs` | 28 | `steepest_overhang` done in slice 10; the rest is `fit`/`solid_bounds`/`prepared` (pass the kernel to `mold::bounds` and others) and tests |
 | `files.rs` | 17 | 1 in code; STEP import/export (`import_step`, `write_step`) and booleans: needs the file and combine calls on the trait |
 | `modeling.rs` | 14 | `use` line, editing calls (`evaluate`, booleans, `suggest_round`) and tests |
-| `inspector.rs` | 12 | 2 in code: `evaluate` for facts/mesh, can use `facts`/`mesh` now; the rest tests |
+| `inspector.rs` | 11 | `balance_dot` done in slice 10; `solid_summary` needs the version text and `manifold`, `metrics` needs the evaluated shape; the rest tests |
 | `stress.rs`, `enclosure.rs` | 11 each | `evaluate` to get a surface (`mesh`), enclosure needs edit calls (`shell`, `fillet`, `cut`) |
 | `board.rs`, `modeling/quick.rs` | 9, 8 | `evaluate` plus edit calls; mostly tests |
 | `enclosure/nut_pocket.rs` | 7 | Edit calls (`cut`, `placed`) on the kernel |
 | `box_links.rs`, `threads.rs`, `render_studio.rs`, `mold.rs`, `board_editor.rs` | 5 to 6 each | `threads.rs` needs `ThreadSite` and thread edits; `box_links.rs`, `mold.rs` need booleans and shell |
-| 26 more files | 1 to 4 each | Mostly `kernel.evaluate(body)` that only wants "does it build" (`check`) or the mesh (`mesh`): `simulation`, `wind`, `heat_field`, `calibration`, `shape_tools`, `scan`, `panel` and similar. Each can move with the current four methods |
+| ~22 more files | 1 to 4 each | Slice 10 moved `scan`, `shape_tools`, `simulation` (tipping). Left: `wind` and `heat_field` (need `manifold` on `Facts` or the mesh), `calibration` (passes the kernel to `text::apply`), `modeling/input` and `modeling/panel` (editing calls), and files that are mostly tests |
 | `main.rs`, `engine_setting.rs` | 0 and 2 | Done in slice 9. `main.rs` still passes the concrete `Kernel` to files not yet moved; `engine_setting.rs` keeps the alias and the tests' construction |
 
 Next sessions, in order of payoff:
-1. Move the "does it build / what is its mesh" callers (`evaluate` used for
-   `check` or `mesh`) in the 26 small files. No trait change.
+1. (Done in slice 10 for what the four methods can carry. Next: add
+   `manifold` to the mesh answer, which frees `wind` and `heat_field`.)
 2. (Done in slice 9: `engine_setting::make_engine`.)
 3. Widen the trait with the editing calls (`fillet`, `shell`, booleans,
    `placed`) and STEP files, then the remaining big files.

@@ -240,9 +240,9 @@ fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// Estimate the largest downward-facing facet angle across the parts to print.
-fn steepest_overhang(doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) -> Option<f64> {
+fn steepest_overhang(doc: &Document, kernel: &dyn cad_plop::Plop, selected: &[BodyId]) -> Option<f64> {
     print_parts(doc, selected).filter_map(|(_, body)| {
-        let mesh = kernel.shared_mesh(body);
+        let mesh = cad_plop::Shown(kernel).shared_mesh(body);
         crate::display_mesh::steepest_overhang_angle(&mesh.vertices, &mesh.triangles)
     }).reduce(f64::max)
 }

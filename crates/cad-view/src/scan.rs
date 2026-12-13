@@ -4,7 +4,6 @@ pub(crate) mod mesh;
 
 use crate::camera::View;
 use cad_model::{Body, BooleanOp, Curve, Document, Feature, Point, Profile};
-use cad_occt::OcctKernel;
 use egui::{Color32, Pos2, Rect};
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -146,7 +145,7 @@ impl Scans {
         Ok(())
     }
 
-    pub fn inspector(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn inspector(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         if self.items.is_empty() {
             return;
         }
@@ -263,7 +262,7 @@ impl Scans {
                     Ok(pieces) => {
                         let bad = pieces
                             .iter()
-                            .find_map(|(_, b)| kernel.evaluate(b).as_ref().as_ref().err().cloned());
+                            .find_map(|(_, b)| kernel.check(b).err());
                         match bad {
                             Some(error) => Some(error),
                             None => {
@@ -568,6 +567,7 @@ fn box_around(low: Point, high: Point, clearance: f64, wall: f64) -> Result<Body
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_occt::OcctKernel;
     use std::io::Cursor;
 
     #[test]

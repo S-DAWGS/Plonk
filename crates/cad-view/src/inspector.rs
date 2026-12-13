@@ -109,12 +109,12 @@ impl Inspector {
     pub fn balance_dot(
         &self,
         shown: &[(BodyId, Body)],
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) -> Option<(BodyId, Point)> {
         let selected = self.selected.filter(|_| self.show_balance_dot)?;
         let (_, body) = shown.iter().find(|(id, _)| *id == selected)?;
-        let shape = kernel.evaluate(body);
-        Some((selected, shape.as_ref().as_ref().ok()?.balance_point()?))
+        let facts = kernel.facts(body).ok()?;
+        Some((selected, balance_point(&facts)?))
     }
 
     pub fn delete(&mut self, doc: &mut Document) {
@@ -518,6 +518,17 @@ impl Inspector {
             ui.label(label);
         }
     }
+}
+
+/// Where a built CAD solid balances at uniform density, in world millimetres.
+/// Imported meshes (no solids) and bodies without a usable volume have none.
+pub(crate) fn balance_point(facts: &cad_plop::Facts) -> Option<Point> {
+    let point = facts.volume_centroid;
+    (facts.solids > 0
+        && facts.volume.is_finite()
+        && facts.volume > 0.
+        && point.iter().all(|v| v.is_finite()))
+    .then_some(point)
 }
 
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.

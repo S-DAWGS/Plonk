@@ -154,7 +154,7 @@ pub fn kit(kernel: &cad_occt::OcctKernel, insert: usize) -> Result<Vec<(String, 
         inserts = crate::text::apply(kernel, &inserts, &s)?;
     }
     for (name, body) in [("fit plate", &plate), ("peg", &peg), ("insert plate", &inserts)] {
-        kernel.evaluate(body).as_ref().as_ref().map_err(|e| std::format!("The {name} didn't build: {e}"))?;
+        cad_plop::Plop::check(kernel, body).map_err(|e| std::format!("The {name} didn't build: {e}"))?;
     }
     Ok(vec![
         ("Fit test: holes".into(), plate),

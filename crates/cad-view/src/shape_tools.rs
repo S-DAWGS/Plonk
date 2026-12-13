@@ -2,7 +2,6 @@ use crate::{camera::View, modeling::Snap};
 use cad_model::{
     closed_loops, sweep_start, Body, Curve, Document, Point, Profile, ProfileSolid, SketchId,
 };
-use cad_occt::OcctKernel;
 use glam::DVec3;
 
 /// Format a face normal as a normalized, readable X/Y/Z direction.
@@ -189,7 +188,7 @@ impl ShapeTool {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) -> (Option<Body>, Option<String>) {
         ui.strong(self.kind.label());
         ui.label(self.hint());
@@ -336,9 +335,8 @@ impl ShapeTool {
             return (None, None);
         };
         match result.and_then(|body| {
-            let result = kernel.evaluate(&body);
-            let solid = result.as_ref().as_ref().map_err(Clone::clone)?;
-            Ok((body, solid.facts.volume))
+            let facts = kernel.facts(&body)?;
+            Ok((body, facts.volume))
         }) {
             Ok((body, volume)) => {
                 ui.label(format!("Preview {volume:.3} mm³"));
@@ -518,6 +516,7 @@ fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
 #[cfg(test)]
 mod pipe_tests {
     use super::*;
+    use cad_occt::OcctKernel;
 
     fn path(points: &[Point]) -> Vec<Curve> {
         points
