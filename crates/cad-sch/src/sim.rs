@@ -244,7 +244,50 @@ pub fn test(schematic: &Schematic, pressed: &BTreeSet<String>) -> Result<Report,
     }
     let (circuit, ground, pins) = build(schematic, pressed)?;
     let solution = solve(&circuit, ground)?;
-    Ok(report(schematic, &circuit, ground, &solution, &pins))
+    let mut report = report(schematic, &circuit, ground, &solution, &pins);
+    report.findings.extend(decoupling_findings(schematic));
+    report.findings.sort_by(|a, b| b.level.cmp(&a.level));
+    Ok(report)
+}
+
+/// Remind users when a chip's labelled supply and ground lack a local bypass
+/// capacitor. Net labels make this independent of wire routing and placement.
+fn decoupling_findings(schematic: &Schematic) -> Vec<Finding> {
+    let mut pin_nets = BTreeMap::new();
+    for (net, members) in schematic.netlist().nets {
+        for pin in members {
+            pin_nets.insert(pin, net.clone());
+        }
+    }
+    let is_ground = |name: &str| matches!(name.to_ascii_uppercase().as_str(), "GND" | "GROUND" | "VSS");
+    let is_supply = |name: &str| {
+        let name = name.to_ascii_uppercase();
+        is_ground(&name) == false
+            && (name == "VCC" || name == "VDD" || name == "VIN" || name == "VBUS" || name == "3V3" || name == "V+" || name == "+V"
+                || name.ends_with('V') || name.starts_with("VCC") || name.starts_with("VDD"))
+    };
+    let capacitors: Vec<_> = schematic.symbols.iter().filter(|s| matches!(s.part.as_str(), "C_0805" | "C_0603")).collect();
+    schematic.symbols.iter().filter_map(|chip| {
+        let info = library::info_for(&chip.part)?;
+        if info.category != library::Category::Chips { return None; }
+        let pins: Vec<_> = chip.pins().into_iter().filter_map(|pin| {
+            let net = pin_nets.get(&(chip.reference.clone(), pin.number.clone()))?;
+            Some((pin.name, net.as_str()))
+        }).collect();
+        let grounds: BTreeSet<_> = pins.iter().filter(|(name, _)| is_ground(name)).map(|(_, net)| *net).collect();
+        let supply = pins.iter().find(|(name, _)| is_supply(name))?;
+        if grounds.is_empty() { return None; }
+        let has_cap = capacitors.iter().any(|cap| {
+            let a = pin_nets.get(&(cap.reference.clone(), "1".into()));
+            let b = pin_nets.get(&(cap.reference.clone(), "2".into()));
+            matches!((a, b), (Some(a), Some(b)) if (a == supply.1 && grounds.contains(b.as_str())) || (b == supply.1 && grounds.contains(a.as_str())))
+        });
+        (!has_cap).then(|| Finding {
+            reference: chip.reference.clone(),
+            level: Level::Note,
+            text: format!("{}: add a decoupling capacitor between {} and ground nearby (typically 100 nF).", chip.reference, supply.1),
+        })
+    }).collect()
 }
 
 /// Which net each pin is on: (reference, pin number) → node.
@@ -1819,6 +1862,36 @@ mod tests {
         let five = overloaded.iter().find(|l| l.net == "5V").unwrap();
         assert!(five.amps > five.supply_rating_amps.unwrap());
         assert_eq!(overloaded.iter().find(|l| l.net == "GND").unwrap().amps, 4.);
+    fn circuit_test_reminds_about_missing_chip_decoupling_and_accepts_supply_to_ground_cap() {
+        let mut s = Schematic::default();
+        s.place("XIAO_ESP32C3", [0, 0]).unwrap();
+        label(&mut s, "U1", "12", "3V3");
+        label(&mut s, "U1", "13", "GND");
+        let missing = decoupling_findings(&s);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].reference, "U1");
+        assert!(missing[0].text.contains("decoupling capacitor"));
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("decoupling capacitor")));
+
+        s.place("C_0805", [40, 0]).unwrap();
+        label(&mut s, "C1", "1", "3V3");
+        label(&mut s, "C1", "2", "GND");
+        assert!(decoupling_findings(&s).is_empty());
+    }
+
+    #[test]
+    fn unrelated_capacitors_and_non_chip_parts_do_not_satisfy_or_trigger_reminder() {
+        let mut s = Schematic::default();
+        s.place("XIAO_ESP32C3", [0, 0]).unwrap();
+        s.place("C_0603", [30, 0]).unwrap();
+        s.place("R_0805", [60, 0]).unwrap();
+        label(&mut s, "U1", "12", "3V3");
+        label(&mut s, "U1", "13", "GND");
+        label(&mut s, "C1", "1", "3V3");
+        label(&mut s, "C1", "2", "SIGNAL");
+        label(&mut s, "R1", "1", "3V3");
+        assert_eq!(decoupling_findings(&s).iter().map(|f| f.reference.as_str()).collect::<Vec<_>>(), vec!["U1"]);
     }
 
     #[test]

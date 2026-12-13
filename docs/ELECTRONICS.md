@@ -133,6 +133,11 @@ The test also estimates load current by net from its simulated part currents
 and compares it with a supply's known current rating. Parts without a known
 current rating are named in the summary; unknown ratings are not guessed.
 This is a steady-state estimate, not a motor startup or stall-current check.
+The test also gives a reminder when a chip or microcontroller with labelled
+supply and ground pins has no capacitor connected across those nets. Place a
+small ceramic capacitor near the chip (100 nF is a common starting point),
+with one side on its supply net and the other on ground. This is a schematic
+check; it does not measure physical distance or replace the chip's datasheet.
 
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
