@@ -204,6 +204,9 @@ pub(crate) struct Editor {
     battery_mah: f64,
     /// Share of the time the circuit is on, in percent.
     duty_percent: f64,
+    /// One-way lead length and conductor cross-section for the lead estimate.
+    lead_length_m: f64,
+    lead_area_mm2: f64,
     tool: Tool,
     label: String,
     /// The wire being drawn, corner by corner.
@@ -271,6 +274,8 @@ impl Default for Editor {
             multimeter: Multimeter::default(),
             battery_mah: 2000.,
             duty_percent: 100.,
+            lead_length_m: 1.,
+            lead_area_mm2: 0.5,
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
             wire: None,
@@ -1558,6 +1563,15 @@ impl Editor {
                     );
                 });
                 ui.label(sim::battery_life(supply, self.battery_mah, self.duty_percent));
+                ui.horizontal(|ui| {
+                    ui.label("Lead pair");
+                    ui.add(egui::DragValue::new(&mut self.lead_length_m).speed(0.1).suffix(" m one way"));
+                    ui.add(egui::DragValue::new(&mut self.lead_area_mm2).speed(0.1).suffix(" mm²"));
+                });
+                match sim::copper_lead_drop(supply, self.lead_length_m, self.lead_area_mm2) {
+                    Some((ohms, drop)) => ui.label(format!("Copper lead drop: {:.0} mV at {} ({:.3} Ω round trip)", drop * 1000., sim::amps_text(supply), ohms)),
+                    None => ui.label("Enter positive lead length and wire area to estimate voltage drop."),
+                };
                 egui::ScrollArea::vertical()
                     .id_source("circuit-test")
                     .max_height(260.)
