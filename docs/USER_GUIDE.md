@@ -149,8 +149,9 @@ Choose **Moving part** to translate the model through still air. Set its speed a
 If the solver stops, read the measured reason in the side panel. A red marker identifies the cell when a running calculation fails. The suggested speed button applies a new input for you to run.
 
 1. Choose **Inlet** and select **Air** or **Water** to visualize a circular inlet.
-2. Click **Show preview** to see the default inlet. Use **Pick inlet** to place it and **Pick target** to aim at a surface or the active grid plane. The target sets travel distance as well as direction. Press **Esc** if you want to cancel a pick.
-3. Type exact inlet XYZ coordinates, yaw from +X, pitch from the XY plane, and speed in m/s. Set the inlet diameter and travel distance in millimetres. The animation shows straight incident paths through open space up to their first contact with visible solids. Playback is slowed for readability.
-4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
+2. For a quick fan comparison, choose **Gentle · 1.5 m/s** or **Strong · 3 m/s**. The preview estimates inlet airflow in L/min from the circular inlet area and speed. This is a simple comparison, not a measured fan rating or pressure calculation.
+3. Click **Show preview** to see the default inlet. Use **Pick inlet** to place it and **Pick target** to aim at a surface or the active grid plane. The target sets travel distance as well as direction. Press **Esc** if you want to cancel a pick.
+4. Type exact inlet XYZ coordinates, yaw from +X, pitch from the XY plane, and speed in m/s. Set the inlet diameter and travel distance in millimetres. The animation shows straight incident paths through open space up to their first contact with visible solids. Playback is slowed for readability.
+5. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.

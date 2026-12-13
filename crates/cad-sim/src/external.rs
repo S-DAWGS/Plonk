@@ -13,6 +13,20 @@ const Q: usize = 19;
 const CELLS_PER_TASK: usize = 2048;
 pub const AIR_DENSITY_KG_M3: f64 = 1.204;
 pub const MAX_STEPS: u32 = 6_000;
+
+/// Rough inlet-volume estimate for two fan speeds, assuming the full circular
+/// inlet carries air at the stated speed. Returns litres per minute.
+pub fn fan_sweep_l_min(diameter_mm: f64, speeds_m_s: [f64; 2]) -> Result<[f64; 2], &'static str> {
+    if !diameter_mm.is_finite() || diameter_mm <= 0. {
+        return Err("Inlet diameter must be positive.");
+    }
+    if speeds_m_s.iter().any(|speed| !speed.is_finite() || *speed <= 0.) {
+        return Err("Fan speed must be positive.");
+    }
+    let radius_m = diameter_mm / 2000.;
+    let area_m2 = std::f64::consts::PI * radius_m * radius_m;
+    Ok(speeds_m_s.map(|speed| area_m2 * speed * 60_000.))
+}
 const INLET: f32 = 0.065;
 const MIN_TAU_OFFSET: f64 = 0.01;
 const MAX_TAU_OFFSET: f64 = 2.;
@@ -555,6 +569,14 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fan_sweep_estimates_are_ordered_and_zero_speed_is_rejected() {
+        let estimates = fan_sweep_l_min(40., [1.5, 3.]).unwrap();
+        assert!(estimates[0] > 0.);
+        assert!(estimates[1] > estimates[0]);
+        assert!(fan_sweep_l_min(40., [0., 3.]).is_err());
+    }
 
     #[test]
     #[ignore = "prints solver timing"]
