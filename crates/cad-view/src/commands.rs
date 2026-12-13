@@ -11,6 +11,7 @@ pub enum Action {
     Loft,
     Sweep,
     Pipe,
+    DripLip,
     Rectangle,
     SketchRectangle,
     Polygon,
@@ -85,6 +86,7 @@ impl Action {
                 | Loft
                 | Sweep
                 | Pipe
+                | DripLip
                 | Rectangle
                 | SketchRectangle
                 | Polygon
@@ -144,6 +146,7 @@ const COMMANDS: &[Command] = &[
     command(Loft, "Loft", "J", "profiles sections taper"),
     command(Sweep, "Sweep", "", "profile path"),
     command(Pipe, "Pipe", "", "tube path sweep"),
+    command(DripLip, "Drip lip", "", "rain shield edge water deflector"),
     command(Rectangle, "Rectangle", "R", "box"),
     command(SketchRectangle, "Sketch rectangle", "⇧R", "outline"),
     command(Polygon, "Sketch polygon", "⇧P", "outline"),

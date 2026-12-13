@@ -2592,6 +2592,7 @@ fn execute_action(
         | Action::Loft
         | Action::Sweep
         | Action::Pipe
+        | Action::DripLip
         | Action::Rectangle
         | Action::SketchRectangle
         | Action::Polygon
@@ -2608,6 +2609,7 @@ fn execute_action(
                 Action::Loft => modeling.profile_solid(shape_tools::ShapeKind::Loft),
                 Action::Sweep => modeling.profile_solid(shape_tools::ShapeKind::Sweep),
                 Action::Pipe => modeling.profile_solid(shape_tools::ShapeKind::Pipe),
+                Action::DripLip => modeling.profile_solid(shape_tools::ShapeKind::DripLip),
                 Action::Rectangle => modeling.rectangle(),
                 Action::SketchRectangle => modeling.rect_sketch(),
                 Action::Polygon => modeling.polygon(),

@@ -119,6 +119,36 @@ fn cancel_incomplete_profile_and_extrude_downwards() {
 
 const PI: f64 = std::f64::consts::PI;
 
+#[test]
+fn drip_lip_profile_has_requested_bounds_and_volume() {
+    let body = crate::shape_tools::drip_lip([12., 20., 30.], 40., 8., 5., 1.).unwrap();
+    assert_eq!(body.origin(), [12., 20., 25.]);
+    assert_eq!(body.size(), [8., 40., 5.]);
+    let facts = OcctKernel::default().evaluate(&body);
+    let solid = facts.as_ref().as_ref().unwrap();
+    assert!((solid.facts.volume - 40. * (8. + 5. - 1.)).abs() < 1e-6);
+}
+
+#[test]
+fn drip_lip_rejects_nonfinite_nonpositive_and_too_thick_profiles() {
+    for values in [
+        (0., 8., 5., 1.),
+        (40., 0., 5., 1.),
+        (40., 8., 0., 1.),
+        (40., 8., 5., 0.),
+        (40., 1., 5., 1.),
+        (40., 8., 1., 1.),
+        (f64::NAN, 8., 5., 1.),
+        (40., f64::INFINITY, 5., 1.),
+    ] {
+        assert!(
+            crate::shape_tools::drip_lip([0.; 3], values.0, values.1, values.2, values.3).is_err(),
+            "{values:?}"
+        );
+    }
+    assert!(crate::shape_tools::drip_lip([f64::NAN, 0., 0.], 40., 8., 5., 1.).is_err());
+}
+
 fn volume(doc: &Document, kernel: &OcctKernel) -> f64 {
     let evaluated = kernel.evaluate(&doc.bodies()[0]);
     let solid = evaluated.as_ref().as_ref().unwrap();

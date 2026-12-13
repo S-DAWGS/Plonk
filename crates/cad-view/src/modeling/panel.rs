@@ -355,6 +355,7 @@ impl Modeling {
                 ShapeKind::Loft => A::Loft,
                 ShapeKind::Sweep => A::Sweep,
                 ShapeKind::Pipe => A::Pipe,
+                ShapeKind::DripLip => A::DripLip,
             },
             Tool::DragHandle { .. } => return None,
         })
