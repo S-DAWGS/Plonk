@@ -130,6 +130,8 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+To estimate a batch, enter the number of copies beside the cost estimate. The preview scales total filament, print time and estimated cost from the current slice; the part, support and skirt breakdown remains per print. Blank, zero or invalid copy counts are treated as one.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

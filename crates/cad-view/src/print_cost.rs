@@ -31,6 +31,11 @@ pub struct Cost {
     pub total: f64,
 }
 
+/// A requested copy count, defaulting to one when the field is empty or invalid.
+pub fn copy_count(text: &str) -> u32 {
+    text.trim().parse::<u32>().ok().filter(|n| *n > 0).unwrap_or(1)
+}
+
 fn cents(value: f64) -> f64 {
     (value * 100.).round() / 100.
 }
@@ -45,6 +50,11 @@ pub fn estimate(grams: f64, seconds: u64, settings: &CostSettings) -> Cost {
         power,
         total: cents(filament + power),
     }
+}
+
+/// Cost of a batch from a single-part slice result.
+pub fn estimate_batch(grams: f64, seconds: u64, copies: u32, settings: &CostSettings) -> Cost {
+    estimate(grams.max(0.) * copies as f64, seconds.saturating_mul(copies as u64), settings)
 }
 
 impl Cost {
@@ -159,5 +169,22 @@ mod tests {
         let s = CostSettings { price_per_kg: 31.5, printer_watts: 200., price_per_kwh: 0.28 };
         assert_eq!(CostSettings::from_text(&s.to_text()), s);
         assert_eq!(CostSettings::from_text("junk\nprice_per_kg=abc\nprinter_watts=-3"), CostSettings::default());
+    }
+
+    #[test]
+    fn batch_scales_filament_and_power_and_rounds_to_sgd_cents() {
+        let settings = CostSettings::default();
+        // Fixed slice: 3.3 g and 10 hours per copy; each line rounds to cents.
+        let c = estimate_batch(3.3, 36_000, 3, &settings);
+        assert_eq!((c.filament, c.power, c.total), (0.25, 1.08, 1.33));
+    }
+
+    #[test]
+    fn copy_count_defaults_to_one_for_zero_or_invalid_input() {
+        assert_eq!(copy_count("3"), 3);
+        assert_eq!(copy_count("0"), 1);
+        assert_eq!(copy_count(""), 1);
+        assert_eq!(copy_count("many"), 1);
+        assert_eq!(copy_count("4294967296"), 1);
     }
 }

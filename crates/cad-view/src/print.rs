@@ -404,6 +404,8 @@ pub struct Panel {
     spool_empty: String,
     /// Filament and electricity prices (SGD) for the cost estimate.
     pub cost: crate::print_cost::CostSettings,
+    /// Number of copies in the batch estimate.
+    copies: String,
     /// The ways up worked out for one body, best first.
     orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
     /// A turn the user chose, for the app to apply to the document.
@@ -1256,12 +1258,18 @@ impl Panel {
         let material = input.profile.material();
         let layers = path.layers.len();
         let weight = summary.filament_g;
+        let copies = crate::print_cost::copy_count(&self.copies);
         ui.label(format!(
             "{} · {:.1} g of {} · {:.2} m of filament",
             duration(summary.seconds),
             weight,
             material.name,
             path.filament_mm / 1000.
+        ));
+        ui.label(format!(
+            "Batch · {copies} copies · {:.1} g total filament · {} total print time",
+            weight * copies as f64,
+            duration(path.seconds.saturating_mul(copies as u64))
         ));
         for (label, g) in [
             ("Part", grams(path.part_mm, material.density_kg_m3)),
@@ -1272,12 +1280,14 @@ impl Panel {
             ),
         ] {
             ui.label(format!(
-                "{label} · {g:.2} g · S${:.2}",
+                "Per print · {label} · {g:.2} g · S${:.2}",
                 g * self.cost.price_per_kg / 1000.
             ));
         }
         ui.horizontal(|ui| {
-            ui.label(crate::print_cost::estimate(weight, path.seconds, &self.cost).summary());
+            ui.label("Copies");
+            ui.add(egui::TextEdit::singleline(&mut self.copies).desired_width(48.).hint_text("1"));
+            ui.label(crate::print_cost::estimate_batch(weight, path.seconds, copies, &self.cost).summary());
         });
         if self.cost.ui(ui) {
             self.cost.save();
