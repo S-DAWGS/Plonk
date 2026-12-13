@@ -37,7 +37,7 @@ const AXIS_COLOURS: [Color32; 3] = [
 ];
 
 /// Snap steps offered in the toolbar, in millimetres.
-pub const SNAP_STEPS: [f64; 5] = [0.1, 0.5, 1., 5., 10.];
+pub const SNAP_STEPS: [f64; 4] = [0.5, 1., 2., 5.];
 
 /// Grid snapping for every value that comes from the mouse. Holding Shift flips it.
 #[derive(Clone, Copy, Debug, PartialEq)]
