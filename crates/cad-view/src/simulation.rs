@@ -7,7 +7,7 @@ use crate::{
 };
 use cad_model::{BodyId, Document};
 use cad_occt::OcctKernel;
-use cad_sim::pipe::{Drive, Fluid, Pipe, PipeResult};
+use cad_sim::{elasticity::tipping_angle_deg, pipe::{Drive, Fluid, Pipe, PipeResult}};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,7 @@ enum Analysis {
     Pipe,
     Heat,
     HeatField,
+    Tipping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,7 @@ impl Panel {
             ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
             ui.selectable_value(&mut self.analysis, Analysis::Heat, "Heat");
             ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
+            ui.selectable_value(&mut self.analysis, Analysis::Tipping, "Tipping");
         });
         ui.separator();
         ui.add_space(4.);
@@ -149,6 +151,7 @@ impl Panel {
         }
         match self.analysis {
             Analysis::HeatField => self.heat_field.show(ui, doc, kernel),
+            Analysis::Tipping => tipping_panel(ui, doc, selected, kernel),
             Analysis::Wind => self
                 .wind
                 .show(ui, doc, kernel, self.inlet.angles(), selected),
@@ -321,6 +324,41 @@ impl Panel {
         }
         Vec::new()
     }
+}
+
+fn tipping_panel(ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>, kernel: &OcctKernel) {
+    ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");
+    ui.label("Ignores desk friction, cable pulls, attached mass and flexibility.");
+    let Some(id) = selected else {
+        ui.label("Select one solid to estimate its first tipping angle.");
+        return;
+    };
+    let Some(body) = doc.index_of(id).and_then(|index| doc.bodies().get(index)) else {
+        ui.label("Selected body is unavailable.");
+        return;
+    };
+    let evaluated = kernel.evaluate(body);
+    let Ok(evaluated) = evaluated.as_ref() else {
+        ui.label("Could not evaluate the selected solid.");
+        return;
+    };
+    let Some(com) = evaluated.balance_point() else {
+        ui.label("A closed CAD solid is required for its uniform-density centre of mass.");
+        return;
+    };
+    let vertices = &evaluated.mesh.mesh.vertices;
+    let mut lower = [f64::INFINITY; 3];
+    let mut upper = [f64::NEG_INFINITY; 3];
+    for point in vertices {
+        for axis in 0..3 {
+            lower[axis] = lower[axis].min(point[axis]);
+            upper[axis] = upper[axis].max(point[axis]);
+        }
+    }
+    match tipping_angle_deg(lower, upper, com) {
+        Some(angle) => ui.strong(format!("Estimated first tipping angle: {angle:.1}°")),
+        None => ui.label("Could not calculate an angle for this footprint and centre of mass."),
+    };
 }
 
 pub(crate) fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str, speed: f64) {

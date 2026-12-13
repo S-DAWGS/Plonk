@@ -4,7 +4,7 @@
 mod printed;
 mod solid;
 pub use printed::{Filament, PrintFailure, PrintSettings};
-pub use solid::{Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
+pub use solid::{tipping_angle_deg, Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
 
 type Vec3 = [f64; 3];

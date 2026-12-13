@@ -140,6 +140,26 @@ pub struct SolidResult {
     pub cell_mm: Vec3,
 }
 
+/// Gravity-only first tipping angle for a rectangular XY support footprint.
+/// Coordinates are in mm; the result is in degrees. This ignores applied pushes,
+/// friction, compliance and anything attached to the model.
+pub fn tipping_angle_deg(lower: Vec3, upper: Vec3, centre_of_mass: Vec3) -> Option<f64> {
+    if !lower.into_iter().chain(upper).chain(centre_of_mass).all(f64::is_finite)
+        || upper[0] <= lower[0]
+        || upper[1] <= lower[1]
+        || upper[2] <= lower[2]
+        || centre_of_mass[2] <= lower[2]
+    {
+        return None;
+    }
+    let edge_distance = (centre_of_mass[0] - lower[0])
+        .min(upper[0] - centre_of_mass[0])
+        .min(centre_of_mass[1] - lower[1])
+        .min(upper[1] - centre_of_mass[1]);
+    if edge_distance < 0. { return None; }
+    Some((edge_distance / (centre_of_mass[2] - lower[2])).atan().to_degrees())
+}
+
 struct Hit {
     at: f64,
     face: usize,
@@ -624,6 +644,21 @@ impl SolidResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tipping_angle_handles_symmetric_and_offset_centres() {
+        assert!((tipping_angle_deg([0., 0., 0.], [20., 20., 20.], [10., 10., 10.]).unwrap() - 45.).abs() < 1e-10);
+        let offset = tipping_angle_deg([0., 0., 0.], [20., 20., 20.], [15., 10., 10.]).unwrap();
+        assert!((offset - 26.565051177).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tipping_angle_rejects_invalid_geometry_and_com() {
+        assert!(tipping_angle_deg([0.; 3], [0., 20., 20.], [0., 10., 10.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [21., 10., 10.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [10., 10., 0.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [f64::NAN, 10., 10.]).is_none());
+    }
 
     /// Six faces of an axis-aligned box, two triangles each; face `2 * axis + side`.
     fn box_surface(size: Vec3) -> Vec<SurfaceTriangle> {
