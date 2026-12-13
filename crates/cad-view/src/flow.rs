@@ -127,10 +127,17 @@ pub struct Preview {
     visible: bool,
     message: Option<&'static str>,
     trajectories: Option<Trajectories>,
+    clearance: Option<(Inlet, Option<f64>)>,
 }
 
 impl Preview {
-    pub fn show(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        selected: Option<BodyId>,
+        kernel: &OcctKernel,
+    ) {
         let inlet = self
             .inlet
             .get_or_insert_with(|| default_inlet(doc, selected));
@@ -221,6 +228,26 @@ impl Preview {
                 "Direction [{:+.2}, {:+.2}, {:+.2}] · Animation slowed",
                 direction.x, direction.y, direction.z
             ));
+            let distance = match self.clearance {
+                Some((cached, distance)) if cached == *inlet => distance,
+                _ => {
+                    let distance = centreline_hit(doc, kernel, *inlet);
+                    self.clearance = Some((*inlet, distance));
+                    distance
+                }
+            };
+            if let Some(distance) = distance.filter(|distance| *distance <= inlet.length) {
+                if nearby_obstruction(distance, inlet.diameter) {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        format!("Nearby obstruction: {:.1} mm ahead", distance),
+                    );
+                } else {
+                    ui.weak(format!("Clear for at least {:.1} mm", inlet.length.min(distance)));
+                }
+            } else {
+                ui.weak(format!("Clear for at least {:.1} mm", inlet.length));
+            }
         }
     }
 
@@ -313,6 +340,7 @@ impl Preview {
         if !self.trajectories.as_ref().is_some_and(|cache| {
             cache.inlet == geometry && bodies().eq(cache.scene.iter().map(|(id, body)| (*id, body)))
         }) {
+            self.clearance = None;
             let mut lanes: Vec<_> = geometry
                 .lanes()
                 .into_iter()
@@ -392,6 +420,33 @@ impl Preview {
     }
 }
 
+fn nearby_obstruction(distance: f64, diameter: f64) -> bool {
+    distance.is_finite() && diameter.is_finite() && distance >= 0. && diameter > 0. && distance <= diameter
+}
+
+fn centreline_hit(doc: &Document, kernel: &OcctKernel, inlet: Inlet) -> Option<f64> {
+    let origin = DVec3::from_array(inlet.source);
+    let direction = inlet.direction();
+    let mut nearest: Option<f64> = None;
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        if !doc.is_body_shown(id) {
+            continue;
+        }
+        let evaluated = kernel.evaluate(body);
+        let Ok(solid) = evaluated.as_ref() else { continue };
+        let mesh = &solid.mesh.mesh;
+        for indices in &mesh.triangles {
+            let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
+            if let Some(distance) = ray_hit(origin, direction, triangle) {
+                if distance <= inlet.length && nearest.map_or(true, |current| distance < current) {
+                    nearest = Some(distance);
+                }
+            }
+        }
+    }
+    nearest
+}
+
 fn default_inlet(doc: &Document, selected: Option<BodyId>) -> Inlet {
     let (low, high) = selected
         .and_then(|id| doc.index_of(id))
@@ -459,5 +514,41 @@ mod tests {
         doc.delete(doc.id_at(1).unwrap());
         preview.lines(&doc, &kernel, view, 2.);
         assert!((preview.trajectories.as_ref().unwrap().lanes[0].1 - 10.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inlet_clearance_flags_nearby_wall_and_leaves_open_path_clear() {
+        let kernel = OcctKernel::default();
+        let mut inlet = Inlet {
+            source: [5., 0., 5.],
+            yaw_deg: 90.,
+            pitch_deg: 0.,
+            speed: 1.,
+            diameter: 4.,
+            length: 30.,
+        };
+        let mut wall = Document::default();
+        wall.add(Body::new([0., 2., 0.], [10., 3., 10.]).unwrap());
+        let distance = centreline_hit(&wall, &kernel, inlet).unwrap();
+        assert!((distance - 2.).abs() < 1e-6);
+        assert!(nearby_obstruction(distance, inlet.diameter));
+
+        inlet.source = [5., -20., 5.];
+        let mut open = Document::default();
+        open.add(Body::new([0., 0., 0.], [10., 10., 10.]).unwrap());
+        let distance = centreline_hit(&open, &kernel, inlet).unwrap();
+        assert!(!nearby_obstruction(distance, inlet.diameter));
+
+        let empty = Document::default();
+        assert_eq!(centreline_hit(&empty, &kernel, inlet), None);
+    }
+
+    #[test]
+    fn clearance_threshold_rejects_invalid_values_and_includes_boundary() {
+        assert!(nearby_obstruction(4., 4.));
+        assert!(!nearby_obstruction(4.01, 4.));
+        assert!(!nearby_obstruction(-1., 4.));
+        assert!(!nearby_obstruction(f64::NAN, 4.));
+        assert!(!nearby_obstruction(1., 0.));
     }
 }
