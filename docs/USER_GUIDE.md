@@ -42,7 +42,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Sweep | Toolbar or ⌘K | Choose a closed profile on a plane perpendicular to the path’s start. Choose a named open sketch path and apply. |
 | Pipe | Toolbar or ⌘K | Choose a named open sketch path and enter outside diameter and wall thickness. A wall of zero creates a solid rod. |
 | Sketch rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
-| Polygon | ⇧P | Set the number of sides, centre and outer radius of a closed sketch. |
+| Polygon | ⇧P | Choose 3–64 sides in the tool panel, click the centre, then click a point at the outer radius. The tool adds one closed sketch profile; type its radius in the panel for an exact size. |
 | Pattern | N | Mirror, repeat in a row, or distribute copies around an axis. |
 | Simulation | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow, run a tension case or estimate a body's tipping angle. |
 | Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |

@@ -1014,6 +1014,28 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     let hex = polygon_corners([0.; 3], [10., 0., 0.], up, 6).unwrap();
     assert_eq!(hex.len(), 6);
     assert!((hex[1][0] - 5.).abs() < 1e-9 && (hex[1][1] - 75f64.sqrt()).abs() < 1e-9);
+    let side_lengths: Vec<f64> = (0..hex.len())
+        .map(|i| distance(hex[i], hex[(i + 1) % hex.len()]))
+        .collect();
+    assert!(side_lengths
+        .iter()
+        .all(|length| (length - side_lengths[0]).abs() < 1e-9));
+    let polygon_curves: Vec<Curve> = (0..hex.len())
+        .map(|i| Curve::Line {
+            a: hex[i],
+            b: hex[(i + 1) % hex.len()],
+        })
+        .collect();
+    let mut polygon_doc = Document::default();
+    polygon_doc.sketch(polygon_curves).unwrap();
+    let loops = closed_loops(&polygon_doc.visible_curves());
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].outline().len(), 6);
+    assert!(polygon_corners([0.; 3], [10., 0., 0.], up, 0).is_none());
+    assert!(polygon_corners([0.; 3], [10., 0., 0.], up, 1).is_none());
+    assert!(polygon_corners([0.; 3], [10., 0., 0.], up, 2).is_none());
+    assert!(polygon_corners([0.; 3], [10., 0., 0.], up, 65).is_none());
+    assert!(polygon_corners([0.; 3], [0.; 3], up, 6).is_none());
 
     // A square with a circle inside extrudes as a washer-like plate.
     let kernel = OcctKernel::default();
