@@ -820,4 +820,26 @@ meta 0 1 Heater
         assert_eq!(layer, Some(hot[2]));
         assert_eq!(probe, Some(hot));
     }
+
+    /// Timing only: `cargo test --release -p cad-view perf_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing: run on its own in a release build"]
+    fn perf_heat_field_solve_on_an_enclosure() {
+        let doc = cad_io::decode(FIXTURE).unwrap();
+        let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let enclosure = scene[0].0;
+        let heater = scene[1].0;
+        let panel = Panel {
+            scene,
+            watts: HashMap::from([(heater, 1.)]),
+            ..Panel::default()
+        };
+        let kernel = crate::plop_seam_tests::kernel();
+        let ctx = egui::Context::default();
+        crate::perf_timing_tests::report("heat field solve (30x20x15 grid, whole job)", || {
+            let job = panel.start(enclosure, &kernel, &ctx).unwrap();
+            let result = job.receiver.recv_timeout(Duration::from_secs(600)).unwrap().unwrap();
+            assert!(result.field.converged);
+        });
+    }
 }

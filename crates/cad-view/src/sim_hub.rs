@@ -222,6 +222,27 @@ pub(crate) fn scene_signature(bodies: &impl std::fmt::Debug) -> u64 {
     hasher.finish()
 }
 
+/// The scene signature of a document, worked out again only when its bodies
+/// change (the Debug text is large, so hashing it every frame is slow).
+#[derive(Default)]
+pub(crate) struct SceneSignature {
+    cached: Option<(u64, u64)>,
+}
+
+impl SceneSignature {
+    pub fn of(&mut self, doc: &cad_model::Document) -> u64 {
+        let revision = doc.bodies_revision();
+        match self.cached {
+            Some((seen, signature)) if seen == revision => signature,
+            _ => {
+                let signature = scene_signature(&doc.bodies());
+                self.cached = Some((revision, signature));
+                signature
+            }
+        }
+    }
+}
+
 /// What the overview remembers about each sim.
 #[derive(Default)]
 pub(crate) struct Hub {
@@ -341,6 +362,28 @@ mod tests {
         assert_eq!(hub.status(Sim::Tension, 2), Status::OutOfDate);
         hub.record(Sim::Tension, 2, &Verdict::new(Level::Ok, "y"));
         assert_eq!(hub.status(Sim::Tension, 2), Status::UpToDate);
+    }
+
+    #[test]
+    fn cached_signature_matches_the_fresh_one_through_edits_and_undo() {
+        let body = cad_model::Body::new([0.; 3], [2.; 3]).unwrap();
+        let mut doc = cad_model::Document::from_bodies(vec![body.clone()]);
+        let mut cache = SceneSignature::default();
+        let fresh = |d: &cad_model::Document| scene_signature(&d.bodies());
+        let first = cache.of(&doc);
+        assert_eq!(first, fresh(&doc));
+        assert_eq!(cache.of(&doc), first);
+        doc.add(cad_model::Body::new([5., 0., 0.], [3.; 3]).unwrap());
+        let added = cache.of(&doc);
+        assert_eq!(added, fresh(&doc));
+        assert_ne!(added, first);
+        assert!(doc.undo());
+        assert_eq!(cache.of(&doc), first);
+        assert!(doc.redo());
+        assert_eq!(cache.of(&doc), added);
+        // A different document with the same revision count never reuses the old answer.
+        let other = cad_model::Document::from_bodies(vec![cad_model::Body::new([0.; 3], [9.; 3]).unwrap()]);
+        assert_eq!(cache.of(&other), fresh(&other));
     }
 
     #[test]

@@ -48,6 +48,8 @@ mod outliner;
 mod plop_seam_tests;
 #[cfg(test)]
 mod weld_speed_tests;
+#[cfg(test)]
+mod perf_timing_tests;
 mod part_tester;
 mod print;
 mod print_preview;

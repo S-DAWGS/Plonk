@@ -28,6 +28,11 @@ pub(crate) fn example_scenes() -> Vec<PathBuf> {
     scenes
 }
 
+/// A fresh Open CASCADE kernel, for tests that only need to time or compare it.
+pub(crate) fn kernel() -> cad_occt::OcctKernel {
+    cad_occt::OcctKernel::default()
+}
+
 pub(crate) fn open(path: &Path) -> Document {
     let text = std::fs::read_to_string(path).unwrap();
     cad_io::decode(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
