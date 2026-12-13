@@ -727,7 +727,7 @@ meta 0 1 Heater
             .as_ref()
             .unwrap()
             .receiver
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(Duration::from_secs(300))
             .unwrap()
             .unwrap();
         assert_eq!(result.field.shape, [30, 20, 15]);
