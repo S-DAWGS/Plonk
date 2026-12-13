@@ -219,6 +219,10 @@ pub(crate) struct Editor {
     led_supply: f64,
     led_ma: f64,
     led_vf: Option<(String, f64)>,
+    divider_supply: f64,
+    divider_target: f64,
+    divider_top: f64,
+    divider_bottom: f64,
     repeat_placement: bool,
     frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
@@ -281,6 +285,10 @@ impl Default for Editor {
             led_supply: 5.,
             led_ma: 10.,
             led_vf: None,
+            divider_supply: 5.,
+            divider_target: 2.5,
+            divider_top: 10_000.,
+            divider_bottom: 10_000.,
             repeat_placement: false,
             frame_bounds: EMPTY_FRAME,
             zoom: 1.,
@@ -1222,6 +1230,8 @@ impl Editor {
                     }
                     ui.separator();
                     self.selection_card(ui);
+                    ui.separator();
+                    self.divider_helper(ui);
                     if self.testing {
                         ui.separator();
                         self.test_panel(ui);
@@ -1275,6 +1285,47 @@ impl Editor {
         egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, &issues));
         self.keys_window(ctx);
         request
+    }
+
+    /// Check a two-resistor divider and show nearby E12 pairs.
+    fn divider_helper(&mut self, ui: &mut egui::Ui) {
+        use cad_sch::led;
+        ui.strong("Voltage divider");
+        ui.weak("Rtop from supply, Rbottom to ground");
+        egui::Grid::new("divider-helper").num_columns(2).show(ui, |ui| {
+            ui.label("Supply");
+            ui.add(egui::DragValue::new(&mut self.divider_supply).speed(0.1).clamp_range(0.01..=60.0).suffix(" V"));
+            ui.end_row();
+            ui.label("Target output");
+            ui.add(egui::DragValue::new(&mut self.divider_target).speed(0.1).clamp_range(0.0..=60.0).suffix(" V"));
+            ui.end_row();
+            ui.label("Rtop");
+            ui.add(egui::DragValue::new(&mut self.divider_top).speed(100.0).clamp_range(1.0..=10_000_000.0).suffix(" Ω"));
+            ui.end_row();
+            ui.label("Rbottom");
+            ui.add(egui::DragValue::new(&mut self.divider_bottom).speed(100.0).clamp_range(1.0..=10_000_000.0).suffix(" Ω"));
+            ui.end_row();
+        });
+        match led::divider_output(self.divider_supply, self.divider_top, self.divider_bottom) {
+            Some(output) => ui.label(format!("Calculated output: {output:.3} V")),
+            None => ui.colored_label(Color32::from_rgb(240, 170, 90), "Enter positive resistor values and a finite supply."),
+        };
+        match led::divider_picks(self.divider_supply, self.divider_target, 3) {
+            Err(message) => { ui.colored_label(Color32::from_rgb(240, 170, 90), message); }
+            Ok(picks) => {
+                for (index, pick) in picks.iter().enumerate() {
+                    ui.label(format!(
+                        "{}{}: {} / {} → {:.3} V",
+                        if index == 0 { "Closest · " } else { "" },
+                        index + 1,
+                        led::ohms_text(pick.top_ohms),
+                        led::ohms_text(pick.bottom_ohms),
+                        pick.output_v
+                    ));
+                }
+                ui.weak("E12 picks; unloaded output, before circuit load.");
+            }
+        }
     }
 
     /// Lay the symbols out neatly and redraw the wires, as one undo step.

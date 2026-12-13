@@ -102,6 +102,8 @@ In **Multimeter**, choose **Red probe** and click a pin, then choose **Black pro
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
 
+The schematic sidebar also has a **Voltage divider** helper. Enter the supply and target output to see the unloaded divider voltage and three nearby E12 resistor pairs. Rtop goes from supply to output; Rbottom goes from output to ground. A connected load changes the output voltage, so use this as a starting point and account for the load when choosing values.
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
