@@ -1026,6 +1026,10 @@ impl Panel {
             ui.label("at");
             ui.add(egui::DragValue::new(&mut self.spool_sgd).prefix("S$").suffix(" / kg").speed(0.5).clamp_range(1. ..=500.));
         });
+        if layers == 0 {
+            ui.weak("No layers to preview.");
+            return;
+        }
         ui.horizontal(|ui| {
             let play = if self.preview.playing { "Pause" } else { "Play" };
             if ui.button(play).clicked() {
@@ -1034,8 +1038,19 @@ impl Panel {
                 }
                 self.preview.playing = !self.preview.playing;
             }
-            ui.add(egui::Slider::new(&mut self.preview.layer, 1..=layers.max(1)).text(format!("of {layers}")))
-                .on_hover_text("Layers shown: drag to see inside the print");
+            ui.add(egui::Slider::new(&mut self.preview.layer, 1..=layers).text(format!("of {layers}")))
+                .on_hover_text("Drag to choose a layer");
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("First layer").clicked() {
+                self.preview.first_layer();
+            }
+            ui.checkbox(&mut self.preview.solo_layer, "This layer only");
+            if let Some(z) = self.preview.layer_z() {
+                ui.label(format!("Print Z: {z} mm"));
+            } else {
+                ui.weak("No extrusion on this layer.");
+            }
         });
         ui.horizontal_wrapped(|ui| {
             for kind in Kind::SHOWN {

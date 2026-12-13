@@ -343,8 +343,9 @@ pub struct Preview {
     pub bodies: Vec<BodyId>,
     /// Shift from the printer's bed to model space.
     shift: [f64; 3],
-    /// Layers shown: 1 to this many.
+    /// The selected layer, numbered from 1.
     pub layer: usize,
+    pub solo_layer: bool,
     pub playing: bool,
     /// Kinds switched off in the legend.
     pub hidden: Vec<Kind>,
@@ -365,7 +366,20 @@ impl Preview {
         self.layer = prepared.toolpath.layers.len();
         self.bodies = bodies;
         self.toolpath = Some(prepared.toolpath);
+        self.solo_layer = false;
         self.playing = false;
+    }
+
+    pub fn first_layer(&mut self) {
+        self.layer = usize::from(self.toolpath.as_ref().is_some_and(|path| !path.layers.is_empty()));
+        self.playing = false;
+    }
+
+    /// The selected layer's extrusion height in printer coordinates.
+    pub fn layer_z(&self) -> Option<f64> {
+        let path = self.toolpath.as_ref()?;
+        let index = self.layer.min(path.layers.len()).checked_sub(1)?;
+        path.layers[index].first().map(|segment| segment.a[2])
     }
 
     /// Hide a body while its toolpath is on show.
@@ -420,13 +434,15 @@ impl Preview {
 
     fn toolpath_lines(&self, path: &Toolpath, view: View) -> Vec<Line> {
         let shown = self.layer.min(path.layers.len());
+        let start = if self.solo_layer { shown.saturating_sub(1) } else { 0 };
+        let layers = &path.layers[start..shown];
         // Keep it quick: far below the current layer, draw only some layers.
-        let total: usize = path.layers[..shown].iter().map(Vec::len).sum();
+        let total: usize = layers.iter().map(Vec::len).sum();
         let every = (total / 150_000).max(1);
         let mut lines = Vec::new();
-        for (index, layer) in path.layers[..shown].iter().enumerate() {
-            let top = index + 1 == shown;
-            if !top && index + 8 < shown && index % every != 0 {
+        for (index, layer) in layers.iter().enumerate() {
+            let top = index + 1 == layers.len();
+            if !top && index + 8 < layers.len() && index % every != 0 {
                 continue;
             }
             for s in layer.iter().filter(|s| !self.hidden.contains(&s.kind)) {
@@ -471,6 +487,7 @@ pub fn body_triangles(kernel: &OcctKernel, body: &cad_model::Body) -> Vec<[[f64;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::Camera;
     use cad_model::Body;
 
     const SAMPLE: &str = ";FLAVOR:Marlin
@@ -527,17 +544,69 @@ G1 X110 Y105 E5
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
         let id = doc.ids().next().unwrap();
-        let mut preview = Preview { playing: true, layer: 99, ..Preview::default() };
+        let mut preview = Preview { playing: true, solo_layer: true, layer: 99, ..Preview::default() };
         assert!(!preview.hides(id));
         let prepared = prepare(SAMPLE, Some(([0.; 3], [20., 10., 5.])));
         preview.show(vec![id], prepared.clone());
         assert_eq!(preview.layer, 2);
         assert!(!preview.playing);
+        assert!(!preview.solo_layer);
         assert!(preview.hides(id));
         assert_eq!(preview.shift, prepared.shift);
         assert_eq!(preview.toolpath, Some(prepared.toolpath));
         preview.toolpath = None;
         assert!(!preview.hides(id));
+    }
+
+    #[test]
+    fn first_layer_jumps_to_the_bottom_and_pauses_playback() {
+        let mut preview = Preview::default();
+        preview.show(Vec::new(), prepare(SAMPLE, None));
+        preview.playing = true;
+        preview.solo_layer = true;
+        preview.first_layer();
+        preview.tick();
+
+        assert_eq!(preview.layer, 1);
+        assert_eq!(preview.layer_z(), Some(0.2));
+        assert!(!preview.playing);
+        assert!(preview.solo_layer);
+    }
+
+    #[test]
+    fn solo_layer_draws_only_the_selected_layer_and_respects_filters() {
+        let mut preview = Preview::default();
+        preview.show(Vec::new(), prepare(SAMPLE, Some(([0.; 3], [20., 10., 5.]))));
+        let view = View::new(&[], &Camera::default(), 1.);
+
+        let path = preview.toolpath.as_ref().unwrap();
+        assert_eq!(preview.toolpath_lines(path, view).len(), 5);
+        preview.solo_layer = true;
+        let lines = preview.toolpath_lines(path, view);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].color, Kind::Infill.colour());
+        assert_eq!(lines[1].color, Kind::InnerWall.colour());
+        assert_eq!(lines[0].a, view.project([1., 1., 0.4 - 0.1]));
+        assert_eq!(preview.layer_z(), Some(0.4));
+
+        preview.hidden.push(Kind::Infill);
+        let lines = preview.toolpath_lines(path, view);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].color, Kind::InnerWall.colour());
+        assert_eq!(preview.layer_z(), Some(0.4));
+    }
+
+    #[test]
+    fn an_empty_solo_layer_has_no_lines_or_extrusion_height() {
+        let mut prepared = prepare(SAMPLE, None);
+        prepared.toolpath.layers.push(Vec::new());
+        let mut preview = Preview::default();
+        preview.show(Vec::new(), prepared);
+        preview.solo_layer = true;
+        let view = View::new(&[], &Camera::default(), 1.);
+
+        assert!(preview.toolpath_lines(preview.toolpath.as_ref().unwrap(), view).is_empty());
+        assert_eq!(preview.layer_z(), None);
     }
 
     #[test]
