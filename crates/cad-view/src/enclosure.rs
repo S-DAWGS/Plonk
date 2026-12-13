@@ -216,31 +216,33 @@ impl EnclosurePanel {
                 }
             });
 
-        egui::CollapsingHeader::new("Lid lip").show(ui, |ui| {
-            ui.label(RichText::new(format!(
-                "A rim under the lid that drops inside the box, {:.2} mm from the walls ({material}).",
-                enclosure::lip_gap(allowance)
-            )).weak());
-            ui.horizontal(|ui| {
-                ui.label("Width");
-                ui.add(egui::DragValue::new(&mut self.lip_width).speed(0.05).suffix(" mm").clamp_range(0.6..=5.0));
-                ui.label("Depth");
-                ui.add(egui::DragValue::new(&mut self.lip_depth).speed(0.05).suffix(" mm").clamp_range(0.5..=10.0));
-            });
-            let lid = self.lid;
-            let base = target.as_ref().map(|t| t.body);
-            match (base, lid) {
-                (Some(base), Some(lid)) if base != lid => {
-                    if ui.button(format!("Add lip to {}", name(lid))).clicked() {
-                        let bodies = (body(doc, base), body(doc, lid));
-                        let feature = enclosure::lip(&bodies.0, &bodies.1, self.lip_width, self.lip_depth, allowance);
-                        apply = Some((lid, feature.map(|f| vec![f]), "Added a lid lip".into()));
+        crate::calm::advanced(ui, "enc-lip", |ui| {
+            egui::CollapsingHeader::new("Lid lip").show(ui, |ui| {
+                ui.label(RichText::new(format!(
+                    "A rim under the lid that drops inside the box, {:.2} mm from the walls ({material}).",
+                    enclosure::lip_gap(allowance)
+                )).weak());
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(egui::DragValue::new(&mut self.lip_width).speed(0.05).suffix(" mm").clamp_range(0.6..=5.0));
+                    ui.label("Depth");
+                    ui.add(egui::DragValue::new(&mut self.lip_depth).speed(0.05).suffix(" mm").clamp_range(0.5..=10.0));
+                });
+                let lid = self.lid;
+                let base = target.as_ref().map(|t| t.body);
+                match (base, lid) {
+                    (Some(base), Some(lid)) if base != lid => {
+                        if ui.button(format!("Add lip to {}", name(lid))).clicked() {
+                            let bodies = (body(doc, base), body(doc, lid));
+                            let feature = enclosure::lip(&bodies.0, &bodies.1, self.lip_width, self.lip_depth, allowance);
+                            apply = Some((lid, feature.map(|f| vec![f]), "Added a lid lip".into()));
+                        }
+                    }
+                    _ => {
+                        ui.label(RichText::new("Pick a face on the box, and choose the lid under Drill lid.").weak());
                     }
                 }
-                _ => {
-                    ui.label(RichText::new("Pick a face on the box, and choose the lid under Drill lid.").weak());
-                }
-            }
+            });
         });
 
         let wall = target.as_ref().map_or(2., |t| t.wall);
@@ -280,92 +282,96 @@ impl EnclosurePanel {
             }
         });
 
-        egui::CollapsingHeader::new("Mounting slot").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Width");
-                ui.add(
-                    egui::DragValue::new(&mut self.slot_width)
-                        .speed(0.05)
-                        .suffix(" mm")
-                        .clamp_range(0.5..=200.0),
-                );
-                ui.label("Overall length");
-                ui.add(
-                    egui::DragValue::new(&mut self.slot_length)
-                        .speed(0.1)
-                        .suffix(" mm")
-                        .clamp_range(0.5..=200.0),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut self.slot_direction,
-                    SlotDirection::Horizontal,
-                    "Horizontal",
-                );
-                ui.selectable_value(
-                    &mut self.slot_direction,
-                    SlotDirection::Vertical,
-                    "Vertical",
-                );
-            });
-            ui.label("Offset from face centre");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.slot_offset[0])
-                        .speed(0.1)
-                        .prefix("Horizontal ")
-                        .suffix(" mm"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.slot_offset[1])
-                        .speed(0.1)
-                        .prefix("Vertical ")
-                        .suffix(" mm"),
-                );
-            });
-            if let Some(t) = target.as_ref() {
-                if ui.button("Cut mounting slot").clicked() {
-                    let cut = enclosure::mounting_slot(
-                        &t.face,
-                        self.slot_offset,
-                        self.slot_width,
-                        self.slot_length,
-                        self.slot_direction,
-                        depth,
+        crate::calm::advanced(ui, "enc-slot", |ui| {
+            egui::CollapsingHeader::new("Mounting slot").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_width)
+                            .speed(0.05)
+                            .suffix(" mm")
+                            .clamp_range(0.5..=200.0),
                     );
-                    apply = Some((t.body, cut.map(|f| vec![f]), "Cut a mounting slot".into()));
-                }
-            }
-        });
-        egui::CollapsingHeader::new("Snap-fit clip").show(ui, |ui| {
-            ui.label(RichText::new("A cantilever hook standing off the picked wall, to catch a lid.").weak());
-            ui.horizontal(|ui| {
-                for (label, value, low) in [
-                    ("Length", &mut self.snap.length, 3.0),
-                    ("Thick", &mut self.snap.thickness, 0.4),
-                    ("Width", &mut self.snap.width, 1.0),
-                    ("Hook", &mut self.snap.hook, 0.2),
-                ] {
-                    ui.label(label);
-                    ui.add(egui::DragValue::new(value).speed(0.05).suffix(" mm").clamp_range(low..=50.0));
+                    ui.label("Overall length");
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_length)
+                            .speed(0.1)
+                            .suffix(" mm")
+                            .clamp_range(0.5..=200.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.slot_direction,
+                        SlotDirection::Horizontal,
+                        "Horizontal",
+                    );
+                    ui.selectable_value(
+                        &mut self.slot_direction,
+                        SlotDirection::Vertical,
+                        "Vertical",
+                    );
+                });
+                ui.label("Offset from face centre");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_offset[0])
+                            .speed(0.1)
+                            .prefix("Horizontal ")
+                            .suffix(" mm"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_offset[1])
+                            .speed(0.1)
+                            .prefix("Vertical ")
+                            .suffix(" mm"),
+                    );
+                });
+                if let Some(t) = target.as_ref() {
+                    if ui.button("Cut mounting slot").clicked() {
+                        let cut = enclosure::mounting_slot(
+                            &t.face,
+                            self.slot_offset,
+                            self.slot_width,
+                            self.slot_length,
+                            self.slot_direction,
+                            depth,
+                        );
+                        apply = Some((t.body, cut.map(|f| vec![f]), "Cut a mounting slot".into()));
+                    }
                 }
             });
-            let strain = self.snap.strain_percent();
-            let text = format!("Bending strain at full deflection: {strain:.1}% (ε = 1.5·t·h / L²)");
-            if self.snap.too_strained() {
-                ui.colored_label(
-                    Color32::from_rgb(255, 191, 0),
-                    format!("{text}. Above {PLA_STRAIN_LIMIT_PCT:.0}% PLA may crack: make it longer or thinner, or the hook smaller."),
-                );
-            } else {
-                ui.label(RichText::new(text).weak());
-            }
-            if let Some(t) = target.as_ref() {
-                if ui.button("Add clip").clicked() {
-                    apply = Some((t.body, enclosure::snap_fit(&t.face, self.offset, &self.snap), "Added a snap-fit clip".into()));
+        });
+        crate::calm::advanced(ui, "enc-snap", |ui| {
+            egui::CollapsingHeader::new("Snap-fit clip").show(ui, |ui| {
+                ui.label(RichText::new("A cantilever hook standing off the picked wall, to catch a lid.").weak());
+                ui.horizontal(|ui| {
+                    for (label, value, low) in [
+                        ("Length", &mut self.snap.length, 3.0),
+                        ("Thick", &mut self.snap.thickness, 0.4),
+                        ("Width", &mut self.snap.width, 1.0),
+                        ("Hook", &mut self.snap.hook, 0.2),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(value).speed(0.05).suffix(" mm").clamp_range(low..=50.0));
+                    }
+                });
+                let strain = self.snap.strain_percent();
+                let text = format!("Bending strain at full deflection: {strain:.1}% (ε = 1.5·t·h / L²)");
+                if self.snap.too_strained() {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 191, 0),
+                        format!("{text}. Above {PLA_STRAIN_LIMIT_PCT:.0}% PLA may crack: make it longer or thinner, or the hook smaller."),
+                    );
+                } else {
+                    ui.label(RichText::new(text).weak());
                 }
-            }
+                if let Some(t) = target.as_ref() {
+                    if ui.button("Add clip").clicked() {
+                        apply = Some((t.body, enclosure::snap_fit(&t.face, self.offset, &self.snap), "Added a snap-fit clip".into()));
+                    }
+                }
+            });
         });
 
         egui::CollapsingHeader::new("Cable openings").show(ui, |ui| {

@@ -860,10 +860,12 @@ impl Panel {
         ui.add_space(6.);
         ui.group(|ui| self.orient_ui(ui, doc, kernel, selected));
         ui.add_space(4.);
-        ui.collapsing("Printer calibration", |ui| {
-            if crate::calibration::ui(ui) {
-                self.make_kit = true;
-            }
+        crate::calm::advanced(ui, "print-calibration", |ui| {
+            ui.collapsing("Printer calibration", |ui| {
+                if crate::calibration::ui(ui) {
+                    self.make_kit = true;
+                }
+            });
         });
     }
 
@@ -910,7 +912,7 @@ impl Panel {
                     ui.add(egui::DragValue::new(v).speed(1.).clamp_range(CUSTOM_BED_RANGE).suffix(" mm").custom_parser(crate::params::parse));
                 }
             });
-            ui.horizontal(|ui| {
+            crate::calm::advanced(ui, "print-bed-name", |ui| { ui.horizontal(|ui| {
                 ui.label("Bed name");
                 ui.add(egui::TextEdit::singleline(&mut self.bed_name).desired_width(115.));
                 let exists = self.beds.custom.iter().any(|(name, _)| name == self.bed_name.trim());
@@ -921,7 +923,7 @@ impl Panel {
                         Err(error) => self.bed_message = Some(error.into()),
                     }
                 }
-            });
+            }); });
         }
         if let Some(message) = &self.bed_message {
             ui.label(message);
@@ -948,11 +950,13 @@ impl Panel {
                 self.tilt = [90., 0.];
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("X");
-            ui.add(egui::DragValue::new(&mut self.tilt[0]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
-            ui.label("Y");
-            ui.add(egui::DragValue::new(&mut self.tilt[1]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
+        crate::calm::advanced(ui, "print-tilt-xy", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("X");
+                ui.add(egui::DragValue::new(&mut self.tilt[0]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
+                ui.label("Y");
+                ui.add(egui::DragValue::new(&mut self.tilt[1]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
+            });
         });
         if self.tilt != before {
             // The old toolpath was sliced the other way up.

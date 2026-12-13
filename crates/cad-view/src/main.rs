@@ -1,5 +1,6 @@
 mod align;
 mod animation;
+mod calm;
 mod ar_export;
 mod benchbrick_plumbing;
 mod board;
@@ -322,6 +323,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut show_roadmap = false;
     let mut show_layers = true;
     let mut show_inspector = true;
+    // Calm mode and Simple/Full detail, saved in ui.txt.
+    let mut look = calm::Ui::load(&recovery::application_data());
     let mut modeling = modeling::Modeling::default();
     #[cfg(target_os = "macos")]
     if let Some(error) = finder_setup_error {
@@ -536,6 +539,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Perspective => camera.perspective = true,
                 Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
                 Menu::CustomiseToolbar => shelf.customising = true,
+                Menu::CalmMode => {
+                    look.toggle_calm();
+                    let _ = look.save(&recovery::application_data());
+                }
+                Menu::DetailSimple | Menu::DetailFull => {
+                    look.detail = if command == Menu::DetailSimple {
+                        calm::Detail::Simple
+                    } else {
+                        calm::Detail::Full
+                    };
+                    let _ = look.save(&recovery::application_data());
+                }
                 Menu::ExportRender => render_panel.open = true,
                 Menu::EngineOcct | Menu::EnginePlop => {
                     let engine = if command == Menu::EnginePlop {
@@ -1187,6 +1202,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                     }
+                    // Backslash: calm mode, hide or show every panel.
+                    if key == "\\" && !held.super_key() && !held.control_key() && !held.alt_key() {
+                        look.toggle_calm();
+                        let _ = look.save(&recovery::application_data());
+                        window.request_redraw();
+                        return;
+                    }
                     // Space starts the last tool again, when no
                     // tool is running.
                     if key == " " && !held.super_key() && !modeling.active() {
@@ -1284,6 +1306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_title(&title);
                     }
                 let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                        calm::set_detail(ctx, look.detail);
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
                         roadmap::show(ctx, &mut show_roadmap);
@@ -1347,7 +1370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let result = render_studio::render(&job, &kernel);
                         render_panel.finish(ctx, result);
                     }
-                    if print_panel.open || print_panel.busy() {
+                    if (print_panel.open && !look.calm) || print_panel.busy() {
                         start_slice =
                             print_panel.draw(ctx, &doc, &kernel, &inspector.all(&doc));
                     }
@@ -1355,14 +1378,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         animator.open = false;
                         animator.stop();
                     }
-                    let controls = modeling.toolbar(
-                        ctx,
-                        simulation.open,
-                        animator.open,
-                        print_panel.workspace,
-                        [show_layers, show_inspector],
-                        [doc.can_undo(), doc.can_redo()],
-                    );
+                    calm::set_detail(ctx, look.detail);
+                    let controls = if look.calm {
+                        calm::hint(ctx);
+                        Default::default()
+                    } else {
+                        modeling.toolbar(
+                            ctx,
+                            simulation.open,
+                            animator.open,
+                            print_panel.workspace,
+                            [show_layers, show_inspector],
+                            [doc.can_undo(), doc.can_redo()],
+                        )
+                    };
                     if controls.layers {
                         show_layers = !show_layers;
                     }
@@ -1373,7 +1402,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         simulation.open = false;
                         simulation.inlet.cancel_pick();
                     }
-                    reopen_recovery = modeling.status_bar(ctx, preview_error.as_deref(), &displayed_autosave);
+                    reopen_recovery = !look.calm
+                        && modeling.status_bar(ctx, preview_error.as_deref(), &displayed_autosave);
                     // Before the tool panel: Enter in the Tab box applies this frame.
                     modeling.quick_box(ctx, &mut doc, &kernel, workspace);
                     if animator.open {
@@ -1383,6 +1413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (motion.open || fits.open || enclosure_tools.open) && !simulation.open;
                     // The 3D Print workspace has its own side panel.
                     if !print_panel.workspace
+                        && !look.calm
                         && (show_inspector
                             || simulation.open
                             || modeling.active()
@@ -1523,7 +1554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let old_plane = doc.active_workplane().map(|p| (p.axis(), p.offset()));
                     // 3D Print keeps one slim side panel: no layers list.
-                    if let Some(id) = (show_layers && !print_panel.workspace)
+                    if let Some(id) = (look.shows(show_layers) && !print_panel.workspace)
                         .then(|| {
                             outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
                         })
@@ -1565,7 +1596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(supported) = drop_hover {
                         mesh_import::drop_hint(ctx, workspace, supported);
                     }
-                    if !simulation.open && !animator.open && !print_panel.workspace {
+                    if !simulation.open && !animator.open && !print_panel.workspace && !look.calm {
                         let picked = toolbox::Picked {
                             body: inspector.selected().is_some(),
                             face: inspector.selected_face().is_some(),
@@ -1760,6 +1791,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = display_mode.next();
                     } else if action == Action::CustomiseToolbar {
                         shelf.customising = true;
+                    } else if matches!(action, Action::CalmMode | Action::DetailSimple | Action::DetailFull) {
+                        match action {
+                            Action::CalmMode => look.toggle_calm(),
+                            Action::DetailSimple => look.detail = calm::Detail::Simple,
+                            _ => look.detail = calm::Detail::Full,
+                        }
+                        let _ = look.save(&recovery::application_data());
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -2534,7 +2572,8 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender
+        | Action::CalmMode | Action::DetailSimple | Action::DetailFull => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

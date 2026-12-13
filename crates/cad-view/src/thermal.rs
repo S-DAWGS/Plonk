@@ -322,20 +322,27 @@ impl Panel {
                 input(ui, "Room", &mut self.ambient_c, " °C", 0.5);
                 input(ui, "Low vents", &mut self.low_vents_mm2, " mm²", 1.);
                 input(ui, "High vents", &mut self.high_vents_mm2, " mm²", 1.);
-                input(ui, "Vent height apart", &mut self.vent_rise_mm, " mm", 0.5);
-                input(ui, "Fan rated", &mut self.fan_cfm, " CFM", 0.1);
-                ui.label("Estimated fan flow");
-                ui.weak(format!(
-                    "{:.1} CFM (2 m/s vent-area heuristic)",
-                    estimated_fan_flow_cfm(
-                        self.fan_cfm,
-                        self.low_vents_mm2,
-                        self.high_vents_mm2,
-                    )
-                ));
-                input(ui, "Wind outside", &mut self.wind_m_s, " m/s", 0.05);
                 input(ui, "Part temperature limit", &mut self.target_c, " °C", 0.5);
             });
+        crate::calm::advanced(ui, "heat-airflow", |ui| {
+            egui::Grid::new("heat-airflow")
+                .num_columns(2)
+                .min_col_width(98.)
+                .show(ui, |ui| {
+                    input(ui, "Vent height apart", &mut self.vent_rise_mm, " mm", 0.5);
+                    input(ui, "Fan rated", &mut self.fan_cfm, " CFM", 0.1);
+                    ui.label("Estimated fan flow");
+                    ui.weak(format!(
+                        "{:.1} CFM (2 m/s vent-area heuristic)",
+                        estimated_fan_flow_cfm(
+                            self.fan_cfm,
+                            self.low_vents_mm2,
+                            self.high_vents_mm2,
+                        )
+                    ));
+                    input(ui, "Wind outside", &mut self.wind_m_s, " m/s", 0.05);
+                });
+        });
         for value in [
             &mut self.low_vents_mm2,
             &mut self.high_vents_mm2,
