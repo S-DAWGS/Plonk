@@ -76,6 +76,7 @@ menu_commands! {
     DetailSimple = 61,
     DetailFull = 62,
     Settings = 63,
+    ResetPanels = 64,
     KeyboardShortcuts = 57,
     EngineOcct = 50,
     EnginePlop = 51,

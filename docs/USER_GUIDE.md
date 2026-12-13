@@ -207,6 +207,10 @@ Both tools add one body and keep the source sketches. Undo removes the solid in 
 
 Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
 
+## Move, float or hide panels
+
+Every side panel (Layers, Inspector, Simulation) has a small **⋯** button at the top. Choose **Dock left**, **Dock right**, **Float** (a window you can drag and resize) or **Hide**. To bring a hidden panel back, use View → Layers or Inspector (or ⌘K "Show or hide ..."). Your choices and panel widths are saved in `panels.txt` in the Plonk data folder, one line per panel, for example `Inspector right 320` or `Layers float 40 80 280 500`. Calm mode hides the panels and brings them back where they were. View → **Reset panel layout** (or ⌘K "Reset panel layout") puts everything back to the default.
+
 ## Calm mode and Detail level
 
 **Calm mode** hides every side panel, toolbar and the status bar so only your model is left, with a small hint at the bottom. Press `\`, choose View → Calm Mode, or press ⌘K and type "calm". Press it again and every panel comes back exactly as you left it.

@@ -71,15 +71,17 @@ impl Outliner {
         kernel: &cad_occt::OcctKernel,
         selected: Option<BodyId>,
         scene: Option<&Path>,
+        dock: &mut crate::panel_dock::Layout,
     ) -> Option<BodyId> {
         let mut clicked = None;
-        egui::SidePanel::left("outliner")
-            .default_width(200.)
-            .width_range(185. ..=320.)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(crate::theme::sidebar_frame(ctx))
-            .show(ctx, |ui| {
+        crate::panel_dock::show(
+            ctx,
+            dock,
+            crate::panel_dock::Panel::Layers,
+            200.,
+            185. ..=320.,
+            crate::theme::sidebar_frame(ctx),
+            |ui| {
                 ui.horizontal(|ui| {
                     for (tab, name) in [(Tab::Layers, "Layers"), (Tab::History, "History"), (Tab::Params, "Sizes")] {
                         let text = RichText::new(name).size(13.5);
@@ -172,7 +174,8 @@ impl Outliner {
                             ui.add_space(4.);
                         }
                     });
-            });
+            },
+        );
         // The row being dragged follows the pointer.
         if let (Some(payload), Some(at)) = (
             egui::DragAndDrop::payload::<Dragged>(ctx),
