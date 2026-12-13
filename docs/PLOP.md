@@ -155,7 +155,20 @@ First slice (done):
     below) and `offscreen.rs` becomes a 3-line edit. Left alone for now so the
     one construction point is designed once.
 
-### What's left (after slice 8: 303 lines)
+- Ninth slice (done): one construction point, `engine_setting.rs`.
+  - `engine_setting::make_engine(Engine) -> Box<dyn Plop>` for code that only
+    needs the trait, `make_kernel(Engine) -> Kernel` for the app's engine
+    holder, and `Kernel`, a type alias for `OcctKernel`. `engine_setting.rs`
+    is now the only non-test file that names Open CASCADE for this.
+  - `main.rs` builds its kernel with `make_kernel` and names the type
+    `engine_setting::Kernel` (its helpers still hand the kernel to files that
+    want the concrete type, until those move). `engine_setting::choose` uses
+    `make_kernel`.
+  - `offscreen.rs` (the render command) uses `make_engine`, `Plop::check` and
+    `Shown(&*engine)`; it no longer names Open CASCADE.
+  - Uses went from 303 to 292. Same View > Geometry Engine behaviour.
+
+### What's left (after slice 9: 292 lines)
 
 Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`, about 47 in
 program code and about 256 in tests (tests build their own `OcctKernel`).
@@ -170,15 +183,14 @@ program code and about 256 in tests (tests build their own `OcctKernel`).
 | `stress.rs`, `enclosure.rs` | 11 each | `evaluate` to get a surface (`mesh`), enclosure needs edit calls (`shell`, `fillet`, `cut`) |
 | `board.rs`, `modeling/quick.rs` | 9, 8 | `evaluate` plus edit calls; mostly tests |
 | `enclosure/nut_pocket.rs` | 7 | Edit calls (`cut`, `placed`) on the kernel |
-| `main.rs`, `box_links.rs`, `threads.rs`, `render_studio.rs`, `mold.rs`, `engine_setting.rs`, `board_editor.rs` | 5 to 6 each | `main.rs` and `engine_setting.rs` own the kernel and swap engines (the construction point above); `threads.rs` needs `ThreadSite` and thread edits; `box_links.rs`, `mold.rs` need booleans and shell |
+| `box_links.rs`, `threads.rs`, `render_studio.rs`, `mold.rs`, `board_editor.rs` | 5 to 6 each | `threads.rs` needs `ThreadSite` and thread edits; `box_links.rs`, `mold.rs` need booleans and shell |
 | 26 more files | 1 to 4 each | Mostly `kernel.evaluate(body)` that only wants "does it build" (`check`) or the mesh (`mesh`): `simulation`, `wind`, `heat_field`, `calibration`, `shape_tools`, `scan`, `panel` and similar. Each can move with the current four methods |
-| `offscreen.rs` | 1 | See slice 8: needs the engine construction point |
+| `main.rs`, `engine_setting.rs` | 0 and 2 | Done in slice 9. `main.rs` still passes the concrete `Kernel` to files not yet moved; `engine_setting.rs` keeps the alias and the tests' construction |
 
 Next sessions, in order of payoff:
 1. Move the "does it build / what is its mesh" callers (`evaluate` used for
    `check` or `mesh`) in the 26 small files. No trait change.
-2. Add one `make_engine(Engine) -> Box<dyn Plop>` home in the app, then move
-   `main.rs`, `engine_setting.rs`, `offscreen.rs`.
+2. (Done in slice 9: `engine_setting::make_engine`.)
 3. Widen the trait with the editing calls (`fillet`, `shell`, booleans,
    `placed`) and STEP files, then the remaining big files.
 4. Last: tests, with a shared test-engine helper.

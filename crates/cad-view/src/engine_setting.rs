@@ -3,8 +3,22 @@
 //! Open CASCADE is the default. Plop is experimental: today it only changes
 //! who welds each CAD solid's mesh (Rust instead of C++).
 
-use cad_occt::OcctKernel;
-use cad_plop::Engine;
+use cad_plop::{Engine, Plop};
+
+/// The app's concrete engine holder. This file is the one place that names
+/// Open CASCADE; everything else asks for `Kernel`, `make_kernel` or
+/// `make_engine`.
+pub type Kernel = cad_occt::OcctKernel;
+
+/// A fresh engine holder for the choice, with an empty cache.
+pub fn make_kernel(engine: Engine) -> Kernel {
+    Kernel::with_engine(engine)
+}
+
+/// A fresh boxed engine for the choice, for code that only needs `Plop`.
+pub fn make_engine(engine: Engine) -> Box<dyn Plop> {
+    Box::new(make_kernel(engine))
+}
 
 /// Reads a saved setting. Anything missing or unknown means Open CASCADE.
 pub fn parse(text: &str) -> Engine {
@@ -47,11 +61,11 @@ pub fn save(engine: Engine) -> Result<(), String> {
 
 /// Switches to `engine` with a fresh kernel, so no mesh made by the other
 /// engine stays cached. Returns false when `engine` is already in use.
-pub fn choose(kernel: &mut OcctKernel, engine: Engine) -> bool {
+pub fn choose(kernel: &mut Kernel, engine: Engine) -> bool {
     if kernel.engine() == engine {
         return false;
     }
-    *kernel = OcctKernel::with_engine(engine);
+    *kernel = make_kernel(engine);
     true
 }
 
@@ -66,7 +80,6 @@ pub fn label(engine: Engine) -> &'static str {
 mod tests {
     use super::*;
     use cad_model::Body;
-    use cad_occt::OcctKernel;
     use cad_plop::{Engine, Plop};
     use std::rc::Rc;
 
@@ -90,7 +103,7 @@ mod tests {
     #[test]
     fn choosing_another_engine_starts_a_fresh_kernel() {
         let body = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap();
-        let mut kernel = OcctKernel::with_engine(Engine::Occt);
+        let mut kernel = make_kernel(Engine::Occt);
         let before = Plop::mesh(&kernel, &body).unwrap();
 
         assert!(

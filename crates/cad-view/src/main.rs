@@ -349,7 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Evaluates bodies with Open CASCADE and caches solid and mesh per shape.
     // The engine is the one saved last time: Open CASCADE (the default) or the
     // experimental Plop. View > Geometry Engine makes a fresh kernel to switch.
-    let mut kernel = cad_occt::OcctKernel::with_engine(engine_setting::load());
+    let mut kernel = engine_setting::make_kernel(engine_setting::load());
     // Each shown shape's triangles and edges, kept between frames for the GPU.
     let mut display_meshes = display_mesh::DisplayMeshes::default();
     let mut cursor: Option<(f64, f64)> = None;
@@ -2494,7 +2494,7 @@ fn confirm_window_close(
     files: &mut files::Files,
     doc: &mut Document,
     electronics: &mut board_editor::Workspace,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
 ) -> bool {
     if let Err(error) = electronics.sync_board(doc, kernel) {
         rfd::MessageDialog::new()
@@ -2628,7 +2628,7 @@ fn execute(
     inspector: &mut inspector::Inspector,
     doc: &mut cad_model::Document,
     camera: &mut Camera,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     snapshot_dir: &std::path::Path,
 ) {
     let depth = doc.history_depth();
@@ -2647,7 +2647,7 @@ fn execute_action(
     inspector: &mut inspector::Inspector,
     doc: &mut cad_model::Document,
     camera: &mut Camera,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     snapshot_dir: &std::path::Path,
 ) {
     if action.repeatable() {
@@ -2931,7 +2931,7 @@ fn set_view(camera: &mut Camera, yaw: f32, pitch: f32) {
 
 fn center_body(
     doc: &mut Document,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     id: BodyId,
 ) -> Result<(), String> {
     let index = doc.index_of(id).ok_or("body no longer exists")?;
@@ -3205,7 +3205,7 @@ mod tests {
         let original = Body::new([10., -4., 7.], [12., 6., 8.]).unwrap();
         let mut doc = Document::from_bodies(vec![original.clone()]);
         let id = doc.id_at(0).unwrap();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = engine_setting::make_kernel(cad_plop::Engine::Occt);
         center_body(&mut doc, &kernel, id).unwrap();
         assert_eq!(doc.bodies()[0].origin(), [-6., -3., 7.]);
         center_body(&mut doc, &kernel, id).unwrap();

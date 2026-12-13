@@ -336,9 +336,9 @@ pub fn run_cli() -> Result<(), String> {
     if shown.is_empty() {
         return Err("Scene contains no visible solid bodies".into());
     }
-    let kernel = cad_occt::OcctKernel::default();
+    let engine = crate::engine_setting::make_engine(cad_plop::Engine::Occt);
     for (index, (_, body)) in shown.iter().enumerate() {
-        if let Err(err) = kernel.evaluate(body).as_ref() {
+        if let Err(err) = cad_plop::Plop::check(&*engine, body) {
             return Err(format!("Body {}: {err}", index + 1));
         }
     }
@@ -347,7 +347,7 @@ pub fn run_cli() -> Result<(), String> {
     let mut meshes = DisplayMeshes::default();
     let scene = camera::project_scene_styled(
         shown,
-        &kernel,
+        &cad_plop::Shown(&*engine),
         &mut meshes,
         |_| view,
         &[],
