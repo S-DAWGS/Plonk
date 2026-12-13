@@ -251,9 +251,12 @@ impl Editor {
         self.diagnostics = diagnostics;
     }
 
-    /// Leave a part off the board, or put it back. False if there's no such part.
-    pub(crate) fn set_off_board(&mut self, reference: &str, off: bool) -> bool {
-        self.design.set_off_board(reference, off)
+    /// Apply a board decision to the schematic and its undo and redo history.
+    pub(crate) fn set_off_board(&mut self, reference: &str, off: bool) {
+        self.design.set_off_board(reference, off);
+        for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            snapshot.set_off_board(reference, off);
+        }
     }
 
     #[cfg(test)]
