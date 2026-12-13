@@ -52,7 +52,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Combine | U | Pick the body to keep and then the other body. Choose Union, Subtract or Intersect and apply. Use Swap to change which body is the starting solid. |
 | Measure | D | Pick two points. Read the total distance and its X, Y and Z components. Start another measurement with the next click. |
 | Grid | G | Show or hide the workplane and planar face grids. In Face mode (3), hover or select a flat face. The grid follows the face up to its edges and holes. |
-| Snap | Toolbar, Shift | Set the step in millimetres. Nearby corners, midpoints and centres can provide precise placement. Hold Shift to temporarily flip the Snap setting. |
+| Snap | Canvas menu, Shift | Choose a grid step of 0.5, 1, 2 or 5 mm. Nearby corners, midpoints and centres can provide precise placement. Turn **Snap to grid** off for free placement, or hold Shift to temporarily flip the Snap setting. |
 | Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
 | Inspect print layers | Slice & Export → Preview → Slice preview | Click **First layer** to jump to the bottom, or choose a layer with the slider and tick **This layer only** to isolate its toolpaths. **Print Z** shows the nozzle height in millimetres. |
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |

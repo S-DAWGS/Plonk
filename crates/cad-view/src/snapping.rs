@@ -355,6 +355,23 @@ fn circumcentre(a: Point, b: Point, c: Point) -> Option<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_steps_round_positive_and_negative_coordinates() {
+        for (step, expected) in [(0.5, 2.5), (1., 3.), (2., 2.), (5., 5.)] {
+            let snap = Snap { step, ..Snap::default() };
+            assert_eq!(snap.apply(2.6), expected, "positive at {step} mm");
+            assert_eq!(snap.apply(-2.6), -expected, "negative at {step} mm");
+        }
+    }
+
+    #[test]
+    fn disabled_grid_keeps_the_raw_coordinate() {
+        let snap = Snap { on: false, step: 2., ..Snap::default() };
+        assert!(!snap.active());
+        assert_eq!(snap.apply(2.6), 2.6);
+        assert_eq!(snap.apply(-2.6), -2.6);
+    }
     use crate::camera::Camera;
     use cad_model::{Body, Feature};
 
