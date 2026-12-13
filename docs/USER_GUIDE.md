@@ -165,6 +165,14 @@ Both tools add one body and keep the source sketches. Undo removes the solid in 
 
 Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
 
+## Calm mode and Detail level
+
+**Calm mode** hides every side panel, toolbar and the status bar so only your model is left, with a small hint at the bottom. Press `\`, choose View → Calm Mode, or press ⌘K and type "calm". Press it again and every panel comes back exactly as you left it.
+
+**Detail: Simple / Full** (View → Detail, or ⌘K "Detail") keeps long panels short. In Simple, advanced fields (print tilt angles, custom bed names, printer calibration, airflow and fan settings in the heat panel, part price in the schematic card, lid lip, mounting slot and snap-fit clip in Enclosure tools) sit under a "More…" line. Full shows everything. Nothing is removed.
+
+Both choices are saved in `ui.txt` in the app's data folder (`calm on` / `detail simple`), so they survive a restart. You can edit or share the file.
+
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time. Enter the filament remaining on your spool in **Filament left on spool (g)** to check whether the job fits. Plonk warns when the spool is short or the estimated remainder is below the 10 g reserve.

@@ -687,29 +687,31 @@ impl Editor {
                 }
                 ui.end_row();
             });
-            egui::Grid::new("part-price").num_columns(2).show(ui, |ui| {
-                ui.label("Price (SGD)");
-                let mut price = symbol.price_milli.map(|p| cad_sch::format_price(u64::from(p))).unwrap_or_default();
-                let before = price.clone();
-                if self.card_text(ui, &mut price, "each, e.g. 0.05") && price != before {
-                    // An empty box clears it; text that isn't a price is ignored.
-                    if price.trim().is_empty() {
-                        self.design.symbols[i].price_milli = None;
-                    } else if let Some(p) = cad_sch::parse_price(&price) {
-                        self.design.symbols[i].price_milli = Some(p);
+            crate::calm::advanced(ui, "part-card", |ui| {
+                egui::Grid::new("part-price").num_columns(2).show(ui, |ui| {
+                    ui.label("Price (SGD)");
+                    let mut price = symbol.price_milli.map(|p| cad_sch::format_price(u64::from(p))).unwrap_or_default();
+                    let before = price.clone();
+                    if self.card_text(ui, &mut price, "each, e.g. 0.05") && price != before {
+                        // An empty box clears it; text that isn't a price is ignored.
+                        if price.trim().is_empty() {
+                            self.design.symbols[i].price_milli = None;
+                        } else if let Some(p) = cad_sch::parse_price(&price) {
+                            self.design.symbols[i].price_milli = Some(p);
+                        }
                     }
+                    ui.end_row();
+                });
+                let mut on_board = !symbol.off_board;
+                if ui
+                    .checkbox(&mut on_board, "On the board")
+                    .on_hover_text("Untick to keep the part in the schematic but leave it off the circuit board. Send to board then takes it off, and won't put it back until you tick this again.")
+                    .changed()
+                {
+                    self.checkpoint();
+                    self.design.symbols[i].off_board = !on_board;
                 }
-                ui.end_row();
             });
-            let mut on_board = !symbol.off_board;
-            if ui
-                .checkbox(&mut on_board, "On the board")
-                .on_hover_text("Untick to keep the part in the schematic but leave it off the circuit board. Send to board then takes it off, and won't put it back until you tick this again.")
-                .changed()
-            {
-                self.checkpoint();
-                self.design.symbols[i].off_board = !on_board;
-            }
             if let Some(fp) = library::part(&symbol.part, "", [0.; 2], 0.) {
                 if let Some((lo, hi)) = fp.courtyard {
                     let mm = |v: f64| format!("{}", (v * 10.).round() / 10.);

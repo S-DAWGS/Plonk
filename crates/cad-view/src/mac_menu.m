@@ -99,6 +99,9 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeHighContrast = 45,
     PlonkMenuThemeCustom = 46,
     PlonkMenuExportManifest = 56,
+    PlonkMenuCalmMode = 60,
+    PlonkMenuDetailSimple = 61,
+    PlonkMenuDetailFull = 62,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
     PlonkMenuShowSchematic = 80,
@@ -212,6 +215,10 @@ void cascade_install_menu(void) {
     command(view, @"Fit Check", @"", 0, PlonkMenuFitCheck);
     command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);
     [view addItem:NSMenuItem.separatorItem];
+    command(view, @"Calm Mode", @"", 0, PlonkMenuCalmMode);
+    NSMenu *detail = submenu(view, @"Detail");
+    command(detail, @"Simple", @"", 0, PlonkMenuDetailSimple);
+    command(detail, @"Full", @"", 0, PlonkMenuDetailFull);
     NSMenu *theme = submenu(view, @"Theme");
     command(theme, @"Dark", @"", 0, PlonkMenuThemeDark);
     command(theme, @"Light", @"", 0, PlonkMenuThemeLight);
