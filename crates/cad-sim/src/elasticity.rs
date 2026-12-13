@@ -41,6 +41,78 @@ pub fn rectangular_cantilever_frequency_hz(
         Ok(frequency)
     } else {
         Err("The frequency estimate is outside the supported numeric range.")
+/// End deflection of a rectangular cantilever under a point load at its tip.
+/// Dimensions are in mm, force in N, and Young's modulus in MPa (N/mm²).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cantilever {
+    pub span_mm: f64,
+    pub load_n: f64,
+    pub width_mm: f64,
+    pub thickness_mm: f64,
+    pub young_mpa: f64,
+}
+
+impl Cantilever {
+    /// Euler–Bernoulli result δ = P L³ / (3 E I), with I = b h³ / 12.
+    pub fn tip_deflection_mm(self) -> Result<f64, &'static str> {
+        if ![
+            self.span_mm,
+            self.load_n,
+            self.width_mm,
+            self.thickness_mm,
+            self.young_mpa,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && value > 0.)
+        {
+            return Err("Span, load, section dimensions and modulus must be positive finite values.");
+        }
+        let deflection = 4. * self.load_n * self.span_mm.powi(3)
+            / (self.young_mpa * self.width_mm * self.thickness_mm.powi(3));
+        if deflection.is_finite() {
+            Ok(deflection)
+        } else {
+            Err("The deflection is outside the calculation's numeric range.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod cantilever_tests {
+    use super::Cantilever;
+
+    #[test]
+    fn rectangular_cantilever_matches_standard_beam_formula() {
+        let beam = Cantilever {
+            span_mm: 100.,
+            load_n: 10.,
+            width_mm: 10.,
+            thickness_mm: 10.,
+            young_mpa: 2000.,
+        };
+        // I = b h³ / 12 = 833.333 mm⁴; δ = P L³ / (3 E I) = 2 mm.
+        assert!((beam.tip_deflection_mm().unwrap() - 2.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cantilever_rejects_invalid_dimensions_and_properties() {
+        let beam = Cantilever {
+            span_mm: 100.,
+            load_n: 10.,
+            width_mm: 10.,
+            thickness_mm: 10.,
+            young_mpa: 2000.,
+        };
+        for invalid in [
+            Cantilever { span_mm: 0., ..beam },
+            Cantilever { load_n: -1., ..beam },
+            Cantilever { width_mm: f64::NAN, ..beam },
+            Cantilever { thickness_mm: f64::INFINITY, ..beam },
+            Cantilever { young_mpa: 0., ..beam },
+            Cantilever { span_mm: f64::MAX, ..beam },
+        ] {
+            assert!(invalid.tip_deflection_mm().is_err());
+        }
     }
 }
 

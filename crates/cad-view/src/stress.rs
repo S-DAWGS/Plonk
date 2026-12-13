@@ -6,8 +6,8 @@ use crate::{
 use cad_model::{Body, BodyId, Document, FaceId, Mesh};
 use cad_occt::OcctKernel;
 use cad_sim::elasticity::{
-    Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
-    SurfaceTriangle,
+    Cantilever, Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult,
+    SolidStudy, SurfaceTriangle,
 };
 use egui::Color32;
 use glam::{DVec3, Vec2};
@@ -236,6 +236,26 @@ impl Display {
     }
 }
 
+struct BeamEstimate {
+    span_mm: f64,
+    load_n: f64,
+    width_mm: f64,
+    thickness_mm: f64,
+    young_mpa: f64,
+}
+
+impl Default for BeamEstimate {
+    fn default() -> Self {
+        Self {
+            span_mm: 100.,
+            load_n: 10.,
+            width_mm: 10.,
+            thickness_mm: 10.,
+            young_mpa: 2000.,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     body: Option<(BodyId, Body)>,
@@ -249,6 +269,7 @@ pub struct Panel {
     results: bool,
     deform: bool,
     exaggeration: f64,
+    beam: BeamEstimate,
 }
 
 impl Panel {
@@ -395,6 +416,33 @@ impl Panel {
         }
         crate::units::section_header(ui, "Static stress");
         ui.weak("Linear elasticity · one solid");
+        egui::CollapsingHeader::new("Quick bracket sag estimate")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("cantilever-estimate").show(ui, |ui| {
+                    input(ui, "Span", &mut self.beam.span_mm, " mm", 1.);
+                    input(ui, "Tip load", &mut self.beam.load_n, " N", 1.);
+                    input(ui, "Width", &mut self.beam.width_mm, " mm", 1.);
+                    input(ui, "Vertical thickness", &mut self.beam.thickness_mm, " mm", 1.);
+                    input(ui, "Young’s modulus", &mut self.beam.young_mpa, " MPa", 100.);
+                });
+                let beam = Cantilever {
+                    span_mm: self.beam.span_mm,
+                    load_n: self.beam.load_n,
+                    width_mm: self.beam.width_mm,
+                    thickness_mm: self.beam.thickness_mm,
+                    young_mpa: self.beam.young_mpa,
+                };
+                match beam.tip_deflection_mm() {
+                    Ok(deflection) => {
+                        ui.strong(format!("Estimated tip deflection: {deflection:.3} mm"));
+                        ui.weak("Assumes a straight, uniform rectangular cantilever, fixed at one end, with a point load at the tip. Small-deflection, isotropic Euler–Bernoulli beam; printed layer direction, joints, and local geometry are ignored.");
+                    }
+                    Err(message) => {
+                        ui.colored_label(Color32::LIGHT_RED, message);
+                    }
+                }
+            });
         if let Some(id) = self.current_body(doc) {
             ui.label(doc.body_info(id).name);
         }
