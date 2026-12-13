@@ -98,6 +98,10 @@ Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-p
 
 Press ⌘K, choose **Spur gear**, set the module, teeth, face width, bore and print clearance in the Inspector, then click **Add gear** to get a gear body (for example "Gear m1 z20") with its pitch diameter and the centre distance to a mating gear shown.
 
+## Battery holder
+
+Press ⌘K, choose **Battery holder**, pick the cell (AA, AAA, 18650 or CR2032 coin), how many (1 to 8) and side by side or end to end (coin cells are side by side only). Wall, print clearance, contact slot and wire hole can stay as they are. The Inspector shows the finished size, for example "Holder 35.4 × 56.5 × 16.9 mm". Click **Add holder** to get one open-top body with a pocket per cell, a thin slot at each end for a spring or flat contact plate, and a wire exit hole. Undo removes it in one step.
+
 ## Browse the gallery
 
 All files below are in `examples/parts/`. Each one has a volume calculation directly below the scene header.

@@ -23,6 +23,7 @@ mod mac_menu;
 mod menu_commands;
 mod mesh_import;
 mod modeling;
+mod battery_holder;
 mod gear;
 mod mold;
 mod render_studio;
@@ -2726,6 +2727,10 @@ fn execute_action(
             } else {
                 "Select the part to put text on, then Add text again".into()
             });
+        }
+        Action::BatteryHolder => {
+            inspector.open_battery_holder();
+            modeling.status = Some("Set up the battery holder in the Inspector".into());
         }
         Action::Gear => {
             inspector.open_gear();
