@@ -231,7 +231,8 @@ fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
 /// which way they don't fit (empty if they do).
 #[cfg(test)]
 pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'static str>) {
-    fit_bounds(solid_bounds(bodies, kernel), bed)
+    let (size, _, over) = fit_bounds(solid_bounds(bodies, kernel), bed);
+    (size, over)
 }
 
 /// The real solids' extent, not the recipe box (a turned body's box is loose).
@@ -248,19 +249,22 @@ fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<([f64; 3], [f64;
 }
 
 /// Check a calculated extent against the printer bed.
-fn fit_bounds(bounds: Option<([f64; 3], [f64; 3])>, bed: Bed) -> ([f64; 3], Vec<&'static str>) {
+fn fit_bounds(bounds: Option<([f64; 3], [f64; 3])>, bed: Bed) -> ([f64; 3], Option<f64>, Vec<&'static str>) {
     let Some((low, high)) = bounds else {
-        return ([0.; 3], Vec::new());
+        return ([0.; 3], None, Vec::new());
     };
     let size: [f64; 3] = std::array::from_fn(|k| high[k] - low[k]);
     let room = bed.envelope();
+    // Slicing centres the parts on the plate, so the tightest edge clearance
+    // is half the remaining room on the tightest bed axis.
+    let margin = (0..3).map(|k| (room[k] - size[k]) / 2.).fold(f64::INFINITY, f64::min);
     let over = ["width", "depth", "height"]
         .into_iter()
         .enumerate()
         .filter(|(k, _)| size[*k] > room[*k] + 1e-6)
         .map(|(_, name)| name)
         .collect();
-    (size, over)
+    (size, Some(margin), over)
 }
 
 /// The print bed under the parts, as lines: the edge and a 10 mm grid, centred
@@ -961,11 +965,11 @@ impl Panel {
         }
         ui.weak("For printing only: your model isn't turned or changed.");
         if let Some(bounds) = self.print_bounds(doc, selected, kernel) {
-            let (size, over) = fit_bounds(Some(bounds), self.bed);
+            let (size, margin, over) = fit_bounds(Some(bounds), self.bed);
             let room = self.bed.envelope();
             let text = format!(
-                "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0})",
-                size[0], size[1], size[2], room[0], room[1], room[2]
+                "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0}; smallest edge margin {:.1} mm)",
+                size[0], size[1], size[2], room[0], room[1], room[2], margin.unwrap_or_default()
             );
             if over.is_empty() {
                 ui.label(egui::RichText::new(format!("{text} ✓")).weak());
@@ -2430,13 +2434,30 @@ mod tests {
         let mut panel = Panel { workspace: true, ..Panel::default() };
         panel.apply_bed_settings(settings.clone());
         let bounds = panel.print_bounds(&doc, &[], &kernel);
-        assert!(fit_bounds(bounds, panel.bed).1.is_empty());
+        assert!(fit_bounds(bounds, panel.bed).2.is_empty());
         settings.selected = Some(0);
         settings.save(&file).unwrap();
         panel.apply_bed_settings(BedSettings::load(&file));
         assert_eq!(panel.bed_name, "Home");
-        assert_eq!(fit_bounds(bounds, panel.bed).1, vec!["width"]);
+        assert_eq!(fit_bounds(bounds, panel.bed).2, vec!["width"]);
         assert!(!panel.direct_slicing_available());
+    }
+
+    #[test]
+    fn fit_reports_smallest_centered_edge_margin() {
+        let bed = Bed::Custom { width: 200., depth: 180., height: 250. };
+        let (size, margin, over) = fit_bounds(Some(([0., 0., 0.], [100., 80., 20.])), bed);
+        assert_eq!(size, [100., 80., 20.]);
+        assert_eq!(margin, Some(50.));
+        assert!(over.is_empty());
+
+        let (_, margin, over) = fit_bounds(Some(([0., 0., 0.], [200., 50., 20.])), bed);
+        assert_eq!(margin, Some(0.));
+        assert!(over.is_empty());
+
+        let (_, margin, over) = fit_bounds(Some(([0., 0., 0.], [210., 50., 20.])), bed);
+        assert_eq!(margin, Some(-5.));
+        assert_eq!(over, vec!["width"]);
     }
 
     #[test]
