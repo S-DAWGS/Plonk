@@ -2,6 +2,57 @@
 
 const E12: [f64; 12] = [10., 12., 15., 18., 22., 27., 33., 39., 47., 56., 68., 82.];
 
+/// A divider resistor pair and the output it produces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DividerPick {
+    pub top_ohms: f64,
+    pub bottom_ohms: f64,
+    pub output_v: f64,
+}
+
+/// Output voltage for a supply feeding `top_ohms`, with `bottom_ohms` to ground.
+pub fn divider_output(supply_v: f64, top_ohms: f64, bottom_ohms: f64) -> Option<f64> {
+    if ![supply_v, top_ohms, bottom_ohms].iter().all(|v| v.is_finite())
+        || supply_v < 0.
+        || top_ohms <= 0.
+        || bottom_ohms <= 0.
+    {
+        return None;
+    }
+    let scale = top_ohms.max(bottom_ohms);
+    let top = top_ohms / scale;
+    let bottom = bottom_ohms / scale;
+    Some(supply_v * bottom / (top + bottom))
+}
+
+/// Closest E12 resistor pairs for a target output, ranked by voltage error.
+pub fn divider_picks(supply_v: f64, target_v: f64, limit: usize) -> Result<Vec<DividerPick>, String> {
+    if ![supply_v, target_v].iter().all(|v| v.is_finite()) || supply_v <= 0. {
+        return Err("Enter finite supply and target voltages, with supply above 0 V.".into());
+    }
+    if target_v <= 0. || target_v >= supply_v {
+        return Err("Target output must be above 0 V and below the supply.".into());
+    }
+    let values: Vec<f64> = (1..=5)
+        .flat_map(|decade| E12.into_iter().map(move |v| v * 10f64.powi(decade)))
+        .collect();
+    let mut picks = Vec::new();
+    for &top_ohms in &values {
+        for &bottom_ohms in &values {
+            let output_v = divider_output(supply_v, top_ohms, bottom_ohms).unwrap();
+            picks.push(DividerPick { top_ohms, bottom_ohms, output_v });
+        }
+    }
+    picks.sort_by(|a, b| {
+        (a.output_v - target_v).abs().total_cmp(&(b.output_v - target_v).abs())
+            .then_with(|| (a.top_ohms + a.bottom_ohms).total_cmp(&(b.top_ohms + b.bottom_ohms)))
+            .then_with(|| a.top_ohms.total_cmp(&b.top_ohms))
+    });
+    picks.dedup_by(|a, b| a.top_ohms == b.top_ohms && a.bottom_ohms == b.bottom_ohms);
+    picks.truncate(limit);
+    Ok(picks)
+}
+
 /// The next E12 value at or above `ohms` (so the LED never gets more current
 /// than asked for). `None` for zero, negative or non-finite input.
 pub fn e12_round_up(ohms: f64) -> Option<f64> {
@@ -138,6 +189,37 @@ pub fn series_resistor(design: &crate::Schematic, led_ref: &str) -> Option<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divider_calculates_output_and_rejects_invalid_values() {
+        assert_eq!(divider_output(5., 10_000., 10_000.), Some(2.5));
+        assert!((divider_output(3.3, 10_000., 20_000.).unwrap() - 2.2).abs() < 1e-12);
+        assert_eq!(divider_output(5., 0., 10_000.), None);
+        assert_eq!(divider_output(5., 10_000., f64::INFINITY), None);
+    }
+
+    #[test]
+    fn divider_picks_are_ranked_by_output_error() {
+        let picks = divider_picks(5., 2.5, 5).unwrap();
+        assert_eq!(picks.len(), 5);
+        assert_eq!(picks[0].output_v, 2.5);
+        assert_eq!((picks[0].top_ohms, picks[0].bottom_ohms), (100., 100.));
+        assert!(picks.windows(2).all(|pair| {
+            (pair[0].output_v - 2.5).abs() <= (pair[1].output_v - 2.5).abs()
+        }));
+        assert!(picks.iter().all(|p| {
+            E12.iter().any(|v| (p.top_ohms / v).log10().fract().abs() < 1e-10)
+                && E12.iter().any(|v| (p.bottom_ohms / v).log10().fract().abs() < 1e-10)
+        }));
+    }
+
+    #[test]
+    fn divider_picks_reject_bad_targets_and_allow_no_results() {
+        for (supply, target) in [(0., 1.), (f64::NAN, 1.), (5., 0.), (5., 5.), (5., 6.)] {
+            assert!(divider_picks(supply, target, 3).is_err());
+        }
+        assert!(divider_picks(5., 2.5, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn e12_rounds_up() {

@@ -152,6 +152,7 @@ input leakage and total bus capacitance. Plonk suggests the largest E12
 resistor that stays within the leakage limit, then estimates its 30–70% RC
 rise time. Treat this as a first pass: check the device's sink-current
 rating and the bus timing limit before wiring it up.
+The schematic sidebar also has a **Voltage divider** helper. Enter the supply and target output to see the unloaded divider voltage and three nearby E12 resistor pairs. Rtop goes from supply to output; Rbottom goes from output to ground. A connected load changes the output voltage, so use this as a starting point and account for the load when choosing values.
 
 ## Board and 3D
 
