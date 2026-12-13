@@ -224,3 +224,7 @@ In the circuit board editor, open **Trace width** in the **Board** side panel. E
 ## Resistor colour bands
 
 Open the schematic and click a resistor. Under **Colour bands** the panel shows the 4-band and 5-band code for its value as coloured swatches, such as "brown black orange gold = 10 kΩ ±5%". A value that can't be written exactly in 4 bands (like 1.234k) says so. To read a loose resistor from your bag, choose **4 bands** or **5 bands** under **Read colour bands**, pick each colour from the drop-downs (first band on the left) and read the value. Click **Use this value** to put it in the selected resistor's Value box. Undo takes it back in one step.
+
+## Save the heat warm-up as a spreadsheet
+
+Open **Simulation → Heat**, mark your parts as **Inside** and give one some watts. Under the warm-up chart, click **Save curve as CSV…** and pick a place. The file (default `warmup.csv`) opens in Numbers or Excel. It has the columns `time_s`, `time_min`, the hottest part and the air inside in °C (one decimal), then the room temperature. Plonk then says, for example, "Saved 120 rows to warmup.csv".
