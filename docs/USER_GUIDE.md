@@ -161,3 +161,5 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 5. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+Choose **Simulation → Flex** to estimate the first bending frequency of a rectangular cantilever before printing a prototype. Enter its length, width, thickness, Young’s modulus and density, plus any mass at the tip. The estimate assumes a uniform beam, small deflection and an ideal clamp; printed material direction, supports and joints can shift the real frequency.

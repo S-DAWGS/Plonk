@@ -7,6 +7,43 @@ pub use printed::{Filament, PrintFailure, PrintSettings};
 pub use solid::{Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
 
+/// First bending frequency of a uniform rectangular cantilever with a tip mass.
+/// Dimensions are in mm, Young's modulus in MPa, density in kg/m³, and tip mass in g.
+/// The estimate uses the static cantilever shape as a Rayleigh mode, with 0.236
+/// of the beam mass as its effective first-mode mass.
+pub fn rectangular_cantilever_frequency_hz(
+    length_mm: f64,
+    width_mm: f64,
+    thickness_mm: f64,
+    young_mpa: f64,
+    density_kg_m3: f64,
+    tip_mass_g: f64,
+) -> Result<f64, &'static str> {
+    let inputs = [length_mm, width_mm, thickness_mm, young_mpa, density_kg_m3, tip_mass_g];
+    if !inputs.into_iter().all(f64::is_finite)
+        || length_mm <= 0.
+        || width_mm <= 0.
+        || thickness_mm <= 0.
+        || young_mpa <= 0.
+        || density_kg_m3 <= 0.
+        || tip_mass_g < 0.
+    {
+        return Err("Use positive dimensions, modulus and density, and a non-negative tip mass.");
+    }
+    let (length, width, thickness) = (length_mm * 1e-3, width_mm * 1e-3, thickness_mm * 1e-3);
+    let young_pa = young_mpa * 1e6;
+    let area = width * thickness;
+    let second_moment = width * thickness.powi(3) / 12.;
+    let stiffness = 3. * young_pa * second_moment / length.powi(3);
+    let effective_mass = tip_mass_g * 1e-3 + 0.236 * density_kg_m3 * area * length;
+    let frequency = (stiffness / effective_mass).sqrt() / (2. * std::f64::consts::PI);
+    if frequency.is_finite() {
+        Ok(frequency)
+    } else {
+        Err("The frequency estimate is outside the supported numeric range.")
+    }
+}
+
 type Vec3 = [f64; 3];
 type Strain = [f64; 6];
 type Stiffness = [[f64; 12]; 12];
@@ -372,6 +409,36 @@ impl Tension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_cantilever_matches_reference_estimate() {
+        let frequency = rectangular_cantilever_frequency_hz(100., 10., 2., 2000., 1240., 10.)
+            .unwrap();
+        assert!((frequency - 9.78).abs() < 0.02);
+    }
+
+    #[test]
+    fn longer_beam_has_lower_first_bending_frequency() {
+        let short = rectangular_cantilever_frequency_hz(100., 10., 2., 2000., 1240., 10.)
+            .unwrap();
+        let long = rectangular_cantilever_frequency_hz(200., 10., 2., 2000., 1240., 10.)
+            .unwrap();
+        assert!(long < short);
+    }
+
+    #[test]
+    fn rectangular_cantilever_rejects_invalid_inputs() {
+        let valid = [100., 10., 2., 2000., 1240., 10.];
+        for index in 0..valid.len() {
+            let mut values = valid;
+            values[index] = f64::NAN;
+            assert!(rectangular_cantilever_frequency_hz(
+                values[0], values[1], values[2], values[3], values[4], values[5]
+            ).is_err());
+        }
+        assert!(rectangular_cantilever_frequency_hz(100., 10., 2., 2000., 1240., -1.).is_err());
+        assert!(rectangular_cantilever_frequency_hz(0., 10., 2., 2000., 1240., 0.).is_err());
+    }
 
     #[test]
     fn traction_patch_test_recovers_uniform_tension_on_three_meshes() {
