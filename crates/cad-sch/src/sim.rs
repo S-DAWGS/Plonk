@@ -860,6 +860,9 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
             Kind::Diode { a, k, vf, .. } => {
                 let dv = v(a) - v(k);
                 let led = sym.part.starts_with("LED");
+                if led && dv < -0.1 {
+                    say(Level::Warn, format!("{r} is reversed: its anode is below its cathode, so it stays off. Flip the LED or swap its wires."));
+                }
                 if let Some(max) = ratings.volts.filter(|&m| -dv > m) {
                     say(Level::Bad, format!("{r} is backwards with {} on it; it only takes {} that way. Flip it.", volts_text(-dv), volts_text(max)));
                 }
@@ -1735,6 +1738,7 @@ mod tests {
         // (5 − ~1.95) / 330 ≈ 9 mA.
         assert!((0.008..0.0105).contains(&led.amps), "{led:?}");
         assert_eq!(led.level, Level::Good);
+        assert!(!report.findings.iter().any(|f| f.reference == "D1" && f.text.contains("is reversed")));
         assert!((report.volts["VBUS"] - 5.).abs() < 1e-6);
         assert_eq!(report.worst(), Level::Good, "{:?}", report.findings);
         let usb = report.part("J1").unwrap();
@@ -1774,6 +1778,7 @@ mod tests {
         label(&mut s, "D1", "2", "GND");
         let report = test(&s, &BTreeSet::new()).unwrap();
         assert!(report.part("D1").unwrap().amps.abs() < 1e-6);
+        assert!(report.findings.iter().any(|f| f.reference == "D1" && f.level == Level::Warn && f.text.contains("is reversed")));
         assert!(report.findings.iter().any(|f| f.text.contains("stays dark")));
         assert!((report.volts["3V3"] - 3.3).abs() < 1e-9);
     }
