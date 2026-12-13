@@ -626,6 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
                 FileCommand::ImportCsv => Some(Request::ImportCsv),
+                FileCommand::ImportSvg => Some(Request::ImportSvg),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
@@ -1998,6 +1999,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )),
                         Request::ImportDxf => files.import_dxf(&mut doc),
                         Request::ImportCsv => files.import_xy_csv(&mut doc),
+                        Request::ImportSvg => files.import_svg(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),
                         Request::Duplicate => {

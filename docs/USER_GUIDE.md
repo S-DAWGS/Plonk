@@ -72,6 +72,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Commands | ⌘K | Search by name or keyword. Use ↑ / ↓ and Enter to run a result, or Esc to close. |
 | Open / Save / Save As | ⌘O / ⌘S / ⇧⌘S | Use the macOS file dialogs. |
 | Import / Export STEP | ⇧I / ⇧E | Exchange exact solids with other CAD apps. |
+| Import SVG as Sketch | File → Import SVG as Sketch… | Turn a simple logo or cut-out outline into an editable sketch in millimetres. It reads rectangles, circles, ellipses, lines, polygons and paths (curves become short straight lines). Set the size in the SVG with mm, cm or in, or px (96 px = 1 inch). Move and scale are kept; rotated shapes, text, images and styles are skipped, and the status bar says how many. |
 
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 

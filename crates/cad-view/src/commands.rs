@@ -354,6 +354,12 @@ const COMMANDS: &[Command] = &[
         "spreadsheet measured hole centres jig coordinates points",
     ),
     command(
+        Request(File::ImportSvg),
+        "Import SVG as sketch…",
+        "",
+        "logo laser cut outline vector inkscape 2d open",
+    ),
+    command(
         Request(File::ImportKicad),
         "Import KiCad board…",
         "",
