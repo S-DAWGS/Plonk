@@ -138,6 +138,11 @@ supply and ground pins has no capacitor connected across those nets. Place a
 small ceramic capacitor near the chip (100 nF is a common starting point),
 with one side on its supply net and the other on ground. This is a schematic
 check; it does not measure physical distance or replace the chip's datasheet.
+The **Lead pair** estimate uses the simulated supply current plus the one-way
+cable length and copper conductor area you enter. It includes both outgoing
+and return leads, so it reports the estimated round-trip resistance and voltage
+drop. This is a copper-only estimate; connectors and other cable losses are
+not included.
 
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 

@@ -1790,6 +1790,16 @@ pub fn supply_amps(schematic: &Schematic, report: &Report) -> f64 {
 /// exceeds what this idealized battery model can support.
 pub fn voltage_after_sag(nominal_volts: f64, supply_amps: f64, internal_ohms: f64) -> f64 {
     nominal_volts - supply_amps.max(0.) * internal_ohms.max(0.)
+/// Estimate voltage lost in a copper lead pair. `length_m` is the one-way
+/// cable length and `area_mm2` is conductor cross-section per lead.
+pub fn copper_lead_drop(amps: f64, length_m: f64, area_mm2: f64) -> Option<(f64, f64)> {
+    if !amps.is_finite() || amps <= 0. || !length_m.is_finite() || length_m <= 0.
+        || !area_mm2.is_finite() || area_mm2 <= 0.
+    {
+        return None;
+    }
+    let resistance_ohms = 2. * 0.01724 * length_m / area_mm2;
+    Some((resistance_ohms, amps * resistance_ohms))
 }
 
 /// How long a battery lasts: "About 18 h (110 mA average)". Only 80% of the
@@ -2052,6 +2062,19 @@ mod tests {
         assert!((voltage_after_sag(3.7, 10., 0.5) + 1.3).abs() < 1e-12);
         assert_eq!(voltage_after_sag(3.7, -1., 0.2), 3.7);
         assert_eq!(voltage_after_sag(3.7, 1., -0.2), 3.7);
+    fn copper_lead_drop_uses_pair_length_and_copper_area() {
+        let (r, drop) = copper_lead_drop(1., 1., 1.).unwrap();
+        assert!((r - 0.03448).abs() < 1e-9);
+        assert!((drop - 0.03448).abs() < 1e-9);
+        let (_, double_length) = copper_lead_drop(1., 2., 1.).unwrap();
+        let (_, double_area) = copper_lead_drop(1., 1., 2.).unwrap();
+        assert!((double_length - 2. * drop).abs() < 1e-9);
+        assert!((double_area - drop / 2.).abs() < 1e-9);
+        let (_, round_trip) = copper_lead_drop(0.5, 1., 1.).unwrap();
+        assert!((round_trip - drop / 2.).abs() < 1e-9);
+        for args in [(0., 1., 1.), (1., 0., 1.), (1., 1., 0.), (-1., 1., 1.), (1., -1., 1.), (1., 1., -1.)] {
+            assert_eq!(copper_lead_drop(args.0, args.1, args.2), None);
+        }
     }
 
     #[test]
