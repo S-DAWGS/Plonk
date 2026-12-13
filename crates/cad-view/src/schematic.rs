@@ -1761,6 +1761,7 @@ impl Editor {
                 symbol.value = value;
             }
         }
+        crate::sim_trust::assumes_line(ui, crate::sim_trust::Sim::Circuit);
         for b in buttons {
             let mut held = self.pressed.contains(&b);
             if ui.checkbox(&mut held, format!("Hold {b} down")).changed() {

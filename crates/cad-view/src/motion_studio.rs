@@ -87,6 +87,8 @@ impl MotionStudio {
         kernel: &OcctKernel,
     ) {
         crate::units::section_header(ui, "Motion Studio");
+        ui.heading("Motion Studio");
+        crate::sim_trust::assumes_line(ui, crate::sim_trust::Sim::Motion);
         study.joints.retain(|(id, _)| doc.index_of(*id).is_some());
         let name = |id: BodyId| doc.body_info(id).name;
 

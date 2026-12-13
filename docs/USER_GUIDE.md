@@ -307,3 +307,6 @@ Choose **Buckling** for a quick Euler estimate of a slender circular rod or post
 # Drip lip
 
 Use **Drip lip** from the Solid tools to preview a simple constant-thickness profile along a chosen edge location. Set the edge start (X, Y, Z), length, projection, downturn and thickness, then apply the generated geometry. This creates a geometric starting point for a rain shield; it does not establish fit, print strength or weatherproofing.
+## What each simulation assumes
+
+Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).

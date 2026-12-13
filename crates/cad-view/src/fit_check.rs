@@ -232,6 +232,8 @@ impl FitCheckPanel {
         material: &str,
     ) {
         crate::units::section_header(ui, "Fit Check");
+        ui.heading("Fit Check");
+        crate::sim_trust::assumes_line(ui, crate::sim_trust::Sim::Fit);
         self.measured_test.ui(ui, doc, selected_face, kernel);
         if self.judged_by != Some(allowance) {
             self.reports.clear();

@@ -541,6 +541,21 @@ mod tests {
     }
 
     #[test]
+    fn conduction_through_a_plate_matches_k_a_dt_over_t() {
+        // Hand calc: PLA plate, k = 0.13 W/m.K, 60 x 40 mm face, 2 mm thick.
+        // G = k A / t = 0.13 x 0.0024 / 0.002 = 0.156 W/K. Pushing 1 W through
+        // it gives dT = q / G = 1 / 0.156 = 6.410 K across the plate.
+        let g: f64 = 0.13 * (0.06 * 0.04) / 0.002;
+        assert!((g - 0.156).abs() < 1e-12);
+        let mut net = Network::new(30.);
+        let (inside, outside) = (net.node(0., 1.), net.node(0., 0.));
+        net.link(inside, Some(outside), g);
+        net.link(outside, None, 1e6);
+        let t = net.steady().unwrap();
+        assert!(((t[inside] - t[outside]) - 1. / 0.156).abs() < 1e-6);
+    }
+
+    #[test]
     fn resistances_in_a_row_add_up() {
         // 1 W through 10 K/W then 5 K/W: 15 K rise, 5 K across the second.
         let mut net = Network::new(0.);

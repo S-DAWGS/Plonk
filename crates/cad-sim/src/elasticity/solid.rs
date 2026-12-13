@@ -704,6 +704,25 @@ mod tests {
     }
 
     #[test]
+    fn solid_cantilever_tip_matches_beam_theory() {
+        // Hand calc: 100 x 10 x 10 mm steel-like bar, E = 200 000 MPa, P = 10 N.
+        // I = b h^3 / 12 = 10 x 1000 / 12 = 833.33 mm^4.
+        // Tip deflection = P L^3 / (3 E I) = 10 x 1e6 / (3 x 200000 x 833.33) = 0.0200 mm.
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 64,
+        };
+        let result = study.run(&tris).unwrap();
+        let ratio = result.load_displacement_mm / 0.02;
+        eprintln!("cantilever tip ratio to hand calc: {ratio:.4}");
+        assert!((0.85..1.1).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
     fn rotated_isotropic_constants_match_the_isotropic_tensor() {
         let e = 2200.;
         let nu = 0.27;

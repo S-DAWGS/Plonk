@@ -26,6 +26,22 @@ enum Analysis {
 }
 use crate::sim_hub::{self, Sim as Analysis, Verdict};
 
+impl Analysis {
+    fn trust(self) -> crate::sim_trust::Sim {
+        use crate::sim_trust::Sim;
+        match self {
+            Self::Wind => Sim::Airflow,
+            Self::Inlet => Sim::Inlet,
+            Self::Tension => Sim::Stress,
+            Self::Pipe => Sim::Pipe,
+            Self::Heat => Sim::Heat,
+            Self::HeatField => Sim::HeatField,
+            Self::Flex => Sim::Flex,
+            Self::Tipping => Sim::Tipping,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DriveMode {
     Speed,
@@ -181,6 +197,7 @@ impl Panel {
             }
         });
         ui.separator();
+        crate::sim_trust::assumes_line(ui, self.analysis.trust());
         ui.add_space(4.);
         if self.analysis != Analysis::Wind {
             self.wind.close_release();
