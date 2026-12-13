@@ -73,6 +73,15 @@ pub const QUALITIES: [Quality; 3] = [
     },
 ];
 
+/// Reminder for a warm room; this is guidance only and never changes the Cura target.
+pub fn ambient_bed_note(ambient_c: f32) -> Option<&'static str> {
+    if ambient_c.is_finite() && ambient_c >= 30.0 {
+        Some("Warm room: watch first-layer adhesion; adjust the bed in Cura only if needed.")
+    } else {
+        None
+    }
+}
+
 /// The first layer stays 0.2 mm whatever the quality, so it sticks to the bed.
 const FIRST_LAYER_MM: f64 = 0.2;
 
@@ -315,6 +324,19 @@ fn settings_file() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_room_note_starts_at_thirty_degrees_and_does_not_change_bed_setting() {
+        let profile = PrintProfile::default();
+        assert_eq!(ambient_bed_note(29.9), None);
+        assert!(ambient_bed_note(30.0).is_some());
+        assert!(ambient_bed_note(35.0).is_some());
+        assert_eq!(ambient_bed_note(f32::NAN), None);
+        assert_eq!(ambient_bed_note(f32::INFINITY), None);
+        assert!(profile.settings().0.contains(&"material_bed_temperature=60".into()));
+        let petg = PrintProfile { material: 1, ..profile };
+        assert!(petg.settings().0.contains(&"material_bed_temperature=80".into()));
+    }
 
     #[test]
     fn the_choice_is_remembered_as_text() {
