@@ -44,7 +44,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Sketch rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
 | Polygon | ⇧P | Set the number of sides, centre and outer radius of a closed sketch. |
 | Pattern | N | Mirror, repeat in a row, or distribute copies around an axis. |
-| Simulation | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow or run a tension case. |
+| Simulation | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow, run a tension case or estimate a body's tipping angle. |
 | Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
 | Pull | P | Press a flat outer face of an axis-aligned block, drag and release to resize along the face normal. |
 | Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. Pick a screw preset (M2 to M5, clearance, tap or heat-set insert) to fill in the diameter for 3D printing. For a blind pocket, use Circle and Extrude. |
@@ -228,3 +228,7 @@ Open the schematic and click a resistor. Under **Colour bands** the panel shows 
 ## Save the heat warm-up as a spreadsheet
 
 Open **Simulation → Heat**, mark your parts as **Inside** and give one some watts. Under the warm-up chart, click **Save curve as CSV…** and pick a place. The file (default `warmup.csv`) opens in Numbers or Excel. It has the columns `time_s`, `time_min`, the hottest part and the air inside in °C (one decimal), then the room temperature. Plonk then says, for example, "Saved 120 rows to warmup.csv".
+
+### Tipping estimate
+
+Open **Simulation → Tipping** and select one solid. The displayed angle estimates when gravity alone would tip a uniform-density body over the nearest edge of its axis-aligned XY bounding footprint. It is a rough geometry estimate: desks have friction, real parts flex, and cable pulls or added components can move the centre of mass substantially. Do not treat it as a safety rating.
