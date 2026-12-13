@@ -1171,7 +1171,8 @@ impl Editor {
                 }
             });
         });
-        let issues = self.design.erc();
+        let mut issues = self.design.erc();
+        issues.extend(cad_sch::check_connector_power_ground(&self.design));
         egui::SidePanel::right("schematic-library")
             .resizable(true)
             .default_width(300.)

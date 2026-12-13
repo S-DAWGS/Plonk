@@ -1,4 +1,6 @@
 //! Schematic coordinates are integer diagram units, with Y pointing up.
+mod connector;
+pub use connector::check_connector_power_ground;
 use cad_pcb::{library, Footprint, NetId, Netlist, PadKind, Pcb};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,6 +295,7 @@ pub enum Rule {
     SinglePinNet,
     ShortedOutputs,
     ConflictingNetNames,
+    ConnectorPowerGround,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

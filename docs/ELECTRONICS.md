@@ -100,6 +100,8 @@ roughly how long it runs, like "About 18 h (110 mA average)".
 
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
+Electrical checks also compare the labelled power and ground nets on barrel jacks, USB-C power connectors, JST-PH two-pin connectors and two-pin terminal blocks with their common pin assignments. A clear reversal is shown in the checks list before sending the design to the board. Unlabelled and signal nets are left alone, so label connector nets (for example `5V` and `GND`) to get this check.
+
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
 
 ## Board and 3D
