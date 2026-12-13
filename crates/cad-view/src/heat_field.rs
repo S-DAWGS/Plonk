@@ -215,6 +215,11 @@ impl Panel {
                 }
             });
         });
+        let setup = self.setup_items(doc);
+        if let Some(fix) = crate::sim_setup::show(ui, &setup) {
+            self.apply_fix(fix);
+            changed = true;
+        }
         if changed {
             self.invalidate();
         }
@@ -235,7 +240,13 @@ impl Panel {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if let Some(id) = self.enclosure {
-            if ui.button("Solve temperature field").clicked() {
+            if ui
+                .add_enabled(
+                    !crate::sim_setup::blocked(&setup),
+                    egui::Button::new("Solve temperature field"),
+                )
+                .clicked()
+            {
                 self.invalidate();
                 match self.start(id, kernel, ui.ctx()) {
                     Ok(job) => self.job = Some(job),
@@ -257,6 +268,42 @@ impl Panel {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
             None => {}
+        }
+    }
+
+    fn setup_items(&self, doc: &Document) -> Vec<crate::sim_setup::Missing> {
+        let sources = self
+            .scene
+            .iter()
+            .filter(|(id, _)| Some(*id) != self.enclosure && !crate::board::is_board_piece(doc, *id))
+            .map(|(id, _)| {
+                (
+                    id.number(),
+                    doc.body_info(*id).name,
+                    self.watts.get(id).copied().unwrap_or(0.),
+                )
+            })
+            .collect();
+        crate::sim_setup::heat_field(&crate::sim_setup::HeatFieldInput {
+            solids: self.scene.len(),
+            enclosure: self.enclosure.map(|id| id.number()),
+            sources,
+            ambient_c: self.ambient,
+            wall_w_mk: self.conductivity,
+        })
+    }
+
+    fn apply_fix(&mut self, fix: crate::sim_setup::Fix) {
+        use crate::sim_setup::Fix;
+        match fix {
+            Fix::SetAmbient(c) => self.ambient = c,
+            Fix::SetWallConductivity(k) => self.conductivity = k,
+            Fix::SetWatts(n, w) => {
+                if let Some((id, _)) = self.scene.iter().find(|(id, _)| id.number() == n) {
+                    self.watts.insert(*id, w);
+                }
+            }
+            _ => {}
         }
     }
 

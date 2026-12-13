@@ -232,3 +232,9 @@ Open **Simulation → Heat**, mark your parts as **Inside** and give one some wa
 ### Tipping estimate
 
 Open **Simulation → Tipping** and select one solid. The displayed angle estimates when gravity alone would tip a uniform-density body over the nearest edge of its axis-aligned XY bounding footprint. It is a rough geometry estimate: desks have friction, real parts flex, and cable pulls or added components can move the centre of mass substantially. Do not treat it as a safety rating.
+
+## See what a simulation is missing
+
+Open **Simulation** and pick a tab (Airflow, Stress, Heat, Heat Field, Flex, Tipping) or open the schematic's **Circuit test**. If something is needed first, a gold "Before this can run:" list appears at the top, for example "Give the chip some watts under Heat sources". Where Plonk has a safe starting value, a small button sits next to the line ("Try 1 W", "Use 30 °C (Singapore room)", "Use PLA", "Set 330 Ω"); one click fills it in. Run buttons stay greyed while something essential is missing.
+
+The room temperature starts at 30 °C in Heat and Heat Field, like a Singapore room without air-con. It is a panel setting and is not saved inside the scene. A room value you typed is kept as long as it makes sense (below your part limit).

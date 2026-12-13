@@ -542,6 +542,16 @@ impl Panel {
             if before != after {
                 study.invalidate();
             }
+            let setup = crate::sim_setup::stress(&crate::sim_setup::StressInput {
+                has_body: self.body.is_some(),
+                support: study.setup.support.is_some(),
+                load: study.setup.load.is_some(),
+                same_face: after.is_some_and(|s| s.support == s.load),
+                force_n: study.setup.force,
+            });
+            if let Some(crate::sim_setup::Fix::SetForce(n)) = crate::sim_setup::show(ui, &setup) {
+                study.setup.force = n;
+            }
             let ready = after.filter(|s| {
                 s.support != s.load && study.setup.force.is_finite() && study.setup.force > 0.
             });
