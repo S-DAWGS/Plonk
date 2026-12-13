@@ -110,6 +110,12 @@ LED symbols show a minus mark at the cathode. If the test finds the anode
 below the cathode, the LED card warns that the LED is reversed and will stay
 off; flip the symbol or swap its wires.
 
+The **RC step response** calculator estimates how quickly a first-order RC
+filter responds after a voltage step. Enter resistance in ohms and capacitance
+in farads; it shows the time constant (τ = RC) and the estimated time to settle
+within 1% of the final voltage (about 4.6τ). This is an ideal estimate and
+does not infer component connections or include source and load resistance.
+
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).

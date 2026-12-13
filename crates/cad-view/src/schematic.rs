@@ -157,6 +157,18 @@ fn bom_csv(design: &Schematic) -> String {
 
 const EMPTY_FRAME: ([f64; 2], [f64; 2]) = ([-34., -23.], [34., 23.]);
 
+fn compact_seconds(seconds: f64) -> String {
+    if seconds >= 1. {
+        format!("{seconds:.3} s")
+    } else if seconds >= 1e-3 {
+        format!("{:.3} ms", seconds * 1e3)
+    } else if seconds >= 1e-6 {
+        format!("{:.3} µs", seconds * 1e6)
+    } else {
+        format!("{:.3} ns", seconds * 1e9)
+    }
+}
+
 /// What the schematic asks the electronics workspace to do this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -239,6 +251,8 @@ pub(crate) struct Editor {
     pack_parallel: u32,
     /// Share of the time the circuit is on, in percent.
     duty_percent: f64,
+    rc_resistance_ohms: f64,
+    rc_capacitance_farads: f64,
     tool: Tool,
     label: String,
     /// The wire being drawn, corner by corner.
@@ -314,6 +328,8 @@ impl Default for Editor {
             pack_series: 1,
             pack_parallel: 1,
             duty_percent: 100.,
+            rc_resistance_ohms: 10_000.,
+            rc_capacitance_farads: 100e-9,
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
             wire: None,
@@ -1674,6 +1690,27 @@ impl Editor {
                 } else {
                     ui.weak("Series and parallel counts must be above zero.");
                 }
+                ui.separator();
+                ui.strong("RC step response");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.rc_resistance_ohms)
+                        .speed(100.)
+                        .clamp_range(0.001..=1e12)
+                        .suffix(" Ω"));
+                    ui.label("×");
+                    ui.add(egui::DragValue::new(&mut self.rc_capacitance_farads)
+                        .speed(1e-9)
+                        .clamp_range(1e-15..=1.)
+                        .suffix(" F"));
+                });
+                match sim::rc_step_response(self.rc_resistance_ohms, self.rc_capacitance_farads) {
+                    Ok(response) => ui.label(format!(
+                        "τ {} · to 1% {}",
+                        compact_seconds(response.time_constant_seconds),
+                        compact_seconds(response.settling_seconds),
+                    )),
+                    Err(error) => ui.colored_label(AMBER, error),
+                };
                 egui::ScrollArea::vertical()
                     .id_source("circuit-test")
                     .max_height(260.)
