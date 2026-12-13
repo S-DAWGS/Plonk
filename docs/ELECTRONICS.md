@@ -81,7 +81,10 @@ Colours you picked yourself win.
 The **Parts list** tab counts everything by part and value ("8× MG90S
 servo"), with each part's Used for name. **Copy as text** gives
 tab-separated text that pastes straight into Numbers, Excel or Google
-Sheets.
+Sheets. Give a part a **Price (SGD)** on its card and the Parts list
+shows the total for 1, 5 or 10 boards (parts left off the board are
+skipped). Prices are saved as `price` lines, only when used, so older
+versions of Plonk can't open schematics that have prices.
 
 ## Test circuit
 

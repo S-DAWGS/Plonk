@@ -164,6 +164,8 @@ pub(crate) struct Editor {
     view_centre: (Point, Pos2),
     /// Show the parts list instead of the library.
     parts_list: bool,
+    /// Boards the parts-list cost is worked out for.
+    cost_boards: u32,
     placing: String,
     search: String,
     /// The circuit test is showing.
@@ -225,6 +227,7 @@ impl Default for Editor {
             last_cursor: None,
             view_centre: ([0, 0], Pos2::ZERO),
             parts_list: false,
+            cost_boards: 1,
             placing: "R_0805".into(),
             search: String::new(),
             testing: false,
@@ -569,6 +572,20 @@ impl Editor {
                 }
                 ui.end_row();
             });
+            egui::Grid::new("part-price").num_columns(2).show(ui, |ui| {
+                ui.label("Price (SGD)");
+                let mut price = symbol.price_milli.map(|p| cad_sch::format_price(u64::from(p))).unwrap_or_default();
+                let before = price.clone();
+                if self.card_text(ui, &mut price, "each, e.g. 0.05") && price != before {
+                    // An empty box clears it; text that isn't a price is ignored.
+                    if price.trim().is_empty() {
+                        self.design.symbols[i].price_milli = None;
+                    } else if let Some(p) = cad_sch::parse_price(&price) {
+                        self.design.symbols[i].price_milli = Some(p);
+                    }
+                }
+                ui.end_row();
+            });
             let mut on_board = !symbol.off_board;
             if ui
                 .checkbox(&mut on_board, "On the board")
@@ -730,6 +747,18 @@ impl Editor {
                 ui.output_mut(|o| o.copied_text = self.design.bom_text());
                 self.status = "Copied the parts list.".into();
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Boards");
+            for n in [1, 5, 10] {
+                ui.selectable_value(&mut self.cost_boards, n, n.to_string());
+            }
+            let cost = self.design.cost(self.cost_boards);
+            let mut text = format!("Parts cost S${}", cad_sch::format_price(cost.total_milli));
+            if cost.unpriced > 0 {
+                text.push_str(&format!(" · {} without a price", cost.unpriced));
+            }
+            ui.strong(text).on_hover_text("Unit prices times boards. Parts left off the board are skipped.");
         });
         egui::ScrollArea::vertical()
             .id_source("parts-list")
