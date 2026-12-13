@@ -8,6 +8,8 @@ use cad_occt::OcctKernel;
 use cad_sim::elasticity::{
     Cantilever, Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult,
     SolidStudy, SurfaceTriangle,
+    beam_comparison, Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
+    SurfaceTriangle,
 };
 use egui::Color32;
 use glam::{DVec3, Vec2};
@@ -270,6 +272,28 @@ pub struct Panel {
     deform: bool,
     exaggeration: f64,
     beam: BeamEstimate,
+    beam: QuickBeam,
+}
+
+#[derive(Clone)]
+struct QuickBeam {
+    span_mm: f64,
+    width_mm: f64,
+    force_n: f64,
+    young_mpa: f64,
+    first_thickness_mm: f64,
+}
+
+impl Default for QuickBeam {
+    fn default() -> Self {
+        Self {
+            span_mm: 40.,
+            width_mm: 10.,
+            force_n: 10.,
+            young_mpa: 2000.,
+            first_thickness_mm: 1.,
+        }
+    }
 }
 
 impl Panel {
@@ -487,6 +511,44 @@ impl Panel {
         ui.separator();
         if !self.results {
             let study = &mut self.studies[self.active];
+            ui.collapsing("Quick beam comparison", |ui| {
+                ui.weak("Simply supported flat bar · centre point load · linear elastic estimate");
+                egui::Grid::new("quick-beam-inputs").show(ui, |ui| {
+                    input(ui, "Span", &mut self.beam.span_mm, " mm", 1.);
+                    input(ui, "Width", &mut self.beam.width_mm, " mm", 0.5);
+                    input(ui, "Centre load", &mut self.beam.force_n, " N", 1.);
+                    input(ui, "Young’s modulus", &mut self.beam.young_mpa, " MPa", 100.);
+                    input(ui, "First thickness", &mut self.beam.first_thickness_mm, " mm", 0.2);
+                });
+                let first = self.beam.first_thickness_mm;
+                let candidates = [first, first * 1.25, first * 1.5, first * 2., first * 3.];
+                match beam_comparison(
+                    self.beam.span_mm,
+                    self.beam.width_mm,
+                    self.beam.force_n,
+                    self.beam.young_mpa,
+                    &candidates,
+                ) {
+                    Ok(estimates) => {
+                        egui::Grid::new("quick-beam-results")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Thickness");
+                                ui.strong("Centre sag");
+                                ui.end_row();
+                                for estimate in estimates {
+                                    ui.label(format!("{:.2} mm", estimate.thickness_mm));
+                                    ui.label(format!("{:.4} mm", estimate.deflection_mm));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.weak("Starting-size guide only. Printed infill, supports and layer direction change stiffness.");
+                    }
+                    Err(error) => {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                    }
+                }
+            });
             let before = study.setup.study();
             ui.horizontal_wrapped(|ui| {
                 for (action, label, enabled) in [

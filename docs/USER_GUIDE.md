@@ -201,6 +201,16 @@ Undo removes both cuts together.
 
 ## Preview stress or flow
 
+### Compare a flat bridge thickness
+
+In **Simulation → Stress**, expand **Quick beam comparison** before setting up a
+full solve. Enter the unsupported span, bar width, estimated centre load,
+material Young’s modulus and first thickness. Plonk compares that thickness
+with four larger candidates using the simply supported rectangular-beam
+formula. This is a starting-size estimate: printed infill, walls, layer
+direction, supports and the actual contact area can change stiffness. Use the
+full stress solve to examine a particular model and load setup.
+
 Open `examples/drilled-block.cadscene` and choose **Simulation → Airflow → Run airflow**. The default case shows one second of airflow at 0.08 m/s. Press **Pause** and drag the timeline to compare how the air moves at different times. Turn off **Streamlines** to watch only the moving air tracers.
 
 Choose **Moving part** to translate the model through still air. Set its speed and heading, then run again. Use the default fixed camera to see how far it goes or turn on **Follow part** to examine the flow close to the model. At 0.08 m/s the part travels 80 mm in one second.
