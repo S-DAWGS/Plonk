@@ -3,7 +3,6 @@
 //! click (shapes inside it become holes, like a washer), and a shape that
 //! isn't closed says where its gap is.
 use cad_model::{closed_loops, Body, BodyId, BooleanOp, Curve, Document, Feature, Point, Profile};
-use cad_occt::OcctKernel;
 use glam::DVec3;
 
 fn same(a: Point, b: Point) -> bool {
@@ -100,9 +99,9 @@ pub fn solid(curves: &[Curve], index: usize, thickness: f64) -> Result<Body, Str
 }
 
 /// Make the solid and add it as a new body, as one undo step.
-pub fn make(doc: &mut Document, kernel: &OcctKernel, index: usize, thickness: f64) -> Result<BodyId, String> {
+pub fn make(doc: &mut Document, kernel: &dyn cad_plop::Plop, index: usize, thickness: f64) -> Result<BodyId, String> {
     let body = solid(doc.curves(), index, thickness)?;
-    kernel.evaluate(&body).as_ref().as_ref().map_err(|e| format!("It didn't build: {e}"))?;
+    kernel.check(&body).map_err(|e| format!("It didn't build: {e}"))?;
     let id = doc.next_body_id();
     doc.add(body);
     doc.name_last_step(format!("Solid from sketch, {} mm", (thickness * 1e4).round() / 1e4));
@@ -218,6 +217,7 @@ pub fn paint_fills(painter: &egui::Painter, screen: &impl Fn(Point) -> egui::Pos
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_occt::OcctKernel;
 
     fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
         Curve::Line { a: [a[0], a[1], 0.], b: [b[0], b[1], 0.] }

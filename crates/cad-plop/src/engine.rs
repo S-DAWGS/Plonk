@@ -26,6 +26,13 @@ pub trait Plop {
     /// the same recipe, so the viewport can keep its GPU copy. The error is the
     /// engine's own message.
     fn mesh(&self, body: &Body) -> Result<Rc<Mesh>, String>;
+
+    /// Whether the body builds: `Ok` when the engine can make it, otherwise the
+    /// engine's own message. Callers use it to test an edit before keeping it.
+    /// An engine that caches makes this cheap for a body it has already built.
+    fn check(&self, body: &Body) -> Result<(), String> {
+        self.mesh(body).map(|_| ())
+    }
 }
 
 /// An engine as a [`Tessellator`], for code that draws meshes. When the engine

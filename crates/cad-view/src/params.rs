@@ -9,7 +9,6 @@
 //! they save with the scene and undo like everything else.
 use crate::history::{describe, resized};
 use cad_model::{Body, BodyId, Document};
-use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use std::cell::RefCell;
 
@@ -75,7 +74,7 @@ impl Params {
     }
 
     /// The bodies whose linked steps don't match their parameters, rebuilt.
-    fn rebuilt(&self, doc: &Document, kernel: &OcctKernel) -> Result<Vec<(BodyId, Body)>, String> {
+    fn rebuilt(&self, doc: &Document, kernel: &dyn cad_plop::Plop) -> Result<Vec<(BodyId, Body)>, String> {
         let mut out = Vec::new();
         for id in doc.ids() {
             let links: Vec<&Link> = self.links.iter().filter(|l| l.body == id.number()).collect();
@@ -98,9 +97,7 @@ impl Params {
                 let name = doc.body_info(id).name;
                 let new = body.with_steps(steps).map_err(|e| format!("{name}: {e}"))?;
                 kernel
-                    .evaluate(&new)
-                    .as_ref()
-                    .as_ref()
+                    .check(&new)
                     .map_err(|e| format!("{name} won't rebuild: {e}"))?;
                 out.push((id, new));
             }
@@ -109,7 +106,7 @@ impl Params {
     }
 
     /// Save these parameters, rebuilding every body they drive, as one undo step.
-    pub fn commit(&self, doc: &mut Document, kernel: &OcctKernel, step_name: &str) -> Result<(), String> {
+    pub fn commit(&self, doc: &mut Document, kernel: &dyn cad_plop::Plop, step_name: &str) -> Result<(), String> {
         let bodies = self.rebuilt(doc, kernel)?;
         let before = doc.history_depth();
         doc.change_params(self.lines(), bodies)?;
@@ -219,7 +216,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let mut params = Params::read(doc);
         ui.label(
             RichText::new("Named sizes. Type a name or a sum (wall*2) in any number box, or link a History step to one so it follows.")
@@ -311,7 +308,7 @@ fn trimmed(v: f64) -> String {
 
 /// The History panel's link menu for one step: link it to a parameter (its
 /// size changes to the parameter's) or unlink it.
-pub fn link_menu(ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, id: BodyId, step: usize) -> Option<String> {
+pub fn link_menu(ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop, id: BodyId, step: usize) -> Option<String> {
     let params = Params::read(doc);
     let linked = params.link_for(id, step).map(|l| l.name.clone());
     if params.values.is_empty() && linked.is_none() {
@@ -344,6 +341,7 @@ pub fn link_menu(ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, id:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_occt::OcctKernel;
     use cad_model::Feature;
 
     #[test]

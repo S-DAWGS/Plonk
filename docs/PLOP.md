@@ -85,6 +85,21 @@ First slice (done):
   name `cad_occt` or `OcctKernel`. It was 362 before this slice and is 354
   now, in 50 files (most are tests and code that still needs `evaluate`
   facts, edges or editing calls). The number may only go down.
+- Third slice (done): `Plop::check(&Body) -> Result<(), String>` ("does this
+  body build?", default: `mesh` without the mesh) was added. `constraints.rs`,
+  `outliner.rs` and `history.rs` now take `&dyn Plop`, and so does the code
+  they hand the kernel to: `sketch_solid::make`, `params.rs` (`Params::ui`,
+  `commit`, `link_menu`) and `board::copy_as_one`. Uses went from 354 to 345.
+  `animation.rs`, `mesh_import.rs`, `modeling/dimensions.rs` and `camera.rs`
+  only name OCCT inside tests, which build a kernel and read its boolean
+  counter or `evaluate` facts, so they stay as they are (`camera.rs` draws
+  through `impl Tessellator` already). `offscreen.rs` was skipped: its
+  render path builds a raw kernel and reads `evaluate` facts for the
+  offscreen render.
+  What is left: tests, plus code that needs facts, edges, editing calls or
+  the boolean counter. Suggested next slice: `board.rs` (its other
+  `&OcctKernel` functions only use `check` and `mesh`), then
+  `modeling/quick.rs`, and widen the trait with `facts` for the rest.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

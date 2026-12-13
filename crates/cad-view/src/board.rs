@@ -315,7 +315,7 @@ pub(crate) fn is_board_layer(doc: &Document, layer: usize) -> bool {
 /// Add the whole board, every part joined to it, as one ordinary solid on
 /// the Parts layer, where it works with booleans, moves and exports like any
 /// other body. The live board stays as it is. Returns the new body and its name.
-pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(BodyId, String), String> {
+pub(crate) fn copy_as_one(doc: &mut Document, kernel: &dyn cad_plop::Plop) -> Result<(BodyId, String), String> {
     use cad_model::{BooleanOp, Feature};
     let mut pieces = pieces(doc).into_iter();
     let (_, board) = pieces.next().ok_or("There's no circuit board in this scene.")?;
@@ -326,11 +326,11 @@ pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(Bo
             .map_err(str::to_owned)?;
         // A part that can't be joined (an odd 3D model) is left out rather
         // than spoiling the whole copy.
-        if kernel.evaluate(&joined).is_ok() {
+        if kernel.check(&joined).is_ok() {
             whole = joined;
         }
     }
-    kernel.evaluate(&whole).as_ref().as_ref().map_err(Clone::clone)?;
+    kernel.check(&whole)?;
     let name = "Circuit board (one part)".to_string();
     let id = doc.next_body_id();
     doc.add(whole);

@@ -365,7 +365,7 @@ fn edits_undo_redo_and_another_scene_show_current_geometry() {
 /// directly: `cad_occt` paths or `OcctKernel`. Step 1 of `docs/PLOP.md` moves
 /// the UI onto `Plop`, so this number may only go down. When you move more
 /// code, lower it; never raise it.
-const DIRECT_OCCT_LINES: usize = 354;
+const DIRECT_OCCT_LINES: usize = 345;
 
 fn count_direct_occt_lines(dir: &Path) -> usize {
     let mut total = 0;
