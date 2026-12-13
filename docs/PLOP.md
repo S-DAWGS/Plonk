@@ -131,7 +131,57 @@ First slice (done):
   `modeling.rs` (`use_selected_edges`, `edge_under`, `EdgePick::from_edge`).
   Behaviour is the same. Uses went from 316 to 307.
   What is left: code that reads the solid itself, editing calls, the boolean
-  counter, `measure_point`, `gizmo.rs`, most tests and `offscreen.rs`.
+  counter, `measure_point`, `gizmo.rs`, most tests and `offscreen.rs` (slice 8
+  below took the first two).
+- Eighth slice (done): `measure_point` and the gizmo's fillet and chamfer size
+  handle now take `&dyn Plop`. No new trait method was needed.
+  - `measure_point` reads the flat face under the cursor from `Plop::mesh`
+    (new pure helper `flat_face_plane` in `modeling.rs`: the largest triangle's
+    corner and unit normal) instead of the kernel's cached plane. The ray hits
+    the same plane, so the measured point is the same.
+  - "Largest size that works" (`largest_round`, used by the gizmo cap and by
+    the Max button) is now bisection in `modeling/gizmo.rs` that tests each size
+    with `Plop::check`. Same steps as `OcctKernel::largest_round`, which stays
+    for its own tests. Test: a fake engine that refuses rounds over 3 mm.
+  - Uses went from 307 to 303.
+  - `offscreen.rs` (1 line, `OcctKernel::default()` in the render command) does
+    not need the raw kernel: it calls `evaluate` only to learn whether a body
+    builds (that is `Plop::check`, but it needs the error text, which `check`
+    gives) and passes the kernel to `project_scene_styled` as a `Tessellator`
+    (`Shown(&engine)` does that). What it lacks is a way to make the engine:
+    `cad-plop` cannot build an `OcctKernel` because `cad-occt` depends on it, so
+    some one place in the app must own "make the engine for this `Engine`
+    choice" and hand out `Box<dyn Plop>`. Do that with the engine setting (see
+    below) and `offscreen.rs` becomes a 3-line edit. Left alone for now so the
+    one construction point is designed once.
+
+### What's left (after slice 8: 303 lines)
+
+Lines that name `cad_occt` or `OcctKernel` in `cad-view/src`, about 47 in
+program code and about 256 in tests (tests build their own `OcctKernel`).
+
+| File | Lines | What it needs |
+|---|---|---|
+| `modeling/tests.rs` | 60 | Tests only. Need a `Plop` test engine builder, one helper instead of 60 `OcctKernel::default()` |
+| `print.rs` | 29 | 2 in code (`steepest_overhang`: only `evaluate` for the mesh, can use `Plop::mesh` now); the rest tests |
+| `files.rs` | 17 | 1 in code; STEP import/export (`import_step`, `write_step`) and booleans: needs the file and combine calls on the trait |
+| `modeling.rs` | 14 | `use` line, editing calls (`evaluate`, booleans, `suggest_round`) and tests |
+| `inspector.rs` | 12 | 2 in code: `evaluate` for facts/mesh, can use `facts`/`mesh` now; the rest tests |
+| `stress.rs`, `enclosure.rs` | 11 each | `evaluate` to get a surface (`mesh`), enclosure needs edit calls (`shell`, `fillet`, `cut`) |
+| `board.rs`, `modeling/quick.rs` | 9, 8 | `evaluate` plus edit calls; mostly tests |
+| `enclosure/nut_pocket.rs` | 7 | Edit calls (`cut`, `placed`) on the kernel |
+| `main.rs`, `box_links.rs`, `threads.rs`, `render_studio.rs`, `mold.rs`, `engine_setting.rs`, `board_editor.rs` | 5 to 6 each | `main.rs` and `engine_setting.rs` own the kernel and swap engines (the construction point above); `threads.rs` needs `ThreadSite` and thread edits; `box_links.rs`, `mold.rs` need booleans and shell |
+| 26 more files | 1 to 4 each | Mostly `kernel.evaluate(body)` that only wants "does it build" (`check`) or the mesh (`mesh`): `simulation`, `wind`, `heat_field`, `calibration`, `shape_tools`, `scan`, `panel` and similar. Each can move with the current four methods |
+| `offscreen.rs` | 1 | See slice 8: needs the engine construction point |
+
+Next sessions, in order of payoff:
+1. Move the "does it build / what is its mesh" callers (`evaluate` used for
+   `check` or `mesh`) in the 26 small files. No trait change.
+2. Add one `make_engine(Engine) -> Box<dyn Plop>` home in the app, then move
+   `main.rs`, `engine_setting.rs`, `offscreen.rs`.
+3. Widen the trait with the editing calls (`fillet`, `shell`, booleans,
+   `placed`) and STEP files, then the remaining big files.
+4. Last: tests, with a shared test-engine helper.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

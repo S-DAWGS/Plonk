@@ -12,6 +12,7 @@ use cad_model::{
     closed_loop_perimeter, closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
 };
 use cad_occt::{OcctKernel, Plane};
+use cad_plop::Plop;
 use egui::{Color32, Pos2, Stroke};
 
 mod curve_edits;
@@ -1194,7 +1195,7 @@ impl Modeling {
 
     /// Max: set the size to the largest one Open CASCADE verifies on all the chosen
     /// edges together, keeping the typed size to go back to.
-    fn apply_max(&mut self, doc: &Document, kernel: &OcctKernel) {
+    fn apply_max(&mut self, doc: &Document, kernel: &dyn Plop) {
         let Some((id, edges)) = self.fillet_edges() else {
             return;
         };
@@ -1208,7 +1209,7 @@ impl Modeling {
             Some((typed, max)) if self.size() == max => typed,
             _ => self.size(),
         };
-        match kernel.largest_round(body, &edges, self.chamfer, upper) {
+        match gizmo::largest_round(kernel, body, &edges, self.chamfer, upper) {
             Some(max) => {
                 *self.size_mut() = max;
                 self.max_applied = Some((typed, max));
@@ -2541,7 +2542,7 @@ fn measure_point(
     view: View,
     display: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     viewport: [f32; 2],
     threshold_px: f32,
 ) -> Option<(Point, Option<SnapKind>)> {
@@ -2566,21 +2567,38 @@ fn measure_point(
     }
     if let Some((id, face)) = camera::pick(display, pos) {
         let body = &doc.bodies()[doc.index_of(id)?];
-        let evaluated = kernel.evaluate(body);
-        let plane = evaluated
-            .as_ref()
-            .as_ref()
-            .ok()?
-            .mesh
-            .planes
-            .get(face.0)
-            .copied()
-            .flatten()?;
-        return view
-            .on_plane(pos, plane.origin, plane.normal)
-            .map(|p| (p, None));
+        let mesh = kernel.mesh(body).ok()?;
+        let (origin, normal) = flat_face_plane(&mesh, face)?;
+        return view.on_plane(pos, origin, normal).map(|p| (p, None));
     }
     view.on_xy(pos).map(|[x, y]| ([x, y, 0.], None))
+}
+
+/// A point and the outward unit normal of a flat face, read from the mesh: its
+/// largest triangle, so a sliver can't tilt the answer. `None` when the face
+/// isn't flat or has no triangles.
+fn flat_face_plane(mesh: &cad_model::Mesh, face: FaceId) -> Option<(Point, Point)> {
+    if mesh.faces.get(face.0) != Some(&cad_model::Surface::Plane) {
+        return None;
+    }
+    let mut best: Option<(f64, Point, Point)> = None;
+    for (tri, &owner) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
+        if owner != face {
+            continue;
+        }
+        let [a, b, c] = tri.map(|i| mesh.vertices[i]);
+        let (u, v) = ([0, 1, 2].map(|i| b[i] - a[i]), [0, 1, 2].map(|i| c[i] - a[i]));
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let twice_area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if twice_area > 1e-12 && best.as_ref().map_or(true, |(m, ..)| twice_area > *m) {
+            best = Some((twice_area, a, n.map(|x| x / twice_area)));
+        }
+    }
+    best.map(|(_, origin, normal)| (origin, normal))
 }
 
 /// Dimension lines from a hole centre to the nearer face edge along each in-plane axis.

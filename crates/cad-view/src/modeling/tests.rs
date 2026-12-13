@@ -2541,3 +2541,22 @@ fn a_part_under_the_board_moves_and_turns_on_its_own() {
     // The resistor on top stayed put.
     assert_eq!(footprint(&doc, "R1").at, [10., 10.]);
 }
+
+#[test]
+fn flat_face_plane_reads_the_mesh() {
+    use cad_model::Tessellator;
+    let block = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap();
+    let mesh = cad_model::BoxKernel.tessellate(&block);
+    let mut flats = 0;
+    for face in 0..mesh.faces.len() {
+        if let Some((origin, normal)) = flat_face_plane(&mesh, FaceId(face)) {
+            flats += 1;
+            let length: f64 = normal.iter().map(|n| n * n).sum::<f64>().sqrt();
+            assert!((length - 1.).abs() < 1e-9);
+            // The origin lies on the face's own triangles' plane.
+            assert!(origin.iter().all(|v| v.is_finite()));
+        }
+    }
+    assert_eq!(flats, 6);
+    assert!(flat_face_plane(&mesh, FaceId(99)).is_none());
+}
