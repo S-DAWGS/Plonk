@@ -18,6 +18,19 @@ use std::collections::HashMap;
 /// circuit board and silicon.
 const PART_HEAT_CAPACITY: f64 = 1.7e6;
 const CFM_TO_M3_S: f64 = 0.000_471_947;
+/// Simple vent-area heuristic: treat the combined openings as supporting air
+/// moving at 2 m/s before they begin to restrict the fan.
+const VENT_HEURISTIC_SPEED_M_S: f64 = 2.;
+
+fn estimated_fan_flow_cfm(rated_cfm: f64, low_vents_mm2: f64, high_vents_mm2: f64) -> f64 {
+    let rated = if rated_cfm.is_finite() { rated_cfm.max(0.) } else { 0. };
+    let area_m2 = [low_vents_mm2, high_vents_mm2]
+        .into_iter()
+        .filter(|area| area.is_finite())
+        .map(|area| area.max(0.) * 1e-6)
+        .sum::<f64>();
+    rated.min(area_m2 * VENT_HEURISTIC_SPEED_M_S / CFM_TO_M3_S)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
@@ -206,7 +219,11 @@ impl Panel {
                 high_m2: self.high_vents_mm2 * 1e-6,
                 rise_m: self.vent_rise_mm * 1e-3,
             },
-            fan_m3_s: self.fan_cfm * CFM_TO_M3_S,
+            fan_m3_s: estimated_fan_flow_cfm(
+                self.fan_cfm,
+                self.low_vents_mm2,
+                self.high_vents_mm2,
+            ) * CFM_TO_M3_S,
             wind_m_s: self.wind_m_s,
         };
         Ok((case, inside, [0, 1, 2].map(|i| high[i] - low[i])))
@@ -303,7 +320,16 @@ impl Panel {
                 input(ui, "Low vents", &mut self.low_vents_mm2, " mm²", 1.);
                 input(ui, "High vents", &mut self.high_vents_mm2, " mm²", 1.);
                 input(ui, "Vent height apart", &mut self.vent_rise_mm, " mm", 0.5);
-                input(ui, "Fan", &mut self.fan_cfm, " CFM", 0.1);
+                input(ui, "Fan rated", &mut self.fan_cfm, " CFM", 0.1);
+                ui.label("Estimated fan flow");
+                ui.weak(format!(
+                    "{:.1} CFM (2 m/s vent-area heuristic)",
+                    estimated_fan_flow_cfm(
+                        self.fan_cfm,
+                        self.low_vents_mm2,
+                        self.high_vents_mm2,
+                    )
+                ));
                 input(ui, "Wind outside", &mut self.wind_m_s, " m/s", 0.05);
                 input(ui, "Part temperature limit", &mut self.target_c, " °C", 0.5);
             });
@@ -684,6 +710,23 @@ mod tests {
 
     fn crossing_time(warm: &Curve, target_c: f64) -> Option<f64> {
         first_crossing(warm, target_c).map(|hit| hit.time_s)
+    }
+
+    #[test]
+    fn fan_flow_is_reduced_by_restricted_vents_and_recovers_with_larger_vents() {
+        let restricted = estimated_fan_flow_cfm(30., 1_000., 1_000.);
+        let roomy = estimated_fan_flow_cfm(30., 50_000., 50_000.);
+        assert!(restricted < 30.);
+        assert!(roomy > restricted);
+        assert_eq!(roomy, 30.);
+    }
+
+    #[test]
+    fn fan_flow_handles_zero_negative_and_non_finite_inputs() {
+        assert_eq!(estimated_fan_flow_cfm(30., 0., 0.), 0.);
+        assert_eq!(estimated_fan_flow_cfm(-1., 50_000., 50_000.), 0.);
+        assert_eq!(estimated_fan_flow_cfm(f64::NAN, 50_000., 50_000.), 0.);
+        assert_eq!(estimated_fan_flow_cfm(30., f64::INFINITY, -1.), 0.);
     }
 
     #[test]
