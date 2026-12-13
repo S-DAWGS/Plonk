@@ -254,6 +254,10 @@ pub(crate) struct Editor {
     led_supply: f64,
     led_ma: f64,
     led_vf: Option<(String, f64)>,
+    pullup_supply: f64,
+    pullup_threshold: f64,
+    pullup_leakage_ua: f64,
+    pullup_capacitance_pf: f64,
     repeat_placement: bool,
     frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
@@ -320,6 +324,10 @@ impl Default for Editor {
             led_supply: 5.,
             led_ma: 10.,
             led_vf: None,
+            pullup_supply: 3.3,
+            pullup_threshold: 2.0,
+            pullup_leakage_ua: 1.0,
+            pullup_capacitance_pf: 100.0,
             repeat_placement: false,
             frame_bounds: EMPTY_FRAME,
             zoom: 1.,
@@ -706,6 +714,10 @@ impl Editor {
         if !rail && symbol.part.starts_with("LED") {
             self.led_helper(ui, i, &symbol);
         }
+        if !rail && info.is_some_and(|part| matches!(part.category,
+            library::Category::Sensors | library::Category::Switches | library::Category::Chips)) {
+            self.pullup_helper(ui);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Turn  R").clicked() {
                 self.turn_selected(false);
@@ -809,6 +821,36 @@ impl Editor {
             }
         }
         let _ = i;
+    }
+
+    fn pullup_helper(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.);
+        ui.strong("Pull-up estimate");
+        ui.weak("For I²C or a long input lead; 30–70% rise estimate.");
+        egui::Grid::new("pullup-helper").num_columns(2).show(ui, |ui| {
+            ui.label("Supply");
+            ui.add(egui::DragValue::new(&mut self.pullup_supply).speed(0.1).suffix(" V"));
+            ui.end_row();
+            ui.label("Input threshold");
+            ui.add(egui::DragValue::new(&mut self.pullup_threshold).speed(0.1).suffix(" V"));
+            ui.end_row();
+            ui.label("Leakage");
+            ui.add(egui::DragValue::new(&mut self.pullup_leakage_ua).speed(0.1).suffix(" µA"));
+            ui.end_row();
+            ui.label("Bus capacitance");
+            ui.add(egui::DragValue::new(&mut self.pullup_capacitance_pf).speed(10.0).suffix(" pF"));
+            ui.end_row();
+        });
+        match cad_sch::pullup::estimate(self.pullup_supply, self.pullup_threshold,
+            self.pullup_leakage_ua * 1e-6, self.pullup_capacitance_pf * 1e-12) {
+            Ok(e) => {
+                ui.label(format!("Try {} pull-up", cad_sch::led::ohms_text(e.suggested_ohms)));
+                ui.label(format!("Estimated rise: {:.2} µs", e.rise_seconds * 1e6));
+                ui.weak(format!("Leakage limit: {} max. Check sink-current limits too.",
+                    cad_sch::led::ohms_text(e.max_ohms)));
+            }
+            Err(message) => { ui.colored_label(Color32::from_rgb(240, 170, 90), message); }
+        }
     }
 
     /// A selected wire: its net, its colour, and removing it.
