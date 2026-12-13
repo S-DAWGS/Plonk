@@ -272,6 +272,9 @@ pub(crate) struct Editor {
     pullup_threshold: f64,
     pullup_leakage_ua: f64,
     pullup_capacitance_pf: f64,
+    /// Colour-band reader: 4 or 5 bands, and the colour picked for each.
+    band_count: usize,
+    band_pick: [cad_sch::bands::Colour; 5],
     repeat_placement: bool,
     frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
@@ -344,6 +347,11 @@ impl Default for Editor {
             pullup_threshold: 2.0,
             pullup_leakage_ua: 1.0,
             pullup_capacitance_pf: 100.0,
+            band_count: 4,
+            band_pick: {
+                use cad_sch::bands::Colour::*;
+                [Brown, Black, Orange, Gold, Brown]
+            },
             repeat_placement: false,
             frame_bounds: EMPTY_FRAME,
             zoom: 1.,
@@ -734,6 +742,9 @@ impl Editor {
             library::Category::Sensors | library::Category::Switches | library::Category::Chips)) {
             self.pullup_helper(ui);
         }
+        if !rail && symbol.part.starts_with("R_") {
+            self.resistor_bands(ui, i, &symbol);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Turn  R").clicked() {
                 self.turn_selected(false);
@@ -780,6 +791,76 @@ impl Editor {
                         }
                     });
             });
+    }
+
+    /// Colour bands for a resistor's value, and a reader that sets the value
+    /// from the bands on a real resistor.
+    fn resistor_bands(&mut self, ui: &mut egui::Ui, i: usize, symbol: &Symbol) {
+        use cad_sch::{bands::{self, Colour}, led};
+        ui.add_space(4.);
+        ui.strong("Colour bands");
+        match bands::parse_ohms(&symbol.value) {
+            None => {
+                ui.weak("Type a value like 4k7 or 220 to see its colour bands.");
+            }
+            Some(ohms) => {
+                for count in [4, 5] {
+                    match bands::value_to_bands(ohms, count) {
+                        Some(found) => {
+                            let tolerance = if found.len() == 1 { 0. } else if count == 4 { 5. } else { 1. };
+                            ui.weak(format!(
+                                "{count}-band: {} = {}",
+                                bands::bands_text(&found),
+                                bands::value_with_tolerance(ohms, tolerance)
+                            ));
+                            swatches(ui, &found);
+                        }
+                        None => {
+                            ui.weak(format!("{count}-band: this value can't be shown exactly."));
+                        }
+                    }
+                }
+            }
+        }
+        ui.add_space(2.);
+        ui.label("Read colour bands")
+            .on_hover_text("Pick the colours on a resistor, first band on the left, to find its value.");
+        ui.horizontal(|ui| {
+            for count in [4, 5] {
+                if ui.selectable_label(self.band_count == count, format!("{count} bands")).clicked() {
+                    self.band_count = count;
+                }
+            }
+        });
+        let count = self.band_count;
+        ui.horizontal_wrapped(|ui| {
+            for n in 0..count {
+                egui::ComboBox::from_id_source(("band-pick", n))
+                    .width(70.)
+                    .selected_text(self.band_pick[n].name())
+                    .show_ui(ui, |ui| {
+                        for colour in Colour::ALL {
+                            ui.selectable_value(&mut self.band_pick[n], colour, colour.name());
+                        }
+                    });
+            }
+        });
+        swatches(ui, &self.band_pick[..count]);
+        match bands::bands_to_value(&self.band_pick[..count]) {
+            Err(message) => {
+                ui.colored_label(Color32::from_rgb(240, 170, 90), message);
+            }
+            Ok((ohms, tolerance)) => {
+                ui.label(bands::value_with_tolerance(ohms, tolerance));
+                let value = led::ohms_value(ohms);
+                if symbol.value.trim() == value {
+                    ui.weak(format!("{} is already {}.", symbol.reference, led::ohms_text(ohms)));
+                } else if ui.button("Use this value").clicked() {
+                    self.checkpoint();
+                    self.design.symbols[i].value = value;
+                }
+            }
+        }
     }
 
     /// The LED resistor helper: what resistor to put in series with this LED.
@@ -2134,6 +2215,19 @@ fn bridged(a: Pos2, b: Pos2, mut hops: Vec<Pos2>, radius: f32) -> Vec<Pos2> {
     points
 }
 
+/// A row of small colour swatches, one per band.
+fn swatches(ui: &mut egui::Ui, bands: &[cad_sch::bands::Colour]) {
+    ui.horizontal(|ui| {
+        for colour in bands {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(18., 18.), Sense::hover());
+            let [r, g, b] = colour.rgb();
+            ui.painter().rect_filled(rect, 3., Color32::from_rgb(r, g, b));
+            ui.painter().rect_stroke(rect, 3., Stroke::new(1., Color32::from_gray(110)));
+            response.on_hover_text(colour.name());
+        }
+    });
+}
+
 fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
     // Draw in the symbol's own frame (pins left and right), turned and flipped
     // the way it sits on the sheet.
@@ -2452,6 +2546,40 @@ mod tests {
             }
         }
         output.shapes.iter().find_map(|shape| find(&shape.shape, label)).unwrap()
+    }
+
+    #[test]
+    fn resistor_colour_bands_show_and_set_the_value_in_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.symbols[0].value = "4k7".into();
+        editor.selected = Some(0);
+        // A tall screen so the whole side panel is on show.
+        let tall = |ctx: &egui::Context, editor: &mut Editor, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 3000.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.show(ctx, None);
+                },
+            )
+        };
+        tall(&ctx, &mut editor, Vec::new());
+        let output = tall(&ctx, &mut editor, Vec::new());
+        let _ = toolbar_label(&output, "4-band: yellow violet red gold = 4.7 kΩ ±5%");
+        let _ = toolbar_label(&output, "5-band: yellow violet black brown brown = 4.7 kΩ ±1%");
+        // Brown black orange gold is 10 kΩ.
+        let at = toolbar_label(&output, "Use this value");
+        tall(&ctx, &mut editor, vec![egui::Event::PointerMoved(at)]);
+        tall(&ctx, &mut editor, vec![primary_button(at, true)]);
+        tall(&ctx, &mut editor, vec![primary_button(at, false)]);
+        assert_eq!(editor.design.symbols[0].value, "10k");
+        editor.undo();
+        assert_eq!(editor.design.symbols[0].value, "4k7");
     }
 
     #[test]

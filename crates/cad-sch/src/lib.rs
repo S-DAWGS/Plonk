@@ -963,6 +963,7 @@ fn check_point(p: Point) -> Result<(), String> {
         .ok_or_else(|| "Coordinate is outside the diagram".into())
 }
 
+pub mod bands;
 mod edit;
 mod format;
 mod layout;

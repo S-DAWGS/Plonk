@@ -214,3 +214,7 @@ Servos (MG90S, SG90, MG996R) pull far more current when they stall than when the
 ## Check a track's width
 
 In the circuit board editor, open **Trace width** in the **Board** side panel. Enter the **Current** in amps, pick the **Copper** weight (most hobby fabs use 1 oz) and the allowed **Heat rise**, then choose **Outer layer** or **Inner layer**. It shows the narrowest safe track and a slightly wider suggestion, for example 1 A at 10 °C on 1 oz outer copper gives about **0.30 mm minimum, 0.40 mm suggested**. If the board's default track width is thinner, an amber warning says so. Pick a net under **Check net** to count its tracks that are too narrow. The numbers come from the IPC-2221 formula, which is a good guide for hobby boards.
+
+## Resistor colour bands
+
+Open the schematic and click a resistor. Under **Colour bands** the panel shows the 4-band and 5-band code for its value as coloured swatches, such as "brown black orange gold = 10 kΩ ±5%". A value that can't be written exactly in 4 bands (like 1.234k) says so. To read a loose resistor from your bag, choose **4 bands** or **5 bands** under **Read colour bands**, pick each colour from the drop-downs (first band on the left) and read the value. Click **Use this value** to put it in the selected resistor's Value box. Undo takes it back in one step.
