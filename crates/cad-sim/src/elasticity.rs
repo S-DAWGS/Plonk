@@ -11,6 +11,60 @@ type Vec3 = [f64; 3];
 type Strain = [f64; 6];
 type Stiffness = [[f64; 12]; 12];
 
+/// Maximum number of candidate thicknesses in a quick beam comparison.
+pub const MAX_BEAM_CANDIDATES: usize = 8;
+
+/// Centre deflection for a simply supported rectangular beam under a point load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamEstimate {
+    pub thickness_mm: f64,
+    pub deflection_mm: f64,
+}
+
+/// Compare a bounded set of rectangular beam thicknesses using Euler-Bernoulli theory.
+/// Dimensions are in mm, force in N and Young's modulus in MPa.
+pub fn beam_comparison(
+    span_mm: f64,
+    width_mm: f64,
+    force_n: f64,
+    young_mpa: f64,
+    thicknesses_mm: &[f64],
+) -> Result<Vec<BeamEstimate>, &'static str> {
+    if thicknesses_mm.is_empty() || thicknesses_mm.len() > MAX_BEAM_CANDIDATES {
+        return Err("Choose between 1 and 8 beam thicknesses.");
+    }
+    if [span_mm, width_mm, force_n, young_mpa]
+        .into_iter()
+        .chain(thicknesses_mm.iter().copied())
+        .any(|value| !value.is_finite() || value <= 0.)
+    {
+        return Err("Beam dimensions, load and modulus must be positive finite values.");
+    }
+    if [span_mm, width_mm]
+        .into_iter()
+        .chain(thicknesses_mm.iter().copied())
+        .any(|value| value > 10_000.)
+        || force_n > 1_000_000.
+        || young_mpa > 1_000_000_000.
+    {
+        return Err("Beam inputs exceed the supported comparison range.");
+    }
+    let estimates = thicknesses_mm
+        .iter()
+        .copied()
+        .map(|thickness_mm| BeamEstimate {
+            thickness_mm,
+            // I = width * thickness^3 / 12 and δ = P L^3 / (48 E I).
+            deflection_mm: force_n * span_mm.powi(3)
+                / (4. * young_mpa * width_mm * thickness_mm.powi(3)),
+        })
+        .collect::<Vec<_>>();
+    if estimates.iter().any(|estimate| !estimate.deflection_mm.is_finite()) {
+        return Err("These beam inputs produce an out-of-range estimate.");
+    }
+    Ok(estimates)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
     /// Normal displacement restrained on each of the three minimum-coordinate faces.
@@ -372,6 +426,32 @@ impl Tension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beam_estimate_matches_simply_supported_centre_load_solution() {
+        let estimate = beam_comparison(100., 10., 10., 2000., &[2.]).unwrap()[0];
+        // I = 10 * 2^3 / 12; δ = P L^3 / (48 E I) = 15.625 mm.
+        assert!((estimate.deflection_mm - 15.625).abs() < 1e-10);
+    }
+
+    #[test]
+    fn beam_comparison_orders_thicker_candidates_with_lower_sag() {
+        let estimates = beam_comparison(40., 10., 10., 2000., &[1., 2., 4.]).unwrap();
+        assert_eq!(estimates.len(), 3);
+        assert!((estimates[0].deflection_mm / estimates[1].deflection_mm - 8.).abs() < 1e-12);
+        assert!(estimates[1].deflection_mm > estimates[2].deflection_mm);
+    }
+
+    #[test]
+    fn beam_comparison_rejects_zero_dimensions_and_unbounded_candidate_lists() {
+        assert!(beam_comparison(0., 10., 10., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 0., 10., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 0., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 0., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[0.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[1.; MAX_BEAM_CANDIDATES + 1]).is_err());
+    }
 
     #[test]
     fn traction_patch_test_recovers_uniform_tension_on_three_meshes() {
