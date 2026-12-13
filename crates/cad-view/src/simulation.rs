@@ -337,10 +337,15 @@ pub(crate) fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str,
 
 fn flow_results(ui: &mut egui::Ui, result: &PipeResult) {
     ui.separator();
-    ui.strong(format!("Pressure drop  {:.5} Pa", result.pressure_drop_pa));
+    ui.strong(format!(
+        "Pressure drop  {:.5} Pa  ({:.5} kPa)",
+        result.pressure_drop_pa,
+        pressure_pa_to_kpa(result.pressure_drop_pa)
+    ));
     ui.label(format!(
-        "Flow {:.5} L/min  ·  Reynolds {:.1}",
-        60_000. * result.flow_m3_s,
+        "Flow {:.5} L/min  ({:.8} m³/s)  ·  Reynolds {:.1}",
+        flow_m3_s_to_l_min(result.flow_m3_s),
+        result.flow_m3_s,
         result.reynolds
     ));
     ui.label(format!("Mean velocity {:.5} m/s", result.mean_velocity_m_s));
@@ -375,4 +380,32 @@ fn flow_results(ui: &mut egui::Ui, result: &PipeResult) {
         Stroke::new(2., Color32::LIGHT_BLUE),
     ));
     ui.weak("r = 0 centre                                      r = R wall");
+}
+
+fn flow_m3_s_to_l_min(flow_m3_s: f64) -> f64 {
+    flow_m3_s * 60_000.
+}
+
+fn pressure_pa_to_kpa(pressure_pa: f64) -> f64 {
+    pressure_pa / 1_000.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flow_m3_s_to_l_min, pressure_pa_to_kpa};
+
+    #[test]
+    fn converts_flow_to_litres_per_minute() {
+        assert_eq!(flow_m3_s_to_l_min(0.001), 60.);
+        assert_eq!(flow_m3_s_to_l_min(0.), 0.);
+        assert_eq!(flow_m3_s_to_l_min(-0.001), -60.);
+    }
+
+    #[test]
+    fn converts_pressure_to_kilopascals() {
+        assert_eq!(pressure_pa_to_kpa(1_000.), 1.);
+        assert_eq!(pressure_pa_to_kpa(17.), 0.017);
+        assert_eq!(pressure_pa_to_kpa(0.), 0.);
+        assert_eq!(pressure_pa_to_kpa(-1_000.), -1.);
+    }
 }
