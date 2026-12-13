@@ -22,6 +22,8 @@ pub struct Pipe {
     pub fluid: Fluid,
     pub drive: Drive,
     pub rings: usize,
+    /// Number of 90-degree bends, estimated with a fixed loss coefficient of 0.9 each.
+    pub bends_90: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +103,8 @@ impl Pipe {
         };
         Ok(PipeResult {
             flow_m3_s: flow,
-            pressure_drop_pa: gradient * self.length_m,
+            pressure_drop_pa: gradient * self.length_m
+                + self.bends_90 as f64 * 0.9 * self.fluid.density_kg_m3 * mean.powi(2) / 2.,
             reynolds,
             mean_velocity_m_s: mean,
             analytical_relative_error,
@@ -124,6 +127,7 @@ mod tests {
             },
             drive: Drive::FlowRate(0.25 / 60_000.),
             rings: 32,
+            bends_90: 0,
         }
     }
 
@@ -182,5 +186,27 @@ mod tests {
         }
         .run()
         .is_err());
+    }
+
+    #[test]
+    fn bends_add_minor_loss_and_zero_preserves_straight_pipe_result() {
+        let pipe = water();
+        let straight = pipe.run().unwrap();
+        let zero = Pipe { bends_90: 0, ..pipe }.run().unwrap();
+        assert_eq!(zero.pressure_drop_pa, straight.pressure_drop_pa);
+
+        let with_bends = Pipe { bends_90: 3, ..pipe }.run().unwrap();
+        assert!(with_bends.pressure_drop_pa > straight.pressure_drop_pa);
+        let expected_minor_loss = 3. * 0.9 * pipe.fluid.density_kg_m3
+            * straight.mean_velocity_m_s.powi(2) / 2.;
+        assert!((with_bends.pressure_drop_pa - straight.pressure_drop_pa - expected_minor_loss).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bend_count_handles_large_counts_without_wrapping() {
+        let pipe = water();
+        let many = Pipe { bends_90: usize::MAX, ..pipe }.run().unwrap();
+        assert!(many.pressure_drop_pa.is_finite());
+        assert!(many.pressure_drop_pa > pipe.run().unwrap().pressure_drop_pa);
     }
 }
