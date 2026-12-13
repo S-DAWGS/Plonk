@@ -68,7 +68,7 @@ impl Outliner {
         &mut self,
         ctx: &egui::Context,
         doc: &mut Document,
-        kernel: &cad_occt::OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         selected: Option<BodyId>,
         scene: Option<&Path>,
     ) -> Option<BodyId> {

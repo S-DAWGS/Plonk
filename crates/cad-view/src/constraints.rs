@@ -480,7 +480,7 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
-        kernel: &cad_occt::OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         first: usize,
         second: Option<usize>,
     ) {

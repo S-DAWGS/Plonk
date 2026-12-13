@@ -3,7 +3,7 @@
 //! The profile is a closed polyline around the origin (counter-clockwise, in
 //! the XY plane). Teeth are cut thinner by the backlash so printed gears mesh.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Profile};
-use cad_occt::OcctKernel;
+use cad_plop::Plop;
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,10 +178,10 @@ pub fn gear_name(s: &Settings) -> String {
 }
 
 /// Add the gear as one new body (one undo step).
-pub fn add(doc: &mut Document, kernel: &OcctKernel, s: &Settings) -> Result<BodyId, String> {
+pub fn add(doc: &mut Document, kernel: &dyn Plop, s: &Settings) -> Result<BodyId, String> {
     let body = build(s)?;
-    match kernel.evaluate(&body).as_ref() {
-        Ok(solid) if solid.facts.valid => {}
+    match kernel.facts(&body) {
+        Ok(facts) if facts.valid => {}
         _ => return Err("The gear came out invalid. Try different numbers.".into()),
     }
     let ids = doc.add_all(vec![body]);
@@ -202,7 +202,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn Plop) {
         egui::CollapsingHeader::new("Spur gear")
             .id_source("gear-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -254,6 +254,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_occt::OcctKernel;
 
     fn radius(p: [f64; 2]) -> f64 {
         p[0].hypot(p[1])
@@ -323,7 +324,7 @@ mod tests {
     fn solid_volume_sits_between_root_and_outside_cylinders() {
         let kernel = OcctKernel::default();
         let s = Settings { bore: 0., ..Settings::default() };
-        let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+        let volume = |b: &Body| kernel.facts(b).unwrap().volume;
         let gear = build(&s).unwrap();
         let v = volume(&gear);
         let cylinder = |d: f64| PI * d * d / 4. * s.face_width;

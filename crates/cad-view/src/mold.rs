@@ -5,7 +5,7 @@
 //! Everything is built from the part's real shape with boolean cuts, so holes,
 //! fillets and drafts on the part come out in the mold too.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Profile, Tessellator};
-use cad_occt::OcctKernel;
+use cad_plop::{Plop, Shown};
 
 type Point = [f64; 3];
 
@@ -50,8 +50,8 @@ pub struct Mold {
 }
 
 /// The part's real extent, from its mesh.
-pub fn bounds(kernel: &OcctKernel, part: &Body) -> Result<(Point, Point), String> {
-    let mesh = kernel.shared_mesh(part);
+pub fn bounds(kernel: &dyn Plop, part: &Body) -> Result<(Point, Point), String> {
+    let mesh = Shown(kernel).shared_mesh(part);
     if mesh.vertices.is_empty() {
         return Err("The part has no shape to mold.".into());
     }
@@ -103,7 +103,7 @@ fn block(low: Point, high: Point) -> Result<Body, String> {
 }
 
 /// Build the mold pieces around `part`.
-pub fn make(kernel: &OcctKernel, part: &Body, s: Settings) -> Result<Mold, String> {
+pub fn make(kernel: &dyn Plop, part: &Body, s: Settings) -> Result<Mold, String> {
     let (low, high) = bounds(kernel, part)?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must be refused too
     if !(s.margin >= 1.) {
@@ -168,11 +168,10 @@ pub fn make(kernel: &OcctKernel, part: &Body, s: Settings) -> Result<Mold, Strin
 }
 
 /// Every piece must come out as a valid solid.
-fn check(kernel: &OcctKernel, pieces: Vec<(String, Body)>) -> Result<Mold, String> {
+fn check(kernel: &dyn Plop, pieces: Vec<(String, Body)>) -> Result<Mold, String> {
     for (name, body) in &pieces {
-        let evaluated = kernel.evaluate(body);
-        match evaluated.as_ref().as_ref() {
-            Ok(solid) if solid.facts.valid && solid.facts.volume > 0. => {}
+        match kernel.facts(body) {
+            Ok(facts) if facts.valid && facts.volume > 0. => {}
             Ok(_) => return Err(format!("The {} came out invalid. Try a bigger margin.", name.to_lowercase())),
             Err(error) => return Err(format!("Couldn't build the {}: {error}", name.to_lowercase())),
         }
@@ -214,7 +213,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, part: BodyId) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn Plop, part: BodyId) {
         egui::CollapsingHeader::new("Make a mold")
             .id_source("mold-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -279,9 +278,10 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_occt::OcctKernel;
 
-    fn volume(kernel: &OcctKernel, body: &Body) -> f64 {
-        kernel.evaluate(body).as_ref().as_ref().unwrap().facts.volume
+    fn volume(kernel: &dyn Plop, body: &Body) -> f64 {
+        kernel.facts(body).unwrap().volume
     }
 
     #[test]

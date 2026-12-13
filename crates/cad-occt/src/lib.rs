@@ -1516,6 +1516,47 @@ impl cad_plop::Plop for OcctKernel {
             Err(error) => Err(error.clone()),
         }
     }
+
+    /// The cached build's facts, copied field for field, or the cached error.
+    fn facts(&self, body: &Body) -> Result<cad_plop::Facts, String> {
+        match self.evaluate(body).as_ref() {
+            Ok(evaluated) => {
+                let f = &evaluated.facts;
+                Ok(cad_plop::Facts {
+                    valid: f.valid,
+                    solids: f.solids,
+                    shells: f.shells,
+                    closed_shells: f.closed_shells,
+                    faces: f.faces,
+                    planar_faces: f.planar_faces,
+                    cylindrical_faces: f.cylindrical_faces,
+                    other_faces: f.other_faces,
+                    line_edges: f.line_edges,
+                    circle_edges: f.circle_edges,
+                    other_edges: f.other_edges,
+                    seam_edges: f.seam_edges,
+                    volume: f.volume,
+                    volume_centroid: f.volume_centroid,
+                    lower: f.lower,
+                    upper: f.upper,
+                    cylinders: f
+                        .cylinders
+                        .iter()
+                        .map(|c| cad_plop::CylinderFace {
+                            x: c.x,
+                            y: c.y,
+                            z: c.z,
+                            dx: c.dx,
+                            dy: c.dy,
+                            dz: c.dz,
+                            radius: c.radius,
+                        })
+                        .collect(),
+                })
+            }
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// Binary search for the largest size below `failed` that `works`, assuming small

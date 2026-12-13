@@ -831,7 +831,7 @@ impl Modeling {
 
     /// Apply the tool. A new undo step is named after the tool's message
     /// ("Moved by (5, 0, 0) mm"), for the History panel.
-    pub fn commit(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn commit(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let depth = doc.history_depth();
         let before = self.status.take();
         self.commit_step(doc, kernel);
@@ -842,7 +842,7 @@ impl Modeling {
         }
     }
 
-    fn commit_step(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    fn commit_step(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         // Letting go of the fillet size handle only sets the size: Enter applies.
         if let Some(GripDrag::Size { .. }) = self.grip_drag {
             self.grip_drag = None;
@@ -880,9 +880,7 @@ impl Modeling {
             let result = pieces.and_then(|(low, high)| {
                 for piece in [&low, &high] {
                     kernel
-                        .evaluate(piece)
-                        .as_ref()
-                        .as_ref()
+                        .check(piece)
                         .map_err(|_| "The plane must cut through the body".to_string())?;
                 }
                 doc.split(id, low, high).map_err(str::to_owned)
@@ -900,11 +898,7 @@ impl Modeling {
         if let Some(copies) = self.pattern_copies(doc) {
             let result = copies.and_then(|copies| {
                 for copy in &copies {
-                    kernel
-                        .evaluate(copy)
-                        .as_ref()
-                        .as_ref()
-                        .map_err(Clone::clone)?;
+                    kernel.check(copy)?;
                 }
                 Ok(doc.add_all(copies))
             });
@@ -927,11 +921,7 @@ impl Modeling {
             };
             let names = (doc.body_info(target).name, doc.body_info(tool).name);
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.combine(target, tool, body).map_err(str::to_owned)
             });
             match result {
@@ -953,11 +943,7 @@ impl Modeling {
         if let Some(result) = self.extrude_operation(doc) {
             let op = self.extrude_op;
             let result = result.and_then(|(id, body)| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.modify(id, body).map_err(str::to_owned)?;
                 Ok(id)
             });
@@ -979,11 +965,7 @@ impl Modeling {
         }
         if let Some(candidate) = self.new_body(doc) {
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 let id = doc.next_body_id();
                 doc.add(body);
                 Ok(id)
@@ -1000,11 +982,7 @@ impl Modeling {
         }
         if let Some((id, candidate)) = self.candidate(doc) {
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.modify(id, body).map_err(str::to_owned)
             });
             match result {
@@ -1040,11 +1018,7 @@ impl Modeling {
             _ => return,
         };
         let result = candidate.map_err(str::to_owned).and_then(|body| {
-            kernel
-                .evaluate(&body)
-                .as_ref()
-                .as_ref()
-                .map_err(Clone::clone)?;
+            kernel.check(&body)?;
             if let Some(id) = edit {
                 doc.resize(id, body.size())?;
             } else {
@@ -1068,7 +1042,7 @@ impl Modeling {
 
     /// Moves or turns one part on a circuit board, as one undo step, and stays
     /// on the part (it has a new body once the board is rebuilt).
-    fn commit_part_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    fn commit_part_motion(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let Some((id, motion)) = self.tool_motion(doc) else {
             return;
         };
@@ -1115,7 +1089,7 @@ impl Modeling {
 
     /// Applies a move or turn as one undo step and stays on the same body, ready
     /// for the next one.
-    pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let candidate = self.candidate(doc);
         self.grip_drag = None;
         let Some((id, result)) = candidate else {
@@ -1129,11 +1103,7 @@ impl Modeling {
         // Moving the Board moves the whole board: every piece gets the same motion.
         let whole_board = self.board_motion(doc);
         let result = result.and_then(|body| {
-            kernel
-                .evaluate(&body)
-                .as_ref()
-                .as_ref()
-                .map_err(Clone::clone)?;
+            kernel.check(&body)?;
             match &whole_board {
                 Some((_, motion)) => {
                     let mut changes = vec![(id, body)];

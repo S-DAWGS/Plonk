@@ -20,12 +20,67 @@ pub enum Engine {
     Plop,
 }
 
-/// What the UI asks of an engine. Read-only so far: one body's mesh.
+/// One round face of a body: a point on its axis, the axis direction and the
+/// radius, in world millimetres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CylinderFace {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64,
+    pub radius: f64,
+}
+
+/// What an engine measured on one built body: whether it is a sound solid,
+/// how many faces and edges of each kind it has, its volume, balance point and
+/// bounding box (all in world millimetres and cubic millimetres).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    /// The engine found the shape well formed.
+    pub valid: bool,
+    pub solids: u32,
+    pub shells: u32,
+    pub closed_shells: u32,
+    pub faces: u32,
+    pub planar_faces: u32,
+    pub cylindrical_faces: u32,
+    pub other_faces: u32,
+    /// Edges counted once each, excluding cylinder seams.
+    pub line_edges: u32,
+    pub circle_edges: u32,
+    pub other_edges: u32,
+    pub seam_edges: u32,
+    pub volume: f64,
+    /// Volume centroid for a single solid with positive volume.
+    pub volume_centroid: [f64; 3],
+    /// Corner of the bounding box with the smallest coordinates.
+    pub lower: [f64; 3],
+    /// Corner of the bounding box with the largest coordinates.
+    pub upper: [f64; 3],
+    pub cylinders: Vec<CylinderFace>,
+}
+
+/// What the UI asks of an engine: one body's mesh, whether it builds, and its
+/// measured facts.
 pub trait Plop {
     /// The body's triangles. An engine that caches hands out the same `Rc` for
     /// the same recipe, so the viewport can keep its GPU copy. The error is the
     /// engine's own message.
     fn mesh(&self, body: &Body) -> Result<Rc<Mesh>, String>;
+
+    /// Whether the body builds: `Ok` when the engine can make it, otherwise the
+    /// engine's own message. Callers use it to test an edit before keeping it.
+    /// An engine that caches makes this cheap for a body it has already built.
+    fn check(&self, body: &Body) -> Result<(), String> {
+        self.mesh(body).map(|_| ())
+    }
+
+    /// What the engine measured on the body (validity, face and edge counts,
+    /// volume, centroid, bounds), or the engine's own message when it cannot
+    /// build it. An engine that caches answers from the same build as `mesh`.
+    fn facts(&self, body: &Body) -> Result<Facts, String>;
 }
 
 /// An engine as a [`Tessellator`], for code that draws meshes. When the engine
@@ -71,6 +126,13 @@ mod tests {
             self.calls.set(self.calls.get() + 1);
             self.mesh.clone().ok_or_else(|| "no shape".to_string())
         }
+
+        fn facts(&self, _: &Body) -> Result<Facts, String> {
+            self.mesh
+                .as_ref()
+                .map(|_| Facts { valid: true, volume: 5., ..Facts::default() })
+                .ok_or_else(|| "no shape".to_string())
+        }
     }
 
     fn block() -> Body {
@@ -104,6 +166,14 @@ mod tests {
         assert_eq!(got.triangles, want.triangles);
         assert_eq!(got.triangle_faces, want.triangle_faces);
         assert_eq!(got.faces, want.faces);
+    }
+
+    #[test]
+    fn facts_come_from_the_engine_or_its_error() {
+        let ok = Fake { mesh: Some(Rc::new(BoxKernel.tessellate(&block()))), calls: Cell::new(0) };
+        assert_eq!(ok.facts(&block()).unwrap().volume, 5.);
+        let bad = Fake { mesh: None, calls: Cell::new(0) };
+        assert_eq!(bad.facts(&block()).unwrap_err(), "no shape");
     }
 
     #[test]

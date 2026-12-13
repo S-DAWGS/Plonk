@@ -6,7 +6,6 @@
 //! so it's easy to find and drop into a box. The original KiCad file is kept
 //! with the scene, unchanged, and is what Export KiCad Board writes back.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Motion, Profile};
-use cad_occt::OcctKernel;
 use cad_pcb::{kicad, Footprint, PadKind, Pcb, Side, Xy};
 use glam::{DMat3, DVec3};
 
@@ -121,7 +120,7 @@ fn centre(pcb: &Pcb) -> Result<Xy, String> {
 }
 
 /// Build the board and its parts as bodies, centred on the origin.
-pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
+pub fn build(pcb: &Pcb, kernel: &dyn cad_plop::Plop) -> Result<Built, String> {
     let mut notes = Vec::new();
     let loops = outlines(pcb);
     if loops.is_empty() {
@@ -150,7 +149,7 @@ pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
         });
         // Keep only cut-outs the kernel can make; KiCad outlines can be messy.
         match cut {
-            Ok(cut) if kernel.evaluate(&cut).as_ref().is_ok() => board = cut,
+            Ok(cut) if kernel.check(&cut).is_ok() => board = cut,
             _ => outside += 1,
         }
     }
@@ -207,7 +206,7 @@ pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
             board = drilled;
         }
     }
-    if kernel.evaluate(&board).as_ref().is_err() {
+    if kernel.check(&board).is_err() {
         notes.push("The holes couldn't be drilled, so the board is shown without them.".into());
         board = undrilled;
     }
@@ -315,7 +314,7 @@ pub(crate) fn is_board_layer(doc: &Document, layer: usize) -> bool {
 /// Add the whole board, every part joined to it, as one ordinary solid on
 /// the Parts layer, where it works with booleans, moves and exports like any
 /// other body. The live board stays as it is. Returns the new body and its name.
-pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(BodyId, String), String> {
+pub(crate) fn copy_as_one(doc: &mut Document, kernel: &dyn cad_plop::Plop) -> Result<(BodyId, String), String> {
     use cad_model::{BooleanOp, Feature};
     let mut pieces = pieces(doc).into_iter();
     let (_, board) = pieces.next().ok_or("There's no circuit board in this scene.")?;
@@ -326,11 +325,11 @@ pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(Bo
             .map_err(str::to_owned)?;
         // A part that can't be joined (an odd 3D model) is left out rather
         // than spoiling the whole copy.
-        if kernel.evaluate(&joined).is_ok() {
+        if kernel.check(&joined).is_ok() {
             whole = joined;
         }
     }
-    kernel.evaluate(&whole).as_ref().as_ref().map_err(Clone::clone)?;
+    kernel.check(&whole)?;
     let name = "Circuit board (one part)".to_string();
     let id = doc.next_body_id();
     doc.add(whole);
@@ -436,7 +435,7 @@ fn matrix(motion: &Motion) -> (DMat3, DVec3) {
 /// body, with nothing changed, when the motion only lifts it off the board.
 pub(crate) fn move_part(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     id: BodyId,
     motion: &Motion,
 ) -> Result<(BodyId, String), String> {
@@ -564,9 +563,8 @@ fn add_pieces(
 }
 
 #[cfg(test)]
-fn low_corner(kernel: &OcctKernel, body: &Body) -> Option<[f64; 3]> {
-    use cad_model::Tessellator;
-    let mesh = kernel.shared_mesh(body);
+fn low_corner(kernel: &dyn cad_plop::Plop, body: &Body) -> Option<[f64; 3]> {
+    let mesh = kernel.mesh(body).ok()?;
     (!mesh.vertices.is_empty()).then(|| {
         [0, 1, 2].map(|i| {
             mesh.vertices
@@ -585,7 +583,7 @@ pub fn scene_board(doc: &Document) -> Option<Pcb> {
 /// Put an edited board back into the scene: its KiCad file is replaced and its
 /// 3D bodies rebuilt, kept where the old board was (if it was moved into a box,
 /// the new one is too). Returns the message for the status bar.
-pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<String, String> {
+pub fn update(doc: &mut Document, kernel: &dyn cad_plop::Plop, pcb: &Pcb) -> Result<String, String> {
     let Built { pieces, notes } = build(pcb, kernel)?;
     let old = board_bodies(doc);
     let motion = match scene_board(doc) {
@@ -614,7 +612,7 @@ pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<Stri
 /// Returns the message for the status bar.
 pub fn import(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     text: &str,
     name: &str,
 ) -> Result<String, String> {
@@ -679,6 +677,7 @@ pub fn export_text(doc: &Document) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Tessellator;
     use cad_pcb::library::part;
