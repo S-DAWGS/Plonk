@@ -3,7 +3,7 @@ mod keys;
 
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::document_save::{self, Revision};
-use crate::part_tester::{level_colour, picker, ratings_text};
+use crate::part_tester::{level_colour, picker, ratings_text, RED};
 use cad_pcb::library;
 use cad_sch::{
     sim::{self, Level},
@@ -141,6 +141,25 @@ enum Tool {
     Inspect,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    Red,
+    Black,
+}
+
+#[derive(Default)]
+struct Multimeter {
+    pins: [Option<(String, String)>; 2],
+    picking: Option<Lead>,
+}
+
+impl Multimeter {
+    fn voltage(&self, report: &sim::Report) -> Option<f64> {
+        let [red, black] = &self.pins;
+        Some(report.pin_voltage(red.as_ref()?)? - report.pin_voltage(black.as_ref()?)?)
+    }
+}
+
 pub(crate) struct Editor {
     design: Schematic,
     saved: Schematic,
@@ -172,6 +191,7 @@ pub(crate) struct Editor {
     pressed: BTreeSet<String>,
     /// The last test and what it was run on.
     test: Option<Tested>,
+    multimeter: Multimeter,
     tool: Tool,
     label: String,
     /// The wire being drawn, corner by corner.
@@ -230,6 +250,7 @@ impl Default for Editor {
             testing: false,
             pressed: BTreeSet::new(),
             test: None,
+            multimeter: Multimeter::default(),
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
             wire: None,
@@ -278,6 +299,7 @@ impl Editor {
                 self.revision = Some(revision);
                 self.saved = design.clone();
                 self.design = design;
+                self.multimeter = Multimeter::default();
                 self.path = Some(path);
                 self.undo.clear();
                 self.redo.clear();
@@ -1226,6 +1248,8 @@ impl Editor {
             Action::Escape => {
                 if self.show_keys {
                     self.show_keys = false;
+                } else if self.testing && self.multimeter.picking.is_some() {
+                    self.multimeter.picking = None;
                 } else if self.wire.take().is_some() {
                     self.status = "Wire cancelled.".into();
                 } else if matches!(self.tool, Tool::Place | Tool::Pan | Tool::Label | Tool::Junction | Tool::Wire) {
@@ -1280,13 +1304,13 @@ impl Editor {
     }
 
     /// Run the circuit test again if the design or the held buttons changed.
-    fn retest(&mut self) {
+    fn retest(&mut self) -> bool {
         let fresh = self
             .test
             .as_ref()
             .is_some_and(|t| t.design == self.design && t.pressed == self.pressed);
         if fresh {
-            return;
+            return false;
         }
         let result = sim::test(&self.design, &self.pressed);
         let mut marks = Vec::new();
@@ -1308,6 +1332,7 @@ impl Editor {
             result,
             marks,
         });
+        true
     }
 
     fn pin_point(&self, reference: &str, number: &str) -> Option<Point> {
@@ -1317,7 +1342,6 @@ impl Editor {
     }
 
     fn test_panel(&mut self, ui: &mut egui::Ui) {
-        self.retest();
         let buttons: Vec<String> = self
             .design
             .symbols
@@ -1341,16 +1365,46 @@ impl Editor {
         let Some(test) = &self.test else {
             return;
         };
+        ui.separator();
+        ui.strong("Multimeter");
+        ui.horizontal(|ui| {
+            for (lead, label) in [(Lead::Red, "Red probe"), (Lead::Black, "Black probe")] {
+                if ui.selectable_label(self.multimeter.picking == Some(lead), label).clicked() {
+                    self.multimeter.picking = if self.multimeter.picking == Some(lead) {
+                        None
+                    } else {
+                        Some(lead)
+                    };
+                }
+            }
+            if ui.button("Clear probes").clicked() {
+                self.multimeter = Multimeter::default();
+            }
+        });
+        if let Some(lead) = self.multimeter.picking {
+            ui.weak(match lead {
+                Lead::Red => "Click a pin for the red probe.",
+                Lead::Black => "Click a pin for the black probe.",
+            });
+        }
+        for (pin, label) in self.multimeter.pins.iter().zip(["Red", "Black"]) {
+            if let Some((reference, number)) = pin {
+                ui.weak(format!("{label} on {reference} pin {number}"));
+            }
+        }
+        let voltage = test.result.as_ref().ok().and_then(|report| self.multimeter.voltage(report));
+        ui.strong(voltage.map_or_else(|| "No reading".into(), sim::volts_text));
+        ui.separator();
         match &test.result {
             Err(error) => {
-                ui.colored_label(crate::part_tester::RED, error);
+                ui.colored_label(RED, error);
             }
             Ok(report) => {
                 let bad = report.findings.iter().filter(|f| f.level == Level::Bad).count();
                 let warn = report.findings.iter().filter(|f| f.level == Level::Warn).count();
                 let (colour, headline) = match report.worst() {
                     Level::Bad => (
-                        crate::part_tester::RED,
+                        RED,
                         format!("✕ {bad} problem{}", if bad == 1 { "" } else { "s" }),
                     ),
                     Level::Warn => (
@@ -1451,34 +1505,41 @@ impl Editor {
                 }
             }
         }
-        let picked = |p: Pos2| {
-            let point = canvas
-                .world(p)
-                .map(|x| x.round().clamp(-100_000., 100_000.) as i32);
+        let pin_near = |p: Pos2| {
             self.design
                 .symbols
                 .iter()
-                .flat_map(|s| s.pins().into_iter().map(move |pin| s.pin_at(&pin)))
-                .map(|at| (at, canvas.screen(at.map(f64::from)).distance(p)))
-                .filter(|(_, d)| *d < 9.)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(point, |(at, _)| at)
+                .flat_map(|s| s.pins().into_iter().map(move |pin| (s, pin)))
+                .map(|(s, pin)| {
+                    let at = s.pin_at(&pin);
+                    (s, pin.number, at, canvas.screen(at.map(f64::from)).distance(p))
+                })
+                .filter(|(_, _, _, d)| *d < 9.)
+                .min_by(|a, b| a.3.total_cmp(&b.3))
         };
-        let cursor = response
-            .hover_pos()
-            .or_else(|| response.interact_pointer_pos())
-            .map(picked);
-        let down = ui.input(|i| i.pointer.press_origin()).map(picked);
-        if self.tool == Tool::Wire
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        let pin = pointer.and_then(pin_near);
+        let cursor = pointer.map(|p| pin.as_ref().map_or_else(|| raw(p), |&(_, _, at, _)| at));
+        let picking = self.multimeter.picking.filter(|_| self.testing);
+        if let Some(lead) = picking {
+            if response.clicked() {
+                if let Some((s, number, _, _)) = pin {
+                    self.multimeter.pins[lead as usize] = Some((s.reference.clone(), number));
+                    self.multimeter.picking = None;
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else if self.tool == Tool::Wire
             && self.wire.is_none()
             && response.drag_started_by(egui::PointerButton::Primary)
         {
-            if let Some(start) = down {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                let start = pin_near(p).map_or_else(|| raw(p), |(_, _, at, _)| at);
                 self.wire = Some(WirePath::dragged_from(start));
             }
         }
         if let Some(at) = cursor.filter(|_| {
-            self.tool != Tool::Pan
+            picking.is_none() && self.tool != Tool::Pan
                 && (response.clicked() || response.drag_stopped_by(egui::PointerButton::Primary))
         }) {
             match self.tool {
@@ -1625,7 +1686,9 @@ impl Editor {
             }
         }
         if self.testing {
-            self.retest();
+            if self.retest() {
+                ui.ctx().request_repaint();
+            }
             self.paint_test(&painter, canvas);
         }
         self.quick_popup(ui.ctx());
@@ -1633,6 +1696,18 @@ impl Editor {
 
     /// Voltages on the nets, and each part's readout under it.
     fn paint_test(&self, painter: &Painter, canvas: Canvas) {
+        for (pin, radius, colour) in [
+            (&self.multimeter.pins[Lead::Red as usize], 7., RED),
+            (&self.multimeter.pins[Lead::Black as usize], 10., Color32::BLACK),
+        ] {
+            if let Some((reference, number)) = pin {
+                if let Some(at) = self.pin_point(reference, number) {
+                    let at = canvas.screen(at.map(f64::from));
+                    painter.circle_stroke(at, radius, Stroke::new(3.5, INK));
+                    painter.circle_stroke(at, radius, Stroke::new(2., colour));
+                }
+            }
+        }
         let Some(Tested {
             result: Ok(report),
             marks,
@@ -2196,6 +2271,90 @@ mod tests {
     fn pin_of(editor: &Editor, i: usize, number: &str) -> Point {
         let s = &editor.design.symbols[i];
         s.pin_at(&s.pins().into_iter().find(|p| p.number == number).unwrap())
+    }
+
+    #[test]
+    fn multimeter_reads_signed_voltage_and_needs_two_known_pins() {
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.place("R_0805", [30, 0]).unwrap();
+        let supply = pin_of(&editor, 0, "1");
+        let ground = pin_of(&editor, 0, "2");
+        editor.design.labels.insert(supply, "5V".into());
+        editor.design.labels.insert(ground, "GND".into());
+        let report = sim::test(&editor.design, &BTreeSet::new()).unwrap();
+        let mut meter = Multimeter::default();
+        meter.pins[Lead::Red as usize] = Some(("R1".into(), "1".into()));
+        assert_eq!(meter.voltage(&report), None);
+        meter.pins[Lead::Black as usize] = Some(("R1".into(), "2".into()));
+        assert!((meter.voltage(&report).unwrap() - 5.).abs() < 1e-6);
+        meter.pins.swap(0, 1);
+        assert!((meter.voltage(&report).unwrap() + 5.).abs() < 1e-6);
+        meter.pins[Lead::Red as usize] = Some(("R2".into(), "1".into()));
+        assert_eq!(meter.voltage(&report), None);
+    }
+
+    #[test]
+    fn multimeter_probes_follow_pins_and_read_the_button_state() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { testing: true, parts_list: true, ..Editor::default() };
+        editor.design.place("Button_6mm", [-18, 0]).unwrap();
+        editor.design.place("R_0805", [18, 0]).unwrap();
+        editor.design.place("R_0805", [0, -12]).unwrap();
+        let supply = pin_of(&editor, 0, "1");
+        let switched = pin_of(&editor, 0, "3");
+        let red = pin_of(&editor, 1, "1");
+        let black = pin_of(&editor, 1, "2");
+        for (at, net) in [(supply, "5V"), (switched, "LOAD"), (red, "LOAD"), (black, "GND")] {
+            editor.design.labels.insert(at, net.into());
+        }
+        editor.design.symbols[1].value = "10".into();
+        editor.saved = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let pick_red = toolbar_label(&output, "Red probe");
+        let pick_black = toolbar_label(&output, "Black probe");
+        let _ = toolbar_label(&output, "No reading");
+        click_canvas(&ctx, &mut editor, pick_red);
+        click_sheet(&ctx, &mut editor, red);
+        click_canvas(&ctx, &mut editor, pick_black);
+        click_sheet(&ctx, &mut editor, black);
+        assert_eq!(
+            editor.multimeter.pins,
+            [Some(("R1".into(), "1".into())), Some(("R1".into(), "2".into()))]
+        );
+        let voltage = |editor: &Editor| {
+            editor.multimeter.voltage(editor.test.as_ref().unwrap().result.as_ref().unwrap()).unwrap()
+        };
+        assert!(voltage(&editor).abs() < 1e-6);
+        click_sheet(&ctx, &mut editor, [-18, 0]);
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert!((voltage(&editor) - 4.99).abs() < 1e-4);
+        assert!(toolbar_label(&output, "4.99 V").x > canvas_rect(&output).right());
+        click_sheet(&ctx, &mut editor, [-18, 0]);
+        assert!(voltage(&editor).abs() < 1e-6);
+        assert!(!editor.dirty());
+        assert!(editor.undo.is_empty());
+
+        editor.design.move_symbol(1, [0, 8]).unwrap();
+        editor.design.symbols.swap(0, 1);
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let moved = on_screen(&editor, pin_of(&editor, 0, "1"));
+        assert_ne!(on_screen(&editor, red), moved);
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) => circle.center == moved && circle.stroke.color == RED,
+            _ => false,
+        }));
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "Red probe"));
+        let floating = pin_of(&editor, 2, "1");
+        click_sheet(&ctx, &mut editor, floating);
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert_eq!(editor.multimeter.pins[Lead::Red as usize], Some(("R2".into(), "1".into())));
+        let _ = toolbar_label(&output, "No reading");
+        click_canvas(&ctx, &mut editor, toolbar_label(&output, "Clear probes"));
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert_eq!(editor.multimeter.pins, [None, None]);
+        let _ = toolbar_label(&output, "No reading");
     }
 
     #[test]
