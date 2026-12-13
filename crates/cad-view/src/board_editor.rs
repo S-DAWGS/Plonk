@@ -58,8 +58,7 @@ impl Workspace {
             Some(Tab::Schematic) => self.schematic.edit_command(tag),
             // Edit → Undo (⌘Z) on the board.
             Some(Tab::Board) if tag == 7 => {
-                self.board.undo(&mut self.pcb, &mut self.synced);
-                self.apply_board_requests();
+                self.board.undo(&mut self.pcb, &mut self.synced, &mut self.schematic);
             }
             _ => {}
         }
@@ -126,20 +125,7 @@ impl Workspace {
         Ok(Some(status))
     }
 
-    /// Pass the board's part removals and put-backs on to the schematic.
     fn apply_board_requests(&mut self) {
-        if let Some(OffBoard { reference, off }) = self.board.flag.take() {
-            // Keep the last-sent copy in step, so the board doesn't look stale.
-            if let Some(synced) = &mut self.synced {
-                synced.set_off_board(&reference, off);
-            }
-            if self.schematic.set_off_board(&reference, off) && off {
-                self.board.status = format!(
-                    "{} It stays in the schematic, left off the board; Put back returns it.",
-                    self.board.status
-                );
-            }
-        }
         if let Some(reference) = self.board.put_back.take() {
             self.put_back(&reference);
         }
@@ -147,32 +133,25 @@ impl Workspace {
 
     /// Put a part that was left off the board back on, as one undo step.
     fn put_back(&mut self, reference: &str) {
-        let before = self.pcb.clone();
-        let previous = self.synced.clone();
-        if !self.schematic.set_off_board(reference, false) {
+        let Some(was_off) = off_board_flag(self.schematic.design(), reference) else {
             return;
-        }
-        if let Some(synced) = &mut self.synced {
-            synced.set_off_board(reference, false);
-        }
-        let design = self.schematic.design();
+        };
+        let before = self.pcb.clone();
+        let mut design = self.schematic.design().clone();
+        design.set_off_board(reference, false);
         match design.update_board_from(&mut self.pcb, self.synced.as_ref()) {
             Ok(update) => {
                 self.board.push_undo(Undo {
                     board: before,
-                    prior_sync: Some(previous),
-                    flag: Some(OffBoard { reference: reference.into(), off: true }),
+                    prior_sync: Some(self.synced.replace(design)),
+                    flag: Some(OffBoard { reference: reference.into(), off: was_off }),
                 });
+                self.schematic.set_off_board(reference, false);
                 self.board.invalidate();
-                self.synced = Some(design.clone());
                 self.board.selected = self.pcb.footprints.iter().position(|f| f.reference == reference);
                 self.board.status = format!("Put {reference} back on the board. {}", board_status(update));
             }
             Err(error) => {
-                self.schematic.set_off_board(reference, true);
-                if let Some(synced) = &mut self.synced {
-                    synced.set_off_board(reference, true);
-                }
                 self.board.status = format!("Couldn't put {reference} back: {error}");
             }
         }
@@ -271,19 +250,19 @@ impl Workspace {
                         previous != self.schematic.design() || !previous.matches_board(&self.pcb)
                     },
                 );
-                let left_off: Vec<(String, String)> = self
-                    .schematic
-                    .design()
-                    .off_board()
-                    .map(|s| (s.reference.clone(), if s.purpose.is_empty() { s.value.clone() } else { s.purpose.clone() }))
-                    .collect();
-                self.board.show(ctx, &mut self.pcb, stale, &mut self.synced, &left_off);
+                self.board.show(ctx, &mut self.pcb, stale, &mut self.synced, &mut self.schematic);
                 self.apply_board_requests();
             }
             None => ctx.request_repaint(),
         }
         self.tester.show(ctx);
     }
+}
+
+fn off_board_flag(design: &Schematic, reference: &str) -> Option<bool> {
+    design.symbols.iter()
+        .find(|s| s.reference == reference && !cad_sch::rail(&s.part))
+        .map(|s| s.off_board)
 }
 
 /// What the board got from the schematic, in words.
@@ -330,15 +309,11 @@ struct Editor {
     size: Xy,
     adding: String,
     search: String,
-    /// A schematic part to leave off the board (or put back), for the
-    /// workspace to pass on to the schematic.
-    flag: Option<OffBoard>,
     /// A part to put back on the board, chosen from "Left off the board".
     put_back: Option<String>,
 }
 
 /// Whether a schematic part is left off the board.
-#[derive(Clone, Debug, PartialEq)]
 struct OffBoard {
     reference: String,
     off: bool,
@@ -374,7 +349,6 @@ impl Default for Editor {
             size: [70., 55.],
             adding: "MountingHole_M3".into(),
             search: String::new(),
-            flag: None,
             put_back: None,
         }
     }
@@ -407,8 +381,14 @@ impl Editor {
     }
 
     /// Take a part off the board, with the tracks that only led to it, as one
-    /// undo step. A schematic part is then left off the board (see `flag`).
-    fn remove_part(&mut self, pcb: &mut Pcb, index: usize) {
+    /// undo step. A schematic part is then left off the board.
+    fn remove_part(
+        &mut self,
+        pcb: &mut Pcb,
+        index: usize,
+        synced: &mut Option<Schematic>,
+        schematic: &mut schematic::Editor,
+    ) {
         let Some(part) = pcb.footprints.get(index) else {
             return;
         };
@@ -417,21 +397,32 @@ impl Editor {
         let before = pcb.clone();
         pcb.footprints.remove(index);
         let cleared = drop_dangling(pcb, &nets);
+        let current_flag = off_board_flag(schematic.design(), &reference);
+        // A part deleted on the sheet may still be on the last board sent.
+        let was_off = current_flag.or_else(|| synced.as_ref().and_then(|sent| off_board_flag(sent, &reference)));
         self.push_undo(Undo {
             board: before,
-            prior_sync: None,
-            flag: Some(OffBoard { reference: reference.clone(), off: false }),
+            prior_sync: Some(synced.clone()),
+            flag: was_off.map(|off| OffBoard { reference: reference.clone(), off }),
         });
-        self.flag = Some(OffBoard { reference: reference.clone(), off: true });
+        if let Some(sent) = synced {
+            sent.set_off_board(&reference, true);
+        }
+        if was_off.is_some() {
+            schematic.set_off_board(&reference, true);
+        }
         self.invalidate();
         self.status = format!("Took {reference} off the board.");
         if cleared > 0 {
             self.status.push_str(&format!(" Cleared {cleared} tracks and vias that led to it."));
         }
         self.status.push_str(" Undo puts it back.");
+        if current_flag.is_some() {
+            self.status.push_str(" It stays in the schematic, left off the board; Put back returns it.");
+        }
     }
 
-    fn undo(&mut self, pcb: &mut Pcb, synced: &mut Option<Schematic>) {
+    fn undo(&mut self, pcb: &mut Pcb, synced: &mut Option<Schematic>, schematic: &mut schematic::Editor) {
         let Some(undo) = self.undo.pop() else {
             return;
         };
@@ -439,7 +430,9 @@ impl Editor {
         if let Some(previous) = undo.prior_sync {
             *synced = previous;
         }
-        self.flag = undo.flag;
+        if let Some(OffBoard { reference, off }) = undo.flag {
+            schematic.set_off_board(&reference, off);
+        }
         self.invalidate();
         self.status = "Board edit undone.".into();
     }
@@ -510,7 +503,7 @@ impl Editor {
         pcb: &mut Pcb,
         stale: bool,
         synced: &mut Option<Schematic>,
-        left_off: &[(String, String)],
+        schematic: &mut schematic::Editor,
     ) {
         let issue_count = self
             .checks
@@ -552,7 +545,7 @@ impl Editor {
                     });
                 });
                 if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("Undo")).clicked(){
-                    self.undo(pcb, synced);
+                    self.undo(pcb, synced, schematic);
                 }
                 ui.separator();
                 if ui.add_enabled(!stale && issue_count==0 && !pcb.footprints.is_empty(),egui::Button::new("Export for JLCPCB"))
@@ -623,18 +616,20 @@ impl Editor {
                             self.rotate_part(pcb, index);
                         }
                         if ui.button("Remove from board").on_hover_text("Takes the part off the board (⌫). A schematic part stays in the schematic, left off the board.").clicked() {
-                            self.remove_part(pcb, index);
+                            self.remove_part(pcb, index, synced, schematic);
                         }
                     });
                 }
-                if !left_off.is_empty() {
+                let mut left_off = schematic.design().off_board().peekable();
+                if left_off.peek().is_some() {
                     ui.separator();
                     ui.strong("Left off the board");
-                    for (reference, what) in left_off {
+                    for part in left_off {
+                        let what = if part.purpose.is_empty() { &part.value } else { &part.purpose };
                         ui.horizontal(|ui| {
-                            ui.label(reference).on_hover_text(what);
+                            ui.label(&part.reference).on_hover_text(what);
                             if ui.small_button("Put back").on_hover_text("Puts the part back on the board from the schematic.").clicked() {
-                                self.put_back = Some(reference.clone());
+                                self.put_back = Some(part.reference.clone());
                             }
                         });
                     }
@@ -670,7 +665,7 @@ impl Editor {
                 }
             }else{&self.status});
         });
-        egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, pcb));
+        egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, pcb, synced, schematic));
         if self.checks.is_none() {
             ctx.request_repaint();
         }
@@ -735,7 +730,13 @@ impl Editor {
         self.status = "Choose another folder for this upload set.".into();
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui, board: &mut Pcb) {
+    fn canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        board: &mut Pcb,
+        synced: &mut Option<Schematic>,
+        schematic: &mut schematic::Editor,
+    ) {
         let (response, painter) = ui.allocate_painter(
             ui.available_size().max(Vec2::splat(2.)),
             Sense::click_and_drag(),
@@ -768,7 +769,7 @@ impl Editor {
                 && !ui.ctx().wants_keyboard_input()
                 && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         }) {
-            self.remove_part(board, index);
+            self.remove_part(board, index, synced, schematic);
         }
         // Right-click a part for what you can do with it.
         if response.secondary_clicked() {
@@ -792,7 +793,7 @@ impl Editor {
             });
         }
         match (action, self.selected) {
-            (Some(true), Some(index)) => self.remove_part(board, index),
+            (Some(true), Some(index)) => self.remove_part(board, index, synced, schematic),
             (Some(false), Some(index)) => self.rotate_part(board, index),
             _ => {}
         }
@@ -1290,7 +1291,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    editor.show(ctx, &mut board, false, &mut synced, &[]);
+                    editor.show(ctx, &mut board, false, &mut synced, &mut schematic::Editor::default());
                 },
             )
         };
@@ -1337,7 +1338,7 @@ mod tests {
         let mut frame = |editor: &mut Editor, board: &mut Pcb, events| {
             ctx.run(
                 egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ctx| editor.show(ctx, board, false, &mut synced, &[]),
+                |ctx| editor.show(ctx, board, false, &mut synced, &mut schematic::Editor::default()),
             )
         };
         frame(&mut editor, &mut board, Vec::new());
@@ -1474,8 +1475,7 @@ mod tests {
         let count = workspace.pcb.footprints.len();
         let index = workspace.pcb.footprints.iter().position(|f| f.pads.iter().any(|p| p.net != NetId(0))).unwrap();
         let reference = workspace.pcb.footprints[index].reference.clone();
-        workspace.board.remove_part(&mut workspace.pcb, index);
-        workspace.apply_board_requests();
+        workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
         assert!(workspace.pcb.footprint(&reference).is_none());
         assert_eq!(workspace.pcb.footprints.len(), count - 1);
         let symbol = |w: &Workspace| w.schematic.design().symbols.iter().find(|s| s.reference == reference).unwrap().clone();
@@ -1497,8 +1497,7 @@ mod tests {
 
         // Take it off again, then Put back from the list.
         let index = workspace.pcb.footprints.iter().position(|f| f.reference == reference).unwrap();
-        workspace.board.remove_part(&mut workspace.pcb, index);
-        workspace.apply_board_requests();
+        workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
         workspace.board.put_back = Some(reference.clone());
         workspace.apply_board_requests();
         assert!(workspace.pcb.footprint(&reference).is_some(), "{}", workspace.board.status);
@@ -1510,6 +1509,113 @@ mod tests {
         assert!(workspace.pcb.footprint(&reference).is_none());
         assert!(symbol(&workspace).off_board);
         assert!(!stale(&workspace));
+    }
+
+    #[test]
+    fn schematic_undo_and_redo_keep_the_board_decision() {
+        let mut workspace = sent_example();
+        let index = 0;
+        let reference = workspace.pcb.footprints[index].reference.clone();
+        let toggle_auto_colour = |workspace: &mut Workspace| {
+            let ctx = egui::Context::default();
+            let key = egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = ctx.run(egui::RawInput { events: vec![key], ..Default::default() }, |ctx| {
+                workspace.schematic.show(ctx, None);
+            });
+        };
+        let auto_colour = |w: &Workspace| w.schematic.design().auto_colour;
+        let flag = |w: &Workspace| off_board_flag(w.schematic.design(), &reference);
+        let initial_colour = auto_colour(&workspace);
+
+        // Leave a schematic edit in each stack before removing the part.
+        workspace.tab = Some(Tab::Schematic);
+        toggle_auto_colour(&mut workspace);
+        toggle_auto_colour(&mut workspace);
+        workspace.edit_command(7);
+        assert_ne!(auto_colour(&workspace), initial_colour);
+
+        workspace.tab = Some(Tab::Board);
+        workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
+        assert_eq!(flag(&workspace), Some(true));
+        assert!(workspace.pcb.footprint(&reference).is_none());
+
+        workspace.tab = Some(Tab::Schematic);
+        workspace.edit_command(8);
+        assert_eq!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(true));
+        workspace.edit_command(7);
+        workspace.edit_command(7);
+        assert_eq!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(true));
+
+        workspace.edit_command(8);
+        assert_ne!(auto_colour(&workspace), initial_colour);
+        toggle_auto_colour(&mut workspace);
+        assert_eq!(auto_colour(&workspace), initial_colour);
+        workspace.edit_command(7);
+        assert_ne!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(true));
+        assert!(workspace.pcb.footprint(&reference).is_none());
+
+        workspace.tab = Some(Tab::Board);
+        workspace.edit_command(7);
+        assert!(workspace.pcb.footprint(&reference).is_some());
+        assert_eq!(flag(&workspace), Some(false));
+        workspace.tab = Some(Tab::Schematic);
+        workspace.edit_command(7);
+        assert_eq!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(false));
+        workspace.edit_command(8);
+        assert_ne!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(false));
+        workspace.edit_command(8);
+        assert_eq!(auto_colour(&workspace), initial_colour);
+        assert_eq!(flag(&workspace), Some(false));
+    }
+
+    #[test]
+    fn undoing_a_removal_keeps_an_earlier_untick() {
+        let mut workspace = sent_example();
+        let index = 0;
+        let reference = workspace.pcb.footprints[index].reference.clone();
+        let before = workspace.pcb.clone();
+        let synced = workspace.synced.clone();
+        workspace.schematic.design_mut().set_off_board(&reference, true);
+
+        workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
+        assert!(workspace.pcb.footprint(&reference).is_none());
+        workspace.edit_command(7);
+        assert_eq!(workspace.pcb, before);
+        assert_eq!(off_board_flag(workspace.schematic.design(), &reference), Some(true));
+        assert_eq!(workspace.synced, synced);
+    }
+
+    #[test]
+    fn undoing_a_put_back_restores_either_prior_flag() {
+        for was_off in [false, true] {
+            let mut workspace = sent_example();
+            let index = 0;
+            let reference = workspace.pcb.footprints[index].reference.clone();
+            workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
+            // The schematic can be changed before a pending Put back is applied.
+            workspace.schematic.design_mut().set_off_board(&reference, was_off);
+            let synced = workspace.synced.clone();
+            workspace.board.put_back = Some(reference.clone());
+            workspace.apply_board_requests();
+            assert_eq!(off_board_flag(workspace.schematic.design(), &reference), Some(false));
+            assert!(workspace.pcb.footprint(&reference).is_some());
+
+            workspace.edit_command(7);
+            assert_eq!(off_board_flag(workspace.schematic.design(), &reference), Some(was_off));
+            assert!(workspace.pcb.footprint(&reference).is_none());
+            assert_eq!(workspace.synced, synced);
+        }
     }
 
     #[test]
@@ -1545,8 +1651,7 @@ mod tests {
         let hole = cad_pcb::library::part("MountingHole_M3", "H1", [3., 3.], 0.).unwrap();
         workspace.pcb.footprints.push(hole);
         let index = workspace.pcb.footprints.len() - 1;
-        workspace.board.remove_part(&mut workspace.pcb, index);
-        workspace.apply_board_requests();
+        workspace.board.remove_part(&mut workspace.pcb, index, &mut workspace.synced, &mut workspace.schematic);
         assert!(workspace.pcb.footprint("H1").is_none());
         assert_eq!(workspace.schematic.design(), &before, "the schematic is untouched");
         assert!(!workspace.board.status.contains("schematic"), "{}", workspace.board.status);
@@ -1583,7 +1688,7 @@ mod tests {
         board.vias.push(cad_pcb::Via { at: [(r2b[0] + r3[0]) / 2., 4.], diameter: 0.6, drill: 0.3, net });
         let mut editor = Editor::default();
         let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
-        editor.remove_part(&mut board, index);
+        editor.remove_part(&mut board, index, &mut None, &mut schematic::Editor::default());
         assert!(board.footprint("R1").is_none());
         // The three-piece run to R1 goes; R2 → R3 and its tee to the via stay.
         assert_eq!(board.tracks.len(), 2, "{:?}", board.tracks);
@@ -1616,7 +1721,7 @@ mod tests {
         assert!(route::ratsnest(&board).is_empty());
         let mut editor = Editor::default();
         let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
-        editor.remove_part(&mut board, index);
+        editor.remove_part(&mut board, index, &mut None, &mut schematic::Editor::default());
         // R2 and R3 are still joined: only the run from the tee to R1 went.
         assert!(route::ratsnest(&board).is_empty(), "{:?}", board.tracks);
         assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
@@ -1625,7 +1730,7 @@ mod tests {
         assert!(editor.status.contains("Cleared 1 tracks"), "{}", editor.status);
         // Undo brings the whole track back.
         let mut synced = None;
-        editor.undo(&mut board, &mut synced);
+        editor.undo(&mut board, &mut synced, &mut schematic::Editor::default());
         assert_eq!(board.tracks, vec![track(r1, r2), track(r3, tee)]);
     }
 
@@ -1655,7 +1760,7 @@ mod tests {
         board.tracks = vec![track(r1, r2a), track(r2b, corner), track(corner, edge)];
         let mut editor = Editor::default();
         let index = board.footprints.iter().position(|f| f.reference == "R1").unwrap();
-        editor.remove_part(&mut board, index);
+        editor.remove_part(&mut board, index, &mut None, &mut schematic::Editor::default());
         assert_eq!(board.tracks, vec![track(r2b, corner), track(corner, edge)], "R2 → J1 stays");
     }
 
@@ -1669,11 +1774,15 @@ mod tests {
         ]);
         let mut editor = Editor::default();
         let mut synced = None;
+        let mut schematic = schematic::Editor::default();
+        for at in [[6, 10], [18, 10]] {
+            schematic.design_mut().place("R_0805", at).unwrap();
+        }
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000., 700.));
         let mut frame = |editor: &mut Editor, board: &mut Pcb, events| {
             ctx.run(
                 egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ctx| editor.show(ctx, board, false, &mut synced, &[]),
+                |ctx| editor.show(ctx, board, false, &mut synced, &mut schematic),
             )
         };
         frame(&mut editor, &mut board, Vec::new());
@@ -1701,7 +1810,7 @@ mod tests {
         frame(&mut editor, &mut board, vec![key]);
         assert!(board.footprint("R2").is_none());
         assert!(board.footprint("R1").is_some());
-        assert_eq!(editor.flag, Some(OffBoard { reference: "R2".into(), off: true }));
+        assert_eq!(off_board_flag(schematic.design(), "R2"), Some(true));
         assert_eq!(editor.undo.len(), 1);
     }
 
