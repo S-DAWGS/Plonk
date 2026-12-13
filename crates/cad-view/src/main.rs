@@ -1271,6 +1271,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         roadmap::show(ctx, &mut show_roadmap);
                     });
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
+                    let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                    if repaint.is_zero() {
+                        window.request_redraw();
+                    } else if let Some(wake) = std::time::Instant::now().checked_add(repaint) {
+                        target.set_control_flow(ControlFlow::WaitUntil(wake));
+                    }
                     let result = renderer.draw(
                         &camera::Projection::default(), display_mode, ctx.screen_rect(), &ctx, output,
                     );
