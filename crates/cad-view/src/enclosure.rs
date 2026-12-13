@@ -6,7 +6,7 @@
 #[path = "box_links.rs"]
 mod box_links;
 
-use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
+use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Port, Screw};
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
 use cad_occt::OcctKernel;
@@ -41,6 +41,9 @@ pub struct EnclosurePanel {
     vent_width: f64,
     vent_length: f64,
     opening: Opening,
+    port: Port,
+    port_clearance: f64,
+    port_rotated: bool,
     round: f64,
     rectangle: [f64; 2],
     /// Where the opening sits, from the face's middle (mm along its u and v).
@@ -66,6 +69,9 @@ impl Default for EnclosurePanel {
             vent_width: 2.,
             vent_length: 12.,
             opening: Opening::UsbC,
+            port: Port::UsbC,
+            port_clearance: 0.3,
+            port_rotated: false,
             round: 6.,
             rectangle: [10., 5.],
             offset: [0., 0.],
@@ -348,6 +354,48 @@ impl EnclosurePanel {
                 if ui.button("Cut opening").clicked() {
                     let cut = enclosure::cutout(&t.face, self.offset, shape, depth);
                     apply = Some((t.body, cut.map(|f| vec![f]), "Cut a cable opening".into()));
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("Port cutout").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for port in Port::ALL {
+                    ui.selectable_value(&mut self.port, port, port.label());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Clearance");
+                ui.add(
+                    egui::DragValue::new(&mut self.port_clearance)
+                        .speed(0.02)
+                        .suffix(" mm")
+                        .clamp_range(0.0..=2.0),
+                );
+                ui.checkbox(&mut self.port_rotated, "Rotate 90°");
+            });
+            let (w, h, _) = enclosure::port_outline(self.port, self.port_clearance, self.port_rotated);
+            ui.label(RichText::new(format!("Opening {w:.2} × {h:.2} mm, at the offset below.")).weak());
+            ui.horizontal(|ui| {
+                ui.label("Offset");
+                ui.add(egui::DragValue::new(&mut self.offset[0]).speed(0.1).suffix(" mm"));
+                ui.add(egui::DragValue::new(&mut self.offset[1]).speed(0.1).suffix(" mm"));
+            });
+            if let Some(t) = target.as_ref() {
+                if ui.button("Cut port").clicked() {
+                    let cut = enclosure::port_cutout(
+                        &t.face,
+                        self.offset,
+                        self.port,
+                        self.port_clearance,
+                        self.port_rotated,
+                        depth,
+                    );
+                    apply = Some((
+                        t.body,
+                        cut.map(|f| vec![f]),
+                        format!("Cut a {} port", self.port.label()),
+                    ));
                 }
             }
         });

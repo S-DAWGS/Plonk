@@ -374,6 +374,75 @@ pub fn cutout(
     cut(face, at, [w, h], r, depth)
 }
 
+/// A standard connector opening, sized for the socket itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    UsbC,
+    MicroUsb,
+    UsbA,
+    BarrelJack,
+    Audio35,
+}
+
+impl Port {
+    pub const ALL: [Port; 5] = [
+        Port::UsbC,
+        Port::MicroUsb,
+        Port::UsbA,
+        Port::BarrelJack,
+        Port::Audio35,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Port::UsbC => "USB-C",
+            Port::MicroUsb => "Micro-USB",
+            Port::UsbA => "USB-A",
+            Port::BarrelJack => "DC barrel jack",
+            Port::Audio35 => "3.5 mm audio",
+        }
+    }
+
+    /// Plug size (width, height, corner radius) in mm, before clearance.
+    pub fn table(self) -> (f64, f64, f64) {
+        match self {
+            Port::UsbC => (8.94, 3.26, 3.26 / 2.),
+            Port::MicroUsb => (7.5, 2.5, 0.5),
+            Port::UsbA => (12.5, 5.12, 0.),
+            Port::BarrelJack => (8., 8., 4.),
+            Port::Audio35 => (6., 6., 3.),
+        }
+    }
+}
+
+/// Width (along u), height (along v) and corner radius of a port's opening:
+/// the table size plus `clearance` on every side, turned 90 degrees if `rotated`.
+pub fn port_outline(port: Port, clearance: f64, rotated: bool) -> (f64, f64, f64) {
+    let (w, h, r) = port.table();
+    let (w, h, r) = (w + 2. * clearance, h + 2. * clearance, r + clearance);
+    if rotated {
+        (h, w, r)
+    } else {
+        (w, h, r)
+    }
+}
+
+/// A connector opening through a wall, `at` mm from the face's middle.
+pub fn port_cutout(
+    face: &FacePlane,
+    at: [f64; 2],
+    port: Port,
+    clearance: f64,
+    rotated: bool,
+    depth: f64,
+) -> Result<Feature, String> {
+    if !clearance.is_finite() || !(0. ..=5.).contains(&clearance) {
+        return Err("Clearance should be between 0 and 5 mm".into());
+    }
+    let (w, h, r) = port_outline(port, clearance, rotated);
+    cut(face, at, [w, h], r, depth)
+}
+
 /// A rounded-rectangle hole `size` (along u, v) going `depth` mm into the face.
 fn cut(
     face: &FacePlane,
@@ -673,5 +742,61 @@ mod tests {
             (lost - PI * 9. * 2.).abs() / (PI * 9. * 2.) < 0.005,
             "{lost}"
         );
+    }
+
+    #[test]
+    fn port_table_and_outline() {
+        assert_eq!(port_outline(Port::UsbC, 0.3, false), (9.54, 3.86, 1.93));
+        let (w, h, _) = port_outline(Port::UsbA, 0.3, true);
+        assert!((w - 5.72).abs() < 1e-9 && (h - 13.1).abs() < 1e-9);
+        let (w, h, r) = port_outline(Port::BarrelJack, 0.3, false);
+        assert_eq!((w, h, r), (8.6, 8.6, 4.3));
+        assert!(Port::ALL.iter().all(|p| p.table().0 > 0.));
+    }
+
+    #[test]
+    fn usb_c_port_cuts_the_wall_and_undoes() {
+        let kernel = OcctKernel::default();
+        let (mut doc, _) = demo::switch_enclosure();
+        let id = doc.id_at(0).unwrap();
+        let base = doc.bodies()[0].clone();
+        let right = FacePlane {
+            centre: [60., 20., 12.5],
+            normal: [1., 0., 0.],
+            u: [0., 1., 0.],
+            v: [0., 0., 1.],
+            half: [20., 12.5],
+        };
+        let feature = port_cutout(&right, [0., 3.], Port::UsbC, 0.3, false, 2.).unwrap();
+        let opened = base.with_feature(feature).unwrap();
+        let (w, h) = (8.94 + 0.6, 3.26 + 0.6);
+        let area = (w - h) * h + PI * h * h / 4.;
+        let lost = volume(&kernel, &base) - volume(&kernel, &opened);
+        assert!((lost - area * 2.).abs() / (area * 2.) < 0.005, "{lost}");
+        // The hole's rim on the outside face spans the opening's box.
+        let mesh = kernel.shared_mesh(&opened);
+        let rim: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|p| (p[0] - 60.).abs() < 1e-6 && (p[1] - 20.).abs() < 9. && (p[2] - 12.5).abs() < 9.)
+            .collect();
+        let span = |i: usize| {
+            let lo = rim.iter().map(|p| p[i]).fold(f64::MAX, f64::min);
+            let hi = rim.iter().map(|p| p[i]).fold(f64::MIN, f64::max);
+            hi - lo
+        };
+        assert!((span(1) - w).abs() < 0.01, "{}", span(1));
+        assert!((span(2) - h).abs() < 0.01, "{}", span(2));
+        // Rotated swaps the box.
+        let turned = port_outline(Port::UsbC, 0.3, true);
+        assert_eq!((turned.0, turned.1), (h, w));
+        assert!(port_cutout(&right, [0., 0.], Port::UsbC, -1., false, 2.).is_err());
+
+        // One undo step puts the body back.
+        let before = doc.history_depth();
+        doc.modify(id, opened).unwrap();
+        assert_eq!(doc.history_depth(), before + 1);
+        doc.undo();
+        assert_eq!(doc.bodies()[0], base);
     }
 }
