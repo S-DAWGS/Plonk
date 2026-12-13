@@ -6,9 +6,10 @@ use crate::scratch::Scratch;
 use cad_model::{Body, BodyId, Document};
 use cad_occt::OcctKernel;
 use std::{
-    fs::{self, File},
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    io::Read,
+    io::{Read, Write},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -991,6 +992,36 @@ impl Panel {
         }
     }
 
+    fn export_each_body(&self, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], folder: &Path) -> Result<usize, String> {
+        let set = self.print_set(doc, selected)?;
+        let files = set.ids().zip(set.bodies()).filter(|(_, body)| printable_body(body))
+            .map(|(id, body)| {
+                let name = set.body_info(id).name;
+                let (bytes, _) = prepared(vec![body.clone()], kernel)
+                    .map_err(|error| format!("‘{name}’: {error}"))?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if files.is_empty() {
+            return Err("Select a visible solid, or clear the selection to use all visible solids.".into());
+        }
+        let existing = fs::read_dir(folder).map_err(show)?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>().map_err(show)?;
+        let names = stl_file_names(files.iter().map(|(name, _)| name.as_str()), existing);
+        for (written, (name, (_, bytes))) in names.into_iter().zip(&files).enumerate() {
+            let path = folder.join(&name);
+            let error = |error| format!("Couldn't save ‘{name}’ after saving {written} of {} STL files: {error}", files.len());
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(error)?;
+            if let Err(failure) = file.write_all(bytes) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(error(failure));
+            }
+        }
+        Ok(files.len())
+    }
+
     /// Save G-code with the tested preset, or hand the part to another slicer.
     fn export_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], count: usize, busy: bool, start: &mut bool) {
         let direct = self.direct_slicing_available();
@@ -1041,6 +1072,18 @@ impl Panel {
                 }
                 if ui.add_enabled(count > 0, egui::Button::new("Export STL…")).on_hover_text("A mesh for any slicer").clicked() {
                     self.export_mesh(doc, kernel, selected, false);
+                }
+                let has_printable = print_bodies(doc, selected).any(printable_body);
+                if ui.add_enabled(has_printable, egui::Button::new("Export each body…"))
+                    .on_hover_text("Save one STL per selected visible solid. Clear the selection to export all visible solids.")
+                    .clicked()
+                {
+                    if let Some(folder) = rfd::FileDialog::new().set_title("Choose a folder for the STL files").pick_folder() {
+                        self.message = Some(match self.export_each_body(doc, kernel, selected, &folder) {
+                            Ok(count) => format!("Saved {count} STL {} in {}", if count == 1 { "file" } else { "files" }, folder.display()),
+                            Err(error) => format!("Couldn't export: {error}"),
+                        });
+                    }
                 }
                 if ui.add_enabled(count > 0, egui::Button::new("Open in Cura")).on_hover_text("Choose any printer and preset there").clicked() {
                     self.request = Some(crate::modeling::Request::OpenCura);
@@ -1363,6 +1406,42 @@ fn print_parts<'a>(doc: &'a Document, selected: &'a [BodyId]) -> impl Iterator<I
 
 fn print_bodies<'a>(doc: &'a Document, selected: &'a [BodyId]) -> impl Iterator<Item = &'a Body> {
     print_parts(doc, selected).map(|(_, body)| body)
+}
+
+fn printable_body(body: &Body) -> bool {
+    match body {
+        Body::ImportedMesh { facets, .. } => facets.printable(),
+        _ => true,
+    }
+}
+
+fn stl_file_names<'a>(names: impl IntoIterator<Item = &'a str>, existing: Vec<String>) -> Vec<String> {
+    let mut used: HashSet<_> = existing.into_iter().map(|name| name.to_lowercase()).collect();
+    names.into_iter().map(|name| {
+        let mut clean = String::new();
+        for c in name.trim().chars() {
+            let c = if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c };
+            // Leave room for the extension and any duplicate number.
+            if clean.len() + c.len_utf8() > 180 {
+                break;
+            }
+            clean.push(c);
+        }
+        let base = clean.trim_matches([' ', '.']);
+        let device = base.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || device.strip_prefix("COM").or_else(|| device.strip_prefix("LPT"))
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+        let base = if base.is_empty() { "Body".into() } else if reserved { format!("_{base}") } else { base.to_owned() };
+        let mut file = format!("{base}.stl");
+        for number in 2.. {
+            if used.insert(file.to_lowercase()) {
+                break;
+            }
+            file = format!("{base} {number}.stl");
+        }
+        file
+    }).collect()
 }
 
 fn bodies(doc: &Document, selected: &[BodyId]) -> Result<Vec<Body>, String> {
@@ -2204,6 +2283,58 @@ mod tests {
         let size: Vec<f64> = (0..3).map(|k| hi[k] - lo[k]).collect();
         // Turned 90° about Y: 5 wide, 20 deep, 30 tall.
         assert!((size[0] - 5.).abs() < 1e-3 && (size[1] - 20.).abs() < 1e-3 && (size[2] - 30.).abs() < 1e-3, "{size:?}");
+    }
+
+    #[test]
+    fn stl_names_are_safe_and_unique() {
+        assert_eq!(
+            stl_file_names(
+                [" ../Top\\Side:*?\"<>|\n. ", "..", "NUL.txt", "Lid", "Lid", "Lid 2", "lid"],
+                vec!["LID.STL".into()],
+            ),
+            ["_Top_Side________.stl", "Body.stl", "_NUL.txt.stl", "Lid 2.stl", "Lid 3.stl", "Lid 2 2.stl", "lid 4.stl"],
+        );
+        let long = "界".repeat(100);
+        let names = stl_file_names([long.as_str(), long.as_str()], vec![]);
+        assert_eq!(names, [format!("{}.stl", "界".repeat(60)), format!("{} 2.stl", "界".repeat(60))]);
+    }
+
+    #[test]
+    fn exports_each_visible_solid_as_its_own_tilted_stl() {
+        let mut doc = block_doc();
+        doc.add(Body::new([50., 20., 0.], [12., 8., 4.]).unwrap());
+        doc.add(Body::new([10., 40., 0.], [3.; 3]).unwrap());
+        doc.add(Body::imported_mesh([[[1., 0., 0.], [2., 0., 0.], [1., 1., 0.]]]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        for (index, &id) in ids.iter().enumerate() {
+            let mut info = doc.body_info(id);
+            if index < 2 {
+                info.name = "Bracket".into();
+            }
+            info.visible = index != 2;
+            doc.set_body_info(id, info);
+        }
+        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let kernel = OcctKernel::default();
+        let root = std::env::temp_dir();
+        let folder = Scratch::new(&root).unwrap();
+        assert_eq!(panel.export_each_body(&doc, &kernel, &[], folder.path()).unwrap(), 2);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+        for (name, expected) in [("Bracket.stl", [30., 5., 20.]), ("Bracket 2.stl", [12., 4., 8.])] {
+            let bytes = fs::read(folder.path().join(name)).unwrap();
+            let check = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
+            let size = std::array::from_fn(|i| check.high[i] - check.low[i]);
+            assert!(check.closed && check.oriented && check.volume > 0., "{name}: {check:?}");
+            assert_eq!(bytes.len(), 84 + 12 * 50, "{name}");
+            assert_eq!(size, expected, "{name}");
+        }
+
+        let original = fs::read(folder.path().join("Bracket.stl")).unwrap();
+        assert_eq!(panel.export_each_body(&doc, &kernel, &ids[1..], folder.path()).unwrap(), 1);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+        assert!(folder.path().join("Bracket 3.stl").is_file());
+        assert_eq!(fs::read(folder.path().join("Bracket.stl")).unwrap(), original);
+        assert!(panel.export_each_body(&doc, &kernel, &ids[2..], folder.path()).is_err());
     }
 
     #[test]

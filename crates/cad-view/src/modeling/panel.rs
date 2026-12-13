@@ -11,6 +11,28 @@ fn recovery_copy_age(at: std::time::Instant) -> String {
     }
 }
 
+fn measurement_tsv(from: Point, to: Point) -> String {
+    let [dx, dy, dz] = std::array::from_fn(|i| to[i] - from[i]);
+    format!("{:.3}\t{dx:.3}\t{dy:.3}\t{dz:.3}", distance(from, to))
+}
+
+fn copy_measurement(ui: &mut egui::Ui, points: Option<(Point, Point)>) {
+    let id = ui.make_persistent_id("copied measurement");
+    let Some((from, to)) = points else {
+        ui.data_mut(|data| data.remove::<(Point, Point)>(id));
+        return;
+    };
+    let copied = ui.data(|data| data.get_temp::<(Point, Point)>(id)) == Some((from, to));
+    if ui.small_button(if copied { "Copied" } else { "Copy" })
+        .on_hover_text("Copy distance and signed X, Y and Z offsets in mm")
+        .clicked()
+    {
+        ui.output_mut(|output| output.copied_text = measurement_tsv(from, to));
+        ui.data_mut(|data| data.insert_temp(id, (from, to)));
+        ui.ctx().request_repaint();
+    }
+}
+
 impl Modeling {
     /// The extrusion's operation picker, and for Join, Cut or Intersect the body
     /// it works on. The preview and Apply below the tool cover the result.
@@ -907,6 +929,7 @@ impl Modeling {
                         ui.label("Click the first point");
                     }
                 }
+                copy_measurement(ui, first.zip(*second));
                 if first.is_some() && ui.button("Clear").clicked() {
                     *first = None;
                     *second = None;
@@ -1056,6 +1079,56 @@ impl Modeling {
             self.cancel();
         }
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measurement_pastes_as_four_mm_values() {
+        assert_eq!(measurement_tsv([1., 2., 3.], [4., 6., 3.]), "5.000\t3.000\t4.000\t0.000");
+        assert_eq!(measurement_tsv([4., 6., 3.], [1., 2., 3.]), "5.000\t-3.000\t-4.000\t0.000");
+    }
+
+    #[test]
+    fn copy_button_requires_two_picked_points_and_copies_the_values() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::default();
+        let kernel = OcctKernel::default();
+        let mut model = Modeling::default();
+        model.measure_tool();
+        let a = [0.; 3];
+        let b = [3., 4., 0.];
+        let mut draw = |first, second, events| {
+            model.tool = Tool::Measure { first, second };
+            model.measure_hover = Some((b, None));
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| model.controls(ui, &mut doc, &kernel));
+            })
+        };
+        let label_pos = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() / 2.),
+                _ => None,
+            })
+        };
+        assert!(label_pos(&draw(None, None, vec![]), "Copy").is_none());
+        let preview = draw(Some(a), None, vec![]);
+        assert!(label_pos(&preview, "5 mm").is_some());
+        assert!(label_pos(&preview, "Copy").is_none());
+
+        let done = draw(Some(a), Some(b), vec![]);
+        let pos = label_pos(&done, "Copy").expect("a finished measurement can be copied");
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(Some(a), Some(b), vec![egui::Event::PointerMoved(pos), click(true)]);
+        let copied = draw(Some(a), Some(b), vec![click(false)]);
+        assert_eq!(copied.platform_output.copied_text, "5.000\t3.000\t4.000\t0.000");
+        assert!(label_pos(&draw(Some(a), Some(b), vec![]), "Copied").is_some());
+        assert!(label_pos(&draw(Some(a), None, vec![]), "Copied").is_none());
     }
 }
 
