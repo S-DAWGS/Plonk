@@ -28,6 +28,8 @@ In the camera dropdown beside **View plane**, choose **Pin this view** to save o
 
 Choose **All tools → Customise toolbar → Left** to dock the toolbar as a compact column along the left edge of the canvas.
 
+Toolbar layouts: in **Customise toolbar**, pick **Full**, **Printing** or **Electronics** under Layouts, or press ⌘K and choose **Layout: Printing**. To keep your own, set the toolbar up, type a name and choose **Save as layout**. Layouts are plain text files in the `layouts` folder of Plonk's data folder (the same format as `toolbar.txt`), so you can edit them; **Export layout…** and **Import layout…** share one with a friend. The three built-in layouts are always there. Untick a group under **Tool groups on the toolbar** (or **Show on toolbar** in its All tools submenu) to hide it from the toolbar; its tools stay in All tools and ⌘K. **Reset to default** returns to Full and keeps your saved layouts. A layout file that can't be read is skipped, with a note in the window.
+
 Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
 
 While a sketch tool is active, the tool panel lists the area and perimeter of each closed sketch profile in millimetres. Open sketch lines are ignored; dimensions update when the sketch geometry changes.
