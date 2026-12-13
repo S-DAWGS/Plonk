@@ -354,14 +354,38 @@ impl Profile {
 
     /// Enclosed area of the outline, projected onto its in-plane axes.
     pub fn area(&self) -> f64 {
+        if let [Curve::Circle { radius, .. }] = self.curves.as_slice() {
+            return std::f64::consts::PI * radius * radius;
+        }
         let [a, b] = self.axes();
         let pts = self.outline();
+        if pts.is_empty() {
+            return 0.;
+        }
         let mut twice = 0.;
         for (i, p) in pts.iter().enumerate() {
             let q = pts[(i + 1) % pts.len()];
             twice += p[a] * q[b] - q[a] * p[b];
         }
         (0.5 * twice).abs()
+    }
+
+    /// Length of the closed outline in millimetres. Lines, circles and arcs use
+    /// their exact lengths; cubic curves use the same drawing samples as previews.
+    pub fn perimeter(&self) -> f64 {
+        self.curves
+            .iter()
+            .map(|curve| match *curve {
+                Curve::Line { a, b } => length(sub(b, a)),
+                Curve::Circle { radius, .. } => TAU * radius,
+                Curve::Arc { .. } => curve.radius().unwrap_or(0.) * curve.sweep().unwrap_or(0.),
+                Curve::Bezier { .. } => curve
+                    .samples()
+                    .windows(2)
+                    .map(|pair| length(sub(pair[1], pair[0])))
+                    .sum(),
+            })
+            .sum()
     }
 
     /// Whether `point` (on the profile's plane) lies inside the outline.
@@ -596,9 +620,46 @@ mod tests {
         assert!((areas[0] - PI * 4.).abs() < 0.05, "{areas:?}");
         assert!((areas[1] - 100.).abs() < 1e-9);
         assert!((areas[2] - (40. + PI * 4.)).abs() < 0.05);
+        assert!((loops[0].perimeter() - TAU * 2.).abs() < 1e-12);
+        assert!((loops[1].perimeter() - 40.).abs() < 1e-12);
+        assert!((loops[2].perimeter() - (20. + TAU * 2.)).abs() < 1e-12);
         assert!(loops.iter().all(|l| l.normal == z));
         assert!(loops[1].contains([5., 5., 0.]) && !loops[1].contains([15., 5., 0.]));
         assert!(loops[2].contains([30.5, 2., 0.]) && !loops[2].contains([28.5, 0.5, 0.]));
+    }
+
+    #[test]
+    fn rectangle_and_circle_have_expected_area_and_perimeter() {
+        let rect = closed_loops(&[
+            Curve::Line {
+                a: [0., 0., 0.],
+                b: [12., 0., 0.],
+            },
+            Curve::Line {
+                a: [12., 0., 0.],
+                b: [12., 5., 0.],
+            },
+            Curve::Line {
+                a: [12., 5., 0.],
+                b: [0., 5., 0.],
+            },
+            Curve::Line {
+                a: [0., 5., 0.],
+                b: [0., 0., 0.],
+            },
+        ]);
+        assert_eq!(rect.len(), 1);
+        assert!((rect[0].area() - 60.).abs() < 1e-9);
+        assert!((rect[0].perimeter() - 34.).abs() < 1e-9);
+
+        let circle = closed_loops(&[Curve::Circle {
+            centre: [0.; 3],
+            normal: [0., 0., 1.],
+            radius: 3.,
+        }]);
+        assert_eq!(circle.len(), 1);
+        assert!((circle[0].area() - PI * 9.).abs() < 1e-12);
+        assert!((circle[0].perimeter() - TAU * 3.).abs() < 1e-12);
     }
 
     #[test]

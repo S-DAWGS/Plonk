@@ -1079,6 +1079,17 @@ impl Modeling {
                 }
             }
         }
+        if matches!(self.tool,
+            Tool::SketchLine { .. } | Tool::SketchCircle { .. } | Tool::SketchArc { .. }
+            | Tool::SketchRect { .. } | Tool::SketchPolygon { .. } | Tool::SketchSpline { .. })
+        {
+            for (index, profile) in closed_loops(&doc.visible_curves()).iter().enumerate() {
+                ui.weak(format!(
+                    "Closed sketch {}   Area {:.3} mm² · Perimeter {:.3} mm",
+                    index + 1, profile.area(), profile.perimeter(),
+                ));
+            }
+        }
         if self.active() && ui.button("Cancel   Esc").clicked() {
             self.cancel();
         }
@@ -1133,6 +1144,31 @@ mod tests {
         assert_eq!(copied.platform_output.copied_text, "5.000\t3.000\t4.000\t0.000");
         assert!(label_pos(&draw(Some(a), Some(b), vec![]), "Copied").is_some());
         assert!(label_pos(&draw(Some(a), None, vec![]), "Copied").is_none());
+    }
+
+    #[test]
+    fn sketch_panel_shows_closed_profile_area_and_perimeter_only() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::default();
+        doc.sketch(vec![
+            Curve::Line { a: [0., 0., 0.], b: [12., 0., 0.] },
+            Curve::Line { a: [12., 0., 0.], b: [12., 5., 0.] },
+            Curve::Line { a: [12., 5., 0.], b: [0., 5., 0.] },
+            Curve::Line { a: [0., 5., 0.], b: [0., 0., 0.] },
+            Curve::Line { a: [20., 0., 0.], b: [22., 0., 0.] },
+        ]).unwrap();
+        let kernel = OcctKernel::default();
+        let mut model = Modeling::default();
+        model.tool = Tool::SketchLine { plane: None };
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); });
+        });
+        let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|text| text.contains("Area 60.000 mm² · Perimeter 34.000 mm")), "{labels:?}");
+        assert_eq!(labels.iter().filter(|text| text.contains("Closed sketch")).count(), 1);
     }
 }
 
