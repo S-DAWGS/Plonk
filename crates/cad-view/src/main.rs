@@ -1968,9 +1968,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ExportUsdz => {
                             files.export_usdz(&doc, &kernel, &inspector.all(&doc))
                         }
-                        Request::ExportFaceDxf | Request::ExportDrillTemplate => {
+                        Request::ExportFaceDxf | Request::ExportDrillTemplate | Request::ExportHoleCoordinatesCsv => {
                             let (format, face) = if request == Request::ExportFaceDxf {
                                 (files::FaceExport::Dxf, inspector.selected_face())
+                            } else if request == Request::ExportHoleCoordinatesCsv {
+                                (files::FaceExport::HoleCoordinatesCsv, inspector.single_face())
                             } else {
                                 (files::FaceExport::DrillTemplate, inspector.single_face())
                             };

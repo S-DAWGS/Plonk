@@ -556,6 +556,7 @@ pub enum Request {
     /// Write the selected flat face's outline and holes as a 1:1 DXF.
     ExportFaceDxf,
     ExportDrillTemplate,
+    ExportHoleCoordinatesCsv,
     CommandPalette,
     Simulation,
     ExplodedView,

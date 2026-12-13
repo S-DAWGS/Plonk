@@ -20,6 +20,7 @@ pub use stl_import::{import_stl, import_stl_with_budget};
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use drill_template::write_drill_template_svg;
+pub use drill_template::write_hole_coordinates_csv;
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
 mod workplane;
 pub use stl::{
