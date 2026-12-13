@@ -5,6 +5,8 @@ use cad_model::{
 use std::io::{self, Write};
 
 mod drill_template;
+mod excellon;
+pub use excellon::{read_excellon, ExcellonHole, ExcellonImport};
 mod dxf;
 mod limits;
 pub use limits::{
