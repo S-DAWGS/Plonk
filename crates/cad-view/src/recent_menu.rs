@@ -9,6 +9,7 @@ use winit::event_loop::EventLoopProxy;
 
 pub enum FileCommand {
     ExportDxf,
+    ExportSketchSvg,
     ExportDrillTemplate,
     ImportDxf,
     ImportCsv,
@@ -64,6 +65,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         11 => FileCommand::ExportKicad,
         12 => FileCommand::ExportDrillTemplate,
         13 => FileCommand::ImportCsv,
+        13 => FileCommand::ExportSketchSvg,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -199,6 +201,13 @@ impl RecentMenu {
                     "Face as DXF…",
                     "",
                     6,
+                    target,
+                );
+                add(
+                    send!(export, c"submenu" => Object),
+                    "Sketch as SVG…",
+                    "",
+                    13,
                     target,
                 );
                 drill_template = add(

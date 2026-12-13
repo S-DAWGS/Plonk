@@ -386,6 +386,7 @@ const COMMANDS: &[Command] = &[
         "",
         "laser cut drawing flat outline 2d sheet",
     ),
+    command(Request(File::ExportSketchSvg), "Export sketch as SVG…", "", "laser cut vector outline 1:1 profile"),
     command(
         Request(File::ExportDrillTemplate),
         "Drill template (SVG)…",

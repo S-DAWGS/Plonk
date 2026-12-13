@@ -759,6 +759,33 @@ impl Files {
         })
     }
 
+    /// Export the closed profiles belonging to the selected sketch curve as 1:1 SVG.
+    pub fn export_sketch_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
+        let Some(index) = selected_curve else { return Some("Select a curve in the sketch first, then choose Export sketch as SVG.".into()); };
+        let Some(sketch) = doc.curve_sketch(index) else { return Some("That sketch curve is no longer available. Select it again.".into()); };
+        let curves: Vec<_> = doc.sketches().into_iter().find(|(id, _)| *id == sketch)
+            .map(|(_, indices)| indices.into_iter().filter_map(|i| doc.curves().get(i).copied()).collect()).unwrap_or_default();
+        let Some(selected) = doc.curves().get(index).copied() else { return Some("That sketch curve is no longer available. Select it again.".into()); };
+        let profiles = cad_model::closed_loops(&curves);
+        let Some(profile) = profiles.into_iter().find(|profile| profile.curves.iter().any(|curve| *curve == selected || curve.reversed() == selected)) else {
+            return Some("The selected curve is not part of a closed sketch profile.".into());
+        };
+        let (svg, summary) = match cad_io::write_profile_svg(&[profile.curves], profile.normal) {
+            Ok(result) => result,
+            Err(error) => return Some(error),
+        };
+        let name = doc.sketch_info(sketch).name;
+        let path = rfd::FileDialog::new().set_title("Export sketch as SVG")
+            .set_directory(self.start()).set_file_name(format!("{name}.svg"))
+            .add_filter("SVG drawing", &["svg"]).save_file()?;
+        let path = with_extension(path, "svg");
+        Some(match self.write_export(&path, svg.as_bytes()) {
+            Ok(()) => format!("Exported {} closed profile{} at 1:1, {} × {} mm, to {}", summary.paths,
+                if summary.paths == 1 { "" } else { "s" }, round3(summary.width), round3(summary.height), path.display()),
+            Err(error) => format!("SVG export failed: {error}"),
+        })
+    }
+
     /// A DXF drawing as one sketch on the ground (XY) plane, in millimetres.
     pub fn import_dxf(&mut self, _doc: &mut Document) -> Option<String> {
         let path = rfd::FileDialog::new()
