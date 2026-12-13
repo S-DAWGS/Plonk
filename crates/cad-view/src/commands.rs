@@ -441,6 +441,7 @@ const COMMANDS: &[Command] = &[
     menu(M::ShowBoard, "Electronics: Board editor", "pcb workspace copper routing"),
     menu(M::ShowDesign, "Back to 3D design", "electronics leave workspace model"),
     menu(M::Roadmap, "Roadmap", "plans upcoming features help"),
+    menu(M::WhatsNew, "What's New", "new features changes release notes help tour latest"),
     menu(M::Orthographic, "Flat (orthographic) view", "camera no perspective"),
     menu(M::Perspective, "Perspective view", "camera depth"),
 ];

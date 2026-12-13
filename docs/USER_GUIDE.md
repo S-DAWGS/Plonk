@@ -368,3 +368,7 @@ The Inspector is split into groups: **Shape**, **Size & position**, **Print**, *
 ## Settings
 
 Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one window with the settings that used to be scattered around: theme, panel opacity, touch mode, grid and snap, toolbar, geometry engine, print material and cost. Each row has a short explanation, its control and a Reset button. Type in the search box to filter, for example "dark" finds Theme and "sgd" finds the cost rows. Open settings folder shows the plain text files (toolbar.txt, theme.txt and others) that you can edit or share. Settings are still saved in the same files as before.
+
+## What's New
+
+Help → What's New (or ⌘K, "What's New") lists the features of this build in groups: Interface, Printing, Electronics, Simulation, Import/Export and Engine. Each one has a plain line, a "Try it" hint and, where a ⌘K command exists, a "Show me" button that runs it. The window opens by itself once after an update and not again until the next build. The words come from `docs/WHATS_NEW.md`, which you can edit.
