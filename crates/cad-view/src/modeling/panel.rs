@@ -186,6 +186,7 @@ impl Modeling {
                         }
                         #[cfg(not(target_os = "macos"))]
                         ui.menu_button("File", |ui| {
+                            use crate::menu_commands::{EXPORTS, IMPORTS};
                             for (label, action) in [
                                 ("Open…", Request::Open),
                                 ("Save", Request::Save),
@@ -201,6 +202,17 @@ impl Modeling {
                                     self.ask(action);
                                     ui.close_menu();
                                 }
+                            }
+                            ui.separator();
+                            for (title, table) in [("Import", IMPORTS), ("Export", EXPORTS)] {
+                                ui.menu_button(title, |ui| {
+                                    for &(label, action) in table {
+                                        if ui.button(label).clicked() {
+                                            self.ask(action);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             }
                         });
                     });

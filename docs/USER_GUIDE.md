@@ -96,6 +96,12 @@ After importing a mesh, Plonk compares its bounding-box dimensions with the Z ax
 
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
+## File menu: Import and Export
+
+File has two submenus. **File > Import** holds STEP, STL, Scan, DXF, XY CSV, SVG and KiCad Board. **File > Export** holds STL, 3MF, STEP, USDZ, Render PNG, Face as DXF, KiCad Board, Open in Cura and Slice & Export. On Windows and Linux the File menu in the top bar has the same two submenus.
+
+Every menu item is also in the command palette (press Cmd+K): themes, Layers and Inspector, each workspace (including 3D Print, also under View > 3D Print), Roadmap, geometry engine and Import Scan. Only Quit and the palette itself are left out.
+
 ## Import a DXF drawing
 
 Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.

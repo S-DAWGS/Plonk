@@ -519,6 +519,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Duplicate => Some(Request::Duplicate),
                 Menu::SaveVersion => Some(Request::SaveVersion),
                 Menu::SelectAll => Some(Request::SelectAll),
+                Menu::ShowPrint => Some(Request::PrintWorkspace),
                 _ => None,
             };
             if let Some(request) = request {
@@ -1814,6 +1815,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = look.save(&recovery::application_data());
                     } else if let Action::SwitchLayout(k) = action {
                         shelf.apply_layout(k as usize);
+                    } else if let Action::Menu(command) = action {
+                        let _ = native_events.send_event(AppEvent::Menu(command));
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -2596,6 +2599,7 @@ fn execute_action(
         Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender
         | Action::CalmMode | Action::DetailSimple | Action::DetailFull => {} // Handled by the viewport event loop.
         Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::SwitchLayout(_) | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender | Action::Menu(_) => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle
