@@ -11,6 +11,7 @@ use std::{
 };
 
 const MAX_DXF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KICAD_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -716,6 +717,20 @@ impl Files {
         ))
     }
 
+    /// A simple SVG as one sketch on the ground (XY) plane, in millimetres.
+    pub fn import_svg(&self, doc: &mut Document) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import an SVG as a sketch")
+            .set_directory(self.start())
+            .add_filter("SVG", &["svg", "SVG"])
+            .pick_file()?;
+        Some(import_svg_text(
+            doc,
+            &cad_io::read_text_limited(&path, MAX_SVG_BYTES),
+            &path,
+        ))
+    }
+
     /// Export the exact outline and return any edges that need highlighting.
     pub fn export_face(
         &self,
@@ -1012,6 +1027,41 @@ fn import_dxf_text(
             .map(|(k, n)| format!("{n} {k}"))
             .collect();
         message += &format!("; skipped {}", skipped.join(", "));
+    }
+    message
+}
+
+/// Add the shapes of an SVG file's text as one sketch; the message says what came in.
+fn import_svg_text(
+    doc: &mut Document,
+    text: &Result<String, String>,
+    path: &std::path::Path,
+) -> String {
+    let read = text
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|t| cad_io::read_svg(t));
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => return format!("SVG import failed: {e}"),
+    };
+    let closed = cad_model::closed_loops(&read.curves).len();
+    let count = read.curves.len();
+    let note = read.skipped_note();
+    if let Err(e) = doc.sketch(read.curves) {
+        return format!("SVG import failed: {e}");
+    }
+    let mut message = format!(
+        "Imported {count} curve{} ({closed} closed shape{}) from {}",
+        if count == 1 { "" } else { "s" },
+        if closed == 1 { "" } else { "s" },
+        path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into()
+        ),
+    );
+    if !note.is_empty() {
+        message += &format!("; {note}");
     }
     message
 }
@@ -1532,6 +1582,17 @@ mod dxf_import_tests {
         let result = files.save_on_quit(&doc).unwrap().unwrap();
         assert!(result.contains("kept a backup"), "{result}");
         assert_eq!(files.recovery_candidates()[0].load().unwrap().bodies(), doc.bodies());
+    }
+
+    #[test]
+    fn an_svg_becomes_one_sketch_and_junk_is_refused() {
+        let mut doc = Document::default();
+        let text = Ok(r#"<svg width="50mm" height="50mm" viewBox="0 0 50 50"><rect width="10" height="10"/><rect width="5" height="5" transform="rotate(10)"/></svg>"#.to_string());
+        let message = import_svg_text(&mut doc, &text, std::path::Path::new("logo.svg"));
+        assert!(message.starts_with("Imported 4 curves (1 closed shape) from logo.svg"), "{message}");
+        assert!(message.contains("skipped 1 shape with rotation"), "{message}");
+        let bad = import_svg_text(&mut doc, &Ok("junk".into()), std::path::Path::new("x.svg"));
+        assert!(bad.starts_with("SVG import failed"), "{bad}");
     }
 
     #[test]

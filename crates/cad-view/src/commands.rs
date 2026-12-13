@@ -345,6 +345,12 @@ const COMMANDS: &[Command] = &[
         "laser drawing 2d outline open",
     ),
     command(
+        Request(File::ImportSvg),
+        "Import SVG as sketch…",
+        "",
+        "logo laser cut outline vector inkscape 2d open",
+    ),
+    command(
         Request(File::ImportKicad),
         "Import KiCad board…",
         "",

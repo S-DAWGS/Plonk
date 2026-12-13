@@ -13,6 +13,8 @@ pub use limits::{
 };
 mod dxf_read;
 pub use dxf_read::{read_dxf, DxfImport};
+mod svg_read;
+pub use svg_read::{read_svg, SvgImport};
 mod profile_solid;
 mod stl;
 mod stl_import;

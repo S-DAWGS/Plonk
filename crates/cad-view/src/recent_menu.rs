@@ -1,4 +1,4 @@
-//! Native File → Open Recent on macOS, plus the DXF items, added to the File menu
+//! Native File → Open Recent on macOS, plus the DXF and SVG items, added to the File menu
 //! that `mac_menu.m` builds. Uses AppKit through the Objective-C runtime.
 use std::{
     cell::OnceCell,
@@ -11,6 +11,7 @@ pub enum FileCommand {
     ExportDxf,
     ExportDrillTemplate,
     ImportDxf,
+    ImportSvg,
     ImportKicad,
     ExportKicad,
     Recent(usize),
@@ -57,6 +58,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         6 => FileCommand::ExportDxf,
         8 => FileCommand::ClearRecent,
         9 => FileCommand::ImportDxf,
+        13 => FileCommand::ImportSvg,
         10 => FileCommand::ImportKicad,
         11 => FileCommand::ExportKicad,
         12 => FileCommand::ExportDrillTemplate,
@@ -169,10 +171,15 @@ impl RecentMenu {
                 send!(dxf, c"setTag:" => (), 9_isize => isize);
                 send!(file, c"insertItem:atIndex:" => (), dxf => Object, step + 1 => isize);
                 send!(dxf, c"release" => ());
+                let svg = item("Import SVG as Sketch…", Some(c"cascadeChoose:"), "");
+                send!(svg, c"setTarget:" => (), target => Object);
+                send!(svg, c"setTag:" => (), 13_isize => isize);
+                send!(file, c"insertItem:atIndex:" => (), svg => Object, step + 2 => isize);
+                send!(svg, c"release" => ());
                 let kicad = item("Import KiCad Board…", Some(c"cascadeChoose:"), "");
                 send!(kicad, c"setTarget:" => (), target => Object);
                 send!(kicad, c"setTag:" => (), 10_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 2 => isize);
+                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 3 => isize);
                 send!(kicad, c"release" => ());
             }
 

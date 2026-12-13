@@ -567,6 +567,8 @@ pub enum Request {
     ImportStl,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
+    /// Read a simple SVG's shapes and paths as a sketch, in millimetres.
+    ImportSvg,
     /// Add a KiCad `.kicad_pcb` board in 3D and keep its file with the scene.
     ImportKicad,
     /// Write the scene's board back out as a `.kicad_pcb` file.
