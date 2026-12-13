@@ -155,6 +155,11 @@ back.
 
 ### Using the board with your model
 
+Select a board part to see its **Pin pitch** in the part details. This is the
+smallest distance between two pad centres, which is handy for checking a
+connector against a hand-built part. Footprints without two distinct pad
+centres do not show a pitch.
+
 In 3D, moving or turning the **Board** itself takes every part along, so
 you can drop it into a case in one go. It keeps that place when you edit
 the board later.
