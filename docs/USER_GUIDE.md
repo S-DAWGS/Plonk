@@ -98,6 +98,10 @@ Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-p
 
 Press ⌘K, choose **Spur gear**, set the module, teeth, face width, bore and print clearance in the Inspector, then click **Add gear** to get a gear body (for example "Gear m1 z20") with its pitch diameter and the centre distance to a mating gear shown.
 
+## Cable clips
+
+Press ⌘K and choose **Cable clips**. Set the cable diameter, number of clips, centre spacing and clip depth, then click **Add cable clips**. The opening is 78% of the cable diameter so the cable can press into the snap; leave at least 1 mm between adjacent clip walls. The default four-clip row suits a compact HDB desk setup for common USB and power leads. Each clip is a separate body, and the whole row is one undo step. Position the row on a separate screw-on mounting strip or desk bracket before exporting for printing.
+
 ## Browse the gallery
 
 All files below are in `examples/parts/`. Each one has a volume calculation directly below the scene header.

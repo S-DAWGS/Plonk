@@ -10,6 +10,7 @@ pub struct Inspector {
     align: crate::align::Panel,
     mold: crate::mold::Panel,
     gear: crate::gear::Panel,
+    cable_clips: crate::toolbox::CableClipPanel,
     text: crate::text::Panel,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
@@ -171,6 +172,10 @@ impl Inspector {
         self.gear.unfold = true;
     }
 
+    pub fn open_cable_clips(&mut self) {
+        self.cable_clips.unfold = true;
+    }
+
     /// Unfold the Text section (the ⌘K command).
     pub fn open_text(&mut self) {
         self.text.unfold = true;
@@ -244,6 +249,7 @@ impl Inspector {
         self.draw_body(ui, doc, kernel);
         ui.separator();
         self.gear.ui(ui, doc, kernel);
+        self.cable_clips.ui(ui, doc, kernel);
         if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
             if all.len() == 1 {
                 ui.separator();
