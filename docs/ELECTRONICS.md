@@ -22,6 +22,7 @@ and order with other named modules on the board. A different pin count, an
 unnamed pin, or a different name at the same pin position is shown in the
 part details. This is a quick check before layout; it does not prove that two
 connectors physically mate or that their electrical ratings are suitable.
+
 ## Connector fit in an enclosure
 
 In **3D Design → Enclosure tools → Cable openings**, choose **Rectangle** and
@@ -129,15 +130,18 @@ under the simulated supply current. Plonk shows the voltage drop and estimated
 loaded voltage using `V = I × R`; set the supply symbol's voltage to see the
 loaded voltage. This is a simple estimate and does not model battery chemistry,
 state of charge, wiring resistance or current limiting.
+
 The test also estimates load current by net from its simulated part currents
 and compares it with a supply's known current rating. Parts without a known
 current rating are named in the summary; unknown ratings are not guessed.
 This is a steady-state estimate, not a motor startup or stall-current check.
+
 The test also gives a reminder when a chip or microcontroller with labelled
 supply and ground pins has no capacitor connected across those nets. Place a
 small ceramic capacitor near the chip (100 nF is a common starting point),
 with one side on its supply net and the other on ground. This is a schematic
 check; it does not measure physical distance or replace the chip's datasheet.
+
 The **Lead pair** estimate uses the simulated supply current plus the one-way
 cable length and copper conductor area you enter. It includes both outgoing
 and return leads, so it reports the estimated round-trip resistance and voltage
@@ -157,7 +161,9 @@ input leakage and total bus capacitance. Plonk suggests the largest E12
 resistor that stays within the leakage limit, then estimates its 30–70% RC
 rise time. Treat this as a first pass: check the device's sink-current
 rating and the bus timing limit before wiring it up.
+
 The schematic sidebar also has a **Voltage divider** helper. Enter the supply and target output to see the unloaded divider voltage and three nearby E12 resistor pairs. Rtop goes from supply to output; Rbottom goes from output to ground. A connected load changes the output voltage, so use this as a starting point and account for the load when choosing values.
+
 The helper estimates resistor heat from the rounded resistor value and actual current, then checks it against a simple 1/4 W rating. It warns when the estimate is over that rating; use a resistor with a higher stated rating for that circuit. Treat this as a guide, and check the actual part's datasheet, especially for small surface-mount resistors.
 
 ## Board and 3D

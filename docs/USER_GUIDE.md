@@ -119,9 +119,11 @@ Lines Plonk can't understand are skipped and listed at the top of the window. Sh
 ## Import a DXF drawing
 
 Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.
+
 ## Area and perimeter of a sketch
 
 Draw a closed shape (a rectangle, circle, closed polyline, or lines and arcs that meet end to end) and the side panel shows its size, for example **Area 1,250.0 mm² · Perimeter 150.0 mm**. It appears under **Tool** while a tool is active and under **Inspector** otherwise. With several shapes you also get a count such as **3 closed shapes**. A shape drawn inside another counts as a hole and is taken off the area. The second line, **≈ 1.25 cm³ per mm of thickness**, is the material in a cut-out 1 mm thick, handy for estimating. Open sketches show nothing.
+
 ## Import measured coordinates
 
 Choose **File → Import XY CSV as Sketch…** and select a CSV with one X,Y pair per row, in millimetres. An optional `X,Y` header and blank lines are allowed. Each coordinate becomes a 1 mm diameter circular marker on the XY plane, so the centres preserve the spreadsheet coordinates and remain editable as sketch geometry. The import is limited to 1 MiB and 50,000 coordinate rows.
@@ -162,6 +164,7 @@ Press ⌘K, choose **Spur gear**, set the module, teeth, face width, bore and pr
 ## Battery holder
 
 Press ⌘K, choose **Battery holder**, pick the cell (AA, AAA, 18650 or CR2032 coin), how many (1 to 8) and side by side or end to end (coin cells are side by side only). Wall, print clearance, contact slot and wire hole can stay as they are. The Inspector shows the finished size, for example "Holder 35.4 × 56.5 × 16.9 mm". Click **Add holder** to get one open-top body with a pocket per cell, a thin slot at each end for a spring or flat contact plate, and a wire exit hole. Undo removes it in one step.
+
 ## Cable clips
 
 Press ⌘K and choose **Cable clips**. Set the cable diameter, number of clips, centre spacing and clip depth, then click **Add cable clips**. The opening is 78% of the cable diameter so the cable can press into the snap; leave at least 1 mm between adjacent clip walls. The default four-clip row suits a compact HDB desk setup for common USB and power leads. Each clip is a separate body, and the whole row is one undo step. Position the row on a separate screw-on mounting strip or desk bracket before exporting for printing.
@@ -217,8 +220,10 @@ Both choices are saved in `ui.txt` in the app's data folder (`calm on` / `detail
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time. Enter the filament remaining on your spool in **Filament left on spool (g)** to check whether the job fits. Plonk warns when the spool is short or the estimated remainder is below the 10 g reserve.
 
 The print profile also shows a reminder for warm rooms (30 °C and above) to watch first-layer adhesion. It is informational; Plonk keeps the selected material's bed target in the Cura settings unchanged.
+
 Under the cost, **Start at** shows when the print will finish, such as "Done by about 2:45 AM tomorrow (Sun)", from your computer's clock. It starts from **Now**; choose **A set time** and enter an hour and minute (24-hour) to see when it would finish if you start then. If that time has already passed today, Plonk uses tomorrow. When the finish falls between 11 PM and 7 AM you also get "Finishes overnight — check your printer is safe to leave."
 In **3D Print → Prepare**, enable **Remember material used** to save the filament type and the nozzle and bed temperatures you used. Choose PLA, PETG or ABS and enter the temperatures from your printer or slicer. The note is optional and is remembered with the print profile; it does not change the slicing preset.
+
 The preview also has a **Spool exposure reminder** for PETG or nylon. Choose the material and set the ambient relative humidity to get a rough suggested time to dry an exposed spool (the default is 80% RH). This is a practical nudge, not a moisture measurement or an exact prediction; dry the filament sooner if printing results show moisture-related problems.
 
 ## Scale a mesh to a measured size
@@ -228,17 +233,23 @@ If a scanned or downloaded STL comes in the wrong size, select it and open **Sca
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
 
 In **Prepare**, choose **New custom bed…** to enter your printer's usable width, depth and height in millimetres, then save it with a name. This works for common hobby printers in Singapore too; enter the dimensions for your exact model and usable build area. **Prepare** estimates the edge margins if the part is centred; after slicing, **Preview** reports margins for the actual sliced placement. A negative margin means that side extends beyond the entered bed. The check does not rotate the part for you.
+
 In **3D Print → Prepare**, Plonk shows a quick filament estimate for a 5 mm brim to help plan extra bed adhesion. Adjust the brim width or select **Brim disabled**; the estimate uses the rectangular XY outline and 0.4 mm line width, so irregular outlines may use less filament than shown. This estimate is for planning and does not change the slicer's skirt setting.
+
 ### Check overhangs before slicing
 
 In **3D Print → Preview**, tick **Show overhangs**. The model's faces are outlined green (fine), yellow (borderline) or red (needs support), measured from the way the part sits on the bed. Faces lying on the bed are never counted. Drag **Limit** (default 45°) to change how far a face may lean from vertical; yellow covers the next 15°, red is beyond that. The panel says, for example, "Overhang area 320 mm² (4% of the surface) — supports suggested", or "No steep overhangs". Turn the part in **Prepare** and watch the colours change.
+
 When several bodies are sliced together, the preview also estimates each part's filament weight and cost. The slicer reports filament for the full job, so Plonk allocates that estimate by each body's solid volume; per-part values are approximate and their costs add up to the total filament cost.
+
 To estimate a batch, enter the number of copies beside the cost estimate. The preview scales total filament, print time and estimated cost from the current slice; the part, support and skirt breakdown remains per print. Blank, zero or invalid copy counts are treated as one.
+
 ## Export a parts report (CSV)
 
 Choose **File → Export → Parts Report (CSV)…** (or press ⌘K and type "parts report") to save a spreadsheet with one row per body: name, layer, width, depth and height in mm, volume in cm³, surface area in cm², and an estimated PLA weight in grams (1.24 g/cm³), plus a hidden yes/no column and a TOTAL row at the end. Hidden bodies are included. Surface area is measured from the display mesh, so curved parts are a close estimate. Open it in Numbers, Excel or Google Sheets to send to a maker space or to compare two designs.
 
 In **3D Print → Prepare**, the overhang estimate reports the steepest downward-facing mesh triangle relative to vertical. Faces over 45° are flagged as likely to need supports; confirm support settings in your slicer, since this quick estimate does not account for bridges or neighboring geometry.
+
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
@@ -282,6 +293,7 @@ Choose **Release on wheels** after a fixed-part airflow run to replay the record
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
 
 Choose **Simulation → Flex** to estimate the first bending frequency of a rectangular cantilever before printing a prototype. Enter its length, width, thickness, Young’s modulus and density, plus any mass at the tip. The estimate assumes a uniform beam, small deflection and an ideal clamp; printed material direction, supports and joints can shift the real frequency.
+
 ### See every simulation at a glance
 
 Open **Simulation**. At the top, **Simulations** lists every analysis with what it tells you, what it needs, and a status: **Not run**, **Up to date** or **Out of date** (you changed the scene after the last result). Press **Run** or **Open** to jump to that tab. Fit check, Motion and Circuit sit in their own workspaces, so their rows tell you where to find them.
@@ -297,6 +309,7 @@ the fan and with fan airflow set to zero, using the same model, heat load,
 vents and room temperature. The warm-up and cool-down chart follows the fan
 case. This is a rough estimate for simple shapes and still room air, not a
 replacement for measuring a finished enclosure.
+
 ## Estimate enclosure cooling
 
 In the heat estimate panel, enter the fan's rated airflow and the low and high
@@ -309,9 +322,11 @@ curve.
 Pipe results show pressure drop in Pa and kPa, and flow in L/min and m³/s, so you can read small water-line values without converting them by hand. These are display conversions of the same laminar pipe result.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** (or **0.017 kPa**) of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
 ## Check a servo supply
 
 Servos (MG90S, SG90, MG996R) pull far more current when they stall than when they run, and a USB power bank or a 7805 often browns out on that spike. In the Schematic, place your servos, type the model in each servo's value (MG90S, SG90 or MG996R), and put the supply's max current in its value, like `2A` or `500mA` (USB-C, barrel jack, battery, 7805 and AMS1117 also have a built-in rating). Press Test circuit. You get one line: either "OK at running (0.6 A of 2 A)", or a warning that the stall peak, with all servos stalling at once, is more than the supply. If the max current is 0 or missing, the line asks you to set it.
+
 ## Check a track's width
 
 In the circuit board editor, open **Trace width** in the **Board** side panel. Enter the **Current** in amps, pick the **Copper** weight (most hobby fabs use 1 oz) and the allowed **Heat rise**, then choose **Outer layer** or **Inner layer**. It shows the narrowest safe track and a slightly wider suggestion, for example 1 A at 10 °C on 1 oz outer copper gives about **0.30 mm minimum, 0.40 mm suggested**. If the board's default track width is thinner, an amber warning says so. Pick a net under **Check net** to count its tracks that are too narrow. The numbers come from the IPC-2221 formula, which is a good guide for hobby boards.
@@ -333,17 +348,23 @@ Open **Simulation → Tipping** and select one solid. The displayed angle estima
 Open **Simulation** and pick a tab (Airflow, Stress, Heat, Heat Field, Flex, Tipping) or open the schematic's **Circuit test**. If something is needed first, a gold "Before this can run:" list appears at the top, for example "Give the chip some watts under Heat sources". Where Plonk has a safe starting value, a small button sits next to the line ("Try 1 W", "Use 30 °C (Singapore room)", "Use PLA", "Set 330 Ω"); one click fills it in. Run buttons stay greyed while something essential is missing.
 
 The room temperature starts at 30 °C in Heat and Heat Field, like a Singapore room without air-con. It is a panel setting and is not saved inside the scene. A room value you typed is kept as long as it makes sense (below your part limit).
+
 In **Stress**, expand **Quick bracket sag estimate** for a fast cantilever check. Enter the unsupported span, tip load, rectangular width and vertical thickness, plus Young’s modulus in MPa. The result uses the Euler–Bernoulli estimate `δ = 4 P L³ / (E b h³)` and reports tip deflection in mm. It assumes a uniform, isotropic rectangular beam fixed at one end, a point load at the tip and small deflection; it does not model printed layer direction, joints or local bracket geometry.
+
 Choose **Buckling** for a quick Euler estimate of a slender circular rod or post. Select the part, enter its unsupported length, diameter and Young’s modulus, then choose the end condition. The result is an ideal elastic critical load in newtons, not a strength rating; it does not account for print anisotropy, crookedness, creep, eccentric loading or material failure.
+
 # Drip lip
 
 Use **Drip lip** from the Solid tools to preview a simple constant-thickness profile along a chosen edge location. Set the edge start (X, Y, Z), length, projection, downturn and thickness, then apply the generated geometry. This creates a geometric starting point for a rain shield; it does not establish fit, print strength or weatherproofing.
+
 ## What each simulation assumes
 
 Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).
+
 ## Inspector groups
 
 The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown. Click **Pin** on a group to keep it showing even when it's empty. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.
+
 ## Settings
 
 Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one window with the settings that used to be scattered around: theme, panel opacity, touch mode, grid and snap, toolbar, geometry engine, print material and cost. Each row has a short explanation, its control and a Reset button. Type in the search box to filter, for example "dark" finds Theme and "sgd" finds the cost rows. Open settings folder shows the plain text files (toolbar.txt, theme.txt and others) that you can edit or share. Settings are still saved in the same files as before.
