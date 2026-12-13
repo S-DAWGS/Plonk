@@ -130,6 +130,8 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+In **3D Print → Prepare**, the overhang estimate reports the steepest downward-facing mesh triangle relative to vertical. Faces over 45° are flagged as likely to need supports; confirm support settings in your slicer, since this quick estimate does not account for bridges or neighboring geometry.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
