@@ -978,7 +978,7 @@ impl Editor {
                         Tool::Wire => "Click to start, click to bend, click a pin to finish.",
                         Tool::Label => "Click a pin or wire to name its net.",
                         Tool::Junction => "Click where wires cross to join them.",
-                        Tool::Inspect => "Select, drag to move.",
+                        Tool::Inspect => "Click a wire to trace its net. Drag a part to move it.",
                     };
                     let key = keys::label_for(Action::Use(tool)).unwrap_or_default();
                     let response = response.on_hover_text(format!("{what} Shortcut: {key}"));
@@ -1583,22 +1583,39 @@ impl Editor {
             }
         }
         let pos = |at: Point| canvas.screen(at.map(f64::from));
+        let hovered_pin = self.hover_pin.as_ref().and_then(|(i, number)| {
+            let symbol = self.design.symbols.get(*i)?;
+            let pin = symbol.pins().into_iter().find(|p| p.number == *number)?;
+            Some(symbol.pin_at(&pin))
+        });
+        let trace = self
+            .selected_wire
+            .and_then(|i| self.design.wires.get(i))
+            .map(|wire| wire[0])
+            .or(hovered_pin)
+            .map_or_else(BTreeSet::new, |at| self.design.trace_net(at));
         let paint = self.design.wire_paint();
         let crossings = self.design.crossings();
         let colour_of = |k: usize| paint.get(k).copied().and_then(Paint::colour).map_or(MINT, colour32);
         // The hop's size on screen: big enough to see, never past the grid.
         let hop = (canvas.screen([1., 0.]).x - canvas.screen([0., 0.]).x).clamp(2., 7.) * 0.8;
         for (k, wire) in self.design.wires.iter().enumerate() {
-            let stroke = if self.selected_wire == Some(k) {
-                Stroke::new(3.4, AMBER)
-            } else {
-                Stroke::new(1.8, colour_of(k))
-            };
+            let traced = trace.contains(&wire[0]);
+            let highlight = Stroke::new(5.4, AMBER);
+            let stroke = Stroke::new(1.8, colour_of(k));
             let hops: Vec<Pos2> = crossings.iter().filter(|c| c.over == k).map(|c| pos(c.at)).collect();
+            let ends = wire.map(pos);
             if hops.is_empty() {
-                painter.line_segment(wire.map(pos), stroke);
+                if traced {
+                    painter.line_segment(ends, highlight);
+                }
+                painter.line_segment(ends, stroke);
             } else {
-                painter.add(egui::Shape::line(bridged(pos(wire[0]), pos(wire[1]), hops, hop), stroke));
+                let path = bridged(ends[0], ends[1], hops, hop);
+                if traced {
+                    painter.add(egui::Shape::line(path.clone(), highlight));
+                }
+                painter.add(egui::Shape::line(path, stroke));
             }
         }
         if let Some(path) = &self.wire {
@@ -1610,38 +1627,46 @@ impl Editor {
         }
         for (&at, label) in &self.design.labels {
             let p = pos(at);
-            painter.circle_filled(p, 2.7, MINT);
+            let colour = if trace.contains(&at) { AMBER } else { MINT };
+            painter.circle_filled(p, 2.7, colour);
             painter.text(
                 p + Vec2::new(3., -3.),
                 egui::Align2::LEFT_BOTTOM,
                 label,
                 egui::FontId::monospace(12.),
-                MINT,
+                colour,
             );
         }
         for (i, s) in self.design.symbols.iter().enumerate() {
             paint_symbol(&painter, canvas, s, self.selected == Some(i));
         }
         for j in self.design.connection_dots() {
-            let colour = self
-                .design
-                .wires
-                .iter()
-                .position(|w| (0..2).all(|i| (w[0][i].min(w[1][i])..=w[0][i].max(w[1][i])).contains(&j[i])))
-                .map_or(MINT, colour_of);
+            let colour = if trace.contains(&j) {
+                AMBER
+            } else {
+                self.design
+                    .wires
+                    .iter()
+                    .position(|w| (0..2).all(|i| (w[0][i].min(w[1][i])..=w[0][i].max(w[1][i])).contains(&j[i])))
+                    .map_or(MINT, colour_of)
+            };
             painter.circle_filled(pos(j), 3.4, colour);
         }
         for marker in issues {
             painter.circle_stroke(pos(marker.at), 6., Stroke::new(1.25, AMBER));
         }
-        if let Some((i, number)) = &self.hover_pin {
-            if let Some(s) = self.design.symbols.get(*i) {
-                if let Some(pin) = s.pins().into_iter().find(|p| p.number == *number) {
-                    let at = pos(s.pin_at(&pin));
-                    painter.circle_stroke(at, 7., Stroke::new(2.2, AMBER));
-                    painter.circle_stroke(at, 11., Stroke::new(1., AMBER));
+        if !trace.is_empty() {
+            for symbol in &self.design.symbols {
+                for pin in symbol.pins() {
+                    let at = symbol.pin_at(&pin);
+                    if trace.contains(&at) {
+                        painter.circle_stroke(pos(at), 6., Stroke::new(1.5, AMBER));
+                    }
                 }
             }
+        }
+        if let Some(at) = hovered_pin {
+            painter.circle_stroke(pos(at), 9., Stroke::new(1., AMBER));
         }
         if self.testing {
             self.retest();
@@ -2358,6 +2383,84 @@ mod tests {
         let points = bridged(Pos2::new(0., 0.), Pos2::new(100., 0.), vec![Pos2::new(50., 0.)], 5.);
         assert!(points.iter().all(|p| p.y <= 1e-3 && (0. ..=100.).contains(&p.x)));
         assert!(points.iter().any(|p| p.y < -4.), "it rises over the crossing");
+    }
+
+    #[test]
+    fn wire_selection_and_pin_hover_trace_the_same_net() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor {
+            parts_list: true,
+            ..Editor::default()
+        };
+        editor.design.place("R_0805", [24, 12]).unwrap();
+        editor.design.wire([-25, 0], [-5, 0]);
+        editor.design.wire([0, 12], [20, 12]);
+        editor.design.wire([0, -12], [20, -12]);
+        editor.design.labels.insert([-5, 0], "RETURN".into());
+        editor.design.labels.insert([0, 12], "RETURN".into());
+        editor.design.set_net_colour(1, Some(WireColour::Blue));
+        editor.saved = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let canvas = editor.last_canvas.unwrap();
+
+        click_canvas(&ctx, &mut editor, canvas.screen([-15., 0.]));
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        let wire_colours = |output: &egui::FullOutput, endpoints: [[f64; 2]; 2]| {
+            let endpoints = endpoints.map(|p| canvas.screen(p));
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, stroke } if *points == endpoints => {
+                        Some(stroke.color)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let remote = [[0., 12.], [20., 12.]];
+        let blue = colour32(WireColour::Blue);
+        assert_eq!(wire_colours(&output, remote), vec![AMBER, blue]);
+        assert_eq!(wire_colours(&output, [[0., -12.], [20., -12.]]), vec![MINT]);
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Circle(circle)
+                if circle.center == canvas.screen([20., 12.])
+                    && circle.radius == 6. && circle.stroke.color == AMBER)
+        }));
+
+        click_canvas(&ctx, &mut editor, canvas.screen([-15., 12.]));
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert_eq!(wire_colours(&output, remote), vec![blue]);
+
+        click_canvas(&ctx, &mut editor, canvas.screen([24., 12.]));
+        editor_frame(&ctx, &mut editor, Vec::new());
+        let output = editor_frame(&ctx, &mut editor, Vec::new());
+        assert_eq!(editor.selected, Some(0));
+        let sheet_right = canvas_rect(&output).right();
+        let pin_row = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text)
+                    if text.pos.x > sheet_right && text.galley.job.text == "RETURN" =>
+                {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .expect("the part card lists the pin's net");
+        let output = editor_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(pin_row)]);
+        assert_eq!(wire_colours(&output, [[-25., 0.], [-5., 0.]]), vec![AMBER, blue]);
+        let output = editor_frame(
+            &ctx,
+            &mut editor,
+            vec![egui::Event::PointerMoved(canvas.screen([24., 12.]))],
+        );
+        assert_eq!(wire_colours(&output, remote), vec![blue]);
+
+        assert!(!editor.dirty());
+        assert!(editor.undo.is_empty());
     }
 
     #[test]
