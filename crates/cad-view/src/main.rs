@@ -33,6 +33,7 @@ mod constraints;
 mod params;
 mod calibration;
 mod orient;
+mod measured_scale;
 mod text;
 mod motion_studio;
 mod outliner;

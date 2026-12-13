@@ -11,6 +11,7 @@ pub struct Inspector {
     mold: crate::mold::Panel,
     gear: crate::gear::Panel,
     text: crate::text::Panel,
+    measured: crate::measured_scale::Panel,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
     /// More edges picked with Shift-click or a box in Edge mode, after `edge`.
@@ -250,6 +251,7 @@ impl Inspector {
                 self.mold.ui(ui, doc, kernel, id);
                 ui.separator();
                 self.text.ui(ui, doc, kernel, id);
+                self.measured.ui(ui, doc, id);
             }
             ui.separator();
             if self.history.ui(ui, doc, kernel, id) {

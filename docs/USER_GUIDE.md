@@ -130,6 +130,10 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+## Scale a mesh to a measured size
+
+If a scanned or downloaded STL comes in the wrong size, select it and open **Scale to measured size** in the Inspector. It shows the size now (W × D × H). Pick the side you measured (**X width**, **Y depth** or **Z height**; the longest side is picked for you), type the real length in mm, such as 42.0 from your calipers, and click **Scale to measured size**. The whole body scales evenly, so its shape stays the same. It scales around its own centre, and a body sitting on the bed stays on the bed. Lengths of 0 or less, or over 10 m, are refused. ⌘Z undoes it in one step.
+
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

@@ -4,7 +4,7 @@ mod bore;
 mod motion;
 mod offset;
 mod mesh_body;
-pub use mesh_body::{Facets, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
+pub use mesh_body::{longest_axis, measured_scale_factor, mesh_size, Facets, MAX_MEASURED_MM, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
 mod profile_solid;
 mod sketch;
 mod thread;
@@ -1115,6 +1115,19 @@ impl Document {
         let after = before.resized(size)?;
         if *before != after {
             self.commit(Edit::Resize(id, before.clone(), after));
+        }
+        Ok(())
+    }
+
+    /// Scale an STL mesh uniformly so `axis` (0 X, 1 Y, 2 Z) measures `target_mm`.
+    /// One undo step. A rejected value leaves the body untouched.
+    pub fn scale_to_measured(&mut self, id: BodyId, axis: usize, target_mm: f64) -> Result<(), &'static str> {
+        let index = self.index_of(id).ok_or("body no longer exists")?;
+        let after = self.bodies[index].scaled_to_measured(axis, target_mm)?;
+        if self.bodies[index] != after {
+            let before = self.bodies[index].clone();
+            self.commit(Edit::Resize(id, before, after));
+            self.name_last_step("Scale to measured size");
         }
         Ok(())
     }
