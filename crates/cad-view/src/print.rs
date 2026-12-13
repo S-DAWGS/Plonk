@@ -3,7 +3,7 @@ use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::print_preview::{duration, grams, Kind, Toolpath};
 use crate::print_profile::PrintProfile;
 use crate::scratch::Scratch;
-use cad_model::{Body, BodyId, Document};
+use cad_model::{Body, BodyId, Document, Tessellator};
 use cad_occt::OcctKernel;
 use std::{
     collections::HashSet,
@@ -235,6 +235,14 @@ fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
         }
     }
     low[0].is_finite().then_some((low, high))
+}
+
+/// Estimate the largest downward-facing facet angle across the parts to print.
+fn steepest_overhang(doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) -> Option<f64> {
+    print_parts(doc, selected).filter_map(|(_, body)| {
+        let mesh = kernel.shared_mesh(body);
+        crate::display_mesh::steepest_overhang_angle(&mesh.vertices, &mesh.triangles)
+    }).reduce(f64::max)
 }
 
 /// How the parts sit against the bed's space: the size they take up, and
@@ -849,6 +857,13 @@ impl Panel {
     fn prepare_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], count: usize) {
         let units = if count == 1 { "body" } else { "bodies" };
         ui.label(format!("{count} {units} · centred on the plate"));
+        if let Some(angle) = steepest_overhang(doc, kernel, selected) {
+            if angle > 45. {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ Steepest overhang: {angle:.0}° from vertical (above 45° may need supports)."));
+            } else {
+                ui.weak(format!("Steepest overhang: {angle:.0}° from vertical."));
+            }
+        }
         if !self.workspace {
             ui.heading(PROFILE);
         }
@@ -1978,6 +1993,21 @@ mod tests {
     fn bed_outline_perimeter_uses_the_xy_bounds() {
         assert_eq!(bed_outline_perimeter(([2., 3., 0.], [12., 8., 4.])), 30.);
         assert_eq!(bed_outline_perimeter(([0.; 3], [0.; 3])), 0.);
+    fn overhang_angle_handles_horizontal_vertical_sloped_and_empty_facets() {
+        let horizontal_down = [[0., 0., 0.], [0., 1., 0.], [1., 0., 0.]];
+        let vertical = [[0., 0., 0.], [0., 0., 1.], [0., 1., 0.]];
+        let sloped_45 = [[0., 0., 0.], [0., 1., 0.], [1., 0., 1.]];
+        let angle = |triangle: [[f64; 3]; 3]| {
+            crate::display_mesh::steepest_overhang_angle(&triangle, &[[0, 1, 2]])
+        };
+        assert!((angle(horizontal_down).unwrap() - 90.).abs() < 1e-9);
+        assert!(angle(vertical).unwrap().abs() < 1e-9);
+        assert!((angle(sloped_45).unwrap() - 45.).abs() < 1e-9);
+        assert_eq!(crate::display_mesh::steepest_overhang_angle(&[], &[]), None);
+        let horizontal_up = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        assert_eq!(angle(horizontal_up), None);
+        let degenerate = [[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]];
+        assert_eq!(angle(degenerate), None);
     }
 
     #[test]

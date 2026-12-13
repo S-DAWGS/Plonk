@@ -269,6 +269,22 @@ impl DisplayMesh {
     }
 }
 
+/// Steepest downward-facing triangle angle from vertical, in degrees. A
+/// horizontal underside is 90°; a vertical wall is 0°. Upward faces and
+/// degenerate triangles do not need support and are ignored.
+pub(crate) fn steepest_overhang_angle(points: &[[f64; 3]], triangles: &[[usize; 3]]) -> Option<f64> {
+    triangles.iter().filter_map(|&[a, b, c]| {
+        let point = |i: usize| Some(glam::DVec3::from_array(*points.get(i)?));
+        let (a, b, c) = (point(a)?, point(b)?, point(c)?);
+        let normal = (b - a).cross(c - a);
+        let length = normal.length();
+        if !length.is_finite() || length <= f64::EPSILON || normal.z > 0. {
+            return None;
+        }
+        Some((-normal.z).atan2(normal.x.hypot(normal.y)).to_degrees())
+    }).reduce(f64::max)
+}
+
 /// Möller–Trumbore: how far along the ray it meets the triangle, edges included.
 fn ray_meets_triangle(start: DVec3, direction: DVec3, [a, b, c]: [DVec3; 3]) -> Option<f64> {
     const EDGE: f64 = 1e-9;

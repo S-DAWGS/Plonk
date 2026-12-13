@@ -215,6 +215,7 @@ To estimate a batch, enter the number of copies beside the cost estimate. The pr
 
 Choose **File → Export → Parts Report (CSV)…** (or press ⌘K and type "parts report") to save a spreadsheet with one row per body: name, layer, width, depth and height in mm, volume in cm³, surface area in cm², and an estimated PLA weight in grams (1.24 g/cm³), plus a hidden yes/no column and a TOTAL row at the end. Hidden bodies are included. Surface area is measured from the display mesh, so curved parts are a close estimate. Open it in Numbers, Excel or Google Sheets to send to a maker space or to compare two designs.
 
+In **3D Print → Prepare**, the overhang estimate reports the steepest downward-facing mesh triangle relative to vertical. Faces over 45° are flagged as likely to need supports; confirm support settings in your slicer, since this quick estimate does not account for bridges or neighboring geometry.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
