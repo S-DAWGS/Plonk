@@ -1163,4 +1163,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn malformed_boards_are_errors_not_panics() {
+        for bad in [
+            "",
+            "   \n",
+            "(",
+            ")",
+            "(kicad_pcb",
+            "(kicad_pcb (version 20240108)",
+            "(kicad_pcb (version 20240108) \"unterminated)",
+            "(footprint \"R\")",
+            "not a board at all",
+            "(kicad_pcb (version 4))",
+        ] {
+            assert!(read(bad).is_err(), "accepted {bad:?}");
+        }
+        let deep = format!("{}{}", "(a ".repeat(10_000), ")".repeat(10_000));
+        assert!(read(&deep).is_err());
+    }
+
+    #[test]
+    fn a_cut_short_board_never_panics() {
+        assert!(read(BOARD).is_ok());
+        for end in (0..BOARD.len()).filter(|&i| BOARD.is_char_boundary(i)) {
+            // The closing bracket is missing, so the file is never whole.
+            assert!(read(&BOARD[..end]).is_err(), "cut at {end} was accepted");
+        }
+    }
 }

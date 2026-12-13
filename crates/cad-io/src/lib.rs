@@ -1613,4 +1613,69 @@ mod tests {
         encode(&doc, &mut bytes).unwrap();
         assert_eq!(std::str::from_utf8(&bytes).unwrap(), text);
     }
+
+    fn example_scenes(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                example_scenes(&path, found);
+            } else if path.extension().is_some_and(|e| e == "cadscene") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn every_scene_version_shipped_in_examples_still_opens_and_round_trips() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        example_scenes(&root.join("examples"), &mut files);
+        example_scenes(&root.join("render-fixtures"), &mut files);
+        let mut versions = std::collections::BTreeSet::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            let version: u32 = text.lines().next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+            versions.insert(version);
+            let doc = decode(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let mut bytes = Vec::new();
+            encode(&doc, &mut bytes).unwrap();
+            let again = decode(std::str::from_utf8(&bytes).unwrap())
+                .unwrap_or_else(|e| panic!("{} re-read: {e}", path.display()));
+            assert_eq!(doc.bodies(), again.bodies(), "{}", path.display());
+        }
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18] {
+            assert!(versions.contains(&old), "no example scene of version {old}: {versions:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_or_damaged_scenes_never_panic() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        example_scenes(&root.join("examples"), &mut files);
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Cut at every line, and in the middle of the last line kept.
+            let mut end = 0;
+            for line in text.split_inclusive('\n') {
+                end += line.len();
+                let _ = decode(&text[..end]);
+                let mid = (0..=end - line.len() / 2).rev().find(|&i| text.is_char_boundary(i)).unwrap();
+                let _ = decode(&text[..mid]);
+            }
+            // A damaged number on every line.
+            for (n, line) in text.lines().enumerate().skip(1) {
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                lines[n] = format!("{} nan -", line);
+                let _ = decode(&lines.join("\n"));
+            }
+        }
+        for bad in ["", "\n", "cadscene", "cadscene x mm", "cadscene 99 mm\nbox 1 2 3 4 5 6\n", "cadscene 1 mm\nbox a b c d e f\n"] {
+            let _ = decode(bad);
+        }
+        assert!(decode("").is_err());
+        assert!(decode("cadscene x mm").is_err());
+        assert!(decode("cadscene 99 mm\n").is_err());
+        assert!(decode("cadscene 1 mm\nbox a b c d e f\n").is_err());
+    }
 }
