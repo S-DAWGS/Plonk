@@ -359,6 +359,7 @@ struct Editor {
     status: String,
     undo: Vec<Undo>,
     checks: Option<Checks>,
+    courtyard_spacing_mm: f64,
     size: Xy,
     adding: String,
     search: String,
@@ -406,6 +407,7 @@ struct Undo {
 struct Checks {
     issues: Vec<route::Issue>,
     selected_issue: Option<usize>,
+    courtyard_gaps: Vec<cad_pcb::CourtyardGap>,
     links: Vec<route::Airwire>,
     outline: Vec<Vec<Xy>>,
 }
@@ -423,6 +425,7 @@ impl Default for Editor {
             status: String::new(),
             undo: Vec::new(),
             checks: None,
+            courtyard_spacing_mm: 1.0,
             size: [70., 55.],
             adding: "MountingHole_M3".into(),
             search: String::new(),
@@ -666,11 +669,13 @@ impl Editor {
         synced: &mut Option<Schematic>,
         schematic: &mut schematic::Editor,
     ) {
+        let spacing = self.courtyard_spacing_mm;
         let issue_count = self
             .checks
             .get_or_insert_with(|| Checks {
                 issues: route::drc(pcb),
                 selected_issue: None,
+                courtyard_gaps: pcb.courtyard_gaps_below(spacing),
                 links: route::ratsnest(pcb),
                 outline: route::outline(pcb).unwrap_or_default(),
             })
@@ -838,6 +843,17 @@ impl Editor {
                 if let Some(checks) = &mut self.checks {
                     ui.strong(format!("Design rules · {}", checks.issues.len()));
                     ui.weak(format!("{} connections left", checks.links.len()));
+                    let changed = ui.add(egui::DragValue::new(&mut self.courtyard_spacing_mm)
+                        .clamp_range(0.1..=10.0).speed(0.1).suffix(" mm courtyard spacing")).changed();
+                    if changed {
+                        checks.courtyard_gaps = pcb.courtyard_gaps_below(self.courtyard_spacing_mm);
+                    }
+                    ui.strong(format!("Close courtyards · {}", checks.courtyard_gaps.len()));
+                    egui::ScrollArea::vertical().max_height(130.).show(ui, |ui| {
+                        for gap in &checks.courtyard_gaps {
+                            ui.label(format!("{} ↔ {} · {:.2} mm", gap.first, gap.second, gap.gap_mm));
+                        }
+                    });
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (index, issue) in checks.issues.iter().enumerate() {
                             let [x, y] = issue.at;
@@ -1153,6 +1169,12 @@ impl Editor {
                     );
                 }
             }
+            for gap in &checks.courtyard_gaps {
+                painter.line_segment(
+                    [canvas.screen(gap.first_point), canvas.screen(gap.second_point)],
+                    Stroke::new(2., Color32::from_rgb(235, 72, 72)),
+                );
+            }
         }
         let layer_color = |side| if side == Side::Top { TOP } else { BOTTOM };
         for t in &board.tracks {
@@ -1254,6 +1276,12 @@ impl Editor {
             ));
         }
         if let Some(checks) = &self.checks {
+            for gap in &checks.courtyard_gaps {
+                let a = canvas.screen(gap.first_point);
+                let b = canvas.screen(gap.second_point);
+                painter.circle_filled(a, 3., Color32::from_rgb(235, 72, 72));
+                painter.circle_filled(b, 3., Color32::from_rgb(235, 72, 72));
+            }
             for issue in checks
                 .issues
                 .iter()
