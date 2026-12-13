@@ -1579,6 +1579,13 @@ pub fn supply_amps(schematic: &Schematic, report: &Report) -> f64 {
         .sum()
 }
 
+/// Battery terminal voltage under load, using V = I × R for the internal drop.
+/// The result is not clamped: a negative value signals that the assumed load
+/// exceeds what this idealized battery model can support.
+pub fn voltage_after_sag(nominal_volts: f64, supply_amps: f64, internal_ohms: f64) -> f64 {
+    nominal_volts - supply_amps.max(0.) * internal_ohms.max(0.)
+}
+
 /// How long a battery lasts: "About 18 h (110 mA average)". Only 80% of the
 /// rated capacity is counted as usable. `duty_percent` is the share of the
 /// time the circuit is on (0–100).
@@ -1726,6 +1733,15 @@ mod tests {
         assert!((supply - led).abs() < 1e-4, "{supply} vs {led}");
         assert!(supply > 0.008);
         assert!(battery_life(supply, 2000., 100.).starts_with("About "));
+    }
+
+    #[test]
+    fn battery_voltage_sag_covers_no_load_normal_load_and_overload() {
+        assert_eq!(voltage_after_sag(3.7, 0., 0.2), 3.7);
+        assert!((voltage_after_sag(3.7, 0.5, 0.2) - 3.6).abs() < 1e-12);
+        assert!((voltage_after_sag(3.7, 10., 0.5) + 1.3).abs() < 1e-12);
+        assert_eq!(voltage_after_sag(3.7, -1., 0.2), 3.7);
+        assert_eq!(voltage_after_sag(3.7, 1., -0.2), 3.7);
     }
 
     #[test]
