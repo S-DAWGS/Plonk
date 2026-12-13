@@ -112,11 +112,12 @@ pub fn parse(gcode: &str) -> Toolpath {
     read(gcode, true)
 }
 
-pub fn weights(gcode: &str, density: f64) -> (f64, f64) {
+pub fn weights(gcode: &str, density: f64) -> (f64, f64, f64) {
     let path = read(gcode, false);
     (
         grams(path.part_mm, density),
         grams(path.support_mm, density),
+        grams(path.filament_mm, density),
     )
 }
 
@@ -207,6 +208,43 @@ pub fn grams(mm: f64, density_kg_m3: f64) -> f64 {
     let area_mm2 = std::f64::consts::PI * 0.875 * 0.875;
     // mm³ → cm³ is ÷1000; kg/m³ → g/cm³ is ÷1000.
     mm * area_mm2 / 1000. * density_kg_m3 / 1000.
+}
+
+pub const FILAMENT_RESERVE_G: f64 = 10.;
+
+#[derive(Debug, PartialEq)]
+pub struct FilamentEstimate {
+    pub remaining_g: f64,
+    pub below_reserve: bool,
+}
+
+pub fn filament_estimate(
+    spool_now: &str,
+    spool_empty: &str,
+    print_g: f64,
+) -> Result<Option<FilamentEstimate>, &'static str> {
+    let parse = |text: &str| {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse::<f64>()
+            .ok()
+            .filter(|g| g.is_finite() && *g >= 0.)
+            .map(Some)
+            .ok_or("Enter a weight of zero or more in grams.")
+    };
+    let (Some(now), Some(empty)) = (parse(spool_now)?, parse(spool_empty)?) else {
+        return Ok(None);
+    };
+    if empty > now {
+        return Err("The empty spool weighs more than the spool now. Check both weights.");
+    }
+    let remaining_g = now - empty - print_g;
+    Ok(Some(FilamentEstimate {
+        remaining_g,
+        below_reserve: remaining_g < FILAMENT_RESERVE_G,
+    }))
 }
 
 /// "1 h 23 min" or "17 min".
@@ -571,9 +609,42 @@ G1 X110 Y105 E5
     }
 
     #[test]
+    fn estimates_filament_left_and_flags_below_the_reserve() {
+        for (print_g, remaining_g, below_reserve) in [
+            (50., 70.5, false),
+            (110.5, 10., false),
+            (111., 9.5, true),
+            (120.5, 0., true),
+            (130., -9.5, true),
+        ] {
+            assert_eq!(
+                filament_estimate(" 320.5 ", "200", print_g),
+                Ok(Some(FilamentEstimate { remaining_g, below_reserve }))
+            );
+        }
+    }
+
+    #[test]
+    fn optional_weights_and_invalid_weights_are_handled() {
+        assert_eq!(filament_estimate("", "", 20.), Ok(None));
+        assert_eq!(filament_estimate("300", "", 20.), Ok(None));
+        assert_eq!(filament_estimate("", "200", 20.), Ok(None));
+        for bad in ["wrong", "-5", "NaN", "inf"] {
+            assert!(filament_estimate(bad, "200", 20.).is_err());
+            assert!(filament_estimate("300", bad, 20.).is_err());
+        }
+        assert_eq!(
+            filament_estimate("200", "210", 20.),
+            Err("The empty spool weighs more than the spool now. Check both weights.")
+        );
+    }
+
+    #[test]
     fn filament_weight_and_time_read_right() {
         // One metre of 1.75 mm PLA (1240 kg/m³) weighs about 2.98 g.
         assert!((grams(1000., 1240.) - 2.982).abs() < 0.01);
+        // The spool estimate includes the skirt as well as the part.
+        assert_eq!(weights(SAMPLE, 1240.), (grams(4., 1240.), 0., grams(5., 1240.)));
         assert_eq!(duration(754), "13 min");
         assert_eq!(duration(4980), "1 h 23 min");
     }

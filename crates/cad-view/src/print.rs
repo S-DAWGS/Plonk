@@ -75,6 +75,9 @@ pub fn print_look(fallback_panel: egui::Color32, fallback_accent: egui::Color32)
 pub const BED_MM: [f64; 2] = [220., 220.];
 /// What the tested Ender-3 preset fits on the plate (it keeps a margin).
 pub const ENDER3_ENVELOPE: [f64; 3] = [196., 196., 240.];
+const CUSTOM_BED_RANGE: std::ops::RangeInclusive<f64> = 20. ..=2000.;
+const ENDER3_BED_LABEL: &str = "Ender-3 (preset)";
+const NEW_BED_LABEL: &str = "New custom bed…";
 
 /// The printer bed the parts are set out on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +108,79 @@ impl Bed {
             Bed::Ender3 => ENDER3_ENVELOPE,
             Bed::Custom { width, depth, height } => [width, depth, height],
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct BedSettings {
+    custom: Vec<(String, Bed)>,
+    selected: Option<usize>,
+}
+
+impl BedSettings {
+    fn file() -> PathBuf {
+        crate::recovery::application_data().join("print-beds.txt")
+    }
+
+    fn load(file: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(file) else { return Self::default() };
+        let mut settings = Self::default();
+        let mut lines = text.lines();
+        let selected = lines.next().unwrap_or_default();
+        for line in lines {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [name, width, depth, height] = fields.as_slice() else { continue };
+            let (Ok(width), Ok(depth), Ok(height)) = (width.parse(), depth.parse(), height.parse()) else {
+                continue;
+            };
+            let _ = settings.remember(name, Bed::Custom { width, depth, height });
+        }
+        settings.selected = settings.custom.iter().position(|(name, _)| name == selected);
+        settings
+    }
+
+    fn save(&self, file: &Path) -> std::io::Result<()> {
+        let mut text = format!("{}\n", self.selection().0);
+        for (name, bed) in &self.custom {
+            let [width, depth, height] = bed.envelope();
+            text.push_str(&format!("{name}\t{width}\t{depth}\t{height}\n"));
+        }
+        let folder = file.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(folder)?;
+        let scratch = Scratch::new(folder)?;
+        let staged = scratch.path().join("beds.txt");
+        fs::write(&staged, text)?;
+        fs::rename(staged, file)
+    }
+
+    fn remember(&mut self, name: &str, bed: Bed) -> Result<(), &'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Give this bed a name first.");
+        }
+        if name.chars().any(char::is_control) || [ENDER3_BED_LABEL, NEW_BED_LABEL].contains(&name) {
+            return Err("Choose a different name for this bed.");
+        }
+        if bed == Bed::Ender3 || !bed.envelope().iter().all(|mm| CUSTOM_BED_RANGE.contains(mm)) {
+            return Err("Enter bed dimensions between 20 and 2000 mm.");
+        }
+        if let Some(index) = self.custom.iter().position(|(saved, _)| saved == name) {
+            self.custom[index].1 = bed;
+            self.selected = Some(index);
+        } else {
+            self.selected = Some(self.custom.len());
+            self.custom.push((name.into(), bed));
+        }
+        Ok(())
+    }
+
+    fn selection(&self) -> (&str, Bed) {
+        self.selected
+            .map(|index| {
+                let (name, bed) = &self.custom[index];
+                (name.as_str(), *bed)
+            })
+            .unwrap_or(("", Bed::Ender3))
     }
 }
 
@@ -265,6 +341,9 @@ pub struct Panel {
     /// The 3D Print workspace's bed and tilt. Print setup only: the model
     /// itself never changes.
     pub bed: Bed,
+    beds: BedSettings,
+    bed_name: String,
+    bed_message: Option<String>,
     pub tilt: Tilt,
     /// What the layer lines and bed were worked out for, to redo them when
     /// the tilt or the parts change.
@@ -272,7 +351,7 @@ pub struct Panel {
     /// Material and quality for direct slicing; its fit allowance feeds Fit Check.
     pub profile: PrintProfile,
     confirmed: bool,
-    last: Option<PathBuf>,
+    last: Option<(PathBuf, f64)>,
     previews: Vec<Scratch>,
     job: Option<mpsc::Receiver<Result<(PathBuf, SliceStats), String>>>,
     message: Option<String>,
@@ -285,6 +364,8 @@ pub struct Panel {
     preview_message: Option<String>,
     /// What a 1 kg spool costs (SGD), for the cost estimate.
     spool_sgd: f64,
+    spool_now: String,
+    spool_empty: String,
     /// The ways up worked out for one body, best first.
     orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
     /// A turn the user chose, for the app to apply to the document.
@@ -294,6 +375,27 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn load_beds(&mut self) {
+        self.apply_bed_settings(BedSettings::load(&BedSettings::file()));
+    }
+
+    fn apply_bed_settings(&mut self, settings: BedSettings) {
+        let (name, bed) = settings.selection();
+        self.bed_name = name.into();
+        self.bed = bed;
+        self.beds = settings;
+    }
+
+    fn save_bed_settings(&mut self, settings: BedSettings) {
+        match settings.save(&BedSettings::file()) {
+            Ok(()) => {
+                self.apply_bed_settings(settings);
+                self.bed_message = None;
+            }
+            Err(error) => self.bed_message = Some(format!("Couldn't save your bed settings: {error}")),
+        }
+    }
+
     pub(crate) fn use_diagnostics(&mut self, diagnostics: Diagnostics) {
         self.diagnostics = diagnostics;
     }
@@ -558,7 +660,7 @@ impl Panel {
                         stats.layers,
                         stats.seconds.div_ceil(60), stats.part_g, stats.part_g * per_gram, stats.support_g, stats.support_g * per_gram
                     ));
-                    self.last = Some(path);
+                    self.last = Some((path, stats.total_g));
                     self.job = None;
                 }
                 Ok(Err(error)) => {
@@ -705,27 +807,72 @@ impl Panel {
         });
     }
 
-    /// The bed and the print-only tilt (3D Print workspace).
-    fn setup_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
-        ui.strong("Printer & bed");
-        let previous_bed = self.bed;
-        ui.horizontal_wrapped(|ui| {
-            let custom = matches!(self.bed, Bed::Custom { .. });
-            if ui.selectable_label(!custom, "Ender-3").on_hover_text("220 × 220 mm plate. The tested printer: Plonk makes its G-code").clicked() {
-                self.bed = Bed::Ender3;
+    fn bed_ui(&mut self, ui: &mut egui::Ui) {
+        let (saved_name, saved_bed) = self.beds.selection();
+        let using_saved = self.bed == saved_bed && self.bed_name == saved_name;
+        let label = if self.bed == Bed::Ender3 {
+            ENDER3_BED_LABEL
+        } else if using_saved {
+            saved_name
+        } else {
+            "Custom bed"
+        };
+        let mut choose = None;
+        egui::ComboBox::from_id_source("print-bed").selected_text(label).show_ui(ui, |ui| {
+            if ui.selectable_label(label == ENDER3_BED_LABEL, ENDER3_BED_LABEL).clicked() {
+                choose = Some(None);
             }
-            if ui.selectable_label(custom, "Custom FDM").on_hover_text("Any printer: check the fit here, slice in its own slicer").clicked() && !custom {
+            for (index, (name, _)) in self.beds.custom.iter().enumerate() {
+                if ui.selectable_label(using_saved && self.beds.selected == Some(index), name).clicked() {
+                    choose = Some(Some(index));
+                }
+            }
+            if ui.selectable_label(false, NEW_BED_LABEL).clicked() {
                 self.bed = Bed::Custom { width: 256., depth: 256., height: 256. };
+                self.bed_name.clear();
+                self.bed_message = None;
             }
         });
+        if let Some(selected) = choose {
+            let mut settings = self.beds.clone();
+            if settings.selected == selected {
+                self.apply_bed_settings(settings);
+                self.bed_message = None;
+            } else {
+                settings.selected = selected;
+                self.save_bed_settings(settings);
+            }
+        }
         if let Bed::Custom { width, depth, height } = &mut self.bed {
             ui.horizontal(|ui| {
                 for (label, v) in [("W", width), ("D", depth), ("H", height)] {
                     ui.label(label);
-                    ui.add(egui::DragValue::new(v).speed(1.).clamp_range(20. ..=2000.).suffix(" mm").custom_parser(crate::params::parse));
+                    ui.add(egui::DragValue::new(v).speed(1.).clamp_range(CUSTOM_BED_RANGE).suffix(" mm").custom_parser(crate::params::parse));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bed name");
+                ui.add(egui::TextEdit::singleline(&mut self.bed_name).desired_width(115.));
+                let exists = self.beds.custom.iter().any(|(name, _)| name == self.bed_name.trim());
+                if ui.button(if exists { "Update bed" } else { "Save bed" }).clicked() {
+                    let mut settings = self.beds.clone();
+                    match settings.remember(&self.bed_name, self.bed) {
+                        Ok(()) => self.save_bed_settings(settings),
+                        Err(error) => self.bed_message = Some(error.into()),
+                    }
                 }
             });
         }
+        if let Some(message) = &self.bed_message {
+            ui.label(message);
+        }
+    }
+
+    /// The bed and the print-only tilt (3D Print workspace).
+    fn setup_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
+        ui.strong("Printer & bed");
+        let previous_bed = self.bed;
+        self.bed_ui(ui);
         if self.bed != previous_bed {
             self.confirmed = false;
             self.preview_message = None;
@@ -831,11 +978,16 @@ impl Panel {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        if let Some(path) = &self.last {
+        if let Some((path, weight)) = &self.last {
+            let weight = *weight;
             if ui.button("Preview saved G-code in Cura").clicked() {
                 if let Err(error) = cura_app().and_then(|app| open_in_cura(&app, path)) {
                     self.message = Some(error);
                 }
+            }
+            if direct && !busy {
+                ui.label(format!("Last saved G-code · {weight:.1} g of filament"));
+                self.filament_ui(ui, weight);
             }
         }
         if self.workspace {
@@ -1026,6 +1178,7 @@ impl Panel {
             ui.label("at");
             ui.add(egui::DragValue::new(&mut self.spool_sgd).prefix("S$").suffix(" / kg").speed(0.5).clamp_range(1. ..=500.));
         });
+        self.filament_ui(ui, weight);
         ui.horizontal(|ui| {
             let play = if self.preview.playing { "Pause" } else { "Play" };
             if ui.button(play).clicked() {
@@ -1053,6 +1206,38 @@ impl Panel {
                 }
             }
         });
+    }
+
+    fn filament_ui(&mut self, ui: &mut egui::Ui, weight: f64) {
+        use crate::print_preview::{filament_estimate, FILAMENT_RESERVE_G};
+        for (label, value) in [
+            ("Spool weight now (g)", &mut self.spool_now),
+            ("Empty spool weight (g)", &mut self.spool_empty),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(egui::TextEdit::singleline(value).hint_text("Optional").desired_width(65.));
+            });
+        }
+        let amber = if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(245, 176, 62)
+        } else {
+            egui::Color32::from_rgb(145, 86, 0)
+        };
+        match filament_estimate(&self.spool_now, &self.spool_empty, weight) {
+            Ok(Some(estimate)) => {
+                let left = format!("About {:.1} g left after this print", estimate.remaining_g.max(0.));
+                if estimate.remaining_g < 0. {
+                    ui.colored_label(amber, format!("{left}. You’re about {:.1} g short.", -estimate.remaining_g));
+                } else if estimate.below_reserve {
+                    ui.colored_label(amber, format!("{left}. That’s below the {FILAMENT_RESERVE_G:.0} g reserve."));
+                } else {
+                    ui.label(left);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => { ui.colored_label(amber, error); }
+        }
     }
 
     pub fn start(
@@ -1166,6 +1351,7 @@ struct SliceStats {
     seconds: u64,
     part_g: f64,
     support_g: f64,
+    total_g: f64,
 }
 
 fn slice(
@@ -1175,7 +1361,7 @@ fn slice(
     profile: PrintProfile,
 ) -> Result<SliceStats, String> {
     let (gcode, mut stats) = slice_gcode(app, bodies, profile)?;
-    (stats.part_g, stats.support_g) =
+    (stats.part_g, stats.support_g, stats.total_g) =
         crate::print_preview::weights(&gcode, profile.material().density_kg_m3);
     let parent = path
         .parent()
@@ -1226,9 +1412,9 @@ fn slice_gcode_until(
     probe.arg("help");
     let version = output_within(probe, ENGINE_PROBE_LIMIT, stopped)
         .map_err(|error| format!("Couldn't check the CuraEngine version: {error}"))?;
-    if !engine_supported(&version) {
-        return Err("This preset was verified with CuraEngine 5.13.0. Use Open in Cura for another version.".into());
-    }
+    let Some(series) = engine_series(&version) else {
+        return Err("This preset supports CuraEngine 5.13 and 5.14. Use Open in Cura for another version.".into());
+    };
     let definitions = resources.join("share/cura/resources/definitions");
     let extruders = resources.join("share/cura/resources/extruders");
     let machine = definitions.join("creality_ender3.def.json");
@@ -1280,6 +1466,10 @@ fn slice_gcode_until(
     {
         cmd.args(["-s", setting]);
     }
+    if series == EngineSeries::V5_14 && profile.supports != crate::print_profile::Supports::Off {
+        // The standalone engine needs a support extruder picked explicitly.
+        cmd.args(["-s", "support_extruder_nr=0"]);
+    }
     cmd.args(["-e0", "-j"]).arg(extruder);
     let nozzle = ["machine_nozzle_size=0.4", "material_diameter=1.75"];
     for setting in nozzle
@@ -1317,7 +1507,7 @@ fn slice_gcode_until(
     stopped()?;
     let gcode = fs::read_to_string(raw).map_err(show)?;
     stopped()?;
-    let (gcode, stats) = check_slice(&gcode, &log)?;
+    let (gcode, stats) = check_slice(&gcode, &log, series)?;
     let model = (check.low.map(f64::from), check.high.map(f64::from));
     Ok(Sliced { gcode, stats, model })
 }
@@ -1408,15 +1598,28 @@ fn output_within(
     Ok(Output { status, stdout: read(&stdout)?, stderr: read(&stderr)? })
 }
 
-fn engine_supported(output: &Output) -> bool {
-    [&output.stdout, &output.stderr].into_iter().any(|bytes| {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineSeries {
+    V5_13,
+    V5_14,
+}
+
+fn engine_series(output: &Output) -> Option<EngineSeries> {
+    [&output.stdout, &output.stderr].into_iter().find_map(|bytes| {
         String::from_utf8_lossy(bytes)
             .lines()
-            .any(|line| line.trim() == "Cura_SteamEngine version 5.13.0")
+            .filter_map(|line| line.trim().strip_prefix("Cura_SteamEngine version "))
+            .filter_map(|version| version.rsplit_once('.'))
+            .filter(|(_, patch)| !patch.is_empty() && patch.bytes().all(|digit| digit.is_ascii_digit()))
+            .find_map(|(series, _)| match series {
+                "5.13" => Some(EngineSeries::V5_13),
+                "5.14" => Some(EngineSeries::V5_14),
+                _ => None,
+            })
     })
 }
 
-fn check_slice(gcode: &str, log: &str) -> Result<(String, SliceStats), String> {
+fn check_slice(gcode: &str, log: &str, series: EngineSeries) -> Result<(String, SliceStats), String> {
     let incomplete = || "CuraEngine did not produce a complete Ender-3 toolpath.".to_owned();
     let listed = gcode
         .lines()
@@ -1446,25 +1649,41 @@ fn check_slice(gcode: &str, log: &str) -> Result<(String, SliceStats), String> {
     {
         return Err(incomplete());
     }
-    let seconds = log
-        .lines()
-        .find_map(|line| line.split_once("Print time (s): "))
-        .and_then(|(_, time)| time.parse().ok())
-        .ok_or_else(incomplete)?;
-    // CuraEngine writes a placeholder header to the file and prints the real summary to its log.
-    let (_, measured) = log.rsplit_once(";FLAVOR:Marlin\n").ok_or_else(incomplete)?;
-    let (header, _) = measured.split_once("\n\n").ok_or_else(incomplete)?;
-    let (_, toolpath) = gcode.split_once("\n\n").ok_or_else(incomplete)?;
-    if !header.contains(";TARGET_MACHINE.NAME:Creality Ender-3") {
+    const TARGET: &str = ";TARGET_MACHINE.NAME:Creality Ender-3";
+    let (gcode, seconds) = match series {
+        EngineSeries::V5_13 => {
+            // 5.13 logs the real header and leaves a placeholder in the file.
+            let seconds = log.lines()
+                .find_map(|line| line.split_once("Print time (s): "))
+                .and_then(|(_, time)| time.parse().ok())
+                .ok_or_else(incomplete)?;
+            let (_, measured) = log.rsplit_once(";FLAVOR:Marlin\n").ok_or_else(incomplete)?;
+            let (header, _) = measured.split_once("\n\n").ok_or_else(incomplete)?;
+            let (_, toolpath) = gcode.split_once("\n\n").ok_or_else(incomplete)?;
+            (format!(";FLAVOR:Marlin\n{header}\n\n{toolpath}"), seconds)
+        }
+        EngineSeries::V5_14 => {
+            // 5.14 puts the measured header directly in the file.
+            let seconds = gcode.lines().take_while(|line| line.starts_with(';'))
+                .find_map(|line| line.strip_prefix(";TIME:"))
+                .and_then(|time| time.parse().ok())
+                .ok_or_else(incomplete)?;
+            (gcode.to_owned(), seconds)
+        }
+    };
+    if !gcode.starts_with(";FLAVOR:Marlin\n")
+        || !gcode.lines().take_while(|line| line.starts_with(';')).any(|line| line == TARGET)
+    {
         return Err(incomplete());
     }
     Ok((
-        format!(";FLAVOR:Marlin\n{header}\n\n{toolpath}"),
+        gcode,
         SliceStats {
             layers,
             seconds,
             part_g: 0.,
             support_g: 0.,
+            total_g: 0.,
         },
     ))
 }
@@ -1531,13 +1750,35 @@ mod tests {
         echo.arg("Cura_SteamEngine version 5.13.0");
         let output = output_within(echo, Duration::from_secs(10), || Ok(())).unwrap();
         assert!(output.status.success());
-        assert!(engine_supported(&output));
+        assert_eq!(engine_series(&output), Some(EngineSeries::V5_13));
         let mut other = Command::new("/bin/sh");
         other.args(["-c", "echo Cura_SteamEngine version 5.12.0 1>&2; exit 3"]);
         let output = output_within(other, Duration::from_secs(10), || Ok(())).unwrap();
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "Cura_SteamEngine version 5.12.0");
-        assert!(!engine_supported(&output));
+        assert_eq!(engine_series(&output), None);
+    }
+
+    #[test]
+    fn only_the_supported_cura_series_are_accepted() {
+        let output = Command::new("/usr/bin/true").output().unwrap();
+        for (version, expected) in [
+            ("5.13.2", Some(EngineSeries::V5_13)),
+            ("5.14.0", Some(EngineSeries::V5_14)),
+            ("5.14.12", Some(EngineSeries::V5_14)),
+            ("5.14", None),
+            ("5.14.0-beta", None),
+            ("5.140.0", None),
+            ("5.15.0", None),
+            ("6.14.0", None),
+        ] {
+            let output = Output {
+                status: output.status,
+                stdout: vec![],
+                stderr: format!("Cura_SteamEngine version {version}\n").into_bytes(),
+            };
+            assert_eq!(engine_series(&output), expected, "{version}");
+        }
     }
 
     #[test]
@@ -1844,7 +2085,50 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an installed CuraEngine 5.13.0 on macOS"]
+    fn named_beds_reload_and_change_the_fit_of_a_190_mm_part() {
+        let small = Bed::Custom { width: 180., depth: 180., height: 180. };
+        let large = Bed::Custom { width: 256., depth: 256., height: 256. };
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let file = folder.path().join("settings/print-beds.txt");
+        let mut settings = BedSettings::load(&file);
+        assert_eq!(settings.selection(), ("", Bed::Ender3));
+        settings.remember("Home", small).unwrap();
+        settings.save(&file).unwrap();
+        settings.remember("Makerspace", large).unwrap();
+        settings.save(&file).unwrap();
+        let mut settings = BedSettings::load(&file);
+        assert_eq!(settings.custom, vec![("Home".into(), small), ("Makerspace".into(), large)]);
+        assert_eq!(settings.selection(), ("Makerspace", large));
+
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 190., 20., 5.).unwrap());
+        let kernel = OcctKernel::default();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        panel.apply_bed_settings(settings.clone());
+        let bounds = panel.print_bounds(&doc, &[], &kernel);
+        assert!(fit_bounds(bounds, panel.bed).1.is_empty());
+        settings.selected = Some(0);
+        settings.save(&file).unwrap();
+        panel.apply_bed_settings(BedSettings::load(&file));
+        assert_eq!(panel.bed_name, "Home");
+        assert_eq!(fit_bounds(bounds, panel.bed).1, vec!["width"]);
+        assert!(!panel.direct_slicing_available());
+    }
+
+    #[test]
+    fn bed_settings_skip_invalid_rows_and_update_duplicate_names() {
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let file = folder.path().join("print-beds.txt");
+        fs::write(&file, "Missing\nHome\t200\t220\t250\nBroken\tNaN\t220\t250\nHome\t220\t220\t250\n").unwrap();
+        let mut settings = BedSettings::load(&file);
+        assert_eq!(settings.selection(), ("", Bed::Ender3));
+        assert_eq!(settings.custom.len(), 1);
+        assert_eq!(settings.custom[0].1.envelope(), [220., 220., 250.]);
+        assert!(settings.remember(" ", settings.custom[0].1).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn a_tilted_part_slices_the_way_it_shows() {
         let doc = block_doc();
         let app = cura_app().unwrap();
@@ -1885,16 +2169,30 @@ mod tests {
             ";FLAVOR:Marlin\n;TIME:12\n;TARGET_MACHINE.NAME:Creality Ender-3\n\nPrint time (s): 12";
         let sample =
             ";FLAVOR:Marlin\n;TIME:6666\n\n;LAYER_COUNT:1\n;LAYER:0\nG1 X1 E1\n;End of Gcode";
-        let (result, stats) = check_slice(sample, log).unwrap();
+        let check = |gcode: &str| check_slice(gcode, log, EngineSeries::V5_13);
+        let (result, stats) = check(sample).unwrap();
         assert!(result.contains(";TIME:12"));
         assert_eq!((stats.layers, stats.seconds), (1, 12));
-        assert!(check_slice(&sample.replace("X1", "X{value}"), log).is_err());
-        assert!(check_slice(&sample.replace("COUNT:1", "COUNT:2"), log).is_err());
-        assert!(check_slice(&sample.replace(" E1", ""), log).is_err());
+        assert!(check(&sample.replace("X1", "X{value}")).is_err());
+        assert!(check(&sample.replace("COUNT:1", "COUNT:2")).is_err());
+        assert!(check(&sample.replace(" E1", "")).is_err());
     }
 
     #[test]
-    #[ignore = "requires an installed CuraEngine 5.13.0 on macOS"]
+    fn cura_514_keeps_the_file_header_and_checks_the_toolpath() {
+        let sample = ";FLAVOR:Marlin\n;TIME:12\n;TARGET_MACHINE.NAME:Creality Ender-3\nM190 S60\n;LAYER_COUNT:1\n;LAYER:0\nG1 X1 E1\n;End of Gcode";
+        let check = |gcode: &str| check_slice(gcode, "", EngineSeries::V5_14);
+        let (result, stats) = check(sample).unwrap();
+        assert_eq!(result, sample);
+        assert_eq!((stats.layers, stats.seconds), (1, 12));
+        assert!(check(&sample.replace("Ender-3", "Other")).is_err());
+        assert!(check(&sample.replace(";TIME:12", ";TIME:unknown")).is_err());
+        assert!(check(&sample.replace("X1", "X{value}")).is_err());
+        assert!(check(&sample.replace("COUNT:1", "COUNT:2")).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn slice_t_supports_with_installed_cura() {
         use crate::print_profile::Supports;
         use cad_model::{Curve, Profile};
@@ -1951,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an installed CuraEngine 5.13.0 on macOS"]
+    #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn slice_a_fit_coupon_with_installed_cura() {
         // The switch enclosure's knob-in-slot check, as a printable coupon.
         let kernel = OcctKernel::default();
@@ -1985,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an installed CuraEngine 5.13.0 on macOS"]
+    #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn slice_drilled_block_with_installed_cura() {
         let fixture = include_str!("../../../examples/drilled-block.cadscene");
         let mut doc = cad_io::decode(fixture).unwrap();

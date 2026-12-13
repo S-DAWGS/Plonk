@@ -309,6 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_panel.use_diagnostics(diagnostics.clone());
     // The material and quality chosen last time.
     print_panel.profile = print_profile::PrintProfile::load();
+    print_panel.load_beds();
     let mut outliner = outliner::Outliner::default();
     let mut touch_bar = touch::Bar::default();
     let mut show_roadmap = false;
