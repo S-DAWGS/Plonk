@@ -67,6 +67,7 @@ pub enum Action {
     CustomiseToolbar,
     /// Switch the toolbar to saved layout number n (see `toolbox::Shelf::layout_names`).
     SwitchLayout(u8),
+    Settings,
     ExportRender,
     CalmMode,
     DetailSimple,
@@ -301,6 +302,7 @@ const COMMANDS: &[Command] = &[
     command(DetailSimple, "Detail: Simple", "", "detail simple basic beginner fewer fields advanced hide"),
     command(DetailFull, "Detail: Full", "", "detail full expert all fields advanced show"),
     command(CustomiseToolbar, "Customise toolbar", "", "toolbar tools shelf pin buttons size position"),
+    command(Settings, "Settings", "⌘,", "preferences options theme dark light colour opacity touch grid snap toolbar printer autosave engine folder"),
     command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),

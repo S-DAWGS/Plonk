@@ -142,7 +142,7 @@ pub fn set_touch_mode(ctx: &Context, on: bool) {
 const PANEL_OPACITY: &str = "panel-opacity";
 const SEE_THROUGH: &str = "panel-opacity-see-through";
 /// Panels are a little see-through unless the user (or macOS) says otherwise.
-const DEFAULT_OPACITY: f32 = 0.8;
+pub const DEFAULT_OPACITY: f32 = 0.8;
 pub const MIN_OPACITY: f32 = 0.3;
 
 fn opacity_file() -> std::path::PathBuf {

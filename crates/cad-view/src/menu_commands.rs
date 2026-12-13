@@ -75,6 +75,7 @@ menu_commands! {
     CalmMode = 60,
     DetailSimple = 61,
     DetailFull = 62,
+    Settings = 63,
     EngineOcct = 50,
     EnginePlop = 51,
     ExportPartsReport = 52,
