@@ -202,6 +202,7 @@ In **3D Print → Prepare**, Plonk shows a quick filament estimate for a 5 mm br
 ### Check overhangs before slicing
 
 In **3D Print → Preview**, tick **Show overhangs**. The model's faces are outlined green (fine), yellow (borderline) or red (needs support), measured from the way the part sits on the bed. Faces lying on the bed are never counted. Drag **Limit** (default 45°) to change how far a face may lean from vertical; yellow covers the next 15°, red is beyond that. The panel says, for example, "Overhang area 320 mm² (4% of the surface) — supports suggested", or "No steep overhangs". Turn the part in **Prepare** and watch the colours change.
+When several bodies are sliced together, the preview also estimates each part's filament weight and cost. The slicer reports filament for the full job, so Plonk allocates that estimate by each body's solid volume; per-part values are approximate and their costs add up to the total filament cost.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

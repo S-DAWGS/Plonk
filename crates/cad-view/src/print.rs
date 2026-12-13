@@ -805,7 +805,7 @@ impl Panel {
                             Step::Prepare => {
                                 self.prepare_ui(ui, doc, kernel, selected, count);
                             }
-                            Step::Preview => self.preview_ui(ui, count, &mut preview_now),
+                            Step::Preview => self.preview_ui(ui, kernel, count, &mut preview_now),
                             Step::Export => self.export_ui(ui, doc, kernel, selected, count, busy, &mut start),
                         }
                         if let Some(next) = self.step.next() {
@@ -828,7 +828,7 @@ impl Panel {
                     ui.separator();
                     self.export_ui(ui, doc, kernel, selected, count, busy, &mut start);
                     ui.separator();
-                    self.preview_ui(ui, count, &mut preview_now);
+                    self.preview_ui(ui, kernel, count, &mut preview_now);
                 });
         }
         self.open = open;
@@ -1229,7 +1229,7 @@ impl Panel {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, count: usize, preview_now: &mut bool) {
+    fn preview_ui(&mut self, ui: &mut egui::Ui, kernel: &OcctKernel, count: usize, preview_now: &mut bool) {
         ui.strong("Before slicing");
         ui.weak("Geometry estimates, not the printer’s toolpaths.");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
@@ -1360,6 +1360,22 @@ impl Panel {
             ui.label(crate::print_cost::estimate(weight, path.seconds, &self.cost).summary());
         });
         self.finish.ui(ui, path.seconds);
+        if !input.parts.is_empty() {
+            let volumes: Vec<f64> = input.parts.iter().map(|(_, body)| {
+                kernel.evaluate(body).as_ref().as_ref().map_or(0., |evaluated| evaluated.facts.volume.max(0.))
+            }).collect();
+            let volume_total: f64 = volumes.iter().sum();
+            let part_weights: Vec<f64> = if volume_total > 0. {
+                volumes.iter().map(|v| weight * v / volume_total).collect()
+            } else {
+                vec![0.; volumes.len()]
+            };
+            let part_costs = crate::print_cost::part_filament_costs(&part_weights, &self.cost);
+            ui.weak("Estimated filament cost by part (allocated by solid volume)");
+            for (i, (_, cost)) in input.parts.iter().zip(part_costs).enumerate() {
+                ui.label(format!("Part {} · {:.1} g · S${cost:.2}", i + 1, part_weights[i]));
+            }
+        }
         if self.cost.ui(ui) {
             self.cost.save();
         }
