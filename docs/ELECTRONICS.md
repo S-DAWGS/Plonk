@@ -121,6 +121,10 @@ under the simulated supply current. Plonk shows the voltage drop and estimated
 loaded voltage using `V = I × R`; set the supply symbol's voltage to see the
 loaded voltage. This is a simple estimate and does not model battery chemistry,
 state of charge, wiring resistance or current limiting.
+The test also estimates load current by net from its simulated part currents
+and compares it with a supply's known current rating. Parts without a known
+current rating are named in the summary; unknown ratings are not guessed.
+This is a steady-state estimate, not a motor startup or stall-current check.
 
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
