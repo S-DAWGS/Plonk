@@ -123,6 +123,15 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+## Add a hex nut pocket
+
+Select an undrilled flat face on the nut side of a lid, bracket or mounting
+tab. Open **Enclosure tools** with **⌘K**, then expand **Hex nut pocket** and
+choose **M3**, **M4** or **M5**. Set the width across flats, depth and offsets
+from the face centre as needed, then click **Cut nut pocket**. The recess
+holds the nut while the matching screw hole goes through the whole body.
+Leave enough material beside and below the pocket to support the nut.
+Undo removes both cuts together.
 
 ## Preview stress or flow
 
