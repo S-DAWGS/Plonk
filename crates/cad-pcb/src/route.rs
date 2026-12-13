@@ -2161,4 +2161,34 @@ mod tests {
         assert!(done.routed * 10 >= links * 8, "{done:?}");
         no_overlaps(&board);
     }
+
+    #[test]
+    fn tidy_wiring_copes_with_odd_boards() {
+        // Nothing on the board.
+        let mut empty = Pcb::rectangle(20., 20.);
+        let done = tidy_wiring(&mut empty).unwrap();
+        assert_eq!((done.routed, done.unrouted.len()), (0, 0));
+        // A lone pad on a net, and a net holding only a bare hole.
+        let mut board = Pcb::rectangle(20., 20.);
+        let a = board.net("A");
+        let b = board.net("B");
+        board.footprints.push(terminal("A1", [5., 5.], Side::Top, a));
+        let mut hole = terminal("H1", [10., 10.], Side::Top, b);
+        hole.pads[0].kind = PadKind::Hole;
+        hole.pads[0].drill = Some(0.6);
+        board.footprints.push(hole);
+        let mut hole = terminal("H2", [14., 10.], Side::Top, b);
+        hole.pads[0].kind = PadKind::Hole;
+        hole.pads[0].drill = Some(0.6);
+        board.footprints.push(hole);
+        let done = tidy_wiring(&mut board).unwrap();
+        assert!(done.routed <= 1, "{done:?}");
+        // Two pads of one net on exactly the same spot, and a pad outside the outline.
+        let mut board = Pcb::rectangle(20., 20.);
+        let a = board.net("A");
+        board.footprints.push(terminal("A1", [5., 5.], Side::Top, a));
+        board.footprints.push(terminal("A2", [5., 5.], Side::Top, a));
+        board.footprints.push(terminal("A3", [50., 5.], Side::Top, a));
+        let _ = tidy_wiring(&mut board);
+    }
 }
