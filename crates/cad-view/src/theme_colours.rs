@@ -180,6 +180,21 @@ fn save(ctx: &Context, p: Palette) {
     ctx.request_repaint();
 }
 
+/// The bundled colour themes, in menu order.
+pub fn preset_names() -> [&'static str; 6] {
+    NAMES
+}
+
+/// Which bundled theme is active (0 is Dark).
+pub fn current_preset() -> usize {
+    active().preset
+}
+
+/// Switch to a bundled theme and save it, as View > Theme does.
+pub fn choose_preset(ctx: &Context, index: usize) {
+    save(ctx, preset(index.min(NAMES.len() - 1)));
+}
+
 pub fn menu(ctx: &Context, tag: i32) {
     if tag == 46 {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("custom-theme"), true));

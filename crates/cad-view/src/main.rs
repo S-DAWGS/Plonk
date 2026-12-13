@@ -13,6 +13,7 @@ mod document_save;
 mod enclosure;
 mod exploded;
 mod engine_setting;
+mod settings_panel;
 mod files;
 mod fit_check;
 mod flow;
@@ -304,6 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inspector = inspector::Inspector::default();
     let mut constraint_panel = constraints::Panel::default();
     let mut shelf = toolbox::Shelf::default();
+    let mut settings_window = settings_panel::Window::default();
     let mut render_panel = render_studio::Panel::default();
     let mut threads = threads::Panel::default();
     let mut scans = scan::Scans::default();
@@ -536,6 +538,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Perspective => camera.perspective = true,
                 Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
                 Menu::CustomiseToolbar => shelf.customising = true,
+                Menu::Settings => settings_window.open(),
                 Menu::ExportRender => render_panel.open = true,
                 Menu::EngineOcct | Menu::EnginePlop => {
                     let engine = if command == Menu::EnginePlop {
@@ -1339,6 +1342,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                     theme::colours::editor(ctx);
+                    if let Some(engine) = settings_window.show(
+                        ctx,
+                        &mut settings_panel::Live {
+                            grid: &mut modeling.grid,
+                            snap: &mut modeling.snap,
+                            shelf: &mut shelf.settings,
+                            profile: &mut print_panel.profile,
+                            cost: &mut print_panel.cost,
+                            engine: kernel.engine(),
+                        },
+                    ) {
+                        if engine_setting::choose(&mut kernel, engine) {
+                            modeling.status = Some(match engine_setting::save(engine) {
+                                Ok(()) => format!("Geometry engine: {}", engine_setting::label(engine)),
+                                Err(error) => format!("Geometry engine: {} for now; couldn't save the choice: {error}", engine_setting::label(engine)),
+                            });
+                        }
+                    }
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
                     // Preview or Save asked for a picture: draw it with Plonk's
@@ -1760,6 +1781,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = display_mode.next();
                     } else if action == Action::CustomiseToolbar {
                         shelf.customising = true;
+                    } else if action == Action::Settings {
+                        settings_window.open();
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -2534,7 +2557,7 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::Settings | Action::ExportRender => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

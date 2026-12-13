@@ -99,6 +99,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeHighContrast = 45,
     PlonkMenuThemeCustom = 46,
     PlonkMenuExportManifest = 56,
+    PlonkMenuSettings = 63,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
     PlonkMenuShowSchematic = 80,
@@ -151,6 +152,8 @@ void cascade_install_menu(void) {
     standard(app, @"Hide Others", @selector(hideOtherApplications:), @"h").keyEquivalentModifierMask =
         cmd | NSEventModifierFlagOption;
     standard(app, @"Show All", @selector(unhideAllApplications:), @"");
+    [app addItem:NSMenuItem.separatorItem];
+    command(app, @"Settings…", @",", cmd, PlonkMenuSettings);
     [app addItem:NSMenuItem.separatorItem];
     command(app, @"Quit Plonk", @"q", cmd, PlonkMenuQuit);
 

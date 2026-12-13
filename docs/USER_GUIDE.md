@@ -232,3 +232,7 @@ Open **Simulation → Heat**, mark your parts as **Inside** and give one some wa
 ### Tipping estimate
 
 Open **Simulation → Tipping** and select one solid. The displayed angle estimates when gravity alone would tip a uniform-density body over the nearest edge of its axis-aligned XY bounding footprint. It is a rough geometry estimate: desks have friction, real parts flex, and cable pulls or added components can move the centre of mass substantially. Do not treat it as a safety rating.
+
+## Settings
+
+Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one window with the settings that used to be scattered around: theme, panel opacity, touch mode, grid and snap, toolbar, geometry engine, print material and cost. Each row has a short explanation, its control and a Reset button. Type in the search box to filter, for example "dark" finds Theme and "sgd" finds the cost rows. Open settings folder shows the plain text files (toolbar.txt, theme.txt and others) that you can edit or share. Settings are still saved in the same files as before.

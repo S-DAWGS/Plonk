@@ -72,6 +72,7 @@ menu_commands! {
     ThemeHighContrast = 45,
     ThemeCustom = 46,
     ExportManifest = 56,
+    Settings = 63,
     EngineOcct = 50,
     EnginePlop = 51,
     ShowSchematic = 80,
