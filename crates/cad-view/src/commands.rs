@@ -67,6 +67,8 @@ pub enum Action {
     Snapshot,
     Obj,
     Request(Request),
+    /// A command that also lives in the native menu, run the same way the menu runs it.
+    Menu(crate::menu_commands::MenuCommand),
 }
 
 impl Action {
@@ -129,6 +131,7 @@ struct Command {
 
 use crate::modeling::Request as File;
 use Action::*;
+use crate::menu_commands::MenuCommand as M;
 
 const COMMANDS: &[Command] = &[
     command(Select, "Select / cancel tool", "Esc", "pointer"),
@@ -389,7 +392,45 @@ const COMMANDS: &[Command] = &[
         "",
         "holes centres diameters hand drill",
     ),
+    command(
+        Request(File::PrintWorkspace),
+        "3D Print workspace",
+        "",
+        "slice prepare preview export printer cura bambu prusa",
+    ),
+    menu(M::ToggleLayers, "Show or hide Layers", "outliner sidebar bodies panel left"),
+    menu(M::ToggleInspector, "Show or hide Inspector", "properties panel right sizes"),
+    menu(M::ToggleTransparency, "Reduce transparency", "opaque panels accessibility see-through"),
+    menu(M::ThemeDark, "Theme: Dark", "colours appearance"),
+    menu(M::ThemeLight, "Theme: Light", "colours appearance bright"),
+    menu(M::ThemeMidnight, "Theme: Midnight blue", "colours appearance navy"),
+    menu(M::ThemeSakura, "Theme: Sakura", "colours appearance pink"),
+    menu(M::ThemeMatcha, "Theme: Matcha", "colours appearance green"),
+    menu(M::ThemeHighContrast, "Theme: High contrast", "colours appearance accessibility"),
+    menu(M::ThemeCustom, "Theme: Custom…", "colours appearance edit file"),
+    menu(M::EngineOcct, "Geometry engine: Open CASCADE", "kernel occt solids"),
+    menu(M::EnginePlop, "Geometry engine: Plop (experimental)", "kernel plop own"),
+    menu(M::ImportScan, "Import Scan…", "photogrammetry lidar usdz obj object capture iphone"),
+    menu(M::ShowSchematic, "Electronics: Schematic", "circuit workspace parts wires"),
+    menu(M::ShowBoard, "Electronics: Board editor", "pcb workspace copper routing"),
+    menu(M::ShowDesign, "Back to 3D design", "electronics leave workspace model"),
+    menu(M::Roadmap, "Roadmap", "plans upcoming features help"),
+    menu(M::Orthographic, "Flat (orthographic) view", "camera no perspective"),
+    menu(M::Perspective, "Perspective view", "camera depth"),
 ];
+
+const fn menu(
+    command: crate::menu_commands::MenuCommand,
+    title: &'static str,
+    keywords: &'static str,
+) -> Command {
+    Command {
+        action: Action::Menu(command),
+        title,
+        keys: "",
+        keywords,
+    }
+}
 
 const fn command(
     action: Action,
@@ -404,6 +445,57 @@ const fn command(
         keywords,
     }
 }
+
+/// How every native menu item is reached from the command palette (⌘K).
+/// Items that share an existing palette command point at it; the rest have their own entry.
+#[cfg(test)]
+fn palette_action_for(command: M) -> Option<Action> {
+    Some(match command {
+        M::Open => Request(File::Open),
+        M::Save => Request(File::Save),
+        M::SaveAs => Request(File::SaveAs),
+        M::ImportStep => Request(File::ImportStep),
+        M::ImportStl => Request(File::ImportStl),
+        M::ExportStl => Request(File::ExportStl),
+        M::ExportStep => Request(File::ExportStep),
+        M::Export3mf => Request(File::Export3mf),
+        M::ExportManifest => Request(File::ExportManifest),
+        M::ExportUsdz => Request(File::ExportUsdz),
+        M::ExportRender => ExportRender,
+        M::Undo => Request(File::Undo),
+        M::Redo => Request(File::Redo),
+        M::ToggleGrid => Grid,
+        M::ToggleSnap => Snap,
+        M::ResetView => ResetView,
+        M::OpenCura => Request(File::OpenCura),
+        M::SlicePrint => Request(File::SlicePrint),
+        M::MotionStudio => Request(File::MotionStudio),
+        M::FitCheck => Request(File::FitCheck),
+        M::Enclosure => Request(File::Enclosure),
+        M::Animate => Request(File::Animate),
+        M::Duplicate => Duplicate,
+        M::SaveVersion => Request(File::SaveVersion),
+        M::SelectAll => SelectAll,
+        M::ShowPrint => Request(File::PrintWorkspace),
+        M::CustomiseToolbar => CustomiseToolbar,
+        M::ViewTop => ViewTop,
+        M::ViewBottom => ViewBottom,
+        M::ViewFront => ViewFront,
+        M::ViewBack => ViewBack,
+        M::ViewLeft => ViewLeft,
+        M::ViewRight => ViewRight,
+        M::ViewIso => ViewIso,
+        // Menu items with their own ⌘K entry (see `menu(...)` in COMMANDS).
+        other => Menu(other),
+    })
+}
+
+/// Menu items that deliberately have no ⌘K entry, with the reason.
+#[cfg(test)]
+const NOT_ON_PALETTE: &[(M, &str)] = &[
+    (M::CommandPalette, "it is the command palette itself (Help > Search Commands, ⌘K)"),
+    (M::Quit, "Quit stays on ⌘Q so it cannot be run by a stray Enter"),
+];
 
 /// The bundled UI font has no Shift glyph. Key matching keeps the compact token.
 pub fn shortcut_label(keys: &str) -> String {
@@ -575,6 +667,26 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_menu_command_is_on_the_palette() {
+        let mut missing = Vec::new();
+        for &(name, tag) in M::TAGS {
+            let command = M::from_tag(tag).unwrap();
+            if NOT_ON_PALETTE.iter().any(|(skip, _)| *skip == command) {
+                continue;
+            }
+            let action = palette_action_for(command).unwrap();
+            if !COMMANDS.iter().any(|c| c.action == action) {
+                missing.push(name);
+            }
+        }
+        assert!(missing.is_empty(), "menu items with no ⌘K command: {missing:?}");
+        for (command, reason) in NOT_ON_PALETTE {
+            assert!(!reason.is_empty(), "{command:?}");
+        }
+        assert!(COMMANDS.iter().any(|c| c.action == Request(File::PrintWorkspace)));
+    }
 
     #[test]
     fn search_and_shortcut_resolve_the_same_actions() {

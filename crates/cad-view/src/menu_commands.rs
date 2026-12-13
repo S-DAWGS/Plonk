@@ -17,7 +17,7 @@ macro_rules! menu_commands {
             }
 
             #[cfg(test)]
-            const TAGS: &'static [(&'static str, i32)] = &[
+            pub(crate) const TAGS: &'static [(&'static str, i32)] = &[
                 $((stringify!($name), $tag)),+
             ];
         }
@@ -78,8 +78,34 @@ menu_commands! {
     ShowBoard = 81,
     ShowDesign = 82,
     Roadmap = 83,
+    ShowPrint = 85,
     Quit = 90,
 }
+
+/// File → Import and File → Export, in menu order. The non-macOS File menu is built from
+/// these; the macOS menu (`mac_menu.m`, `recent_menu.rs`) must use the same labels, which a
+/// test checks. Scan import and Render PNG are macOS-only or panel-based, so they live only
+/// in the native menu.
+pub(crate) const IMPORTS: &[(&str, crate::modeling::Request)] = &[
+    ("STEP…", crate::modeling::Request::ImportStep),
+    ("STL…", crate::modeling::Request::ImportStl),
+    ("DXF as Sketch…", crate::modeling::Request::ImportDxf),
+    ("XY CSV as Sketch…", crate::modeling::Request::ImportCsv),
+    ("SVG as Sketch…", crate::modeling::Request::ImportSvg),
+    ("KiCad Board…", crate::modeling::Request::ImportKicad),
+];
+
+pub(crate) const EXPORTS: &[(&str, crate::modeling::Request)] = &[
+    ("STL…", crate::modeling::Request::ExportStl),
+    ("3MF…", crate::modeling::Request::Export3mf),
+    ("Body name manifest…", crate::modeling::Request::ExportManifest),
+    ("STEP…", crate::modeling::Request::ExportStep),
+    ("USDZ for iPhone AR…", crate::modeling::Request::ExportUsdz),
+    ("Face as DXF…", crate::modeling::Request::ExportFaceDxf),
+    ("KiCad Board…", crate::modeling::Request::ExportKicad),
+    ("Open in Cura", crate::modeling::Request::OpenCura),
+    ("Slice & Export…", crate::modeling::Request::SlicePrint),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuRoute {
@@ -162,6 +188,16 @@ mod tests {
         for unused in [0, 47, 79, 84, 91] {
             assert!(MenuCommand::from_tag(unused).is_none(), "{unused}");
         }
+    }
+
+    #[test]
+    fn file_menu_table_matches_the_native_menu_labels() {
+        let native = [include_str!("mac_menu.m"), include_str!("recent_menu.rs")].concat();
+        for (label, _) in IMPORTS.iter().chain(EXPORTS) {
+            assert!(native.contains(&format!("\"{label}\"")) || native.contains(&format!("@\"{label}\"")), "{label}");
+        }
+        assert!(native.contains("submenu(file, @\"Import\")"));
+        assert!(native.contains("submenu(file, @\"Export\")"));
     }
 
     #[test]

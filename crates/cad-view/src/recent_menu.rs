@@ -164,30 +164,14 @@ impl RecentMenu {
             send!(entry, c"release" => ());
             send!(autosaves, c"setAutoenablesItems:" => (), false => bool);
 
-            // Import DXF as Sketch…, right under Import STEP….
-            let step =
-                send!(file, c"indexOfItemWithTitle:" => isize, string("Import STEP…") => Object);
-            if step >= 0 {
-                let dxf = item("Import DXF as Sketch…", Some(c"cascadeChoose:"), "");
-                send!(dxf, c"setTarget:" => (), target => Object);
-                send!(dxf, c"setTag:" => (), 9_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), dxf => Object, step + 1 => isize);
-                send!(dxf, c"release" => ());
-                let csv = item("Import XY CSV as Sketch…", Some(c"cascadeChoose:"), "");
-                send!(csv, c"setTarget:" => (), target => Object);
-                send!(csv, c"setTag:" => (), 13_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), csv => Object, step + 2 => isize);
-                send!(csv, c"release" => ());
-                let svg = item("Import SVG as Sketch…", Some(c"cascadeChoose:"), "");
-                send!(svg, c"setTarget:" => (), target => Object);
-                send!(svg, c"setTag:" => (), 14_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), svg => Object, step + 3 => isize);
-                send!(svg, c"release" => ());
-                let kicad = item("Import KiCad Board…", Some(c"cascadeChoose:"), "");
-                send!(kicad, c"setTarget:" => (), target => Object);
-                send!(kicad, c"setTag:" => (), 10_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 4 => isize);
-                send!(kicad, c"release" => ());
+            // DXF, CSV, SVG and KiCad join File → Import (built in `mac_menu.m`).
+            let import = send!(file, c"itemWithTitle:" => Object, string("Import") => Object);
+            if !import.is_null() {
+                let import = send!(import, c"submenu" => Object);
+                add(import, "DXF as Sketch…", "", 9, target);
+                add(import, "XY CSV as Sketch…", "", 13, target);
+                add(import, "SVG as Sketch…", "", 14, target);
+                add(import, "KiCad Board…", "", 10, target);
             }
 
             // Add the face and board exports.

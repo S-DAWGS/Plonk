@@ -105,6 +105,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuShowBoard = 81,
     PlonkMenuShowDesign = 82,
     PlonkMenuRoadmap = 83,
+    PlonkMenuShowPrint = 85,
     PlonkMenuQuit = 90,
 };
 
@@ -162,13 +163,15 @@ void cascade_install_menu(void) {
     command(file, @"Save As…", @"s", cmd | shift, PlonkMenuSaveAs);
     command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, PlonkMenuSaveVersion);
     [file addItem:NSMenuItem.separatorItem];
-    command(file, @"Import STEP…", @"", 0, PlonkMenuImportStep);
-    command(file, @"Import STL…", @"", 0, PlonkMenuImportStl);
-    command(file, @"Import Scan…", @"", 0, PlonkMenuImportScan);
+    // recent_menu.rs adds the DXF, CSV, SVG and KiCad imports to this submenu at run time.
+    NSMenu *import = submenu(file, @"Import");
+    command(import, @"STEP…", @"", 0, PlonkMenuImportStep);
+    command(import, @"STL…", @"", 0, PlonkMenuImportStl);
+    command(import, @"Scan…", @"", 0, PlonkMenuImportScan);
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, PlonkMenuExportStl);
     command(export, @"3MF…", @"", 0, PlonkMenuExport3mf);
-    command(export, @"Body name manifest (CSV)…", @"", 0, PlonkMenuExportManifest);
+    command(export, @"Body name manifest…", @"", 0, PlonkMenuExportManifest);
     command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
     command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
     command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);
@@ -208,6 +211,7 @@ void cascade_install_menu(void) {
     command(camera, @"Perspective", @"", 0, PlonkMenuPerspective);
     [view addItem:NSMenuItem.separatorItem];
     command(view, @"Animate", @"", 0, PlonkMenuAnimate);
+    command(view, @"3D Print", @"", 0, PlonkMenuShowPrint);
     command(view, @"Motion Studio", @"", 0, PlonkMenuMotionStudio);
     command(view, @"Fit Check", @"", 0, PlonkMenuFitCheck);
     command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);
