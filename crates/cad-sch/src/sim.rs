@@ -1775,6 +1775,34 @@ mod tests {
         assert_eq!(read("R1", "2"), None);
     }
 
+    #[test]
+    fn a_resistor_divider_matches_ohms_law() {
+        // Hand calc: 5 V across 1 kOhm + 2 kOhm = 3 kOhm gives I = 5 / 3000 = 1.6667 mA.
+        // The middle net sits I x 2 kOhm = 3.3333 V; R2 burns I^2 R = 5.556 mW.
+        let mut s = Schematic::default();
+        s.place("JST_PH_2", [0, 0]).unwrap();
+        s.symbols[0].value = "5V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        s.place("R_0805", [60, 0]).unwrap();
+        s.symbols[2].value = "2k".into();
+        for (r, n, net) in [
+            ("J1", "1", "TOP"),
+            ("J1", "2", "GND"),
+            ("R1", "1", "TOP"),
+            ("R1", "2", "MID"),
+            ("R2", "1", "MID"),
+            ("R2", "2", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!((report.volts["MID"] - 10. / 3.).abs() < 1e-4, "{:?}", report.volts);
+        assert!((report.part("R1").unwrap().amps - 5. / 3000.).abs() < 1e-7);
+        assert!((report.part("R2").unwrap().amps - 5. / 3000.).abs() < 1e-7);
+        assert!((report.part("R2").unwrap().watts - (5. / 3000.) * (5. / 3000.) * 2000.).abs() < 1e-7);
+    }
+
     /// USB-C → resistor → LED → GND, with CC resistors.
     fn usb_led(ohms: &str) -> Schematic {
         let mut s = Schematic::default();

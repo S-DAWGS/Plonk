@@ -133,3 +133,30 @@ pub(super) fn utilization(s: Strain, axes: [Vec3; 3], limits: [f64; 2]) -> (f64,
     let shear = local(2, 0).hypot(local(2, 1)) * 3_f64.sqrt() / bond;
     (planar.max(split).max(compression).max(shear), split)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_shell_and_infill_follow_the_hand_numbers() {
+        // Hand calc, defaults: 2 walls x 0.4 mm = 0.8 mm side shell,
+        // 4 skins x 0.2 mm = 0.8 mm top shell, so shell is 0.8 mm at any angle.
+        // Infill 20%: stiffness factor = shell + (1 - shell) x 0.2,
+        // strength-side factor uses infill squared: shell + (1 - shell) x 0.04.
+        let p = PrintSettings::default();
+        assert!((p.thickness(0.) - 0.8).abs() < 1e-12);
+        assert!((p.thickness(1.) - 0.8).abs() < 1e-12);
+        let thin = PrintSettings { skins: 2, ..p };
+        assert!((thin.thickness(1.) - 0.4).abs() < 1e-12);
+        let (a, b) = p.factors(0.5);
+        assert!((a - (0.5 + 0.5 * 0.04)).abs() < 1e-12);
+        assert!((b - (0.5 + 0.5 * 0.2)).abs() < 1e-12);
+        // Interlayer limit = in-layer limit x bond ratio (0.6).
+        let [inplane, bond] = p.tensile_limits_mpa();
+        assert!((bond - 0.6 * inplane).abs() < 1e-12);
+        // Reciprocity: nu_zx / E_z = nu_xz / E_x  (0.3 / E_xy on the layer axis).
+        let e = p.elastic();
+        assert!((e.poisson[2] / e.young_mpa[2] - 0.3 / e.young_mpa[0]).abs() < 1e-12);
+    }
+}

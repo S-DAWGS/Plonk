@@ -232,3 +232,7 @@ Open **Simulation → Heat**, mark your parts as **Inside** and give one some wa
 ### Tipping estimate
 
 Open **Simulation → Tipping** and select one solid. The displayed angle estimates when gravity alone would tip a uniform-density body over the nearest edge of its axis-aligned XY bounding footprint. It is a rough geometry estimate: desks have friction, real parts flex, and cable pulls or added components can move the centre of mass substantially. Do not treat it as a safety rating.
+
+## What each simulation assumes
+
+Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).
