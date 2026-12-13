@@ -87,7 +87,7 @@ pub struct Toolpath {
 
 impl Toolpath {
     /// The printed part's extent on the bed (skirt left out).
-    fn part_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+    pub fn part_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];
         for s in self
@@ -104,6 +104,25 @@ impl Toolpath {
             }
         }
         low[0].is_finite().then_some((low, high))
+    }
+}
+
+/// A compact readout of the printed part's clearance to each bed edge.
+pub fn bed_margin_readout(ui: &mut egui::Ui, path: &Toolpath, bed: [f64; 2]) {
+    let Some((low, high)) = path.part_bounds() else { return };
+    let Some([left, right, front, back]) = crate::print::bed_margins(
+        ([low[0], low[1]], [high[0], high[1]]), bed,
+    ) else { return };
+    show_bed_margins(ui, [left, right, front, back]);
+}
+
+pub fn show_bed_margins(ui: &mut egui::Ui, margins: [f64; 4]) {
+    let [left, right, front, back] = margins;
+    let text = format!("Bed margin · X− {left:.1} · X+ {right:.1} · Y− {front:.1} · Y+ {back:.1} mm");
+    if margins.iter().any(|margin| *margin < -1e-6) {
+        ui.colored_label(egui::Color32::LIGHT_RED, text);
+    } else {
+        ui.weak(text);
     }
 }
 

@@ -130,6 +130,8 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+In **Prepare**, choose **New custom bed…** to enter your printer's usable width, depth and height in millimetres, then save it with a name. This works for common hobby printers in Singapore too; enter the dimensions for your exact model and usable build area. **Prepare** estimates the edge margins if the part is centred; after slicing, **Preview** reports margins for the actual sliced placement. A negative margin means that side extends beyond the entered bed. The check does not rotate the part for you.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

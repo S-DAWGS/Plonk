@@ -81,6 +81,18 @@ const CUSTOM_BED_RANGE: std::ops::RangeInclusive<f64> = 20. ..=2000.;
 const ENDER3_BED_LABEL: &str = "Ender-3 (preset)";
 const NEW_BED_LABEL: &str = "New custom bed…";
 
+/// Clearance from an XY part bounding box to a bed whose lower-left corner is
+/// (0, 0), ordered [left, right, front, back]. Negative values mean outside.
+pub fn bed_margins(bounds: ([f64; 2], [f64; 2]), bed: [f64; 2]) -> Option<[f64; 4]> {
+    let ([x0, y0], [x1, y1]) = bounds;
+    if ![x0, y0, x1, y1, bed[0], bed[1]].iter().all(|v| v.is_finite())
+        || x0 > x1 || y0 > y1 || bed[0] <= 0. || bed[1] <= 0.
+    {
+        return None;
+    }
+    Some([x0, bed[0] - x1, y0, bed[1] - y1])
+}
+
 /// The printer bed the parts are set out on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bed {
@@ -951,6 +963,11 @@ impl Panel {
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 110, 100), format!("Too big in {}: {text}", over.join(" and ")));
             }
+            let [width, depth] = self.bed.plate();
+            crate::print_preview::show_bed_margins(ui, [
+                (width - size[0]) / 2., (width - size[0]) / 2.,
+                (depth - size[1]) / 2., (depth - size[1]) / 2.,
+            ]);
         } else if body_count(doc, selected) > 0 {
             ui.weak("Couldn’t check print size. Check the selected bodies before exporting.");
         }
@@ -1253,6 +1270,7 @@ impl Panel {
         let Some((input, path, summary)) = slice else {
             return;
         };
+        crate::print_preview::bed_margin_readout(ui, path, self.bed.plate());
         let material = input.profile.material();
         let layers = path.layers.len();
         let weight = summary.filament_g;
@@ -1846,6 +1864,19 @@ fn check_slice(gcode: &str, log: &str, series: EngineSeries) -> Result<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bed_margins_report_centered_and_off_center_parts() {
+        assert_eq!(bed_margins(([40., 30.], [60., 70.]), [100., 100.]), Some([40., 40., 30., 30.]));
+        assert_eq!(bed_margins(([10., 25.], [30., 65.]), [100., 100.]), Some([10., 70., 25., 35.]));
+    }
+
+    #[test]
+    fn bed_margins_allow_exact_edges_and_report_overhang() {
+        assert_eq!(bed_margins(([0., 0.], [100., 80.]), [100., 80.]), Some([0., 0., 0., 0.]));
+        assert_eq!(bed_margins(([-2., 4.], [105., 82.]), [100., 80.]), Some([-2., -5., 4., -2.]));
+        assert_eq!(bed_margins(([2., 0.], [1., 5.]), [100., 80.]), None);
+    }
 
     #[test]
     fn an_active_preview_worker_prevents_a_second_launch() {
