@@ -7,6 +7,11 @@ use egui::{Color32, Sense, Stroke, Vec2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, mpsc,
+    },
+    time::Duration,
 };
 
 const TOP: Color32 = Color32::from_rgb(243, 119, 104);
@@ -85,7 +90,11 @@ impl Workspace {
             // A part moved in 3D changes the board but not what the schematic
             // sent it, so don't ask for the schematic to be sent again.
             let synced = self.synced.take().filter(|sent| sent.matches_board(&pcb));
+            let was_tidying = self.board.tidying.is_some();
             self.replace_board(pcb);
+            if was_tidying {
+                self.board.status = TIDY_BOARD_CHANGED.into();
+            }
             self.synced = synced;
         }
     }
@@ -282,6 +291,13 @@ impl Workspace {
             }
             None => ctx.request_repaint(),
         }
+        if self.tab.is_some() && self.board.tidying.is_some() {
+            if self.board.poll_tidy(&mut self.pcb) {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                ctx.request_repaint();
+            }
+        }
         self.tester.show(ctx);
     }
 }
@@ -335,6 +351,23 @@ struct Editor {
     flag: Option<OffBoard>,
     /// A part to put back on the board, chosen from "Left off the board".
     put_back: Option<String>,
+    /// Tidy wiring running on a background thread.
+    tidying: Option<Tidying>,
+}
+
+const TIDY_BOARD_CHANGED: &str = "The board changed while tidying, so nothing was applied. Try again.";
+
+struct Tidying {
+    start: Pcb,
+    cancel: Arc<AtomicBool>,
+    edited: bool,
+    result: mpsc::Receiver<Result<(route::Wired, Pcb), String>>,
+}
+
+impl Drop for Tidying {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Whether a schematic part is left off the board.
@@ -376,6 +409,7 @@ impl Default for Editor {
             search: String::new(),
             flag: None,
             put_back: None,
+            tidying: None,
         }
     }
 }
@@ -435,6 +469,9 @@ impl Editor {
         let Some(undo) = self.undo.pop() else {
             return;
         };
+        if let Some(run) = &mut self.tidying {
+            run.edited = true;
+        }
         *pcb = undo.board;
         if let Some(previous) = undo.prior_sync {
             *synced = previous;
@@ -445,15 +482,77 @@ impl Editor {
     }
 
     /// Reroute every connection so tracks don't overlap, as one undo step.
-    pub(crate) fn tidy_wiring(&mut self, pcb: &mut Pcb) {
-        let before = pcb.clone();
-        match route::tidy_wiring(pcb) {
-            Ok(done) if *pcb == before && done.unrouted.is_empty() => {
+    /// The routing runs on a background thread; `poll_tidy` applies it.
+    fn tidy_wiring(&mut self, pcb: &Pcb) {
+        if self.tidying.is_some() {
+            return;
+        }
+        let start = pcb.clone();
+        let mut work = start.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (send, result) = mpsc::channel();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let done = route::tidy_wiring_with(&mut work, &flag);
+                let _ = send.send(done.map(|done| (done, work)));
+            })
+            .is_err()
+        {
+            self.status = "Couldn't start tidying wiring. Try again.".into();
+            return;
+        }
+        self.tidying = Some(Tidying { start, cancel, edited: false, result });
+        self.status = "Tidying wiring…".into();
+    }
+
+    /// Ask a running "Tidy wiring" to give up; the board stays as it is.
+    fn stop_tidy(&mut self) {
+        if let Some(run) = &self.tidying {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Apply a finished result and report whether the worker is still running.
+    fn poll_tidy(&mut self, pcb: &mut Pcb) -> bool {
+        let Some(run) = &self.tidying else {
+            return false;
+        };
+        let done = match run.result.try_recv() {
+            Ok(finished) => finished,
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Tidying wiring stopped unexpectedly. Try again.".into()),
+        };
+        let run = self.tidying.take().expect("checked above");
+        if run.cancel.load(Ordering::Relaxed) {
+            self.status = "Stopped tidying. The board is unchanged.".into();
+        } else if run.edited || *pcb != run.start {
+            self.status = TIDY_BOARD_CHANGED.into();
+        } else {
+            self.apply_tidy(pcb, done);
+        }
+        false
+    }
+
+    /// Block until a running "Tidy wiring" has finished and been taken in.
+    #[cfg(test)]
+    fn finish_tidy(&mut self, pcb: &mut Pcb) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.poll_tidy(pcb) {
+            assert!(std::time::Instant::now() < deadline, "tidying did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn apply_tidy(&mut self, pcb: &mut Pcb, done: Result<(route::Wired, Pcb), String>) {
+        match done {
+            Ok((done, work)) if work == *pcb && done.unrouted.is_empty() => {
                 self.status = "The wiring is already tidy.".into();
             }
-            Ok(done) => {
+            Ok((done, work)) => {
                 // Nothing could be routed at all: no change, so no undo step.
-                if *pcb != before {
+                if work != *pcb {
+                    let before = std::mem::replace(pcb, work);
                     self.checkpoint(before);
                     self.invalidate();
                 }
@@ -491,6 +590,9 @@ impl Editor {
     }
 
     fn push_undo(&mut self, undo: Undo) {
+        if let Some(run) = &mut self.tidying {
+            run.edited = true;
+        }
         if self.undo.len() == 40 {
             self.undo.remove(0);
         }
@@ -545,12 +647,19 @@ impl Editor {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Tidy wiring").on_hover_text("Clear every track and via, then route each connection again so no tracks overlap. Parts stay where they are.").clicked() {
+                        if ui.add_enabled(self.tidying.is_none(), egui::Button::new("Tidy wiring")).on_hover_text("Clear every track and via, then route each connection again so no tracks overlap. Parts stay where they are.").clicked() {
                             self.tidy_wiring(pcb);
                             ui.close_menu();
                         }
                     });
                 });
+                if let Some(run) = &self.tidying {
+                    let stopping = run.cancel.load(Ordering::Relaxed);
+                    ui.label(if stopping { "Stopping…" } else { "Tidying wiring…" });
+                    if ui.add_enabled(!stopping, egui::Button::new("Stop")).clicked() {
+                        self.stop_tidy();
+                    }
+                }
                 if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("Undo")).clicked(){
                     self.undo(pcb, synced);
                 }
@@ -1379,8 +1488,7 @@ mod tests {
         assert_eq!(editor.undo.len(), 2);
     }
 
-    #[test]
-    fn tidy_wiring_reroutes_overlapping_tracks_as_one_undo_step() {
+    fn crossing_board() -> Pcb {
         let mut board = Pcb::rectangle(30., 20.);
         let (one, two) = (board.net("one"), board.net("two"));
         let mut parts = [
@@ -1399,19 +1507,77 @@ mod tests {
             track(two, ends(&parts[2], 1), ends(&parts[3], 0)),
         ];
         board.footprints.extend(parts);
+        board
+    }
+
+    #[test]
+    fn tidy_wiring_reroutes_overlapping_tracks_as_one_undo_step() {
+        let mut board = crossing_board();
         assert!(!route::drc(&board).is_empty(), "crossing tracks break the rules");
         let mut editor = Editor::default();
         let before = board.clone();
-        editor.tidy_wiring(&mut board);
+        editor.tidy_wiring(&board);
+        editor.finish_tidy(&mut board);
         assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
         assert!(route::ratsnest(&board).is_empty(), "everything is connected");
         assert!(editor.status.starts_with("Routed 2 connections"), "{}", editor.status);
         assert_eq!(editor.undo.len(), 1);
-        assert_eq!(editor.undo[0].board, before, "undo brings the old tracks back");
         let routed = board.clone();
-        editor.tidy_wiring(&mut board);
+        editor.tidy_wiring(&board);
+        editor.finish_tidy(&mut board);
         assert_eq!(board, routed);
         assert_eq!(editor.status, "The wiring is already tidy.");
+        assert_eq!(editor.undo.len(), 1);
+        editor.undo(&mut board, &mut None);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+    }
+
+    #[test]
+    fn an_edit_while_tidying_discards_the_result() {
+        let mut board = crossing_board();
+        let mut editor = Editor::default();
+        editor.tidy_wiring(&board);
+        assert!(editor.tidying.is_some());
+        assert_eq!(editor.status, "Tidying wiring…");
+        board.footprints[0].at[0] += 1.;
+        let edited = board.clone();
+        editor.finish_tidy(&mut board);
+        assert!(editor.tidying.is_none());
+        assert_eq!(board, edited);
+        assert!(editor.undo.is_empty());
+        assert_eq!(editor.status, "The board changed while tidying, so nothing was applied. Try again.");
+    }
+
+    #[test]
+    fn undoing_an_edit_while_tidying_still_discards_the_result() {
+        let mut board = crossing_board();
+        let before = board.clone();
+        let mut editor = Editor::default();
+        editor.tidy_wiring(&board);
+        editor.drop_part(&mut board, 0, [7., 6.]);
+        editor.undo(&mut board, &mut None);
+        editor.finish_tidy(&mut board);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+        assert_eq!(editor.status, TIDY_BOARD_CHANGED);
+    }
+
+    #[test]
+    fn stopping_a_tidy_leaves_the_board_unchanged() {
+        let mut board = crossing_board();
+        let before = board.clone();
+        let mut editor = Editor::default();
+        editor.tidy_wiring(&board);
+        editor.stop_tidy();
+        editor.finish_tidy(&mut board);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+        assert_eq!(editor.status, "Stopped tidying. The board is unchanged.");
+        // And it can be run again afterwards.
+        editor.tidy_wiring(&board);
+        editor.finish_tidy(&mut board);
+        assert!(editor.status.starts_with("Routed 2 connections"), "{}", editor.status);
         assert_eq!(editor.undo.len(), 1);
     }
 
@@ -1444,7 +1610,8 @@ mod tests {
         assert_eq!(route::ratsnest(&board).len(), 1);
         let before = board.clone();
         let mut editor = Editor::default();
-        editor.tidy_wiring(&mut board);
+        editor.tidy_wiring(&board);
+        editor.finish_tidy(&mut board);
         assert_eq!(board, before);
         assert!(editor.undo.is_empty());
         assert!(editor.status.contains("Couldn't fit"), "{}", editor.status);
@@ -1518,6 +1685,7 @@ mod tests {
         let mut workspace = sent_example();
         workspace.scene_board_snapshot = workspace.pcb.clone();
         assert!(!stale(&workspace));
+        workspace.board.tidy_wiring(&workspace.pcb);
         // In 3D, one part slides along the board: the scene's board file changes.
         let mut moved = workspace.pcb.clone();
         moved.footprints[0].at[0] += 3.;
@@ -1526,6 +1694,8 @@ mod tests {
         let scene = crate::board::scene_board(&doc).unwrap();
         workspace.use_scene_board(&doc);
         assert_eq!(workspace.pcb, scene, "the Board tab shows the new place");
+        assert!(workspace.board.tidying.is_none());
+        assert_eq!(workspace.board.status, TIDY_BOARD_CHANGED);
         assert!(workspace.synced.is_some());
         assert!(!stale(&workspace), "still up to date with the schematic");
         // A board that lost a schematic part does need sending again.

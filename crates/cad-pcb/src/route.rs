@@ -4,7 +4,43 @@ use std::{
     cell::Cell as Shared,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
+
+const STOPPED: &str = "Stopped";
+
+/// Search steps shared across routing attempts, with a stop flag.
+struct Meter<'a> {
+    steps: Shared<usize>,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Meter<'a> {
+    fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            steps: Shared::new(0),
+            cancel,
+        }
+    }
+
+    fn get(&self) -> usize {
+        self.steps.get()
+    }
+    fn set(&self, steps: usize) {
+        self.steps.set(steps);
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(AtomicOrdering::Relaxed)
+    }
+
+    fn check_stop(&self) -> Result<(), String> {
+        if self.stopped() {
+            return Err(STOPPED.into());
+        }
+        Ok(())
+    }
+}
 
 const EPS: f64 = 1e-8;
 
@@ -892,7 +928,8 @@ pub fn route(pcb: &Pcb, net: NetId, side: Side, start: Xy, end: Xy) -> Result<Ve
         return Err("Start a route from a pad with an assigned net.".into());
     }
     let region = Region::new(pcb)?;
-    let spent = Shared::new(0);
+    let cancel = AtomicBool::new(false);
+    let spent = Meter::new(&cancel);
     route_in(
         &region,
         pcb.rules.track_width,
@@ -917,7 +954,7 @@ fn route_in(
     end: Xy,
     budget: usize,
     room: f64,
-    spent: &Shared<usize>,
+    spent: &Meter<'_>,
 ) -> Result<Vec<Track>, String> {
     let layer = mask(side);
     let clear = |a, b| region.clear(&stroke(a, b, width), net, layer);
@@ -1096,7 +1133,7 @@ fn search(
     end: Xy,
     step: f64,
     mut budget: usize,
-    spent: &Shared<usize>,
+    spent: &Meter<'_>,
     clear: &impl Fn(Xy, Xy) -> bool,
     cost: &impl Fn(Xy, Xy, f64) -> f64,
 ) -> Result<Vec<Xy>, String> {
@@ -1110,6 +1147,7 @@ fn search(
     }]);
     let step_cost = cost;
     while let Some(Queue { point, cost, .. }) = queue.pop() {
+        spent.check_stop()?;
         if cost > visited[&point].0 + EPS {
             continue;
         }
@@ -1306,7 +1344,7 @@ struct Wiring<'a> {
     /// How far tracks try to keep from other copper (0: don't mind).
     room: f64,
     /// Search steps used so far, shared by every go at the board.
-    spent: &'a Shared<usize>,
+    spent: &'a Meter<'a>,
 }
 
 type Mark = (usize, usize, usize);
@@ -1327,6 +1365,9 @@ impl Wiring<'_> {
     }
 
     fn track(&mut self, net: NetId, side: Side, a: Xy, b: Xy, budget: usize) -> bool {
+        if self.spent.stopped() {
+            return false;
+        }
         let width = self.pcb.rules.track_width;
         let budget = budget.min(TOTAL.saturating_sub(self.spent.get()));
         let found = route_in(
@@ -1526,6 +1567,9 @@ impl Wiring<'_> {
     /// Copper from `a` to `b` that changes sides: hopping across through one
     /// via, else ducking under through two. Returns whether it got there.
     fn hop(&mut self, net: NetId, a: End, b: End) -> bool {
+        if self.spent.stopped() {
+            return false;
+        }
         let shared = a.layers & b.layers;
         // One via: start on a side `a` has, finish on the other.
         let middle = mid(a.at, b.at);
@@ -1538,7 +1582,7 @@ impl Wiring<'_> {
             }
             let mut tries = 0;
             for &v in &spots {
-                if tries == VIA_TRIES {
+                if tries == VIA_TRIES || self.spent.stopped() {
                     break;
                 }
                 let mark = self.mark();
@@ -1553,13 +1597,13 @@ impl Wiring<'_> {
             }
         }
         // Two vias: both pads on one side only, so duck under on the other.
-        if shared.count_ones() == 1 {
+        if shared.count_ones() == 1 && !self.spent.stopped() {
             let side = if shared == 1 { Side::Top } else { Side::Bottom };
             let near_a = self.via_spots(&[a.at], |v| along(v) + distance(v, a.at));
             let near_b = self.via_spots(&[b.at], |v| along(v) + distance(v, b.at));
             let mut first = 0;
             for &v1 in &near_a {
-                if first == HOP_TRIES {
+                if first == HOP_TRIES || self.spent.stopped() {
                     break;
                 }
                 let start = self.mark();
@@ -1570,7 +1614,7 @@ impl Wiring<'_> {
                 first += 1;
                 let mut second = 0;
                 for &v2 in &near_b {
-                    if second == HOP_TRIES {
+                    if second == HOP_TRIES || self.spent.stopped() {
                         break;
                     }
                     let end = self.mark();
@@ -1592,7 +1636,7 @@ impl Wiring<'_> {
 }
 
 impl<'a> Wiring<'a> {
-    fn new(pcb: Pcb, room: f64, spent: &'a Shared<usize>) -> Result<Self, String> {
+    fn new(pcb: Pcb, room: f64, spent: &'a Meter<'a>) -> Result<Self, String> {
         Ok(Self {
             region: Region::new(&pcb)?,
             pcb,
@@ -1628,9 +1672,11 @@ impl<'a> Wiring<'a> {
 
     /// Wire every connection in turn. Returns the ones that failed.
     fn wire_all(&mut self, order: &[usize], links: &[Link], terminals: &[Terminal]) -> Vec<usize> {
+        let spent = self.spent;
         order
             .iter()
             .copied()
+            .take_while(|_| !spent.stopped())
             .filter(|&i| !self.wire(&links[i], terminals))
             .collect()
     }
@@ -1675,13 +1721,15 @@ impl<'a> Wiring<'a> {
 fn wire_board(
     bare: &Pcb,
     room: f64,
-    spent: &Shared<usize>,
+    spent: &Meter<'_>,
     links: &[Link],
     order: &[usize],
     terminals: &[Terminal],
 ) -> Result<(usize, Pcb), String> {
+    spent.check_stop()?;
     let mut work = Wiring::new(bare.clone(), room, spent)?;
     let mut failed = work.wire_all(order, links, terminals);
+    spent.check_stop()?;
     let mut left = work.unjoined();
     // Each stuck connection gets a few goes at pushing through: routed as
     // though the other nets' tracks weren't there, the nets in its way torn
@@ -1690,7 +1738,7 @@ fn wire_board(
     // where everything fits; the best board seen wins.
     let mut tried = BTreeMap::<usize, usize>::new();
     let mut best = (left, work.pcb.clone());
-    while best.0 > 0 && spent.get() < TOTAL {
+    while best.0 > 0 && spent.get() < TOTAL && !spent.stopped() {
         let Some(&stuck) = failed
             .iter()
             .find(|i| tried.get(*i).is_none_or(|&n| n < RIP_TRIES))
@@ -1715,6 +1763,7 @@ fn wire_board(
         torn.vias.extend_from_slice(&alone.pcb.vias[mark.1..]);
         let mut trial = Wiring::new(torn, room, spent)?;
         let trial_failed = trial.wire_all(order, links, terminals);
+        spent.check_stop()?;
         let trial_left = trial.unjoined();
         if trial_left <= left {
             if trial_left < best.0 {
@@ -1735,10 +1784,17 @@ fn wire_board(
 /// where they can, and the better board is kept. Whatever still can't be
 /// routed is left as an airwire and listed; everything else is kept.
 pub fn tidy_wiring(pcb: &mut Pcb) -> Result<Wired, String> {
+    tidy_wiring_with(pcb, &AtomicBool::new(false))
+}
+
+/// [`tidy_wiring`] that can be stopped: once `cancel` is set the search gives
+/// up and this returns `Err("Stopped")`, leaving `pcb` untouched.
+pub fn tidy_wiring_with(pcb: &mut Pcb, cancel: &AtomicBool) -> Result<Wired, String> {
+    let spent = Meter::new(cancel);
+    spent.check_stop()?;
     let mut bare = pcb.clone();
     bare.tracks.clear();
     bare.vias.clear();
-    let spent = Shared::new(0);
     let (terminals, links) = {
         let start = Wiring::new(bare.clone(), 0., &spent)?;
         let terminals = terminals(&bare);
@@ -1753,6 +1809,7 @@ pub fn tidy_wiring(pcb: &mut Pcb) -> Result<Wired, String> {
     let mut best: Option<(usize, Pcb)> = None;
     for room in [0., bare.rules.clearance * 2.] {
         let (left, wired) = wire_board(&bare, room, &spent, &links, &order, &terminals)?;
+        spent.check_stop()?;
         if best.as_ref().is_none_or(|b| left < b.0) {
             best = Some((left, wired));
         }
@@ -1760,22 +1817,25 @@ pub fn tidy_wiring(pcb: &mut Pcb) -> Result<Wired, String> {
             break;
         }
     }
-    *pcb = best.expect("one pass ran").1;
+    let wired = best.expect("one pass ran").1;
     let name = |net: NetId, at: Xy| {
         terminals
             .iter()
             .find(|t| t.net == net && distance(t.at, at) <= EPS)
             .map_or_else(|| format!("{at:?}"), |t| t.name.clone())
     };
-    let unrouted: Vec<String> = ratsnest(pcb)
+    let unrouted: Vec<String> = ratsnest(&wired)
         .into_iter()
         .map(|w| format!("{} → {}", name(w.net, w.start), name(w.net, w.end)))
         .collect();
-    Ok(Wired {
+    spent.check_stop()?;
+    let done = Wired {
         routed: links.len() - unrouted.len(),
         unrouted,
-        vias: pcb.vias.len(),
-    })
+        vias: wired.vias.len(),
+    };
+    *pcb = wired;
+    Ok(done)
 }
 
 /// Courtyard outline strokes that clear copper/mask openings and the board edge.
@@ -1957,6 +2017,31 @@ mod tests {
         let mut again = board.clone();
         assert_eq!(tidy_wiring(&mut again).unwrap(), done);
         assert_eq!(again, board);
+    }
+
+    #[test]
+    fn tidy_wiring_with_a_stop_flag_set_leaves_the_board_alone() {
+        let mut board = crossing_board();
+        tidy_wiring(&mut board).unwrap();
+        let before = board.clone();
+        let stop = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert_eq!(tidy_wiring_with(&mut board, &stop), Err(STOPPED.into()));
+        assert!(started.elapsed().as_secs() < 1);
+        assert_eq!(board, before);
+    }
+
+    #[test]
+    fn router_search_stops_after_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let spent = Meter::new(&cancel);
+        let clear = |_, _| {
+            cancel.store(true, AtomicOrdering::Relaxed);
+            true
+        };
+        let result = search([0., 0.], [10., 10.], 0.25, 100, &spent, &clear, &|_, _, d| d);
+        assert_eq!(result, Err(STOPPED.into()));
+        assert_eq!(spent.get(), 1);
     }
 
     #[test]
