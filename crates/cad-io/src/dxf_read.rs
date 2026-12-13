@@ -12,20 +12,29 @@ pub struct DxfImport {
     pub skipped: Vec<(String, usize)>,
     /// Millimetres per drawing unit.
     pub scale: f64,
+    /// The unit declared by `$INSUNITS`, when it is one we recognize.
+    pub unit_hint: Option<DxfUnitHint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DxfUnitHint { Inches, Feet, Millimetres, Centimetres, Metres, Microinches, Mils, UsSurveyFeet }
+
+impl DxfUnitHint {
+    pub fn scale(self) -> f64 {
+        match self { Self::Inches => 25.4, Self::Feet => 304.8, Self::Millimetres => 1., Self::Centimetres => 10., Self::Metres => 1000., Self::Microinches => 0.000_025_4, Self::Mils => 0.025_4, Self::UsSurveyFeet => 914.4 }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Inches => "inches", Self::Feet => "feet", Self::Millimetres => "millimetres", Self::Centimetres => "centimetres", Self::Metres => "metres", Self::Microinches => "microinches", Self::Mils => "mils", Self::UsSurveyFeet => "US survey feet" }
+    }
 }
 
 const UP: Point = [0., 0., 1.];
 
-fn units_scale(code: i64) -> f64 {
+fn units_hint(code: i64) -> Option<DxfUnitHint> {
     match code {
-        1 => 25.4,
-        2 => 304.8,
-        5 => 10.,
-        6 => 1000.,
-        8 => 0.000_025_4,
-        9 => 0.025_4,
-        10 => 914.4,
-        _ => 1.,
+        1 => Some(DxfUnitHint::Inches), 2 => Some(DxfUnitHint::Feet), 4 => Some(DxfUnitHint::Millimetres),
+        5 => Some(DxfUnitHint::Centimetres), 6 => Some(DxfUnitHint::Metres), 8 => Some(DxfUnitHint::Microinches),
+        9 => Some(DxfUnitHint::Mils), 10 => Some(DxfUnitHint::UsSurveyFeet), _ => None,
     }
 }
 
@@ -106,8 +115,13 @@ fn polyline(vertices: &[(f64, f64, f64)], closed: bool, scale: f64, mirror: bool
 
 /// Read the drawing's entities (outside blocks) as curves on the XY plane.
 pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
+    read_dxf_with_scale(text, None)
+}
+
+/// Read a DXF, optionally using a caller-confirmed millimetres-per-unit scale.
+pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
     let mut groups = pairs(text).peekable();
-    let mut scale = 1.;
+    let mut unit_hint = None;
     let mut section = "";
     let mut entities: Vec<Entity<'_>> = Vec::new();
     while let Some(pair) = groups.next() {
@@ -123,7 +137,7 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
         if section == "HEADER" && code == 9 && value == "$INSUNITS" {
             if let Some(Ok((_, units))) = groups.peek() {
                 if let Ok(units) = units.parse::<i64>() {
-                    scale = units_scale(units);
+                    unit_hint = units_hint(units);
                 }
             }
         }
@@ -138,6 +152,9 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
             }
         }
     }
+
+    let scale = scale_override.unwrap_or_else(|| unit_hint.map_or(1., DxfUnitHint::scale));
+    if !scale.is_finite() || scale <= 0. { return Err("DXF scale must be a positive finite number".into()); }
 
     let mut curves = Vec::new();
     let mut skipped: Vec<(String, usize)> = Vec::new();
@@ -271,6 +288,7 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
         curves,
         skipped,
         scale,
+        unit_hint,
     })
 }
 
@@ -315,6 +333,7 @@ mod tests {
                     0\nENDSEC\n0\nEOF\n";
         let read = read_dxf(text).unwrap();
         assert_eq!(read.scale, 25.4);
+        assert_eq!(read.unit_hint, Some(DxfUnitHint::Inches));
         assert_eq!(read.skipped, vec![("TEXT".to_string(), 1)]);
         assert_eq!(read.curves.len(), 4);
         let inch: f64 = 25.4;
@@ -322,6 +341,26 @@ mod tests {
         let got = area(&read.curves)[0];
         assert!((got - expected).abs() / expected < 1e-3, "{got} {expected}");
         assert!(read.curves.iter().all(|c| c.validate().is_ok()));
+    }
+
+    #[test]
+    fn recognizes_millimetre_header_and_explicit_scale_wins() {
+        let text = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n0\n20\n0\n40\n2\n0\nENDSEC\n0\nEOF\n";
+        let mm = read_dxf(text).unwrap();
+        assert_eq!(mm.unit_hint, Some(DxfUnitHint::Millimetres));
+        assert_eq!(mm.scale, 1.);
+        let overridden = read_dxf_with_scale(text, Some(25.4)).unwrap();
+        assert_eq!(overridden.unit_hint, Some(DxfUnitHint::Millimetres));
+        assert_eq!(overridden.scale, 25.4);
+        let Curve::Circle { radius, .. } = overridden.curves[0] else { panic!() };
+        assert_eq!(radius, 50.8);
+    }
+
+    #[test]
+    fn rejects_invalid_scale_override_and_unknown_unit_is_unhinted() {
+        let text = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n40\n1\n0\nENDSEC\n0\nEOF\n";
+        assert_eq!(read_dxf(text).unwrap().unit_hint, None);
+        assert!(read_dxf_with_scale(text, Some(0.)).unwrap_err().contains("positive"));
     }
 
     #[test]

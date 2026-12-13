@@ -73,6 +73,10 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
+## Import a DXF drawing
+
+Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.
+
 ## Organize bodies and sketches
 
 The outliner on the left starts with **Parts** and **Sketches**. Use **+ Layer** for more groups. Click a body name to select it and use the layer dropdown on a row to move the item.

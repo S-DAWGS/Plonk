@@ -710,11 +710,19 @@ impl Files {
             .set_directory(self.start())
             .add_filter("DXF", &["dxf", "DXF"])
             .pick_file()?;
-        Some(import_dxf_text(
-            doc,
-            &cad_io::read_text_limited(&path, MAX_DXF_BYTES),
-            &path,
-        ))
+        let text = cad_io::read_text_limited(&path, MAX_DXF_BYTES);
+        let scale = match text.as_ref().ok().and_then(|text| cad_io::read_dxf(text).ok()).and_then(|read| read.unit_hint.map(|hint| (hint, read.scale))) {
+            Some((hint, scale)) if scale != 1. => {
+                let choice = rfd::MessageDialog::new()
+                    .set_title("DXF unit hint")
+                    .set_description(format!("This drawing declares {}. Scale it by ×{} to millimetres? Choose No to keep its coordinates as millimetres.", hint.label(), scale))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if choice != rfd::MessageDialogResult::Yes { Some(1.) } else { None }
+            }
+            _ => None,
+        };
+        Some(import_dxf_text_with_scale(doc, &text, &path, scale))
     }
 
     /// Export the exact outline and return any edges that need highlighting.
@@ -1005,10 +1013,19 @@ fn import_dxf_text(
     text: &Result<String, String>,
     path: &std::path::Path,
 ) -> String {
+    import_dxf_text_with_scale(doc, text, path, None)
+}
+
+fn import_dxf_text_with_scale(
+    doc: &mut Document,
+    text: &Result<String, String>,
+    path: &std::path::Path,
+    scale_override: Option<f64>,
+) -> String {
     let read = text
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|t| cad_io::read_dxf(t));
+        .and_then(|t| cad_io::read_dxf_with_scale(t, scale_override));
     let read = match read {
         Ok(read) => read,
         Err(e) => return format!("DXF import failed: {e}"),
