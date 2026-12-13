@@ -390,6 +390,20 @@ impl Inspector {
         if let Some(label) = self.face_label() {
             ui.label(label);
         }
+        if self.face.is_some_and(|(_, surface)| surface == Surface::Plane) {
+            if let Some((_, face)) = self.selected_face() {
+                let area = shape.mesh.mesh.triangles.iter()
+                    .zip(&shape.mesh.mesh.triangle_faces)
+                    .filter(|(_, owner)| **owner == face)
+                    .map(|(tri, _)| {
+                        let points = tri.map(|i| shape.mesh.mesh.vertices[i]);
+                        cad_model::triangle_area(points[0], points[1], points[2])
+                    })
+                    .sum::<f64>();
+                ui.strong("Approximate face area");
+                ui.label(format!("{area:.2} mm²"));
+            }
+        }
         if let Some(label) = self.edge.and_then(|edge| edge.label(doc, kernel)) {
             ui.label(label);
         }
