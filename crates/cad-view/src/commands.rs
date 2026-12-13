@@ -511,6 +511,12 @@ fn palette_action_for(command: M) -> Option<Action> {
         M::ViewLeft => ViewLeft,
         M::ViewRight => ViewRight,
         M::ViewIso => ViewIso,
+        M::CalmMode => CalmMode,
+        M::DetailSimple => DetailSimple,
+        M::DetailFull => DetailFull,
+        M::Settings => Settings,
+        M::KeyboardShortcuts => KeyboardShortcuts,
+        M::ExportPartsReport => Request(File::ExportPartsReport),
         // Menu items with their own ⌘K entry (see `menu(...)` in COMMANDS).
         other => Menu(other),
     })

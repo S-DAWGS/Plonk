@@ -2630,7 +2630,7 @@ mod tests {
     ) -> egui::FullOutput {
         ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 3000.))),
                 events,
                 ..Default::default()
             },
