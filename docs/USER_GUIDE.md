@@ -193,6 +193,12 @@ Choose **Release on wheels** after a fixed-part airflow run to replay the record
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
 
 Choose **Simulation → Flex** to estimate the first bending frequency of a rectangular cantilever before printing a prototype. Enter its length, width, thickness, Young’s modulus and density, plus any mass at the tip. The estimate assumes a uniform beam, small deflection and an ideal clamp; printed material direction, supports and joints can shift the real frequency.
+### See every simulation at a glance
+
+Open **Simulation**. At the top, **Simulations** lists every analysis with what it tells you, what it needs, and a status: **Not run**, **Up to date** or **Out of date** (you changed the scene after the last result). Press **Run** or **Open** to jump to that tab. Fit check, Motion and Circuit sit in their own workspaces, so their rows tell you where to find them.
+
+Each tab ends with one coloured line: green is OK, amber is close to a limit, red is a problem, for example "Too hot: regulator 78 °C, over the 70 °C limit". The text always states the limit it used.
+
 ### Estimate enclosure heat
 
 Open **Simulation → Heat** with the enclosure and its contents visible. Mark the

@@ -264,6 +264,15 @@ impl Preview {
         }
     }
 
+    /// One plain line once the incoming paths have been traced.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        let paths = self.trajectories.as_ref()?;
+        Some(crate::sim_hub::Verdict::new(
+            crate::sim_hub::Level::Ok,
+            format!("OK: traced {} incoming paths", paths.lanes.len()),
+        ))
+    }
+
     pub fn is_picking(&self) -> bool {
         self.pick.is_some()
     }

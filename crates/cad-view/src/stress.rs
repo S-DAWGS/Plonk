@@ -271,6 +271,15 @@ impl Panel {
         }
     }
 
+    /// One plain line on the active study's print-strength result.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        let failure = self.studies.get(self.active)?.result()?.print_failure?;
+        Some(crate::sim_hub::stress_verdict(
+            failure.safety_factor,
+            failure.split_utilization,
+        ))
+    }
+
     pub fn picking(&self) -> bool {
         self.pick.is_some()
     }

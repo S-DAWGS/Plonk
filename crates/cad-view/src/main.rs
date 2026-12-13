@@ -59,6 +59,7 @@ mod schematic;
 mod scratch;
 mod selection;
 mod shape_tools;
+mod sim_hub;
 mod simulation;
 mod snapping;
 mod snapshot;

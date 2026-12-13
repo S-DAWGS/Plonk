@@ -57,6 +57,14 @@ pub(super) struct Panel {
     result: Option<Result<ResultField, String>>,
 }
 
+impl Panel {
+    pub(super) fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        let field = &self.result.as_ref()?.as_ref().ok()?.field;
+        let hottest = field.temperature_c[cell_index(field, field.hottest_cell)];
+        Some(crate::sim_hub::heat_field_verdict(f64::from(hottest), field.converged))
+    }
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
