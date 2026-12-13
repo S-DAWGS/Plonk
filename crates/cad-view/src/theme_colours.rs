@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn readable_text_in_every_preset() {
-        for i in 0..6 {
+        for (i, name) in NAMES.iter().enumerate() {
             let p = preset(i);
             let v = super::super::visuals(p);
             for (fg, bg) in [
@@ -308,7 +308,7 @@ mod tests {
                 (v.selection.stroke.color, v.selection.bg_fill),
             ] {
                 let (a, b) = (luminance(fg), luminance(bg));
-                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{}", NAMES[i]);
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{}", name);
             }
         }
     }

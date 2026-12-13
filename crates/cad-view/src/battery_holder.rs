@@ -89,6 +89,7 @@ pub struct Block {
 }
 
 impl Block {
+    #[cfg(test)]
     fn max(&self, i: usize) -> f64 {
         self.origin[i] + self.size[i]
     }

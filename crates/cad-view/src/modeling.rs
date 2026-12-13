@@ -275,6 +275,7 @@ impl Rectangle {
 }
 
 /// The low and high pieces of a body split by a plane.
+type PreviewBodies = (Vec<(BodyId, Body)>, Option<(BodyId, Point)>);
 type SplitPieces = Result<(Body, Body), String>;
 
 /// What a finished extrusion does. Auto keeps the usual rule: on a body's face,
@@ -1471,7 +1472,7 @@ impl Modeling {
         doc: &Document,
         kernel: &OcctKernel,
         allow_mesh_move: bool,
-    ) -> (Vec<(BodyId, Body)>, Option<(BodyId, Point)>) {
+    ) -> PreviewBodies {
         if let Tool::Move { id, .. } = self.tool {
             // A whole board moves together, so it takes the exact preview. A
             // part on its own slides along the board.

@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 use super::curve_edits::crossings;
 use super::*;
 use crate::camera::{project_bodies, Camera};
@@ -1699,10 +1700,10 @@ fn offset_solid_previews_commits_and_round_trips_the_same_body() {
     model.offset_solid_tool(Some(id));
     let preview = &model.preview(&doc, &kernel)[0].1;
     assert_eq!(preview.size(), [14., 10., 8.]);
-    assert_eq!(doc.bodies(), [original.clone()]);
+    assert_eq!(doc.bodies(), std::slice::from_ref(&original));
     assert_eq!(doc.history_depth(), 0);
     model.apply_typed(&mut doc, &kernel);
-    assert_eq!(doc.bodies(), [preview.clone()]);
+    assert_eq!(doc.bodies(), std::slice::from_ref(preview));
     assert_eq!(doc.id_at(0), Some(id));
     assert_eq!(doc.body_info(id), info);
     assert_eq!(doc.history_depth(), 1);

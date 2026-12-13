@@ -227,6 +227,7 @@ pub(super) fn paint(painter: &egui::Painter, screen: &impl Fn(Point) -> Pos2, di
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 mod tests {
     use super::*;
 

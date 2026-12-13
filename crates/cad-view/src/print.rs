@@ -413,8 +413,6 @@ pub struct Panel {
     preview_input: Option<PreviewInput>,
     preview_baseline: Option<PreviewBaseline>,
     preview_message: Option<String>,
-    spool_now: String,
-    spool_empty: String,
     dry_material: DryMaterial,
     dry_humidity: Option<f64>,
     spool_remaining: String,
@@ -1044,6 +1042,7 @@ impl Panel {
     }
 
     /// Save G-code with the tested preset, or hand the part to another slicer.
+    #[allow(clippy::too_many_arguments)] // plain UI plumbing; a struct would add noise
     fn export_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], count: usize, busy: bool, start: &mut bool) {
         let direct = self.direct_slicing_available();
         if direct {

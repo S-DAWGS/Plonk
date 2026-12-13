@@ -451,7 +451,7 @@ fn centreline_hit(doc: &Document, kernel: &OcctKernel, inlet: Inlet) -> Option<f
         for indices in &mesh.triangles {
             let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
             if let Some(distance) = ray_hit(origin, direction, triangle) {
-                if distance <= inlet.length && nearest.map_or(true, |current| distance < current) {
+                if distance <= inlet.length && nearest.is_none_or(|current| distance < current) {
                     nearest = Some(distance);
                 }
             }

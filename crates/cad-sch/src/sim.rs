@@ -792,8 +792,9 @@ fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         for r in k + 1..n {
             let f = a[r][k] / a[k][k];
             if f != 0. {
-                for c in k..n {
-                    a[r][c] -= f * a[k][c];
+                let pivot_row = a[k].clone();
+                for (arc, pc) in a[r][k..n].iter_mut().zip(&pivot_row[k..n]) {
+                    *arc -= f * pc;
                 }
                 b[r] -= f * b[k];
             }
@@ -1507,7 +1508,7 @@ pub fn servo_amps(value: &str) -> (f64, f64) {
 
 /// A current written in a value: "2A", "500mA", "1.5 A". Zero means "unset".
 pub fn parse_max_amps(value: &str) -> Option<f64> {
-    let tokens: Vec<&str> = value.split(|c: char| c == ',' || c == ';' || c == '/').collect();
+    let tokens: Vec<&str> = value.split([',', ';', '/']).collect();
     tokens.iter().flat_map(|t| t.split_whitespace()).find_map(|t| {
         if let Some(n) = t.strip_suffix("mA") {
             n.parse::<f64>().ok().map(|v| v / 1e3)

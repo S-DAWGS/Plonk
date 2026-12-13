@@ -4,6 +4,8 @@ use cad_model::{
 };
 use std::io::{self, Write};
 
+mod csv;
+pub use csv::csv_field;
 mod drill_template;
 mod dxf;
 mod limits;

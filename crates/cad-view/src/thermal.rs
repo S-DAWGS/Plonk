@@ -481,6 +481,7 @@ fn first_crossing(curve: &Curve, target_c: f64) -> Option<Crossing> {
     None
 }
 
+#[allow(clippy::too_many_arguments)] // plain UI plumbing; a struct would add noise
 fn results(
     ui: &mut egui::Ui,
     solved: &Solved,
@@ -635,15 +636,6 @@ fn results(
     ui.weak("Estimate for still room air and simple shapes: expect the rise within about ±30%.");
 }
 
-/// One CSV field, quoted when it holds a comma, quote or line break (RFC 4180).
-fn csv_field(text: &str) -> String {
-    if text.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text.to_string()
-    }
-}
-
 /// The warm-up curve as CSV: `time_s`, `time_min`, one column per named
 /// temperature (°C, 1 decimal), then the room temperature. Missing or NaN
 /// values are left as empty cells.
@@ -651,7 +643,7 @@ fn curve_csv(times_s: &[f64], series: &[(String, &[f64])], ambient_c: f64) -> St
     let mut out = String::from("time_s,time_min");
     for (name, _) in series {
         out.push(',');
-        out.push_str(&csv_field(name));
+        out.push_str(&cad_io::csv_field(name));
     }
     out.push_str(",ambient\r\n");
     let temp = |v: Option<f64>| match v {

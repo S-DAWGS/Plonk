@@ -105,6 +105,7 @@ fn block(low: Point, high: Point) -> Result<Body, String> {
 /// Build the mold pieces around `part`.
 pub fn make(kernel: &OcctKernel, part: &Body, s: Settings) -> Result<Mold, String> {
     let (low, high) = bounds(kernel, part)?;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must be refused too
     if !(s.margin >= 1.) {
         return Err("Give the mold at least 1 mm of material around the part.".into());
     }
