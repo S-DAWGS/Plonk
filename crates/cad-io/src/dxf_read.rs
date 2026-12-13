@@ -8,6 +8,8 @@ use cad_model::{Curve, Point};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DxfImport {
     pub curves: Vec<Curve>,
+    /// Layer names present on supported or skipped entities (missing names use `0`).
+    pub layers: Vec<String>,
     /// Entity names that couldn't be read, with how many of each.
     pub skipped: Vec<(String, usize)>,
     /// Millimetres per drawing unit.
@@ -45,6 +47,9 @@ struct Entity<'a> {
 }
 
 impl Entity<'_> {
+    fn layer(&self) -> &str {
+        self.codes.iter().find(|(code, _)| *code == 8).map_or("0", |(_, value)| *value)
+    }
     fn number(&self, code: i32) -> Option<f64> {
         self.codes
             .iter()
@@ -120,6 +125,15 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
 
 /// Read a DXF, optionally using a caller-confirmed millimetres-per-unit scale.
 pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
+    read_dxf_for_layer(text, None)
+}
+
+/// Read only entities on `layer`; absent DXF layer names belong to layer `0`.
+pub fn read_dxf_layer(text: &str, layer: &str) -> Result<DxfImport, String> {
+    read_dxf_for_layer(text, Some(layer))
+}
+
+fn read_dxf_for_layer(text: &str, selected_layer: Option<&str>) -> Result<DxfImport, String> {
     let mut groups = pairs(text).peekable();
     let mut unit_hint = None;
     let mut section = "";
@@ -156,6 +170,10 @@ pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<Dx
     let scale = scale_override.unwrap_or_else(|| unit_hint.map_or(1., DxfUnitHint::scale));
     if !scale.is_finite() || scale <= 0. { return Err("DXF scale must be a positive finite number".into()); }
 
+    let mut layers: Vec<String> = entities.iter().filter(|e| !matches!(e.kind, "VERTEX" | "SEQEND"))
+        .map(|e| e.layer().to_string()).collect();
+    layers.sort();
+    layers.dedup();
     let mut curves = Vec::new();
     let mut skipped: Vec<(String, usize)> = Vec::new();
     let mut skip = |kind: &str| match skipped.iter_mut().find(|(k, _)| k == kind) {
@@ -166,6 +184,14 @@ pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<Dx
     while index < entities.len() {
         let e = &entities[index];
         index += 1;
+        let include = selected_layer.map_or(true, |layer| e.layer() == layer);
+        if !include {
+            if e.kind == "POLYLINE" {
+                while index < entities.len() && entities[index].kind == "VERTEX" { index += 1; }
+                if entities.get(index).is_some_and(|s| s.kind == "SEQEND") { index += 1; }
+            }
+            continue;
+        }
         let m = if e.mirrored() { -1. } else { 1. };
         let xy = |x: f64, y: f64| [m * x * scale, y * scale, 0.];
         match e.kind {
@@ -286,6 +312,7 @@ pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<Dx
     }
     Ok(DxfImport {
         curves,
+        layers,
         skipped,
         scale,
         unit_hint,
@@ -386,5 +413,24 @@ mod tests {
         assert!(read_dxf("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")
             .unwrap_err()
             .contains("no lines"));
+    }
+
+    #[test]
+    fn selecting_a_layer_keeps_its_entity_geometry() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n1\n20\n2\n11\n4\n21\n6\n0\nCIRCLE\n8\nNOTES\n10\n20\n20\n30\n40\n5\n0\nENDSEC\n0\nEOF\n";
+        let all = read_dxf(text).unwrap();
+        assert_eq!(all.layers, vec!["CUT", "NOTES"]);
+        let selected = read_dxf_layer(text, "CUT").unwrap();
+        assert_eq!(selected.curves.len(), 1);
+        assert_eq!(selected.curves[0], Curve::Line { a: [1., 2., 0.], b: [4., 6., 0.] });
+    }
+
+    #[test]
+    fn missing_entity_layer_name_uses_layer_zero() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
+        let read = read_dxf(text).unwrap();
+        assert_eq!(read.layers, vec!["0"]);
+        let selected = read_dxf_layer(text, "0").unwrap();
+        assert_eq!(selected.curves, read.curves);
     }
 }

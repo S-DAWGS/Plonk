@@ -1364,6 +1364,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                     theme::colours::editor(ctx);
+                    if let Some(message) = files.show_dxf_layer_picker(ctx, &mut doc) {
+                        modeling.status = Some(message);
+                    }
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
                     // Preview or Save asked for a picture: draw it with Plonk's

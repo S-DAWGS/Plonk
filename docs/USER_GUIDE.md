@@ -68,6 +68,7 @@ While a sketch tool is active, the tool panel lists the area and perimeter of ea
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
 | Import OBJ | Command palette → Import OBJ… | OBJ has no reliable unit declaration. Choose millimetres or inches in the import prompt before adding the mesh; inch coordinates are multiplied by 25.4. |
+| Import DXF | File → Import → DXF | Choose a layer in the import popup. Only its lines, arcs, circles and polylines become one editable sketch; entities without a layer name are treated as layer `0`. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
 | Test block | B | Add a 12 mm test cube. |
 | Reset view | F | Restore the default camera. |
