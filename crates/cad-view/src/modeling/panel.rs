@@ -560,12 +560,36 @@ impl Modeling {
             Tool::SketchRect { plane, .. } => {
                 ui.label(format!("Plane   {}", plane_label(*plane)));
             }
-            Tool::SketchPolygon { plane, .. } => {
+            Tool::SketchPolygon { plane, centre } => {
                 ui.label(format!("Plane   {}", plane_label(*plane)));
                 ui.horizontal(|ui| {
                     ui.label("Sides");
                     ui.add(egui::DragValue::new(&mut self.polygon_sides).clamp_range(3..=64));
                 });
+                if let (Some(centre), Some(plane)) = (*centre, *plane) {
+                    numeric(ui, "Radius", &mut self.sketch_radius, true);
+                    if ui.button("Add polygon").clicked() || enter {
+                        let reference = if plane.normal[0].abs() < 0.9 {
+                            [1., 0., 0.]
+                        } else {
+                            [0., 1., 0.]
+                        };
+                        let direction = cross(plane.normal, reference);
+                        let length = distance([0.; 3], direction);
+                        let corner = [0, 1, 2].map(|i| {
+                            centre[i] + self.sketch_radius * direction[i] / length
+                        });
+                        if let Some(corners) = polygon_corners(
+                            centre,
+                            corner,
+                            plane.normal,
+                            self.polygon_sides,
+                        ) {
+                            let label = format!("a {}-sided polygon", self.polygon_sides);
+                            self.add_shape(doc, corners, &label);
+                        }
+                    }
+                }
             }
             Tool::PatternPick => {
                 ui.label("Click the body to mirror or repeat");

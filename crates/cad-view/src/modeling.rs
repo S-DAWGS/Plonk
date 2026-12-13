@@ -2485,7 +2485,7 @@ fn polygon_corners(
     sides: usize,
 ) -> Option<Vec<Point>> {
     let r = distance(centre, corner);
-    if r < 1e-9 || sides < 3 {
+    if r < 1e-9 || !(3..=64).contains(&sides) {
         return None;
     }
     let u = [0, 1, 2].map(|i| (corner[i] - centre[i]) / r);
