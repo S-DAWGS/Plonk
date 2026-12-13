@@ -201,3 +201,6 @@ curve.
 Pipe results show pressure drop in Pa and kPa, and flow in L/min and m³/s, so you can read small water-line values without converting them by hand. These are display conversions of the same laminar pipe result.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** (or **0.017 kPa**) of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+## Check a servo supply
+
+Servos (MG90S, SG90, MG996R) pull far more current when they stall than when they run, and a USB power bank or a 7805 often browns out on that spike. In the Schematic, place your servos, type the model in each servo's value (MG90S, SG90 or MG996R), and put the supply's max current in its value, like `2A` or `500mA` (USB-C, barrel jack, battery, 7805 and AMS1117 also have a built-in rating). Press Test circuit. You get one line: either "OK at running (0.6 A of 2 A)", or a warning that the stall peak, with all servos stalling at once, is more than the supply. If the max current is 0 or missing, the line asks you to set it.
