@@ -6,6 +6,7 @@
 //! - **Lid holes**: clearance holes in the lid, right above the bosses.
 //! - **Lid lip**: a rim under the lid that drops inside the box opening.
 //! - **Vents**: a row of rounded slots through a wall.
+//! - **Mounting slot**: a single rounded slot at a chosen spot on a face.
 //! - **Cut-outs**: a USB-C cable opening, a round cable hole or a rectangle.
 //!
 //! Sizes that depend on the printer (clearance holes, the lip's gap) come from
@@ -336,6 +337,34 @@ pub fn vents(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// A rounded mounting slot, centred at `at` mm from the face's middle.
+pub fn mounting_slot(
+    face: &FacePlane,
+    at: [f64; 2],
+    width: f64,
+    length: f64,
+    direction: SlotDirection,
+    depth: f64,
+) -> Result<Feature, String> {
+    if !above(width, 0.2) || !above(length, width) || !length.is_finite() {
+        return Err("The slot needs a width over 0.2 mm and a length greater than its width".into());
+    }
+    let size = match direction {
+        SlotDirection::Horizontal => [length, width],
+        SlotDirection::Vertical => [width, length],
+    };
+    if (0..2).any(|i| !at[i].is_finite() || at[i].abs() + size[i] / 2. > face.half[i]) {
+        return Err("Move the slot or make it smaller so it fits on the face".into());
+    }
+    cut(face, at, size, width / 2., depth)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cutout {
     /// Room for a USB-C cable's plug, not just the socket: 12.5 × 7 mm.
@@ -498,6 +527,7 @@ mod tests {
     use crate::{check, demo, Part};
     use cad_model::{Document, Tessellator};
     use cad_occt::OcctKernel;
+    use glam::DQuat;
     use std::f64::consts::PI;
 
     const PLA: Allowance = Allowance {
@@ -673,5 +703,95 @@ mod tests {
             (lost - PI * 9. * 2.).abs() / (PI * 9. * 2.) < 0.005,
             "{lost}"
         );
+    }
+
+    #[test]
+    fn mounting_slot_has_the_requested_size_and_direction_on_flat_and_tilted_faces() {
+        let kernel = OcctKernel::default();
+        let thickness = 2.;
+        let offset = [5., -3.];
+        for angle in [0., 0.6] {
+            let rotation = DQuat::from_rotation_x(angle);
+            let normal = rotation * DVec3::Z;
+            let centre = DVec3::new(8., -4., 10.);
+            let corners = [[-15., -15.], [15., -15.], [15., 15.], [-15., 15.]]
+                .map(|[x, y]| (centre + rotation * DVec3::new(x, y, -thickness)).to_array());
+            let outline: [Curve; 4] = std::array::from_fn(|i| Curve::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            });
+            let panel = prism(&outline, normal, thickness).unwrap();
+            let evaluated = kernel.evaluate(&panel);
+            let solid = evaluated.as_ref().as_ref().unwrap();
+            let (index, plane) = solid
+                .mesh
+                .planes
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| {
+                    p.filter(|p| vec(p.normal).dot(normal) > 0.99)
+                        .map(|p| (i, p))
+                })
+                .unwrap();
+            let face = FacePlane::of(&solid.mesh.mesh, FaceId(index), plane.normal).unwrap();
+
+            for (direction, half) in [
+                (SlotDirection::Horizontal, [6., 2.]),
+                (SlotDirection::Vertical, [2., 6.]),
+            ] {
+                let cut = mounting_slot(&face, offset, 4., 12., direction, thickness).unwrap();
+                let Feature::Boolean { body: tool, .. } = &cut else {
+                    panic!("Expected a slot cutting tool");
+                };
+                let removed = panel
+                    .with_feature(Feature::Boolean {
+                        op: BooleanOp::Intersect,
+                        body: tool.clone(),
+                    })
+                    .unwrap();
+                let slotted = panel.with_feature(cut).unwrap();
+                let lost = volume(&kernel, &panel) - volume(&kernel, &slotted);
+                let expected = ((12. - 4.) * 4. + PI * 2_f64.powi(2)) * thickness;
+                assert!(
+                    (lost - expected).abs() < 0.005 * expected,
+                    "{lost} vs {expected}"
+                );
+
+                let evaluated = kernel.evaluate(&removed);
+                let mesh = &evaluated.as_ref().as_ref().unwrap().mesh.mesh;
+                let mut low = DVec3::splat(f64::INFINITY);
+                let mut high = DVec3::splat(f64::NEG_INFINITY);
+                // Measure the removed material in the panel's own frame.
+                for vertex in &mesh.vertices {
+                    let local = rotation.inverse() * (vec(*vertex) - centre);
+                    low = low.min(local);
+                    high = high.max(local);
+                }
+                let expected_low = DVec3::new(offset[0] - half[0], offset[1] - half[1], -thickness);
+                let expected_high = DVec3::new(offset[0] + half[0], offset[1] + half[1], 0.);
+                assert!(
+                    low.abs_diff_eq(expected_low, 0.02),
+                    "{angle} {direction:?}: {low}"
+                );
+                assert!(
+                    high.abs_diff_eq(expected_high, 0.02),
+                    "{angle} {direction:?}: {high}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mounting_slot_rejects_invalid_dimensions_and_offsets() {
+        let face = floor();
+        let slot = |at, width, length, depth| {
+            mounting_slot(&face, at, width, length, SlotDirection::Horizontal, depth)
+        };
+        assert!(slot([0., 0.], 0., 12., 2.).is_err());
+        assert!(slot([0., 0.], 4., 4., 2.).is_err());
+        assert!(slot([0., 0.], 4., f64::INFINITY, 2.).is_err());
+        assert!(slot([23., 0.], 4., 12., 2.).is_err());
+        assert!(slot([0., f64::NAN], 4., 12., 2.).is_err());
+        assert!(slot([0., 0.], 4., 12., 0.).is_err());
     }
 }
