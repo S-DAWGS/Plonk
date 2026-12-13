@@ -561,6 +561,7 @@ pub enum Request {
     ExportSketchSvg,
     ExportDrillTemplate,
     ExportHoleCoordinatesCsv,
+    ExportSketchSvg,
     CommandPalette,
     Simulation,
     ExplodedView,

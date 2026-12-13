@@ -11,6 +11,7 @@ pub enum FileCommand {
     ExportDxf,
     ExportSketchSvg,
     ExportDrillTemplate,
+    ExportSketchSvg,
     ImportDxf,
     ImportCsv,
     ImportSvg,
@@ -218,6 +219,7 @@ impl RecentMenu {
                     target,
                 );
                 send!(drill_template, c"setHidden:" => (), true => bool);
+                add(send!(export, c"submenu" => Object), "Sketch outline as SVG…", "", 13, target);
                 add(
                     send!(export, c"submenu" => Object),
                     "KiCad Board…",

@@ -64,6 +64,7 @@ While a sketch tool is active, the tool panel lists the area and perimeter of ea
 | Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
 | Export body name manifest | File → Export → Body name manifest (CSV) | Save a CSV listing each visible body’s stable number and name, including names with commas, quotes or Unicode. |
 | Export sketch profile | Select a curve in the sketch, then choose **File → Export → Sketch as SVG…** | Saves that closed profile as SVG with millimetre dimensions at 1:1 scale. Also available in ⌘K as **Export sketch as SVG**. |
+| Export sketch outline | Select a curve in a sketch, then File → Export → Sketch outline as SVG… | Saves closed sketch contours as a 1:1 SVG with millimetre dimensions. Open contours are skipped. |
 | Inspect print layers | Slice & Export → Preview → Slice preview | Click **First layer** to jump to the bottom, or choose a layer with the slider and tick **This layer only** to isolate its toolpaths. **Print Z** shows the nozzle height in millimetres. |
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
 | Check bed clearance | 3D Print → Prepare | Select a printer bed to see the smallest edge margin for the centered print. A zero margin touches an edge; a negative margin means the part exceeds the bed. |
