@@ -80,6 +80,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuImportScan = 26,
     PlonkMenuExport3mf = 27,
     PlonkMenuCustomiseToolbar = 28,
+    PlonkMenuKeyboardShortcuts = 57,
     PlonkMenuExportRender = 29,
     PlonkMenuViewTop = 30,
     PlonkMenuViewBottom = 31,
@@ -192,6 +193,7 @@ void cascade_install_menu(void) {
     snap = command(view, @"Snap to Grid", @"", 0, PlonkMenuToggleSnap);
     command(view, @"Reset View", @"", 0, PlonkMenuResetView);
     command(view, @"Customise Toolbar…", @"", 0, PlonkMenuCustomiseToolbar);
+    command(view, @"Keyboard Shortcuts…", @"", 0, PlonkMenuKeyboardShortcuts);
     NSMenu *camera = [[NSMenu alloc] initWithTitle:@"Camera"];
     NSMenuItem *cameraItem = [[NSMenuItem alloc] initWithTitle:@"Camera" action:nil keyEquivalent:@""];
     cameraItem.submenu = camera;

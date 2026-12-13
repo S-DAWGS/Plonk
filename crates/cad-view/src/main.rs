@@ -6,6 +6,7 @@ mod board;
 mod board_editor;
 mod camera;
 mod commands;
+mod shortcuts;
 mod diagnostics;
 mod display;
 mod display_mesh;
@@ -305,6 +306,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut constraint_panel = constraints::Panel::default();
     let mut shelf = toolbox::Shelf::default();
     let mut render_panel = render_studio::Panel::default();
+    let mut shortcut_panel = shortcuts::Panel::load();
+    let mut key_pending: Option<Action> = None;
     let mut threads = threads::Panel::default();
     let mut scans = scan::Scans::default();
     let mut mode = Mode::default();
@@ -537,6 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
                 Menu::CustomiseToolbar => shelf.customising = true,
                 Menu::ExportRender => render_panel.open = true,
+                Menu::KeyboardShortcuts => shortcut_panel.open = true,
                 Menu::EngineOcct | Menu::EnginePlop => {
                     let engine = if command == Menu::EnginePlop {
                         cad_plop::Engine::Plop
@@ -1113,6 +1117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 if !response.consumed
                     && !palette.is_open()
+                    && !shortcut_panel.recording()
                     && held.alt_key()
                     && !held.super_key()
                     && !held.control_key()
@@ -1174,7 +1179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if held.super_key() && key.eq_ignore_ascii_case("k") {
                     gesture = None;
                     palette.toggle();
-                } else if !palette.is_open() && !response.consumed {
+                } else if !palette.is_open() && !response.consumed && !shortcut_panel.recording() {
                     if animator.open && !held.super_key() {
                         if key == " " {
                             animator.toggle_play(&doc, ctx.input(|input| input.time));
@@ -1220,6 +1225,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.request_redraw();
                         return;
                     }
+                    // The user's own shortcuts come first, then the defaults.
+                    let user_key = if held.alt_key() {
+                        use winit::keyboard::PhysicalKey;
+                        match event.physical_key {
+                            PhysicalKey::Code(code) => {
+                                let name = format!("{code:?}");
+                                name.strip_prefix("Key")
+                                    .or_else(|| name.strip_prefix("Digit"))
+                                    .map(str::to_string)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let user_combo = shortcuts::Combo::new(
+                        user_key.as_deref().unwrap_or(key),
+                        held.super_key(),
+                        held.shift_key(),
+                        held.alt_key(),
+                    );
+                    if let Some(action) = shortcut_panel.map().lookup_user(&user_combo) {
+                        key_pending = Some(action);
+                        window.request_redraw();
+                        return;
+                    }
                     let new_mode = match (held.super_key(), key) {
                         (false, "1") => Some(Mode::Sketch),
                         (false, "2") => Some(Mode::Edge),
@@ -1231,6 +1262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         change_mode(&mut mode, new_mode, &mut modeling, &mut inspector, &doc);
                     } else if let Some(action) =
                         commands::shortcut(key, held.super_key(), held.shift_key())
+                            .filter(|action| !shortcut_panel.map().overridden(*action))
                     {
                         execute(
                             action,
@@ -1341,6 +1373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     theme::colours::editor(ctx);
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
+                    shortcut_panel.ui(ctx);
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.
                     if let Some(job) = render_panel.take_job() {
@@ -1654,7 +1687,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let palette_was_open = palette.is_open();
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick);
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take());
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
@@ -1760,6 +1793,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = display_mode.next();
                     } else if action == Action::CustomiseToolbar {
                         shelf.customising = true;
+                    } else if action == Action::KeyboardShortcuts {
+                        shortcut_panel.open = true;
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -2534,7 +2569,7 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::KeyboardShortcuts | Action::ExportRender => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

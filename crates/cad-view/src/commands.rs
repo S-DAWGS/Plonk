@@ -63,6 +63,7 @@ pub enum Action {
     Text,
     TestKit,
     CustomiseToolbar,
+    KeyboardShortcuts,
     ExportRender,
     Snapshot,
     Obj,
@@ -285,6 +286,7 @@ const COMMANDS: &[Command] = &[
     command(Text, "Add text", "", "emboss engrave letters label words logo name font"),
     command(ExportRender, "Export render (PNG)…", "", "picture image png logo render screenshot studio"),
     command(CustomiseToolbar, "Customise toolbar", "", "toolbar tools shelf pin buttons size position"),
+    command(KeyboardShortcuts, "Keyboard Shortcuts…", "", "keys keyboard bindings hotkeys shortcut customise rebind"),
     command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
@@ -406,6 +408,23 @@ const fn command(
 }
 
 /// The bundled UI font has no Shift glyph. Key matching keeps the compact token.
+/// One command as the shortcut list sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Info {
+    pub action: Action,
+    pub title: &'static str,
+    pub keys: &'static str,
+    pub keywords: &'static str,
+}
+
+/// Every command in the palette, in palette order.
+pub fn all() -> Vec<Info> {
+    COMMANDS
+        .iter()
+        .map(|c| Info { action: c.action, title: c.title, keys: c.keys, keywords: c.keywords })
+        .collect()
+}
+
 pub fn shortcut_label(keys: &str) -> String {
     keys.replace('⇧', "Shift+")
 }
