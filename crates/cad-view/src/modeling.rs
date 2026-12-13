@@ -1479,7 +1479,11 @@ impl Modeling {
                 && doc.index_of(id).is_some()
             {
                 return (
-                    doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+                    doc.ids()
+                        .zip(doc.bodies())
+                        .filter(|&(id, _)| doc.is_body_shown(id))
+                        .map(|(id, body)| (id, body.clone()))
+                        .collect(),
                     Some((id, offset)),
                 );
             }

@@ -177,6 +177,22 @@ impl Inspector {
         body.resized(size)
     }
 
+    /// The bodies to draw: only the shown ones are copied, with the dimension
+    /// preview substituted for the selected body.
+    pub fn shown_preview(&self, doc: &Document) -> Vec<(BodyId, Body)> {
+        let selected = self.index(doc);
+        doc.ids()
+            .zip(doc.bodies())
+            .filter(|&(id, _)| doc.is_body_shown(id))
+            .map(|(id, body)| {
+                let candidate = (selected.is_some() && selected == doc.index_of(id))
+                    .then(|| self.candidate(body).ok())
+                    .flatten();
+                (id, candidate.unwrap_or_else(|| body.clone()))
+            })
+            .collect()
+    }
+
     pub fn preview(&self, doc: &Document) -> Vec<Body> {
         let mut bodies = doc.bodies().to_vec();
         if let Some(index) = self.index(doc) {
