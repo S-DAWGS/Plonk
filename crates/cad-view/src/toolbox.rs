@@ -678,7 +678,7 @@ pub fn delete_layout(dir: &std::path::Path, name: &str) -> Result<(), String> {
 }
 
 /// Read a layout file someone shared, and keep a copy in `dir` under `name`
-/// (the file's own name unless that is a built-in, then "<name> copy").
+/// (the file's own name unless that is a built-in, then `<name> copy`).
 pub fn import_layout(dir: &std::path::Path, file: &std::path::Path) -> Result<String, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("Can't read that file: {e}"))?;
     let settings = Settings::parse_strict(&text).map_err(|why| format!("Not imported: {why}"))?;

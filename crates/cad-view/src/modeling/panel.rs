@@ -1204,8 +1204,7 @@ mod tests {
             Curve::Line { a: [20., 0., 0.], b: [22., 0., 0.] },
         ]).unwrap();
         let kernel = OcctKernel::default();
-        let mut model = Modeling::default();
-        model.tool = Tool::SketchLine { plane: None };
+        let mut model = Modeling { tool: Tool::SketchLine { plane: None }, ..Modeling::default() };
         let frame = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); });
         });

@@ -189,7 +189,7 @@ fn read_dxf_for_layer(text: &str, scale_override: Option<f64>, selected_layer: O
     while index < entities.len() {
         let e = &entities[index];
         index += 1;
-        let include = selected_layer.map_or(true, |layer| e.layer() == layer);
+        let include = selected_layer.is_none_or(|layer| e.layer() == layer);
         if !include {
             if e.kind == "POLYLINE" {
                 while index < entities.len() && entities[index].kind == "VERTEX" { index += 1; }

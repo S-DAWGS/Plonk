@@ -42,7 +42,7 @@ pub fn write_profile_svg(loops: &[Vec<Curve>], normal: Point) -> Result<(String,
         if let Curve::Circle { centre, radius, .. } = *first {
             let (cx, cy0) = y(centre);
             let cy = cy0 + radius;
-            let _ = write!(out, "  <path d=\"M {} {} A {radius} {radius} 0 1 0 {} {} A {radius} {radius} 0 1 0 {} {} Z\" fill=\"none\" stroke=\"black\" stroke-width=\"0.1\"/>\n", cx+radius, cy, cx-radius, cy, cx+radius, cy);
+            let _ = writeln!(out, "  <path d=\"M {} {} A {radius} {radius} 0 1 0 {} {} A {radius} {radius} 0 1 0 {} {} Z\" fill=\"none\" stroke=\"black\" stroke-width=\"0.1\"/>", cx+radius, cy, cx-radius, cy, cx+radius, cy);
             continue;
         }
         let start = match *first {

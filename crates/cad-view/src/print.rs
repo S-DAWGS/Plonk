@@ -1328,7 +1328,7 @@ impl Panel {
             let [x, y] = baseline.input.tilt;
             ui.strong("Pinned slice");
             ui.weak(format!("{} · {} · Supports {} · Tilt X {} / Y {}",
-                profile.material().name, profile.quality().name, profile.supports.label(), crate::units::deg(f64::from(x)), crate::units::deg(f64::from(y))));
+                profile.material().name, profile.quality().name, profile.supports.label(), crate::units::deg(x), crate::units::deg(y)));
             ui.label(format!("{} · {:.2} g total · {:.2} g support",
                 duration(baseline.summary.seconds), baseline.summary.filament_g, baseline.summary.support_g));
             if let Some((_, _, summary)) = slice {

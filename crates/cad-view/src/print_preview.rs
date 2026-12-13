@@ -362,7 +362,11 @@ pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> 
     (out, every)
 }
 
+/// Bodies, scene signature and the coloured segments the overhang map was built from.
+type OverhangMap = (Vec<BodyId>, u64, Vec<([[f64; 3]; 2], crate::overhang::Class)>);
+
 /// The preview's state, kept by the Slice & Export panel.
+
 #[derive(Default)]
 pub struct Preview {
     pub layer_lines: bool,
@@ -372,7 +376,7 @@ pub struct Preview {
     pub overhang_limit: f64,
     /// Last summary for the map.
     pub overhang_summary: crate::overhang::Summary,
-    map: Option<(Vec<BodyId>, u64, Vec<([[f64; 3]; 2], crate::overhang::Class)>)>,
+    map: Option<OverhangMap>,
     /// Show where supports would go, as pillars under the overhangs.
     pub supports: bool,
     /// Rough support plastic for the shown bodies as they sit now (mm³).
@@ -551,7 +555,7 @@ impl Preview {
 #[cfg(test)]
 pub fn body_triangles(kernel: &dyn Plop, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
     let mesh = Shown(kernel).shared_mesh(body);
-    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i as usize])).collect()
+    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect()
 }
 
 #[cfg(test)]

@@ -169,7 +169,7 @@ pub fn heat_field(input: &HeatFieldInput) -> Vec<Missing> {
             out.push(m);
         }
     }
-    if !(input.wall_w_mk > 0.) {
+    if input.wall_w_mk.is_nan() || input.wall_w_mk <= 0. {
         out.push(
             Missing::need("Set the wall material")
                 .with("Use PLA", Fix::SetWallConductivity(DEFAULT_WALL_W_MK)),

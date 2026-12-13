@@ -107,10 +107,10 @@ pub fn net_loads(schematic: &Schematic, report: &Report) -> Vec<NetLoad> {
         } else if counted.insert((row.net.clone(), symbol.reference.clone())) {
             let Some(part) = report.part(&symbol.reference) else { continue };
             entry.amps += part.amps.max(0.);
-            if library::info_for(&symbol.part).and_then(|i| i.ratings.amps).is_none() {
-                if !entry.unrated_parts.contains(&symbol.reference) {
-                    entry.unrated_parts.push(symbol.reference.clone());
-                }
+            if library::info_for(&symbol.part).and_then(|i| i.ratings.amps).is_none()
+                && !entry.unrated_parts.contains(&symbol.reference)
+            {
+                entry.unrated_parts.push(symbol.reference.clone());
             }
         }
     }
@@ -262,7 +262,7 @@ fn decoupling_findings(schematic: &Schematic) -> Vec<Finding> {
     let is_ground = |name: &str| matches!(name.to_ascii_uppercase().as_str(), "GND" | "GROUND" | "VSS");
     let is_supply = |name: &str| {
         let name = name.to_ascii_uppercase();
-        is_ground(&name) == false
+        !is_ground(&name)
             && (name == "VCC" || name == "VDD" || name == "VIN" || name == "VBUS" || name == "3V3" || name == "V+" || name == "+V"
                 || name.ends_with('V') || name.starts_with("VCC") || name.starts_with("VDD"))
     };

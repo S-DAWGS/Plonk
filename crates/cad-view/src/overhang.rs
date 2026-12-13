@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn the_threshold_moves_the_colours() {
         // 50° from vertical: yellow at 45, green at 60.
-        let n = [0., (40f64).to_radians().sin() * -1., 0.];
+        let n = [0., -(40f64).to_radians().sin(), 0.];
         let _ = n;
         let n = slope(40.); // 50° from vertical
         assert_eq!(classify(n, false, 45.), Class::Borderline);

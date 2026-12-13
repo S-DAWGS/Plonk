@@ -42,8 +42,8 @@ pub fn read_excellon(text: &str) -> Result<ExcellonImport, String> {
             }
             continue;
         }
-        if upper.starts_with("T") {
-            let digits: String = upper[1..].chars().take_while(char::is_ascii_digit).collect();
+        if let Some(rest) = upper.strip_prefix('T') {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             let number: u32 = digits.parse().map_err(|_| format!("Invalid tool declaration: {line}"))?;
             if let Some(cpos) = upper.find('C') {
                 let diameter: f64 = upper[cpos + 1..].parse().map_err(|_| format!("Invalid tool diameter: {line}"))?;

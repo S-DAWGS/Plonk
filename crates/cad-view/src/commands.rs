@@ -604,7 +604,7 @@ pub fn layout_commands<'a>(names: &[String], query: &str) -> Vec<(String, &'a st
 
 #[derive(Default)]
 pub struct Palette {
-    /// Names of the toolbar layouts, listed as "Layout: <name>".
+    /// Names of the toolbar layouts, listed as `Layout: <name>`.
     pub layouts: Vec<String>,
     open: bool,
     first_frame: bool,

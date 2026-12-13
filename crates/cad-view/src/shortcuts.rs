@@ -545,7 +545,7 @@ mod tests {
         let (again, notes) = Map::parse(&map.format());
         assert!(notes.is_empty());
         assert_eq!(map, again);
-        assert!(map.format().contains("Export STL…") == false);
+        assert!(!map.format().contains("Export STL…"));
     }
 
     #[test]
@@ -639,9 +639,7 @@ mod tests {
     #[test]
     fn window_draws_without_a_panic() {
         let ctx = egui::Context::default();
-        let mut panel = Panel::default();
-        panel.open = true;
-        panel.recording = Some("Line");
+        let mut panel = Panel { open: true, recording: Some("Line"), ..Panel::default() };
         let _ = ctx.run(egui::RawInput::default(), |ctx| panel.ui(ctx));
         assert!(panel.recording());
     }

@@ -127,7 +127,7 @@ mod tests {
     fn mm_smart_decimals() {
         assert_eq!(mm(12.5), "12.5 mm");
         assert_eq!(mm(12.0), "12 mm");
-        assert_eq!(mm(3.14159), "3.14 mm");
+        assert_eq!(mm(3.14259), "3.14 mm");
         assert_eq!(mm(3.0), "3 mm");
         assert_eq!(mm(99.96), "100 mm"); // rounds at the 1 dp step first
         assert_eq!(mm(250.4), "250 mm");

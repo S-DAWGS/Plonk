@@ -372,14 +372,9 @@ mod tests {
         let ctx = Context::default();
         let mut grid = false;
         let mut snap = Snap { on: false, step: 5., shift: false };
-        let mut shelf = Toolbar::default();
-        shelf.place = Place::Left;
-        shelf.length = 3;
-        let mut profile = PrintProfile::default();
-        profile.material = 1;
-        profile.supports = Supports::Everywhere;
-        let mut cost = CostSettings::default();
-        cost.price_per_kg = 99.;
+        let mut shelf = Toolbar { place: Place::Left, length: 3, ..Toolbar::default() };
+        let mut profile = PrintProfile { material: 1, supports: Supports::Everywhere, ..PrintProfile::default() };
+        let mut cost = CostSettings { price_per_kg: 99., ..CostSettings::default() };
         let mut live = Live {
             grid: &mut grid,
             snap: &mut snap,
