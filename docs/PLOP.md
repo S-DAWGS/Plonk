@@ -74,8 +74,17 @@ First slice (done):
   Plonk's application data folder (`cad-view/src/engine_setting.rs`); a
   missing or unknown file means Open CASCADE. Switching makes a fresh kernel,
   so no mesh from the other engine stays cached.
-- The main viewport draws through `Shown`. Every other caller still uses
+- The main viewport draws through `Shown`. Most other callers still use
   `OcctKernel` directly.
+- Second slice (done): `flow.rs` (airflow lanes), `align.rs`, `print_preview.rs`
+  and `modeling/insert_ui.rs` now take `&dyn Plop` and read meshes through
+  `Plop::mesh` or `Shown`. They no longer name OCCT outside their tests. The
+  trait did not need widening.
+- Ratchet: `direct_open_cascade_uses_in_cad_view_do_not_grow`
+  (`cad-view/src/plop_seam_tests.rs`) counts source lines in `cad-view` that
+  name `cad_occt` or `OcctKernel`. It was 362 before this slice and is 354
+  now, in 50 files (most are tests and code that still needs `evaluate`
+  facts, edges or editing calls). The number may only go down.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

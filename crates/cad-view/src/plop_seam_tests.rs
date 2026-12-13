@@ -360,3 +360,39 @@ fn edits_undo_redo_and_another_scene_show_current_geometry() {
         same_mesh(&shown.shared_mesh(body), &fresh(body)).unwrap();
     }
 }
+
+/// Lines in `cad-view` source (this file excluded) that name Open CASCADE
+/// directly: `cad_occt` paths or `OcctKernel`. Step 1 of `docs/PLOP.md` moves
+/// the UI onto `Plop`, so this number may only go down. When you move more
+/// code, lower it; never raise it.
+const DIRECT_OCCT_LINES: usize = 354;
+
+fn count_direct_occt_lines(dir: &Path) -> usize {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            total += count_direct_occt_lines(&path);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("plop_seam_tests.rs") {
+            total += std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("cad_occt") || l.contains("OcctKernel"))
+                .count();
+        }
+    }
+    total
+}
+
+#[test]
+fn direct_open_cascade_uses_in_cad_view_do_not_grow() {
+    let found = count_direct_occt_lines(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    assert!(
+        found <= DIRECT_OCCT_LINES,
+        "cad-view names Open CASCADE directly on {found} lines, up from {DIRECT_OCCT_LINES}: go through cad_plop::Plop instead"
+    );
+    assert!(
+        found >= DIRECT_OCCT_LINES,
+        "cad-view now has {found} direct Open CASCADE lines; lower DIRECT_OCCT_LINES from {DIRECT_OCCT_LINES} to {found}"
+    );
+}

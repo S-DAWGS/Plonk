@@ -5,7 +5,7 @@
 //! - a quick warning for overhangs steeper than 45°.
 use crate::camera::{Line, View};
 use cad_model::{BodyId, Document, Tessellator};
-use cad_occt::OcctKernel;
+use cad_plop::{Plop, Shown};
 
 /// What a stretch of extrusion is, from Cura's `;TYPE:` comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -317,13 +317,13 @@ pub fn align(model: Option<([f64; 3], [f64; 3])>, path: &Toolpath) -> [f64; 3] {
 }
 
 /// Every triangle of the bodies being printed, in model space.
-fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Vec<[[f64; 3]; 3]> {
+fn triangles(doc: &Document, kernel: &dyn Plop, ids: &[BodyId]) -> Vec<[[f64; 3]; 3]> {
     let mut out = Vec::new();
     for &id in ids {
         let Some(index) = doc.index_of(id) else {
             continue;
         };
-        let mesh = kernel.shared_mesh(&doc.bodies()[index]);
+        let mesh = Shown(kernel).shared_mesh(&doc.bodies()[index]);
         for t in &mesh.triangles {
             out.push(t.map(|i| mesh.vertices[i]));
         }
@@ -466,7 +466,7 @@ impl Preview {
     }
 
     /// The lines to draw this frame.
-    pub fn lines(&mut self, doc: &Document, kernel: &OcctKernel, ids: &[BodyId], layer_mm: f64, view: View) -> Vec<Line> {
+    pub fn lines(&mut self, doc: &Document, kernel: &dyn Plop, ids: &[BodyId], layer_mm: f64, view: View) -> Vec<Line> {
         if let Some(path) = &self.toolpath {
             return self.toolpath_lines(path, view);
         }
@@ -589,10 +589,14 @@ impl Preview {
 pub fn body_triangles(kernel: &OcctKernel, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
     let mesh = kernel.shared_mesh(body);
     mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect()
+pub fn body_triangles(kernel: &dyn Plop, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
+    let mesh = Shown(kernel).shared_mesh(body);
+    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i as usize])).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     use crate::camera::Camera;
     use cad_model::Body;

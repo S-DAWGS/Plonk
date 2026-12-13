@@ -3,7 +3,7 @@
 //! Sizes come from each body's real shape (its mesh), so fillets and drafts
 //! count. One click is one undo step.
 use cad_model::{BodyId, Document, Motion, Tessellator};
-use cad_occt::OcctKernel;
+use cad_plop::{Plop, Shown};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -76,9 +76,9 @@ pub fn distribute_shifts(boxes: &[Bounds], axis: usize) -> Vec<f64> {
 }
 
 /// A body's real extent, from its mesh (falls back to its own bounds).
-fn bounds(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Option<Bounds> {
+fn bounds(doc: &Document, kernel: &dyn Plop, id: BodyId) -> Option<Bounds> {
     let body = &doc.bodies()[doc.index_of(id)?];
-    let mesh = kernel.shared_mesh(body);
+    let mesh = Shown(kernel).shared_mesh(body);
     if mesh.vertices.is_empty() {
         return Some(body.bounds());
     }
@@ -144,7 +144,7 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         ids: &[BodyId],
     ) -> bool {
         // Circuit board pieces move with their board, and locked bodies not at all.
@@ -240,6 +240,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Body;
 

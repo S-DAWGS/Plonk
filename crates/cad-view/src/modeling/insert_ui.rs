@@ -14,7 +14,7 @@ impl Modeling {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         place: HolePlacement,
     ) {
         ui.horizontal(|ui| {
@@ -88,7 +88,7 @@ impl Modeling {
 
     /// The wall check for an insert hole at `place`, cached until the hole
     /// moves or changes size.
-    pub(super) fn insert_wall(&mut self, doc: &Document, kernel: &OcctKernel, place: HolePlacement) -> Option<Check> {
+    pub(super) fn insert_wall(&mut self, doc: &Document, kernel: &dyn cad_plop::Plop, place: HolePlacement) -> Option<Check> {
         let insert = INSERTS[self.insert?];
         let c = place.centre();
         let key = [
@@ -104,7 +104,7 @@ impl Modeling {
             }
         }
         let body = &doc.bodies()[doc.index_of(place.id)?];
-        let mesh = kernel.shared_mesh(body);
+        let mesh = cad_plop::Shown(kernel).shared_mesh(body);
         let check = inserts::check(&mesh, c, place.inward(), self.insert_hole, insert.depth());
         self.insert_check = Some((place.id, key, check));
         Some(check)

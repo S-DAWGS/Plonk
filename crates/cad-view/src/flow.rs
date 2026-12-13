@@ -7,6 +7,7 @@ use crate::{
 use cad_model::{Body, BodyId, Document, Point};
 use cad_occt::OcctKernel;
 use cad_sim::external::fan_sweep_l_min;
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 use glam::DVec3;
 
@@ -336,7 +337,7 @@ impl Preview {
     pub fn lines(
         &mut self,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         view: View,
         time: f64,
     ) -> Vec<Line> {
@@ -362,11 +363,9 @@ impl Preview {
             let direction = inlet.direction();
             let scene: Vec<_> = bodies().map(|(id, body)| (id, body.clone())).collect();
             for (_, body) in &scene {
-                let evaluated = kernel.evaluate(body);
-                let Ok(solid) = evaluated.as_ref() else {
+                let Ok(mesh) = kernel.mesh(body) else {
                     continue;
                 };
-                let mesh = &solid.mesh.mesh;
                 for indices in &mesh.triangles {
                     let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
                     for (start, stop) in &mut lanes {
@@ -490,6 +489,7 @@ fn default_inlet(doc: &Document, selected: Option<BodyId>) -> Inlet {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]
