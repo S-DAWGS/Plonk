@@ -98,6 +98,11 @@ while testing. Parts the test can't model yet are listed on their card as
 battery capacity (mAh) and how much of the time the circuit is on (%) to see
 roughly how long it runs, like "About 18 h (110 mA average)".
 
+The test also estimates load current by net from its simulated part currents
+and compares it with a supply's known current rating. Parts without a known
+current rating are named in the summary; unknown ratings are not guessed.
+This is a steady-state estimate, not a motor startup or stall-current check.
+
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).

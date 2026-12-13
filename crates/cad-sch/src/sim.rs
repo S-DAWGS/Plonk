@@ -48,6 +48,45 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
+/// Estimated current on a named net, using the simulated current of each
+/// connected part. A missing rating is kept visible instead of guessed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetLoad {
+    pub net: String,
+    pub amps: f64,
+    pub unrated_parts: Vec<String>,
+    pub supply_rating_amps: Option<f64>,
+}
+
+/// Group simulated part currents by schematic net and compare them with any
+/// supply current rating carried by a supply part on that net.
+pub fn net_loads(schematic: &Schematic, report: &Report) -> Vec<NetLoad> {
+    let mut loads: BTreeMap<String, NetLoad> = BTreeMap::new();
+    let mut counted = BTreeSet::new();
+    for row in schematic.wiring_table() {
+        let Some(symbol) = schematic.symbols.iter().find(|s| s.reference == row.part || format!("{} (off board)", s.reference) == row.part) else { continue };
+        let entry = loads.entry(row.net.clone()).or_insert_with(|| NetLoad {
+            net: row.net.clone(),
+            amps: 0.,
+            unrated_parts: Vec::new(),
+            supply_rating_amps: None,
+        });
+        let is_supply = matches!(symbol.part.as_str(), "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12");
+        if is_supply {
+            entry.supply_rating_amps = library::info_for(&symbol.part).and_then(|i| i.ratings.amps);
+        } else if counted.insert((row.net.clone(), symbol.reference.clone())) {
+            let Some(part) = report.part(&symbol.reference) else { continue };
+            entry.amps += part.amps.max(0.);
+            if library::info_for(&symbol.part).and_then(|i| i.ratings.amps).is_none() {
+                if !entry.unrated_parts.contains(&symbol.reference) {
+                    entry.unrated_parts.push(symbol.reference.clone());
+                }
+            }
+        }
+    }
+    loads.into_values().collect()
+}
+
 impl Report {
     pub fn worst(&self) -> Level {
         self.findings
@@ -1627,6 +1666,28 @@ mod tests {
     fn label(s: &mut Schematic, reference: &str, number: &str, net: &str) {
         let at = pin(s, reference, number);
         s.labels.insert(at, net.into());
+    }
+
+    #[test]
+    fn net_loads_group_parts_keep_missing_ratings_and_flag_supply_overload() {
+        let mut s = Schematic::default();
+        s.place("USB_C_Power", [0, 0]).unwrap();
+        s.place("C_0805", [40, 0]).unwrap();
+        label(&mut s, "J1", "A9", "5V");
+        label(&mut s, "C1", "1", "5V");
+        label(&mut s, "C1", "2", "GND");
+        let mut report = Report::default();
+        report.parts.push(PartResult { reference: "C1".into(), level: Level::Good, summary: "2 A".into(), amps: 2., watts: 10. });
+        let loads = net_loads(&s, &report);
+        let five = loads.iter().find(|l| l.net == "5V").unwrap();
+        assert_eq!(five.amps, 2.);
+        assert_eq!(five.supply_rating_amps, Some(3.));
+        assert!(five.unrated_parts.contains(&"C1".to_string()));
+        report.parts[0].amps = 4.;
+        let overloaded = net_loads(&s, &report);
+        let five = overloaded.iter().find(|l| l.net == "5V").unwrap();
+        assert!(five.amps > five.supply_rating_amps.unwrap());
+        assert_eq!(overloaded.iter().find(|l| l.net == "GND").unwrap().amps, 4.);
     }
 
     #[test]

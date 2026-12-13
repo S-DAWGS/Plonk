@@ -1558,6 +1558,20 @@ impl Editor {
                     );
                 });
                 ui.label(sim::battery_life(supply, self.battery_mah, self.duty_percent));
+                for load in sim::net_loads(&self.design, report) {
+                    let mut line = format!("{} load: {}", load.net, sim::amps_text(load.amps));
+                    if let Some(max) = load.supply_rating_amps {
+                        line.push_str(&format!(" / {} supply rating", sim::amps_text(max)));
+                        if load.amps > max {
+                            ui.colored_label(RED, format!("⚠ {line} (over rating)"));
+                            continue;
+                        }
+                    }
+                    if !load.unrated_parts.is_empty() {
+                        line.push_str(&format!(" · current rating unknown for {}", load.unrated_parts.join(", ")));
+                    }
+                    ui.weak(line);
+                }
                 egui::ScrollArea::vertical()
                     .id_source("circuit-test")
                     .max_height(260.)
