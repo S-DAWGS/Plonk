@@ -319,3 +319,6 @@ Use **Drip lip** from the Solid tools to preview a simple constant-thickness pro
 ## What each simulation assumes
 
 Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).
+## Inspector groups
+
+The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown. Click **Pin** on a group to keep it showing even when it's empty. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.
