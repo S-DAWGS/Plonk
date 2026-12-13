@@ -154,3 +154,13 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+## Estimate enclosure cooling
+
+In the heat estimate panel, enter the fan's rated airflow and the low and high
+vent areas. **Estimated fan flow** applies a simple vent-area heuristic: the
+combined opening area is treated as supporting air at 2 m/s, and the estimate
+is capped at the fan's rating. Small vents can therefore lower the cooling
+estimate even when the fan rating is high. This is a rough sizing aid; real
+airflow also depends on vent shape, filters, grilles and the fan's pressure
+curve.
