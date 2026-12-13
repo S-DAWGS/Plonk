@@ -65,6 +65,104 @@ impl Panel {
     }
 }
 
+impl Panel {
+    /// The solved field as a saveable sheet; none until it has run.
+    pub(super) fn sheet(
+        &self,
+        doc: &Document,
+        verdict: Option<&crate::sim_hub::Verdict>,
+    ) -> Option<crate::sim_export::Sheet> {
+        let result = self.result.as_ref()?.as_ref().ok()?;
+        let owner_name = |owner: usize| match self.scene.get(owner.wrapping_sub(1)) {
+            Some((id, _)) if owner > 0 => doc.body_info(*id).name,
+            _ => "Air".into(),
+        };
+        let watts: Vec<(String, f64)> = self
+            .scene
+            .iter()
+            .filter_map(|(id, _)| Some((doc.body_info(*id).name, *self.watts.get(id)?)))
+            .filter(|(_, w)| *w > 0.)
+            .collect();
+        Some(field_sheet(
+            result,
+            self.ambient,
+            self.conductivity,
+            self.pcb_conductivity,
+            self.resolution,
+            &watts,
+            &owner_name,
+            self.probe,
+            verdict,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field_sheet(
+    result: &ResultField,
+    ambient_c: f64,
+    wall_w_mk: f64,
+    pcb_w_mk: f64,
+    resolution: usize,
+    watts: &[(String, f64)],
+    owner_name: &dyn Fn(usize) -> String,
+    probe: Option<[usize; 3]>,
+    verdict: Option<&crate::sim_hub::Verdict>,
+) -> crate::sim_export::Sheet {
+    use crate::sim_export::{num, ramp_legend, Sheet};
+    let field = &result.field;
+    let lowest = field.temperature_c.iter().copied().fold(f32::INFINITY, f32::min);
+    let hottest = field.temperature_c[cell_index(field, field.hottest_cell)];
+    let [hx, hy, hz] = result.grid.center_mm(field.hottest_cell).to_array();
+    let mut sheet = Sheet::new("Heat field")
+        .input("Room temperature", ambient_c, 1, "°C")
+        .input("Wall conductivity", wall_w_mk, 3, "W/m·K")
+        .input("Circuit board conductivity", pcb_w_mk, 3, "W/m·K")
+        .input("Grid resolution", resolution as f64, 0, "cells");
+    for (name, w) in watts {
+        sheet = sheet.input(&format!("Power: {name}"), *w, 2, "W");
+    }
+    sheet = sheet
+        .result("Hottest point", f64::from(hottest), 1, "°C")
+        .result("Hottest point X", hx, 1, "mm")
+        .result("Hottest point Y", hy, 1, "mm")
+        .result("Hottest point Z", hz, 1, "mm")
+        .result("Coolest point", f64::from(lowest), 1, "°C")
+        .result("Heat escaping through vents", field.vent_heat_w, 2, "W")
+        .result("Solver steps", f64::from(field.steps), 0, "")
+        .result("Still changing per check", f64::from(field.residual_c), 3, "°C")
+        .result_text("Settled", if field.converged { "yes" } else { "no" })
+        .verdict(verdict)
+        .legend(ramp_legend(
+            "Temperature",
+            crate::units::celsius(f64::from(lowest)),
+            crate::units::celsius(f64::from(hottest)),
+            |t| {
+                let c = heat_color(t);
+                [c.r(), c.g(), c.b()]
+            },
+        ));
+    let mut rows: Vec<Vec<String>> = field
+        .owners
+        .iter()
+        .map(|o| vec![format!("Mean and peak: {}", owner_name(o.owner)), String::new(), String::new(), String::new(), num(o.mean_c, 1), num(o.max_c, 1)])
+        .collect();
+    let cell_row = |label: &str, cell: [usize; 3]| {
+        let [x, y, z] = result.grid.center_mm(cell).to_array();
+        vec![label.to_string(), num(x, 1), num(y, 1), num(z, 1), num(f64::from(field.temperature_c[cell_index(field, cell)]), 1), String::new()]
+    };
+    rows.push(cell_row("Hottest point", field.hottest_cell));
+    if let Some(cell) = probe {
+        rows.push(cell_row("Pinned probe", cell));
+    }
+    sheet = sheet.points(
+        "Points and bodies",
+        &["Point", "X (mm)", "Y (mm)", "Z (mm)", "Temperature or mean (°C)", "Peak (°C)"],
+        rows,
+    );
+    sheet
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -819,5 +917,20 @@ meta 0 1 Heater
         assert!(!output.shapes.is_empty());
         assert_eq!(layer, Some(hot[2]));
         assert_eq!(probe, Some(hot));
+
+        let verdict = crate::sim_hub::heat_field_verdict(f64::from(result.field.temperature_c[cell_index(&result.field, hot)]), true);
+        let csv = field_sheet(
+            &result, 30., 0.13, 0.3, 30, &[("Heater".into(), 1.)],
+            &|owner| if owner == 0 { "Air".into() } else { format!("Body {owner}") },
+            Some(hot), Some(&verdict),
+        )
+        .to_csv("Box");
+        assert!(csv.contains("Section,Name,Value,Unit\r\n"));
+        assert!(csv.contains("Input,Power: Heater,1.00,W\r\n"));
+        assert!(csv.contains("Result,Hottest point,"));
+        assert!(csv.contains(",°C\r\n"));
+        assert!(csv.contains("Verdict,"));
+        assert!(csv.contains("Pinned probe,"));
+        assert!(csv.contains("Mean and peak: Air,"));
     }
 }

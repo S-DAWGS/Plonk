@@ -11,6 +11,7 @@ use cad_sim::{elasticity::{rectangular_cantilever_frequency_hz, tipping_angle_de
 use cad_sim::elasticity::ColumnEndCondition;
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
+use crate::sim_export::{self, Exports, Sheet};
 use crate::sim_hub::{self, Sim as Analysis, Verdict};
 
 impl Analysis {
@@ -75,6 +76,10 @@ pub struct Panel {
     pub wind: wind::Panel,
     analysis: Analysis,
     hub: sim_hub::Hub,
+    exports: Exports,
+    scene_name: String,
+    /// Last tipping result: angle (degrees), footprint low and high corner, centre of mass (mm).
+    tipping: Option<(f64, [f64; 3], [f64; 3], [f64; 3])>,
     pub stress: stress::Panel,
     pub heat: thermal::Panel,
     /// The print material (index into `print_profile::MATERIALS`), set by the app.
@@ -109,6 +114,9 @@ impl Default for Panel {
             open: false,
             analysis: Analysis::Wind,
             hub: sim_hub::Hub::default(),
+            exports: Exports::default(),
+            scene_name: String::new(),
+            tipping: None,
             wind: wind::Panel::default(),
             inlet: flow::Preview::default(),
             stress: stress::Panel::default(),
@@ -192,7 +200,7 @@ impl Panel {
                 self.heat_field.show(ui, doc, kernel);
                 self.heat_field.verdict()
             }
-            Analysis::Tipping => tipping_panel(ui, doc, selected, kernel),
+            Analysis::Tipping => tipping_panel(ui, doc, selected, kernel, &mut self.tipping),
             Analysis::Wind => {
                 self.wind
                     .show(ui, doc, kernel, self.inlet.angles(), selected);
@@ -204,10 +212,7 @@ impl Panel {
             }
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Flex => self.flex_controls(ui),
-            Analysis::Buckling => {
-                self.buckling_controls(ui, doc, selected);
-                None
-            }
+            Analysis::Buckling => self.buckling_controls(ui, doc, selected),
             Analysis::Tension => {
                 self.stress.show(ui, doc, kernel);
                 self.stress.verdict()
@@ -222,10 +227,78 @@ impl Panel {
             // These live in other workspaces and have no tab here.
             Analysis::FitCheck | Analysis::Motion | Analysis::Circuit => None,
         };
-        if let Some(verdict) = verdict {
+        if let Some(verdict) = &verdict {
             ui.separator();
             verdict.show(ui);
-            self.hub.record(self.analysis, signature, &verdict);
+            self.hub.record(self.analysis, signature, verdict);
+        }
+        if let Some(sheet) = self.sheet(doc, verdict.as_ref()) {
+            let scene = self.scene_name.clone();
+            self.exports.menu(ui, &sheet, &scene);
+        }
+    }
+
+    /// The scene's file name, used in the default names of saved results.
+    pub fn set_scene_name(&mut self, name: String) {
+        self.scene_name = name;
+    }
+
+    /// A picture the "Save results…" menu asked for, to be drawn by the app.
+    pub fn take_png_request(&mut self) -> Option<sim_export::PngRequest> {
+        self.exports.take_png()
+    }
+
+    pub fn finish_png(&mut self, message: String) {
+        self.exports.message = Some(message);
+    }
+
+    /// What the open tab can save, if it has a result. One line per tab.
+    fn sheet(&self, doc: &Document, verdict: Option<&Verdict>) -> Option<Sheet> {
+        match self.analysis {
+            Analysis::Wind => self.wind.sheet(doc, verdict),
+            Analysis::Inlet => self.inlet.sheet(verdict),
+            Analysis::Tension => self.stress.sheet(verdict),
+            Analysis::Heat => {
+                let material = &crate::print_profile::MATERIALS
+                    [self.material.min(crate::print_profile::MATERIALS.len() - 1)];
+                self.heat.sheet(material, verdict)
+            }
+            Analysis::HeatField => self.heat_field.sheet(doc, verdict),
+            Analysis::Pipe => match &self.flow_preview {
+                Some((case, Ok(result))) if *case == self.pipe_case() => Some(pipe_sheet(case, result, verdict)),
+                _ => None,
+            },
+            Analysis::Flex => flex_sheet(
+                [self.beam_length_mm, self.beam_width_mm, self.beam_thickness_mm],
+                [self.beam_young_mpa, self.beam_density_kg_m3, self.beam_tip_mass_g],
+                verdict,
+            ),
+            Analysis::Buckling => buckling_sheet(
+                self.buckling_length_mm,
+                self.buckling_diameter_mm,
+                self.buckling_young_mpa,
+                self.buckling_ends,
+                verdict,
+            ),
+            Analysis::Tipping => self.tipping.map(|(angle, low, high, com)| tipping_sheet(angle, low, high, com, verdict)),
+            Analysis::FitCheck | Analysis::Motion | Analysis::Circuit => None,
+        }
+    }
+
+    fn pipe_case(&self) -> Pipe {
+        Pipe {
+            diameter_m: self.diameter_mm * 0.001,
+            length_m: self.length_mm * 0.001,
+            fluid: self.fluid,
+            drive: match self.drive {
+                DriveMode::Flow => Drive::FlowRate(self.flow_l_min / 60_000.),
+                DriveMode::Speed => Drive::FlowRate(
+                    self.speed_m_s * std::f64::consts::PI * (self.diameter_mm * 0.0005).powi(2),
+                ),
+                DriveMode::Pressure => Drive::PressureDrop(self.pressure_pa),
+            },
+            rings: self.rings,
+            bends_90: self.bends_90,
         }
     }
 
@@ -296,7 +369,7 @@ impl Panel {
         cad_sim::elasticity::euler_buckling_load_n(length_mm, diameter_mm, young_mpa, ends)
     }
 
-    fn buckling_controls(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) {
+    fn buckling_controls(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) -> Option<Verdict> {
         ui.heading("Euler buckling estimate");
         if let Some(id) = selected {
             ui.label(doc.body_info(id).name);
@@ -326,16 +399,19 @@ impl Panel {
                     ui.selectable_value(&mut self.buckling_ends, condition, label);
                 }
             });
-        match Self::euler_buckling_load_n(
+        let load = Self::euler_buckling_load_n(
             self.buckling_length_mm,
             self.buckling_diameter_mm,
             self.buckling_young_mpa,
             self.buckling_ends,
-        ) {
-            Some(load) if load.is_finite() => ui.strong(format!("Estimated critical load  {:.3} N", load)),
-            _ => ui.colored_label(Color32::LIGHT_RED, "Enter positive finite dimensions and modulus."),
+        )
+        .filter(|load| load.is_finite());
+        match load {
+            Some(load) => ui.strong(format!("Estimated critical load  {:.3} N", load)),
+            None => ui.colored_label(Color32::LIGHT_RED, "Enter positive finite dimensions and modulus."),
         };
         ui.weak("Euler theory ignores imperfections, creep, print anisotropy and material failure.");
+        load.map(buckling_verdict)
     }
 
     fn flow_controls(&mut self, ui: &mut egui::Ui) -> Option<Verdict> {
@@ -396,20 +472,7 @@ impl Panel {
                 ui.end_row();
             });
         ui.weak("Use fluid properties at operating temperature. Each 90° bend adds an estimated K = 0.9 loss.");
-        let case = Pipe {
-            diameter_m: self.diameter_mm * 0.001,
-            length_m: self.length_mm * 0.001,
-            fluid: self.fluid,
-            drive: match self.drive {
-                DriveMode::Flow => Drive::FlowRate(self.flow_l_min / 60_000.),
-                DriveMode::Speed => Drive::FlowRate(
-                    self.speed_m_s * std::f64::consts::PI * (self.diameter_mm * 0.0005).powi(2),
-                ),
-                DriveMode::Pressure => Drive::PressureDrop(self.pressure_pa),
-            },
-            rings: self.rings,
-            bends_90: self.bends_90,
-        };
+        let case = self.pipe_case();
         if ui.button("Run flow preview").clicked() {
             self.flow_preview = Some((case, case.run()));
         }
@@ -498,7 +561,9 @@ fn tipping_panel(
     doc: &Document,
     selected: Option<BodyId>,
     kernel: &OcctKernel,
+    last: &mut Option<(f64, [f64; 3], [f64; 3], [f64; 3])>,
 ) -> Option<Verdict> {
+    *last = None;
     ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");
     ui.label("Ignores desk friction, cable pulls, attached mass and flexibility.");
     crate::sim_setup::show(ui, &crate::sim_setup::tipping(selected.is_some(), true));
@@ -530,6 +595,7 @@ fn tipping_panel(
     }
     match tipping_angle_deg(lower, upper, com) {
         Some(angle) => {
+            *last = Some((angle, lower, upper, com));
             ui.strong(format!("Estimated first tipping angle: {}", crate::units::deg(angle)));
             Some(sim_hub::tipping_verdict(angle))
         }
@@ -538,6 +604,96 @@ fn tipping_panel(
             None
         }
     }
+}
+
+fn buckling_verdict(load_n: f64) -> Verdict {
+    Verdict::new(sim_hub::Level::Ok, format!("OK: Euler estimate buckles at about {load_n:.1} N (an upper bound)"))
+}
+
+fn pipe_sheet(case: &Pipe, result: &PipeResult, verdict: Option<&Verdict>) -> Sheet {
+    let sheet = Sheet::new("Pipe flow")
+        .input("Inside diameter", case.diameter_m * 1000., 3, "mm")
+        .input("Length", case.length_m * 1000., 1, "mm")
+        .input("Fluid density", case.fluid.density_kg_m3, 3, "kg/m³")
+        .input("Fluid viscosity", case.fluid.viscosity_pa_s, 7, "Pa·s")
+        .input("Radial rings", case.rings as f64, 0, "")
+        .input("90° bends", case.bends_90 as f64, 0, "");
+    let sheet = match case.drive {
+        Drive::FlowRate(flow) => sheet.input("Flow rate", flow_m3_s_to_l_min(flow), 5, "L/min"),
+        Drive::PressureDrop(pa) => sheet.input("Pressure drop", pa, 3, "Pa"),
+    };
+    let rings = result.radial_velocity_m_s.len().max(1) as f64;
+    let rows = result
+        .radial_velocity_m_s
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec![i.to_string(), sim_export::num((i as f64 + 0.5) / rings, 4), sim_export::num(*v, 6)])
+        .collect();
+    sheet
+        .result("Pressure drop", result.pressure_drop_pa, 5, "Pa")
+        .result("Pressure drop", pressure_pa_to_kpa(result.pressure_drop_pa), 5, "kPa")
+        .result("Flow rate", flow_m3_s_to_l_min(result.flow_m3_s), 5, "L/min")
+        .result("Reynolds number", result.reynolds, 1, "")
+        .result("Mean velocity", result.mean_velocity_m_s, 5, "m/s")
+        .result("Difference from Hagen–Poiseuille", 100. * result.analytical_relative_error, 4, "%")
+        .verdict(verdict)
+        .points("Axial speed from centre to wall", &["Ring", "Radius (fraction of wall)", "Speed (m/s)"], rows)
+}
+
+fn flex_sheet(beam: [f64; 3], material: [f64; 3], verdict: Option<&Verdict>) -> Option<Sheet> {
+    let [length, width, thickness] = beam;
+    let [young, density, tip] = material;
+    let frequency = rectangular_cantilever_frequency_hz(length, width, thickness, young, density, tip).ok()?;
+    Some(
+        Sheet::new("Flex")
+            .input("Length", length, 2, "mm")
+            .input("Width", width, 2, "mm")
+            .input("Thickness", thickness, 2, "mm")
+            .input("Young’s modulus", young, 0, "MPa")
+            .input("Material density", density, 0, "kg/m³")
+            .input("Tip mass", tip, 2, "g")
+            .result("First bending frequency", frequency, 2, "Hz")
+            .verdict(verdict),
+    )
+}
+
+fn buckling_sheet(
+    length_mm: f64,
+    diameter_mm: f64,
+    young_mpa: f64,
+    ends: ColumnEndCondition,
+    verdict: Option<&Verdict>,
+) -> Option<Sheet> {
+    let load = Panel::euler_buckling_load_n(length_mm, diameter_mm, young_mpa, ends).filter(|l| l.is_finite())?;
+    let ends = match ends {
+        ColumnEndCondition::PinnedPinned => "Pinned–pinned",
+        ColumnEndCondition::FixedPinned => "Fixed–pinned",
+        ColumnEndCondition::FixedFixed => "Fixed–fixed",
+        ColumnEndCondition::FixedFree => "Fixed–free",
+    };
+    Some(
+        Sheet::new("Buckling")
+            .input("Length", length_mm, 2, "mm")
+            .input("Diameter", diameter_mm, 2, "mm")
+            .input("Young’s modulus", young_mpa, 0, "MPa")
+            .input_text("End condition", ends)
+            .result("Critical load", load, 3, "N")
+            .verdict(verdict),
+    )
+}
+
+fn tipping_sheet(angle: f64, low: [f64; 3], high: [f64; 3], com: [f64; 3], verdict: Option<&Verdict>) -> Sheet {
+    Sheet::new("Tipping")
+        .input("Footprint width (X)", high[0] - low[0], 2, "mm")
+        .input("Footprint depth (Y)", high[1] - low[1], 2, "mm")
+        .input("Height", high[2] - low[2], 2, "mm")
+        .result("First tipping angle", angle, 1, "°")
+        .verdict(verdict)
+        .points(
+            "Centre of mass (uniform density)",
+            &["Axis", "Position (mm)"],
+            ["X", "Y", "Z"].iter().zip(com).map(|(a, v)| vec![(*a).to_string(), sim_export::num(v, 3)]).collect(),
+        )
 }
 
 pub(crate) fn input(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str, speed: f64) {
@@ -609,7 +765,34 @@ fn pressure_pa_to_kpa(pressure_pa: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{flow_m3_s_to_l_min, pressure_pa_to_kpa};
+    use super::*;
+
+    #[test]
+    fn simulations_in_this_file_save_header_units_and_verdict() {
+        let v = Verdict::new(sim_hub::Level::Ok, "OK: test");
+        let pipe = Pipe {
+            diameter_m: 0.01,
+            length_m: 1.,
+            fluid: Fluid { density_kg_m3: 998., viscosity_pa_s: 0.001002 },
+            drive: Drive::FlowRate(0.25 / 60_000.),
+            rings: 8,
+            bends_90: 0,
+        };
+        let result = pipe.run().unwrap();
+        let sheets = [
+            pipe_sheet(&pipe, &result, Some(&v)),
+            flex_sheet([100., 10., 2.], [2000., 1240., 10.], Some(&v)).unwrap(),
+            buckling_sheet(100., 5., 3000., ColumnEndCondition::PinnedPinned, Some(&v)).unwrap(),
+            tipping_sheet(33.4, [0.; 3], [40., 30., 20.], [20., 15., 8.], Some(&v)),
+        ];
+        for sheet in sheets {
+            let csv = sheet.to_csv("Box");
+            assert!(csv.contains("Section,Name,Value,Unit\r\n"), "{csv}");
+            assert!(csv.contains("Verdict,OK: test"), "{csv}");
+            assert!(csv.lines().any(|l: &str| l.starts_with("Result,") && (l.ends_with(",N") || l.ends_with(",Hz") || l.ends_with(",°") || l.ends_with(",Pa"))), "{csv}");
+        }
+        assert!(flex_sheet([0., 10., 2.], [2000., 1240., 10.], None).is_none());
+    }
 
     #[test]
     fn converts_flow_to_litres_per_minute() {

@@ -265,6 +265,50 @@ impl Preview {
         }
     }
 
+    /// The traced paths as a saveable sheet: the inlet, then one row per lane.
+    pub(crate) fn sheet(&self, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, Sheet};
+        let paths = self.trajectories.as_ref()?;
+        let inlet = self.inlet.as_ref()?;
+        let blocked = paths.lanes.iter().filter(|(_, stop)| *stop < inlet.length - 1e-6).count();
+        let shortest = paths.lanes.iter().map(|(_, stop)| *stop).fold(f64::INFINITY, f64::min);
+        let rows = paths
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(i, (start, stop))| {
+                vec![
+                    (i + 1).to_string(),
+                    num(start.x, 2),
+                    num(start.y, 2),
+                    num(start.z, 2),
+                    num(*stop, 2),
+                    if *stop < inlet.length - 1e-6 { "hits the part" } else { "clear" }.into(),
+                ]
+            })
+            .collect();
+        Some(
+            Sheet::new("Inlet")
+                .input_text("Fluid", match self.fluid {
+                    Fluid::Air => "Air",
+                    Fluid::Water => "Water",
+                })
+                .input("Inlet X", inlet.source[0], 2, "mm")
+                .input("Inlet Y", inlet.source[1], 2, "mm")
+                .input("Inlet Z", inlet.source[2], 2, "mm")
+                .input("Yaw", inlet.yaw_deg, 1, "°")
+                .input("Pitch", inlet.pitch_deg, 1, "°")
+                .input("Speed", inlet.speed, 2, "m/s")
+                .input("Inlet diameter", inlet.diameter, 2, "mm")
+                .input("Path length", inlet.length, 1, "mm")
+                .result("Paths traced", paths.lanes.len() as f64, 0, "")
+                .result("Paths that hit the part", blocked as f64, 0, "")
+                .result("Shortest clear distance", shortest, 2, "mm")
+                .verdict(verdict)
+                .points("Incoming paths", &["Path", "Start X (mm)", "Start Y (mm)", "Start Z (mm)", "Travels (mm)", "Result"], rows),
+        )
+    }
+
     /// One plain line once the incoming paths have been traced.
     pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
         let paths = self.trajectories.as_ref()?;

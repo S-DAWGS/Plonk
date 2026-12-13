@@ -323,6 +323,83 @@ impl Panel {
         ))
     }
 
+    /// The active study's result as a saveable sheet; none until it has run.
+    pub(crate) fn sheet(&self, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, ramp_legend, Sheet};
+        let study = self.studies.get(self.active)?;
+        let result = study.result()?;
+        let setup = &study.setup;
+        let mut sheet = Sheet::new("Stress")
+            .input("Force", setup.force, 2, "N")
+            .input("Force direction yaw", setup.yaw, 1, "°")
+            .input("Force direction pitch", setup.pitch, 1, "°")
+            .input_text("Material type", setup.kind.label())
+            .input("Grid resolution", setup.resolution as f64, 0, "cells");
+        if setup.kind == Kind::Print {
+            sheet = sheet
+                .input_text("Filament", if setup.print.filament == Filament::Petg { "PETG" } else { "PLA" })
+                .input("Layer height", setup.print.layer_mm, 2, "mm")
+                .input("Infill", setup.print.infill * 100., 0, "%");
+        } else if setup.kind == Kind::Isotropic {
+            sheet = sheet
+                .input("Young’s modulus", setup.young, 0, "MPa")
+                .input("Poisson ratio", setup.poisson, 2, "");
+        }
+        sheet = sheet
+            .result("Peak tension", result.peak_tension_mpa, 4, "MPa")
+            .result("Peak compression", result.peak_compression_mpa, 4, "MPa")
+            .result("Peak von Mises", result.peak_von_mises_mpa, 4, "MPa")
+            .result("Peak displacement", result.peak_displacement_mm, 6, "mm")
+            .result("Deflection along the load", result.load_displacement_mm, 6, "mm")
+            .result("Tetrahedra", result.tetrahedra as f64, 0, "")
+            .result("Relative force residual", result.residual, 6, "");
+        let mut rows = Vec::new();
+        if let Some(failure) = result.print_failure {
+            sheet = sheet
+                .result("Safety factor", failure.safety_factor, 2, "x")
+                .result("First failure load", failure.first_failure_n, 2, "N")
+                .result("Layer split vs bond limit", failure.split_utilization, 2, "x");
+            let point = |label: &str, at: [f64; 3], value: f64, unit: &str| {
+                vec![label.to_string(), num(at[0], 2), num(at[1], 2), num(at[2], 2), num(value, 2), unit.to_string()]
+            };
+            rows.push(point("Weakest point", failure.hotspot_mm, failure.safety_factor, "safety factor"));
+            rows.push(point("Layer split hotspot", failure.split_hotspot_mm, failure.split_utilization, "x bond limit"));
+        }
+        if let Some((point, sample)) = study.probe.and_then(|p| Some((p, result.probe(p)?))) {
+            let at = |v: f64| num(v, 4);
+            let [x, y, z] = point;
+            for (label, value, unit) in [
+                ("Probe displacement", DVec3::from_array(sample.displacement_mm).length(), "mm"),
+                ("Probe max principal stress", sample.max_principal_mpa, "MPa"),
+                ("Probe min principal stress", sample.min_principal_mpa, "MPa"),
+                ("Probe von Mises", sample.von_mises_mpa, "MPa"),
+            ] {
+                rows.push(vec![label.into(), num(x, 2), num(y, 2), num(z, 2), at(value), unit.into()]);
+            }
+        }
+        if !rows.is_empty() {
+            sheet = sheet.points("Stress points", &["Point", "X (mm)", "Y (mm)", "Z (mm)", "Value", "Unit"], rows);
+        }
+        let (title, unit) = match self.display {
+            Display::Tension => ("Tension", "MPa"),
+            Display::Compression => ("Compression", "MPa"),
+            Display::VonMises => ("von Mises", "MPa"),
+            Display::LayerTension => ("Layer tension", "x bond limit"),
+            Display::Displacement => ("Displacement", "mm"),
+        };
+        let top = self.display.scale(result);
+        Some(
+            sheet
+                .verdict(verdict)
+                .legend(ramp_legend(
+                    &format!("{title} ({unit})"),
+                    format!("0 {unit}"),
+                    format!("{} {unit}", num(top, 3)),
+                    |t| ramp(t).map(|c| (c.clamp(0., 1.) * 255.) as u8),
+                )),
+        )
+    }
+
     pub fn picking(&self) -> bool {
         self.pick.is_some()
     }
@@ -1299,6 +1376,32 @@ mod tests {
                     < 1e-12
             );
         }
+    }
+
+    #[test]
+    fn saved_stress_sheet_has_units_verdict_and_points() {
+        let kernel = OcctKernel::default();
+        let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
+        let triangles = surface(&kernel, &beam).unwrap();
+        let settings = SolidStudy {
+            support: face_on(&triangles, 0, 0.),
+            load: face_on(&triangles, 0, 60.),
+            force_n: [0., 0., -50.],
+            material: Material::Printed(PrintSettings::default()),
+            resolution: 24,
+        };
+        let mut panel = Panel::default();
+        panel.studies[0].setup.kind = Kind::Print;
+        panel.studies[0].result = Some(Analysis::run(settings, &triangles));
+        panel.studies[0].probe = Some([30., 6., 5.]);
+        let verdict = panel.verdict();
+        let csv = panel.sheet(verdict.as_ref()).unwrap().to_csv("Beam");
+        assert!(csv.contains("Section,Name,Value,Unit\r\n"));
+        assert!(csv.contains("Result,Peak von Mises,"));
+        assert!(csv.contains(",MPa\r\n"));
+        assert!(csv.contains("Verdict,"));
+        assert!(csv.contains("Weakest point,"));
+        assert!(csv.contains("Probe von Mises,"));
     }
 
     #[test]
