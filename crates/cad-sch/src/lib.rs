@@ -927,7 +927,7 @@ mod wires;
 pub use edit::{search, BomLine, PartMatch};
 pub use layout::{tidy_board, Spacing, Tidied};
 pub use wires::{elbow, Crossing, Paint, WireColour};
-pub use format::{decode, decode_with_notice, encode};
+pub use format::{decode, decode_with_notice, encode, netlist_csv};
 
 // cad-pcb's module list belongs to the PCB branch. Keep this registration
 // here until route and fab are registered in that crate during integration.
@@ -992,6 +992,12 @@ mod tests {
                 .collect(),
         };
         assert_eq!(s.netlist(), expected);
+        assert_eq!(netlist_csv(&s.netlist()), concat!(
+            "net,part,pin\n",
+            "GND,D1,1\nGND,J1,A12\nGND,J1,B12\nGND,J1,S1\n",
+            "N$R1.2,D1,2\nN$R1.2,R1,2\n",
+            "VCC,J1,A9\nVCC,J1,B9\nVCC,R1,1\n",
+        ));
         assert_eq!(decode(&encode(&s)).unwrap(), s);
         let mut pcb = Pcb::default();
         assert_eq!(s.update_board(&mut pcb).map(|u| u.removed), Ok(0));

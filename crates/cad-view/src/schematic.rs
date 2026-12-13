@@ -974,6 +974,23 @@ impl Editor {
         Ok(())
     }
 
+    fn export_netlist_csv(&mut self, scene: Option<&Path>) {
+        let mut dialog = rfd::FileDialog::new().add_filter("CSV netlist", &["csv"]);
+        if let Some(path) = self.path.as_deref().or(scene) {
+            if let Some(folder) = path.parent() { dialog = dialog.set_directory(folder); }
+            if let Some(stem) = path.file_stem() {
+                dialog = dialog.set_file_name(format!("{}-netlist.csv", stem.to_string_lossy()));
+            }
+        }
+        let Some(mut path) = dialog.save_file() else { return; };
+        if path.extension().is_none() { path.set_extension("csv"); }
+        let result = std::fs::write(&path, cad_sch::netlist_csv(&self.design.netlist()));
+        self.status = match result {
+            Ok(()) => format!("Exported netlist to {}", path.display()),
+            Err(error) => format!("Could not export netlist. {error}"),
+        };
+    }
+
     fn dirty(&self) -> bool {
         self.references_repaired || self.design != self.saved
     }
@@ -1069,6 +1086,9 @@ impl Editor {
                 }
                 if ui.button("Save as…").clicked() {
                     self.save(scene, true);
+                }
+                if ui.button("Export netlist CSV…").clicked() {
+                    self.export_netlist_csv(scene);
                 }
                 if ui
                     .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))

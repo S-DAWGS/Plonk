@@ -1,5 +1,5 @@
 use super::{check_point, prefix, rail, Point, Schematic, Symbol, WireColour};
-use cad_pcb::library;
+use cad_pcb::{library, Netlist};
 use std::fmt::Write;
 
 pub fn encode(schematic: &Schematic) -> String {
@@ -55,6 +55,38 @@ pub fn encode(schematic: &Schematic) -> String {
         .unwrap();
     }
     text
+}
+
+/// Encode each connected pin as one deterministic CSV row.
+pub fn netlist_csv(netlist: &Netlist) -> String {
+    let mut rows: Vec<_> = netlist
+        .nets
+        .iter()
+        .flat_map(|(net, pins)| pins.iter().map(move |(part, pin)| (net, part, pin)))
+        .collect();
+    rows.sort();
+    let mut csv = String::from("net,part,pin\n");
+    for (net, part, pin) in rows {
+        for (i, field) in [net, part, pin].iter().enumerate() {
+            if i > 0 { csv.push(','); }
+            csv_field(&mut csv, field);
+        }
+        csv.push('\n');
+    }
+    csv
+}
+
+fn csv_field(out: &mut String, field: &str) {
+    if field.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        out.push('"');
+        for c in field.chars() {
+            if c == '"' { out.push('"'); }
+            out.push(c);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
 }
 
 pub fn decode(text: &str) -> Result<Schematic, String> {
@@ -210,6 +242,15 @@ fn unword(mut text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netlist_csv_quotes_fields_and_sorts_rows() {
+        let n = Netlist { nets: vec![
+            ("z,net".into(), vec![("R2".into(), "2".into()), ("R1\"x".into(), "1".into())]),
+            ("GND".into(), vec![("U1".into(), "3".into())]),
+        ]};
+        assert_eq!(netlist_csv(&n), "net,part,pin\nGND,U1,3\n\"z,net\",\"R1\"\"x\",1\n\"z,net\",R2,2\n");
+    }
 
     #[test]
     fn repairs_references_after_reading_part_details() {
