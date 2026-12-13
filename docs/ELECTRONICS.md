@@ -138,6 +138,15 @@ rating and the bus timing limit before wiring it up.
 
 ## Board and 3D
 
+### Export a wiring list
+
+In the **Schematic** toolbar, choose **Export netlist CSV…** and save the
+file. It contains one row per connected pin with the net name, part reference
+and pin number, ready to use as a wire-label or breadboard-build checklist.
+Rows are sorted by net, part and pin. Fields containing commas, quotes or
+line breaks are escaped using standard CSV quoting. Unconnected pins are not
+included.
+
 **Send to board →** puts every part on the circuit board and wires up the
 pads. The first time, the parts are laid out in neat rows with connected
 parts side by side. Parts added later go on biggest first, so the small
