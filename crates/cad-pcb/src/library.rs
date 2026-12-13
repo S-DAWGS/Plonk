@@ -770,6 +770,22 @@ pub fn drives(part: &str, number: &str) -> bool {
     )
 }
 
+/// The smallest non-zero distance between pad centres, in millimetres.
+/// This is useful as a quick connector-fit check; footprints with fewer than
+/// two distinct pad centres have no measurable pitch.
+pub fn pitch(fp: &Footprint) -> Option<f64> {
+    let mut nearest = f64::INFINITY;
+    for (i, a) in fp.pads.iter().enumerate() {
+        for b in &fp.pads[i + 1..] {
+            let distance = (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]);
+            if distance > 1e-6 && distance < nearest {
+                nearest = distance;
+            }
+        }
+    }
+    nearest.is_finite().then_some(nearest)
+}
+
 /// How tall a KiCad footprint's part usually stands, from its library name.
 /// KiCad files don't say; their 3D models do, but we don't read those (yet).
 pub fn height_for(lib_id: &str) -> f64 {
@@ -892,6 +908,30 @@ mod tests {
         let found = find("esp32");
         assert!(found.iter().any(|(_, ps)| ps.iter().any(|p| p.id == "ESP32_DevKitC")));
         assert!(find("pump").iter().any(|(c, _)| *c == Category::Motion));
+    }
+
+    #[test]
+    fn pitch_reports_header_spacing_and_irregular_nearest_spacing() {
+        let header = part("PinHeader_1x04", "J1", [0., 0.], 0.).unwrap();
+        assert!((pitch(&header).unwrap() - 2.54).abs() < 1e-9);
+
+        let mut irregular = header;
+        irregular.pads[1].at = [0., 3.1];
+        irregular.pads[2].at = [0., 7.0];
+        irregular.pads[3].at = [0., 10.0];
+        assert!((pitch(&irregular).unwrap() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pitch_ignores_coincident_pad_centres_and_handles_too_few_pads() {
+        let mut fp = part("PinHeader_1x04", "J1", [0., 0.], 0.).unwrap();
+        fp.pads.truncate(1);
+        assert_eq!(pitch(&fp), None);
+        fp.pads.push(fp.pads[0].clone());
+        assert_eq!(pitch(&fp), None);
+        let next = [fp.pads[0].at[0], fp.pads[0].at[1] + 2.54];
+        fp.pads.push(smd("3", next, [1., 1.]));
+        assert!((pitch(&fp).unwrap() - 2.54).abs() < 1e-9);
     }
 
     #[test]
