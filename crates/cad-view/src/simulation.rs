@@ -7,7 +7,7 @@ use crate::{
 };
 use cad_model::{BodyId, Document};
 use cad_occt::OcctKernel;
-use cad_sim::pipe::{Drive, Fluid, Pipe, PipeResult};
+use cad_sim::{elasticity::rectangular_cantilever_frequency_hz, pipe::{Drive, Fluid, Pipe, PipeResult}};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,7 @@ enum Analysis {
     Pipe,
     Heat,
     HeatField,
+    Flex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,12 @@ pub struct Panel {
     pressure_pa: f64,
     rings: usize,
     flow_preview: Option<(Pipe, Result<PipeResult, &'static str>)>,
+    beam_length_mm: f64,
+    beam_width_mm: f64,
+    beam_thickness_mm: f64,
+    beam_young_mpa: f64,
+    beam_density_kg_m3: f64,
+    beam_tip_mass_g: f64,
 }
 
 impl Default for Panel {
@@ -99,6 +106,12 @@ impl Default for Panel {
             pressure_pa: 17.,
             rings: 32,
             flow_preview: None,
+            beam_length_mm: 100.,
+            beam_width_mm: 10.,
+            beam_thickness_mm: 2.,
+            beam_young_mpa: 2000.,
+            beam_density_kg_m3: 1240.,
+            beam_tip_mass_g: 10.,
         }
     }
 }
@@ -138,6 +151,7 @@ impl Panel {
             ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
             ui.selectable_value(&mut self.analysis, Analysis::Heat, "Heat");
             ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
+            ui.selectable_value(&mut self.analysis, Analysis::Flex, "Flex");
         });
         ui.separator();
         ui.add_space(4.);
@@ -154,6 +168,7 @@ impl Panel {
                 .show(ui, doc, kernel, self.inlet.angles(), selected),
             Analysis::Inlet => self.inlet.show(ui, doc, selected),
             Analysis::Pipe => self.flow_controls(ui),
+            Analysis::Flex => self.flex_controls(ui),
             Analysis::Tension => self.stress.show(ui, doc, kernel),
             Analysis::Heat => {
                 let material = &crate::print_profile::MATERIALS
@@ -304,6 +319,33 @@ impl Panel {
                 }
             }
         }
+    }
+
+    fn flex_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label("Rectangular cantilever · first bending mode estimate.");
+        egui::Grid::new("simulation-cantilever-settings")
+            .num_columns(2)
+            .min_col_width(98.)
+            .show(ui, |ui| {
+                input(ui, "Length", &mut self.beam_length_mm, " mm", 1.);
+                input(ui, "Width", &mut self.beam_width_mm, " mm", 0.5);
+                input(ui, "Thickness", &mut self.beam_thickness_mm, " mm", 0.2);
+                input(ui, "Young’s modulus", &mut self.beam_young_mpa, " MPa", 10.);
+                input(ui, "Material density", &mut self.beam_density_kg_m3, " kg/m³", 1.);
+                input(ui, "Tip mass", &mut self.beam_tip_mass_g, " g", 0.1);
+            });
+        match rectangular_cantilever_frequency_hz(
+            self.beam_length_mm,
+            self.beam_width_mm,
+            self.beam_thickness_mm,
+            self.beam_young_mpa,
+            self.beam_density_kg_m3,
+            self.beam_tip_mass_g,
+        ) {
+            Ok(frequency) => ui.strong(format!("Estimated first bending frequency  {frequency:.2} Hz")),
+            Err(error) => ui.colored_label(Color32::LIGHT_RED, error),
+        };
+        ui.weak("Uniform beam, small deflection, ideal clamp; printed anisotropy and joint compliance are not included.");
     }
 
     pub fn overlay_lines(
