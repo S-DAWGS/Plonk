@@ -311,6 +311,7 @@ pub enum Icon {
     Loft,
     Sweep,
     Pipe,
+    DripLip,
     Shell,
     Draft,
     OffsetFace,
@@ -683,6 +684,10 @@ impl Icon {
                 path(&arc([2., 14.], 11., 270., 360.));
                 path(&[[2., 3.], [2., 7.]]);
                 path(&[[9., 14.], [13., 14.]]);
+            }
+            Self::DripLip => {
+                path(&[[2., 4.], [11., 4.], [11., 13.], [8., 13.], [8., 7.], [2., 7.], [2., 4.]]);
+                dashed(&[[2., 10.], [8., 10.]]);
             }
             Self::Shell => {
                 cube();

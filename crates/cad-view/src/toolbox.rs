@@ -83,6 +83,7 @@ pub const ENTRIES: &[Entry] = &[
     entry("loft", "Loft", Solid, Action::Loft, "Join two or more closed profiles into a solid"),
     entry("sweep", "Sweep", Solid, Action::Sweep, "Carry a closed section along a path"),
     entry("pipe", "Pipe", Solid, Action::Pipe, "A round tube along a path, with optional wall"),
+    entry("drip-lip", "Drip lip", Solid, Action::DripLip, "Create a dimensioned drip edge profile"),
     entry("pull", "Pull", Edit, Action::Pull, "Drag any flat face out or in"),
     entry("hole", "Hole", Edit, Action::Hole, "Drill a hole, or a heat-set insert hole"),
     entry("fillet", "Fillet", Edit, Action::Fillet, "Round edges"),
@@ -136,6 +137,7 @@ fn icon(id: &str) -> Option<crate::theme::Icon> {
         "loft" => Icon::Loft,
         "sweep" => Icon::Sweep,
         "pipe" => Icon::Pipe,
+        "drip-lip" => Icon::DripLip,
         "pull" => Icon::Pull,
         "hole" => Icon::Hole,
         "fillet" => Icon::Fillet,
@@ -795,7 +797,7 @@ mod tests {
         // Every modelling tool in the command list has a place on the shelf.
         for action in [
             Action::Line, Action::Circle, Action::Arc, Action::Extrude, Action::Revolve,
-            Action::Loft, Action::Sweep, Action::Pipe, Action::Rectangle, Action::SketchRectangle,
+            Action::Loft, Action::Sweep, Action::Pipe, Action::DripLip, Action::Rectangle, Action::SketchRectangle,
             Action::Polygon, Action::Pattern, Action::Pull, Action::Hole, Action::Thread,
             Action::Fillet, Action::Chamfer, Action::Shell, Action::Move, Action::Rotate,
             Action::Combine, Action::Measure, Action::Spline, Action::DeleteFace,

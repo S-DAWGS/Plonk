@@ -11,6 +11,7 @@ pub enum ShapeKind {
     Loft,
     Sweep,
     Pipe,
+    DripLip,
 }
 
 impl ShapeKind {
@@ -20,6 +21,7 @@ impl ShapeKind {
             Self::Loft => "Loft",
             Self::Sweep => "Sweep",
             Self::Pipe => "Pipe",
+            Self::DripLip => "Drip lip",
         }
     }
 }
@@ -34,6 +36,11 @@ pub struct ShapeTool {
     reverse: bool,
     diameter: f64,
     wall: f64,
+    lip_length: f64,
+    lip_projection: f64,
+    lip_drop: f64,
+    lip_thickness: f64,
+    lip_origin: Point,
 }
 
 impl ShapeTool {
@@ -48,6 +55,11 @@ impl ShapeTool {
             reverse: false,
             diameter: 8.,
             wall: 1.,
+            lip_length: 40.,
+            lip_projection: 8.,
+            lip_drop: 5.,
+            lip_thickness: 1.,
+            lip_origin: [0.; 3],
         }
     }
 
@@ -64,6 +76,7 @@ impl ShapeTool {
             ShapeKind::Loft => "Loft · Pick closed sketches in order, then apply",
             ShapeKind::Sweep => "Sweep · Pick a closed profile and an open sketch path",
             ShapeKind::Pipe => "Pipe · Choose an open sketch path and set the outside diameter",
+            ShapeKind::DripLip => "Drip lip · Set the edge location and profile dimensions",
         }
     }
 
@@ -78,7 +91,7 @@ impl ShapeTool {
     }
 
     pub fn press(&mut self, pos: [f32; 2], view: View, doc: &Document, snap: Snap) {
-        if self.kind == ShapeKind::Pipe {
+        if matches!(self.kind, ShapeKind::Pipe | ShapeKind::DripLip) {
             return;
         }
         if self.kind == ShapeKind::Revolve {
@@ -149,6 +162,15 @@ impl ShapeTool {
                     Body::round_sweep(path, self.diameter, self.wall).map_err(str::to_owned)
                 }))
             }
+            ShapeKind::DripLip => {
+                return Some(drip_lip(
+                    self.lip_origin,
+                    self.lip_length,
+                    self.lip_projection,
+                    self.lip_drop,
+                    self.lip_thickness,
+                ))
+            }
         };
         Some(Body::from_profile_solid(recipe).map_err(str::to_owned))
     }
@@ -163,7 +185,7 @@ impl ShapeTool {
         ui.strong(self.kind.label());
         ui.label(self.hint());
         let profiles = closed_loops(&doc.visible_curves());
-        if self.kind != ShapeKind::Pipe && !profiles.is_empty() {
+        if !matches!(self.kind, ShapeKind::Pipe | ShapeKind::DripLip) && !profiles.is_empty() {
             self.section_index = self.section_index.min(profiles.len() - 1);
             egui::ComboBox::from_id_source("profile-solid-section")
                 .selected_text(format!("Profile {}", self.section_index + 1))
@@ -280,6 +302,26 @@ impl ShapeTool {
                     self.sections.pop();
                 }
             }
+            ShapeKind::DripLip => {
+                for (name, value) in [
+                    ("Length", &mut self.lip_length),
+                    ("Projection", &mut self.lip_projection),
+                    ("Downturn", &mut self.lip_drop),
+                    ("Thickness", &mut self.lip_thickness),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.add(egui::DragValue::new(value).speed(0.1).suffix(" mm"));
+                    });
+                }
+                for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut self.lip_origin) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Edge {axis}"));
+                        ui.add(egui::DragValue::new(value).speed(0.1).suffix(" mm"));
+                    });
+                }
+                ui.weak("Geometry preview only. Fit and water performance depend on your design and print.");
+            }
         }
         let Some(result) = self.candidate(doc) else {
             return (None, None);
@@ -334,6 +376,42 @@ impl ShapeTool {
             painter.line_segment([screen(a), screen(b)], stroke);
         }
     }
+}
+
+/// Build a constant-thickness L section, extruded along Y from the chosen edge point.
+pub(crate) fn drip_lip(origin: Point, length: f64, projection: f64, drop: f64, thickness: f64) -> Result<Body, String> {
+    if !origin.into_iter().all(f64::is_finite)
+        || !length.is_finite()
+        || length <= 0.
+        || !projection.is_finite()
+        || projection <= 0.
+        || !drop.is_finite()
+        || drop <= 0.
+        || !thickness.is_finite()
+        || thickness <= 0.
+        || thickness >= projection.min(drop)
+    {
+        return Err(
+            "Use finite positive dimensions; thickness must be smaller than projection and downturn."
+                .into(),
+        );
+    }
+    let [x, y, z] = origin;
+    let points = [
+        [x, y, z],
+        [x + projection, y, z],
+        [x + projection, y, z - drop],
+        [x + projection - thickness, y, z - drop],
+        [x + projection - thickness, y, z - thickness],
+        [x, y, z - thickness],
+        [x, y, z],
+    ];
+    let curves = points
+        .windows(2)
+        .map(|p| Curve::Line { a: p[0], b: p[1] })
+        .collect();
+    let profile = Profile { curves, normal: [0., 1., 0.] };
+    Body::extrude_profile(profile, length).map_err(str::to_owned)
 }
 
 /// Round an ordered polyline without changing its sketch. The centreline bend

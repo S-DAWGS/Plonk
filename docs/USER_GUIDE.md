@@ -154,3 +154,7 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+# Drip lip
+
+Use **Drip lip** from the Solid tools to preview a simple constant-thickness profile along a chosen edge location. Set the edge start (X, Y, Z), length, projection, downturn and thickness, then apply the generated geometry. This creates a geometric starting point for a rain shield; it does not establish fit, print strength or weatherproofing.
