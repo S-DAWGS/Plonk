@@ -1075,6 +1075,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
             watts: 0.,
         });
     }
+    findings.extend(servo_check(s));
     findings.sort_by(|a, b| b.level.cmp(&a.level));
     let volts = c
         .names
@@ -1457,6 +1458,95 @@ pub fn parse_volts(text: &str) -> Option<f64> {
             };
             (v > 0. && v <= 1000.).then_some(v)
         })
+}
+
+/// (running amps, stall amps) for a servo, from the model typed in its value.
+pub fn servo_amps(value: &str) -> (f64, f64) {
+    let v = value.to_lowercase();
+    if v.contains("mg996") {
+        (0.9, 2.5)
+    } else if v.contains("sg90") {
+        (0.25, 0.65)
+    } else {
+        (0.3, 0.8)
+    }
+}
+
+/// A current written in a value: "2A", "500mA", "1.5 A". Zero means "unset".
+pub fn parse_max_amps(value: &str) -> Option<f64> {
+    let tokens: Vec<&str> = value.split(|c: char| c == ',' || c == ';' || c == '/').collect();
+    tokens.iter().flat_map(|t| t.split_whitespace()).find_map(|t| {
+        if let Some(n) = t.strip_suffix("mA") {
+            n.parse::<f64>().ok().map(|v| v / 1e3)
+        } else {
+            t.strip_suffix('A')?.parse::<f64>().ok()
+        }
+    })
+}
+
+/// The smallest current limit among the supplies and regulators: a number in
+/// a part's value ("2A") wins over the library rating. `None` when nothing
+/// has a usable rating.
+fn supply_limit(s: &Schematic) -> Option<f64> {
+    s.symbols
+        .iter()
+        .filter(|y| {
+            matches!(
+                y.part.as_str(),
+                "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12"
+                    | "TO-220" | "AMS1117"
+            )
+        })
+        .filter_map(|y| {
+            parse_max_amps(&y.value).or_else(|| library::info_for(&y.part).and_then(|i| i.ratings.amps))
+        })
+        .filter(|&a| a > 0.)
+        .reduce(f64::min)
+}
+
+/// Servo brown-out check: running current, then every servo stalling at once.
+/// No servos, no line.
+fn servo_check(s: &Schematic) -> Option<Finding> {
+    let servos: Vec<(f64, f64)> = s
+        .symbols
+        .iter()
+        .filter(|y| y.part == "Servo_MG90S")
+        .map(|y| servo_amps(&y.value))
+        .collect();
+    if servos.is_empty() {
+        return None;
+    }
+    let run: f64 = servos.iter().map(|x| x.0).sum();
+    let stall: f64 = servos.iter().map(|x| x.1).sum();
+    let note = |level, text| Some(Finding { reference: String::new(), level, text });
+    let Some(max) = supply_limit(s) else {
+        return note(
+            Level::Note,
+            format!(
+                "Servos can pull {} when they stall. Set the supply's max current (type it in its value, like 2A) so the test can check it.",
+                amps_text(stall)
+            ),
+        );
+    };
+    let (run_t, stall_t, max_t) = (trim_num(run), trim_num(stall), trim_num(max));
+    if run > max {
+        return note(
+            Level::Bad,
+            format!("Servos need {run_t} A even when running, but the supply gives only {max_t} A. Add a bigger supply."),
+        );
+    }
+    if stall > max {
+        return note(
+            Level::Warn,
+            format!(
+                "OK at running ({run_t} A of {max_t} A). Stall peak {stall_t} A is more than the {max_t} A supply — add a bigger supply or a 470 µF capacitor near the servos."
+            ),
+        );
+    }
+    note(
+        Level::Good,
+        format!("OK at running ({run_t} A of {max_t} A) and at stall peak ({stall_t} A of {max_t} A)."),
+    )
 }
 
 /// A regulator's output from its name: "7805" → 5, "AMS1117-3.3" → 3.3.
@@ -1966,5 +2056,61 @@ mod tests {
         assert!(buck.findings.iter().all(|f| f.level != Level::Bad), "{:?}", buck.findings);
         let psu = bench("LRS-200-12", "12V", Bench { supply: 12., load_amps: 2., ..Bench::default() }).unwrap();
         assert!(psu.findings.iter().all(|f| f.level != Level::Bad), "{:?}", psu.findings);
+    }
+
+    fn servo_rig(servos: &[&str], supply: &str) -> Schematic {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = supply.into();
+        for (i, v) in servos.iter().enumerate() {
+            s.place("Servo_MG90S", [60 + 40 * i as i32, 0]).unwrap();
+            s.symbols[i + 1].value = (*v).into();
+        }
+        s
+    }
+
+    fn servo_line(s: &Schematic) -> Option<Finding> {
+        servo_check(s)
+    }
+
+    #[test]
+    fn servos_pass_running_but_fail_the_stall_peak() {
+        let f = servo_line(&servo_rig(&["MG90S", "MG90S"], "1A")).unwrap();
+        assert_eq!(f.level, Level::Warn);
+        assert!(f.text.contains("OK at running (0.6 A of 1 A)"), "{}", f.text);
+        assert!(f.text.contains("Stall peak 1.6 A is more than the 1 A supply"), "{}", f.text);
+        assert!(f.text.contains("470 µF"));
+    }
+
+    #[test]
+    fn servos_can_pass_both() {
+        let f = servo_line(&servo_rig(&["SG90", "SG90"], "2A")).unwrap();
+        assert_eq!(f.level, Level::Good);
+        assert!(f.text.contains("OK at running (0.5 A of 2 A)"), "{}", f.text);
+        assert!(f.text.contains("stall peak (1.3 A of 2 A)"), "{}", f.text);
+    }
+
+    #[test]
+    fn no_servos_means_no_peak_line() {
+        assert!(servo_line(&servo_rig(&[], "2A")).is_none());
+        let report = test(&servo_rig(&[], "2A"), &BTreeSet::new()).unwrap();
+        assert!(!report.findings.iter().any(|f| f.text.contains("tall peak")));
+    }
+
+    #[test]
+    fn a_zero_rating_asks_for_the_max_current() {
+        let mut s = servo_rig(&["MG996R"], "0A");
+        let f = servo_line(&s).unwrap();
+        assert!(f.text.contains("Set the supply's max current"), "{}", f.text);
+        s.symbols.remove(0);
+        assert!(servo_line(&s).unwrap().text.contains("Set the supply's max current"));
+    }
+
+    #[test]
+    fn servo_models_and_amps_are_read() {
+        assert_eq!(servo_amps("MG996R"), (0.9, 2.5));
+        assert_eq!(servo_amps("sg90"), (0.25, 0.65));
+        assert_eq!(parse_max_amps("5V 500mA"), Some(0.5));
+        assert_eq!(parse_max_amps("12V"), None);
     }
 }
