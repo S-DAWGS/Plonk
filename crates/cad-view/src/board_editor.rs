@@ -328,6 +328,13 @@ struct Editor {
     put_back: Option<String>,
     /// Tidy wiring running on a background thread.
     tidying: Option<Tidying>,
+    trace: TraceCalc,
+}
+
+/// The "Trace width" calculator's inputs.
+struct TraceCalc {
+    request: cad_pcb::trace_width::Request,
+    net: Option<NetId>,
 }
 
 const TIDY_BOARD_CHANGED: &str = "The board changed while tidying, so nothing was applied. Try again.";
@@ -383,6 +390,10 @@ impl Default for Editor {
             search: String::new(),
             put_back: None,
             tidying: None,
+            trace: TraceCalc {
+                request: cad_pcb::trace_width::Request::default(),
+                net: None,
+            },
         }
     }
 }
@@ -720,6 +731,7 @@ impl Editor {
                         self.add_part(pcb);
                     }
                 });
+                ui.collapsing("Trace width", |ui| self.trace_width_panel(ui, pcb));
                 if let Some((index, part)) = self.selected
                     .and_then(|i| pcb.footprints.get(i).map(|part| (i, part)))
                 {
@@ -805,6 +817,63 @@ impl Editor {
         egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui, pcb, synced, schematic, jump));
         if self.checks.is_none() {
             ctx.request_repaint();
+        }
+    }
+
+    /// How wide tracks must be for a current, and which tracks fall short.
+    fn trace_width_panel(&mut self, ui: &mut egui::Ui, pcb: &Pcb) {
+        use cad_pcb::trace_width::{trace_width, Layer};
+        let calc = &mut self.trace;
+        ui.horizontal(|ui| {
+            ui.label("Current");
+            ui.add(egui::DragValue::new(&mut calc.request.current_a).speed(0.05).clamp_range(0. ..=100.).suffix(" A"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Copper");
+            for (oz, label) in [(0.5, "½ oz"), (1., "1 oz"), (2., "2 oz")] {
+                ui.selectable_value(&mut calc.request.copper_oz, oz, label);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Heat rise");
+            ui.add(egui::DragValue::new(&mut calc.request.rise_c).clamp_range(0. ..=100.).suffix(" °C"));
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut calc.request.layer, Layer::Outer, "Outer layer");
+            ui.selectable_value(&mut calc.request.layer, Layer::Inner, "Inner layer");
+        });
+        match trace_width(calc.request) {
+            Ok(w) => {
+                ui.strong(format!("{:.2} mm minimum, {:.2} mm suggested", w.minimum_mm, w.suggested_mm));
+                if pcb.rules.track_width + 1e-9 < w.minimum_mm {
+                    ui.colored_label(AMBER, format!(
+                        "Your default track width ({:.2} mm) is too thin for this current.",
+                        pcb.rules.track_width
+                    ));
+                }
+                let chosen = calc.net.filter(|n| n.0 < pcb.nets.len());
+                egui::ComboBox::from_label("Check net")
+                    .selected_text(chosen.map_or("None", |n| pcb.net_name(n)))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut calc.net, None, "None");
+                        for (i, net) in pcb.nets.iter().enumerate() {
+                            ui.selectable_value(&mut calc.net, Some(NetId(i)), &net.name);
+                        }
+                    });
+                if let Some(net) = chosen {
+                    let thin = pcb.tracks.iter()
+                        .filter(|t| t.net == net && t.width + 1e-9 < w.minimum_mm)
+                        .count();
+                    if thin > 0 {
+                        ui.colored_label(AMBER, format!("{thin} track(s) on {} are narrower than {:.2} mm.", pcb.net_name(net), w.minimum_mm));
+                    } else {
+                        ui.weak("Every track on this net is wide enough.");
+                    }
+                }
+            }
+            Err(why) => {
+                ui.colored_label(AMBER, why);
+            }
         }
     }
 

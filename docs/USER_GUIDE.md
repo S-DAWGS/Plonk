@@ -154,3 +154,7 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+## Check a track's width
+
+In the circuit board editor, open **Trace width** in the **Board** side panel. Enter the **Current** in amps, pick the **Copper** weight (most hobby fabs use 1 oz) and the allowed **Heat rise**, then choose **Outer layer** or **Inner layer**. It shows the narrowest safe track and a slightly wider suggestion, for example 1 A at 10 °C on 1 oz outer copper gives about **0.30 mm minimum, 0.40 mm suggested**. If the board's default track width is thinner, an amber warning says so. Pick a net under **Check net** to count its tracks that are too narrow. The numbers come from the IPC-2221 formula, which is a good guide for hobby boards.
