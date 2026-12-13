@@ -249,6 +249,8 @@ pub(crate) struct Editor {
     pack_cell_mah: f64,
     pack_series: u32,
     pack_parallel: u32,
+    /// Battery internal resistance for the voltage-sag estimate, in ohms.
+    battery_internal_ohms: f64,
     /// Share of the time the circuit is on, in percent.
     duty_percent: f64,
     rc_resistance_ohms: f64,
@@ -330,6 +332,7 @@ impl Default for Editor {
             pack_cell_mah: 2500.,
             pack_series: 1,
             pack_parallel: 1,
+            battery_internal_ohms: 0.1,
             duty_percent: 100.,
             rc_resistance_ohms: 10_000.,
             rc_capacitance_farads: 100e-9,
@@ -1741,6 +1744,31 @@ impl Editor {
                 };
                 ui.colored_label(colour, egui::RichText::new(headline).strong());
                 let supply = sim::supply_amps(&self.design, report);
+                let nominal = self.design.symbols.iter().find_map(|s| {
+                    matches!(s.part.as_str(), "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12")
+                        .then(|| sim::parse_volts(&s.value))
+                        .flatten()
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("Supply current: {}", sim::amps_text(supply)));
+                    ui.label("Internal resistance");
+                    ui.add(
+                        egui::DragValue::new(&mut self.battery_internal_ohms)
+                            .clamp_range(0.0..=100.0)
+                            .speed(0.01)
+                            .suffix(" Ω"),
+                    );
+                });
+                if let Some(nominal) = nominal {
+                    let loaded = sim::voltage_after_sag(nominal, supply, self.battery_internal_ohms);
+                    ui.label(format!(
+                        "Voltage sag: {} · estimated loaded voltage: {}",
+                        sim::volts_text(nominal - loaded),
+                        sim::volts_text(loaded)
+                    ));
+                } else {
+                    ui.weak("Set the supply symbol's voltage to see estimated loaded voltage");
+                }
                 ui.horizontal(|ui| {
                     ui.label("Battery");
                     ui.add(
