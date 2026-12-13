@@ -118,7 +118,7 @@ impl Palette {
         Color32::from_rgb(r, g, b)
     }
     pub fn linear(self, index: usize) -> [f32; 3] {
-        self.colours[index].map(|v| egui::ecolor::linear_f32_from_gamma_u8(v))
+        self.colours[index].map(egui::ecolor::linear_f32_from_gamma_u8)
     }
     fn encode(self) -> String {
         let mut text = format!("preset={}\n{PALETTE_VERSION}\n", NAMES[self.preset]);

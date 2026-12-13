@@ -1899,7 +1899,7 @@ mod tests {
         let tip_ohms: f64 = out.tips[1]
             .split("use ")
             .nth(1)
-            .and_then(|t| parse_si(t))
+            .and_then(parse_si)
             .unwrap();
         let ok = bench("LED_0805", "LED red", Bench { supply: 5., series_ohms: tip_ohms, ..Bench::default() }).unwrap();
         assert_eq!(ok.result.level, Level::Good, "{ok:?}");

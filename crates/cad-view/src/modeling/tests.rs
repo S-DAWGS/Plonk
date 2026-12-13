@@ -1546,7 +1546,7 @@ fn rectangle_then_extrude_previews_the_whole_prism_from_the_first_move() {
             let facts = &e.as_ref().as_ref().unwrap().facts;
             assert!(facts.valid && facts.solids == 1, "{w} {h} {distance}");
             assert_eq!(facts.faces, 6, "{w} {h} {distance}");
-            let want = (w * h * distance as f64).abs();
+            let want = (w * h * distance).abs();
             assert!((facts.volume - want).abs() < 1e-6 * want.max(1.), "{} vs {want}", facts.volume);
             assert!(mesh.triangles.len() >= 12, "{} triangles", mesh.triangles.len());
             let area: f64 = mesh

@@ -180,7 +180,7 @@ fn shapes(loops: Vec<Loop>) -> Vec<(Loop, Vec<Loop>)> {
         .collect();
     let mut out: Vec<(usize, Loop, Vec<Loop>)> = Vec::new();
     for (i, l) in loops.iter().enumerate() {
-        if parents[i].len() % 2 == 0 {
+        if parents[i].len().is_multiple_of(2) {
             out.push((i, l.clone(), Vec::new()));
         }
     }
