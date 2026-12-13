@@ -183,6 +183,10 @@ pub(crate) struct Editor {
     last_canvas: Option<Canvas>,
     /// The text field being typed in already saved an undo step.
     typing_saved: bool,
+    /// LED helper inputs: supply V, current mA, and a forward-voltage override for one LED.
+    led_supply: f64,
+    led_ma: f64,
+    led_vf: Option<(String, f64)>,
     repeat_placement: bool,
     frame_bounds: ([f64; 2], [f64; 2]),
     zoom: f32,
@@ -237,6 +241,9 @@ impl Default for Editor {
             #[cfg(test)]
             last_canvas: None,
             typing_saved: false,
+            led_supply: 5.,
+            led_ma: 10.,
+            led_vf: None,
             repeat_placement: false,
             frame_bounds: EMPTY_FRAME,
             zoom: 1.,
@@ -598,6 +605,9 @@ impl Editor {
                 ui.weak("Test circuit leaves this part out for now");
             }
         }
+        if !rail && symbol.part.starts_with("LED") {
+            self.led_helper(ui, i, &symbol);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Turn  R").clicked() {
                 self.turn_selected(false);
@@ -644,6 +654,63 @@ impl Editor {
                         }
                     });
             });
+    }
+
+    /// The LED resistor helper: what resistor to put in series with this LED.
+    fn led_helper(&mut self, ui: &mut egui::Ui, i: usize, symbol: &Symbol) {
+        use cad_sch::led;
+        ui.add_space(4.);
+        ui.strong("LED resistor");
+        let default_vf = led::default_vf(&symbol.value);
+        let mut vf = match &self.led_vf {
+            Some((r, v)) if *r == symbol.reference => *v,
+            _ => default_vf,
+        };
+        let mut supply = self.led_supply;
+        let mut ma = self.led_ma;
+        egui::Grid::new("led-helper").num_columns(2).show(ui, |ui| {
+            ui.label("Supply");
+            ui.add(egui::DragValue::new(&mut supply).speed(0.1).clamp_range(0.0..=60.0).suffix(" V"));
+            ui.end_row();
+            ui.label("LED drops")
+                .on_hover_text("Forward voltage. Starts from the colour in the LED's value: red 2.0, green or yellow 2.1, blue or white 3.0 V.");
+            ui.add(egui::DragValue::new(&mut vf).speed(0.05).clamp_range(0.0..=10.0).suffix(" V"));
+            ui.end_row();
+            ui.label("Current");
+            ui.add(egui::DragValue::new(&mut ma).speed(0.5).clamp_range(0.1..=500.0).suffix(" mA"));
+            ui.end_row();
+        });
+        self.led_supply = supply;
+        self.led_ma = ma;
+        self.led_vf = Some((symbol.reference.clone(), vf));
+        match led::led_resistor(supply, vf, ma / 1000.) {
+            Err(message) => {
+                ui.colored_label(Color32::from_rgb(240, 170, 90), message);
+            }
+            Ok(r) => {
+                ui.label(format!("Use {} (E12)", led::ohms_text(r.ohms)));
+                ui.label(format!("Bands: {}", r.bands.join(" ")));
+                ui.label(format!("Gives {:.1} mA", r.amps * 1000.));
+                ui.label(format!(
+                    "Resistor heat {:.0} mW, use a {} part",
+                    r.watts * 1000.,
+                    r.rating
+                ));
+                if let Some(ri) = led::series_resistor(&self.design, &symbol.reference) {
+                    let name = self.design.symbols[ri].reference.clone();
+                    let value = led::ohms_value(r.ohms);
+                    if self.design.symbols[ri].value == value {
+                        ui.weak(format!("{name} is already {}.", led::ohms_text(r.ohms)));
+                    } else if ui.button(format!("Set {name} to {}", led::ohms_text(r.ohms))).clicked() {
+                        self.checkpoint();
+                        self.design.symbols[ri].value = value;
+                    }
+                } else {
+                    ui.weak("Wire a resistor in series with this LED to set its value from here.");
+                }
+            }
+        }
+        let _ = i;
     }
 
     /// A selected wire: its net, its colour, and removing it.

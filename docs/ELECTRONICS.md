@@ -90,6 +90,8 @@ checks each part against its ratings. Click a button symbol to press it
 while testing. Parts the test can't model yet are listed on their card as
 "Test circuit leaves this part out for now".
 
+An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
