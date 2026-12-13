@@ -102,6 +102,20 @@ File has two submenus. **File > Import** holds STEP, STL, Scan, DXF, XY CSV, SVG
 
 Every menu item is also in the command palette (press Cmd+K): themes, Layers and Inspector, each workspace (including 3D Print, also under View > 3D Print), Roadmap, geometry engine and Import Scan. Only Quit and the palette itself are left out.
 
+### Your own keyboard shortcuts
+
+Choose **View → Keyboard Shortcuts…** (or press ⌘K and type "shortcuts"). Every command is listed with its key. Type in the search box to narrow the list, click a key, then press the new combination. If another command already uses it, Plonk asks "already used by Extrude. Replace?". **Clear** removes a key, **Reset** puts one command back, **Reset all to default** undoes everything. Esc cancels while recording.
+
+Your changes are saved in `shortcuts.txt` in Plonk's data folder (`~/Library/Application Support/Plonk`), one line per changed command, so you can edit or share it:
+
+```
+Extrude = E
+Export STL… = Cmd+Shift+E
+Sweep = None
+```
+
+Lines Plonk can't understand are skipped and listed at the top of the window. Shortcuts never fire while you type in a text box. Cmd+K and Space are kept by Plonk.
+
 ## Import a DXF drawing
 
 Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.

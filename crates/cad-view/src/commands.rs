@@ -68,6 +68,7 @@ pub enum Action {
     /// Switch the toolbar to saved layout number n (see `toolbox::Shelf::layout_names`).
     SwitchLayout(u8),
     Settings,
+    KeyboardShortcuts,
     ExportRender,
     CalmMode,
     DetailSimple,
@@ -303,6 +304,7 @@ const COMMANDS: &[Command] = &[
     command(DetailFull, "Detail: Full", "", "detail full expert all fields advanced show"),
     command(CustomiseToolbar, "Customise toolbar", "", "toolbar tools shelf pin buttons size position"),
     command(Settings, "Settings", "⌘,", "preferences options theme dark light colour opacity touch grid snap toolbar printer autosave engine folder"),
+    command(KeyboardShortcuts, "Keyboard Shortcuts…", "", "keys keyboard bindings hotkeys shortcut customise rebind"),
     command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
@@ -522,6 +524,23 @@ const NOT_ON_PALETTE: &[(M, &str)] = &[
 ];
 
 /// The bundled UI font has no Shift glyph. Key matching keeps the compact token.
+/// One command as the shortcut list sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Info {
+    pub action: Action,
+    pub title: &'static str,
+    pub keys: &'static str,
+    pub keywords: &'static str,
+}
+
+/// Every command in the palette, in palette order.
+pub fn all() -> Vec<Info> {
+    COMMANDS
+        .iter()
+        .map(|c| Info { action: c.action, title: c.title, keys: c.keys, keywords: c.keywords })
+        .collect()
+}
+
 pub fn shortcut_label(keys: &str) -> String {
     keys.replace('⇧', "Shift+")
 }

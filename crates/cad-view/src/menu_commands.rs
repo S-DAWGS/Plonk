@@ -76,6 +76,7 @@ menu_commands! {
     DetailSimple = 61,
     DetailFull = 62,
     Settings = 63,
+    KeyboardShortcuts = 57,
     EngineOcct = 50,
     EnginePlop = 51,
     ExportPartsReport = 52,
