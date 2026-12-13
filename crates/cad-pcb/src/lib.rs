@@ -90,6 +90,7 @@ pub struct Pad {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Footprint {
+    pub(crate) source: Vec<kicad::Slot>,
     /// "U1", "J2", "R5".
     pub reference: String,
     /// "ESP32-C3", "10k".
@@ -191,6 +192,7 @@ impl Default for Rules {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pcb {
+    pub(crate) source: kicad::BoardSource,
     pub outline: Vec<Edge>,
     pub thickness_mm: f64,
     /// Net 0 is always the unconnected net, named "".
@@ -213,6 +215,7 @@ impl Default for Pcb {
             tracks: Vec::new(),
             vias: Vec::new(),
             rules: Rules::default(),
+            source: kicad::BoardSource::default(),
         }
     }
 }

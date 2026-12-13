@@ -1380,6 +1380,52 @@ mod tests {
     }
 
     #[test]
+    fn board_edits_and_3d_moves_keep_kicad_extras() {
+        let mut pcb = Pcb::rectangle(30., 20.);
+        for (reference, at) in [("R1", [6., 6.]), ("R2", [22., 14.])] {
+            let mut part = cad_pcb::library::part("R_0805", reference, at, 0.).unwrap();
+            part.pads[0].net = pcb.net("signal");
+            pcb.footprints.push(part);
+        }
+        let zone = "(zone  (net 1)\r\n\t(layer \"B.Cu\"))";
+        let silk = "(gr_text  \"Label\" (at 1  2) (layer \"F.SilkS\"))";
+        let extra = "(future_item  (data \"Keep me\"))";
+        let model = "(model  \"example.step\")";
+        let text = cad_pcb::kicad::write(&pcb);
+        let text = text.replacen("(at 6 -6 0)", &format!("(at 6 -6 0) {model}"), 1);
+        let board = text.trim_end().strip_suffix(')').unwrap();
+        let text = format!("{board}\n{zone}\n{silk}\n{extra}\n)\n");
+        let mut doc = cad_model::Document::default();
+        let kernel = cad_occt::OcctKernel::default();
+        crate::board::import(&mut doc, &kernel, &text, "test").unwrap();
+
+        let mut workspace = Workspace::default();
+        workspace.reset_scene_board(&doc);
+        workspace.board.drop_part(&mut workspace.pcb, 0, [8., 6.]);
+        workspace.board.tidy_wiring(&mut workspace.pcb);
+        assert!(!workspace.pcb.tracks.is_empty());
+        let recovery = workspace.pcb_recovery_contents().unwrap();
+        for item in [zone, silk, extra, model] {
+            assert!(recovery.contains(item), "{item}");
+        }
+        workspace.sync_board(&mut doc, &kernel).unwrap().unwrap();
+
+        let (resistor, _) = crate::board::pieces(&doc)
+            .into_iter()
+            .find(|(id, _)| doc.body_info(*id).name.split(" · ").next() == Some("R1"))
+            .unwrap();
+        let motion = cad_model::Motion::translation([1., 0., 0.]);
+        crate::board::move_part(&mut doc, &kernel, resistor, &motion).unwrap();
+        let exported = crate::board::export_text(&doc).unwrap();
+        for item in [zone, silk, extra, model] {
+            assert!(exported.contains(item), "{item}\n{exported}");
+        }
+        let pcb = crate::board::scene_board(&doc).unwrap();
+        assert_eq!(pcb.footprint("R1").unwrap().at, [9., 6.]);
+        assert!(!pcb.tracks.is_empty());
+    }
+
+    #[test]
     fn tidy_wiring_reroutes_overlapping_tracks_as_one_undo_step() {
         let mut board = Pcb::rectangle(30., 20.);
         let (one, two) = (board.net("one"), board.net("two"));

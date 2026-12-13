@@ -593,7 +593,10 @@ pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<Stri
         _ => Motion::translation([0.; 3]),
     };
     let parts = pieces.len() - 1;
-    let file = kicad::write(pcb).lines().map(str::to_string).collect();
+    let file = kicad::write(pcb)
+        .split_terminator('\n')
+        .map(str::to_string)
+        .collect();
     add_pieces(doc, &old, pieces, &motion, file)?;
     let mut message = format!(
         "Board updated in 3D: {parts} parts, {} tracks, {} vias",
@@ -636,7 +639,7 @@ pub fn import(
         &old,
         pieces,
         &motion,
-        text.lines().map(str::to_string).collect(),
+        text.split_terminator('\n').map(str::to_string).collect(),
     )?;
     let (lo, hi) = pcb.bounds().unwrap_or(([0.; 2], [0.; 2]));
     let mut message = format!(
@@ -656,7 +659,7 @@ pub fn import(
     Ok(message)
 }
 
-/// The scene's board as a KiCad file, exactly as it was imported.
+/// The scene's current board as a KiCad file.
 pub fn export_text(doc: &Document) -> Option<String> {
     (!doc.pcb().is_empty()).then(|| {
         let mut text = doc.pcb().join("\n");

@@ -495,6 +495,7 @@ pub fn part(name: &str, reference: &str, at: Xy, rotation_deg: f64) -> Option<Fo
         _ => module(name)?,
     };
     Some(Footprint {
+        source: Vec::new(),
         reference: reference.into(),
         value: value.into(),
         purpose: String::new(),
