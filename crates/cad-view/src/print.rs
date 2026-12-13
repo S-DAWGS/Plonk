@@ -283,8 +283,8 @@ pub struct Panel {
     diagnostics: Diagnostics,
     preview_input: Option<PreviewInput>,
     preview_message: Option<String>,
-    /// What a 1 kg spool costs (SGD), for the cost estimate.
-    spool_sgd: f64,
+    /// Filament and electricity prices (SGD) for the cost estimate.
+    pub cost: crate::print_cost::CostSettings,
     /// The ways up worked out for one body, best first.
     orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
     /// A turn the user chose, for the app to apply to the document.
@@ -545,11 +545,8 @@ impl Panel {
         if let Some(receiver) = &self.job {
             match receiver.try_recv() {
                 Ok(Ok((path, stats))) => {
-                    let per_gram = (if self.spool_sgd > 0. {
-                        self.spool_sgd
-                    } else {
-                        25.
-                    }) / 1000.;
+                    let per_gram = self.cost.price_per_kg / 1000.;
+                    let total = crate::print_cost::estimate(stats.part_g + stats.support_g, stats.seconds, &self.cost);
                     self.message = Some(format!(
                         "Saved {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
                         path.file_name()
@@ -557,7 +554,7 @@ impl Panel {
                             .to_string_lossy(),
                         stats.layers,
                         stats.seconds.div_ceil(60), stats.part_g, stats.part_g * per_gram, stats.support_g, stats.support_g * per_gram
-                    ));
+                    ) + &format!("\n{}", total.summary()));
                     self.last = Some(path);
                     self.job = None;
                 }
@@ -947,7 +944,7 @@ impl Panel {
             } else {
                 ui.weak(format!(
                     "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
-                    g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
+                    g / 1000. * self.cost.price_per_kg
                 ));
             }
         }
@@ -997,9 +994,6 @@ impl Panel {
         };
         let layers = path.layers.len();
         let weight = grams(path.filament_mm, material.density_kg_m3);
-        if self.spool_sgd <= 0. {
-            self.spool_sgd = 25.;
-        }
         ui.label(format!(
             "{} · {:.1} g of {} · {:.2} m of filament",
             duration(path.seconds),
@@ -1018,14 +1012,15 @@ impl Panel {
             let g = grams(mm, material.density_kg_m3);
             ui.label(format!(
                 "{label} · {g:.2} g · S${:.2}",
-                g * self.spool_sgd / 1000.
+                g * self.cost.price_per_kg / 1000.
             ));
         }
         ui.horizontal(|ui| {
-            ui.label(format!("≈ S${:.2}", weight / 1000. * self.spool_sgd));
-            ui.label("at");
-            ui.add(egui::DragValue::new(&mut self.spool_sgd).prefix("S$").suffix(" / kg").speed(0.5).clamp_range(1. ..=500.));
+            ui.label(crate::print_cost::estimate(weight, path.seconds, &self.cost).summary());
         });
+        if self.cost.ui(ui) {
+            self.cost.save();
+        }
         ui.horizontal(|ui| {
             let play = if self.preview.playing { "Pause" } else { "Play" };
             if ui.button(play).clicked() {
