@@ -2075,9 +2075,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     )
                 } else if simulation.open || animator.open {
-                    (doc.ids().zip(doc.bodies().iter().cloned()).collect(), None)
+                    (
+                        doc.ids()
+                            .zip(doc.bodies())
+                            .filter(|&(id, _)| doc.is_body_shown(id))
+                            .map(|(id, body)| (id, body.clone()))
+                            .collect(),
+                        None,
+                    )
                 } else {
-                    (doc.ids().zip(inspector.preview(&doc)).collect(), None)
+                    (inspector.shown_preview(&doc), None)
                 };
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
