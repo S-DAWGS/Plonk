@@ -152,7 +152,7 @@ impl Panel {
             Analysis::Wind => self
                 .wind
                 .show(ui, doc, kernel, self.inlet.angles(), selected),
-            Analysis::Inlet => self.inlet.show(ui, doc, selected),
+            Analysis::Inlet => self.inlet.show(ui, doc, selected, kernel),
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Tension => self.stress.show(ui, doc, kernel),
             Analysis::Heat => {
