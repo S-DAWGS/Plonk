@@ -94,6 +94,10 @@ Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-p
 9. In the outliner, double-click the body's name and call it **Mounting plate**. Press **S** with the viewport focused and note the scene path in the status bar.
 10. Choose **File → Export → Export STL…**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
 
+## Spur gear
+
+Press ⌘K, choose **Spur gear**, set the module, teeth, face width, bore and print clearance in the Inspector, then click **Add gear** to get a gear body (for example "Gear m1 z20") with its pitch diameter and the centre distance to a mating gear shown.
+
 ## Browse the gallery
 
 All files below are in `examples/parts/`. Each one has a volume calculation directly below the scene header.
