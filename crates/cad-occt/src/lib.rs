@@ -1083,6 +1083,27 @@ impl OcctKernel {
         (low > 0. && works(low)).then_some(low)
     }
 
+    /// After a fillet or chamfer of `failed` mm fails, a size below it that the kernel
+    /// builds on all `edges` of `base` together: at most 8 tries, to 0.1 mm. `None`
+    /// when no size of 0.1 mm or more works.
+    pub fn suggest_round(
+        &self,
+        base: &Body,
+        edges: &[[Point; 3]],
+        bevel: bool,
+        failed: f64,
+    ) -> Option<f64> {
+        search_largest(failed, 0.1, 8, |size| {
+            base.drawn()
+                .with_feature(Feature::Round {
+                    edges: edges.to_vec(),
+                    size,
+                    bevel,
+                })
+                .is_ok_and(|body| self.evaluate(&body).is_ok())
+        })
+    }
+
     /// Width (mm) of the narrowest flat face left beside the given straight edges of
     /// `base` after `rounded` was made from it: for each flat face of `base` that an
     /// edge lies on, the extent across the edge of the same plane's faces in
@@ -1486,6 +1507,35 @@ impl cad_plop::Plop for OcctKernel {
     }
 }
 
+/// Binary search for the largest size below `failed` that `works`, assuming small
+/// sizes work and large ones fail. At most `tries` calls to `works`; the answer is a
+/// size that was tried and worked, rounded down to a multiple of `step`. `None` when
+/// nothing of at least `step` was found.
+pub fn search_largest(
+    failed: f64,
+    step: f64,
+    tries: usize,
+    mut works: impl FnMut(f64) -> bool,
+) -> Option<f64> {
+    if !failed.is_finite() || failed <= step {
+        return None;
+    }
+    let (mut low, mut high) = (0., failed);
+    for _ in 0..tries {
+        if high - low <= step {
+            break;
+        }
+        let mid = 0.5 * (low + high);
+        if works(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let rounded = (low / step + 1e-9).floor() * step;
+    (rounded >= step - 1e-9).then(|| (rounded / step).round() * step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,6 +1589,42 @@ mod tests {
             height = height.max(hi - lo);
         }
         height
+    }
+
+    #[test]
+    fn search_finds_the_edge_of_a_fake_limit() {
+        let mut calls = 0;
+        let r = search_largest(20., 0.1, 8, |x| {
+            calls += 1;
+            x <= 2.47
+        })
+        .unwrap();
+        assert!(calls <= 8, "{calls}");
+        assert!(r <= 2.47 && 2.47 - r < 0.2, "{r}");
+        assert_eq!(search_largest(20., 0.1, 8, |_| false), None);
+        assert_eq!(search_largest(0.05, 0.1, 8, |_| true), None);
+        assert!(search_largest(20., 0.1, 8, |_| true).unwrap() < 20.);
+    }
+
+    #[test]
+    fn oversize_cube_fillet_gets_a_working_suggestion() {
+        let kernel = OcctKernel::default();
+        let cube = Body::extrude_rectangle([0.; 3], 10., 10., 10.).unwrap();
+        let edge = [[0., 0., 10.], [10., 0., 10.], [5., 0., 10.]];
+        for bevel in [false, true] {
+            let too_big = cube
+                .with_feature(Feature::Round { edges: vec![edge], size: 20., bevel })
+                .unwrap();
+            assert!(kernel.evaluate(&too_big).is_err());
+            let before = kernel.fillets();
+            let r = kernel.suggest_round(&cube, &[edge], bevel, 20.).unwrap();
+            assert!(r > 0. && r < 10., "{r}");
+            let ok = cube
+                .with_feature(Feature::Round { edges: vec![edge], size: r, bevel })
+                .unwrap();
+            assert!(kernel.evaluate(&ok).is_ok());
+            let _ = before;
+        }
     }
 
     #[test]

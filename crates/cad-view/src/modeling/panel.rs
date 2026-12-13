@@ -1052,7 +1052,7 @@ impl Modeling {
                         if self.hint.is_none_or(|(k, _)| k != key) {
                             self.hint = Some((
                                 key,
-                                kernel.largest_round(
+                                kernel.suggest_round(
                                     &doc.bodies()[doc.index_of(id).unwrap()],
                                     &edges,
                                     self.chamfer,
@@ -1061,12 +1061,16 @@ impl Modeling {
                             ));
                         }
                         match self.hint {
-                            Some((_, Some(r))) => ui.add(
-                                egui::Label::new(format!(
-                                    "Largest that works: {r:.9} mm. Press Max to use it."
-                                ))
-                                .wrap(true),
-                            ),
+                            Some((_, Some(r))) => {
+                                if ui.button(format!("Try {r:.1} mm instead")).clicked() {
+                                    *self.size_mut() = r;
+                                    self.error = None;
+                                }
+                                ui.add(
+                                    egui::Label::new("Or press Max for the largest size that works.")
+                                        .wrap(true),
+                                )
+                            }
                             _ => {
                                 ui.add(egui::Label::new("No size works on these edges").wrap(true))
                             }
