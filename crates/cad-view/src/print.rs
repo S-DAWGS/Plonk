@@ -81,6 +81,23 @@ const CUSTOM_BED_RANGE: std::ops::RangeInclusive<f64> = 20. ..=2000.;
 const ENDER3_BED_LABEL: &str = "Ender-3 (preset)";
 const NEW_BED_LABEL: &str = "New custom bed…";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DryMaterial { #[default] Petg, Nylon }
+
+/// A practical reminder window, not a moisture-content model. Higher RH
+/// shortens the suggested time; values are clamped to keep the UI predictable.
+fn dry_reminder_hours(material: DryMaterial, humidity_percent: f64) -> Option<u32> {
+    if !humidity_percent.is_finite() { return None; }
+    let humidity = humidity_percent.clamp(0., 100.);
+    let base_hours = match material { DryMaterial::Petg => 24., DryMaterial::Nylon => 8. };
+    Some((base_hours * 60. / (humidity + 20.)).round().max(1.) as u32)
+}
+
+fn dry_reminder_text(material: DryMaterial, humidity_percent: f64) -> Option<String> {
+    let hours = dry_reminder_hours(material, humidity_percent)?;
+    Some(format!("At {:.0}% RH, consider drying {} after about {hours} hours exposed. Heuristic reminder only; it does not measure filament moisture.", humidity_percent.clamp(0., 100.), match material { DryMaterial::Petg => "PETG", DryMaterial::Nylon => "nylon" }))
+}
+
 /// The printer bed the parts are set out on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bed {
@@ -402,6 +419,8 @@ pub struct Panel {
     preview_message: Option<String>,
     spool_now: String,
     spool_empty: String,
+    dry_material: DryMaterial,
+    dry_humidity: Option<f64>,
     /// Filament and electricity prices (SGD) for the cost estimate.
     pub cost: crate::print_cost::CostSettings,
     /// The ways up worked out for one body, best first.
@@ -1283,6 +1302,7 @@ impl Panel {
             self.cost.save();
         }
         self.filament_ui(ui, weight);
+        self.drying_reminder_ui(ui);
         if layers == 0 {
             ui.weak("No layers to preview.");
             return;
@@ -1357,6 +1377,22 @@ impl Panel {
             Ok(None) => {}
             Err(error) => { ui.colored_label(amber, error); }
         }
+    }
+
+    fn drying_reminder_ui(&mut self, ui: &mut egui::Ui) {
+        self.dry_humidity.get_or_insert(80.);
+        ui.separator();
+        ui.label("Spool exposure reminder");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_source("dry_reminder_material")
+                .selected_text(match self.dry_material { DryMaterial::Petg => "PETG", DryMaterial::Nylon => "Nylon" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.dry_material, DryMaterial::Petg, "PETG");
+                    ui.selectable_value(&mut self.dry_material, DryMaterial::Nylon, "Nylon");
+                });
+            ui.add(egui::Slider::new(self.dry_humidity.as_mut().unwrap(), 0. ..=100.).suffix("% RH").text("Humidity"));
+        });
+        if let Some(text) = dry_reminder_text(self.dry_material, self.dry_humidity.unwrap()) { ui.weak(text); }
     }
 
     pub fn start(
@@ -2158,6 +2194,26 @@ mod tests {
         assert_eq!(summary.seconds, 600);
         assert_eq!(summary.filament_g, grams(1000., density));
         assert_eq!(summary.support_g, grams(200., density));
+    }
+
+    #[test]
+    fn drying_reminder_lookup_handles_materials_and_humidity_boundaries() {
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, 40.), Some(24));
+        assert_eq!(dry_reminder_hours(DryMaterial::Nylon, 40.), Some(8));
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, 0.), Some(72));
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, 100.), Some(12));
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, -20.), Some(72));
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, 150.), Some(12));
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, f64::NAN), None);
+        assert_eq!(dry_reminder_hours(DryMaterial::Petg, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn drying_reminder_displays_a_fixed_humidity_reminder_and_limit() {
+        let text = dry_reminder_text(DryMaterial::Nylon, 80.).unwrap();
+        assert!(text.contains("At 80% RH"));
+        assert!(text.contains("nylon after about 5 hours"));
+        assert!(text.contains("does not measure filament moisture"));
     }
 
     #[test]
