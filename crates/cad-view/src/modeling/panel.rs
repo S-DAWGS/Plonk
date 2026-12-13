@@ -880,10 +880,9 @@ impl Modeling {
                 numeric(ui, "Wall", &mut self.thickness, true);
             }
             Tool::ExtrudePick => {
-                ui.label(format!(
-                    "Closed shapes   {}",
-                    closed_loops(&doc.visible_curves()).len()
-                ));
+                let curves = doc.visible_curves();
+                ui.label(format!("Closed shapes   {}", closed_loops(&curves).len()));
+                ui.label(format!("Total perimeter   {:.3} mm", closed_loop_perimeter(&curves)));
             }
             Tool::SketchExtrude { distance, .. } => {
                 let hosted = matches!(self.extrude, Some((_, Some(_))));
