@@ -6,7 +6,6 @@
 use crate::camera::{Line, View};
 use cad_fit::{check_against, sweep, Joint, Part, Pose, Report, Study, Sweep};
 use cad_model::{Body, BodyId, Document, Tessellator};
-use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use glam::DVec3;
 use std::{collections::HashMap, rc::Rc};
@@ -84,7 +83,7 @@ impl MotionStudio {
         doc: &Document,
         study: &mut Study,
         selected: Option<BodyId>,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) {
         crate::units::section_header(ui, "Motion Studio");
         ui.heading("Motion Studio");
@@ -186,7 +185,7 @@ impl MotionStudio {
         if self.sweep.as_ref().is_none_or(|(old, _)| *old != inputs) {
             let others = self.other_parts(doc, study, id, kernel);
             let body = &doc.bodies()[doc.index_of(id).expect("joint body exists")];
-            let result = sweep(id, &kernel.shared_mesh(body), &joint, &others, SWEEP_STEPS);
+            let result = sweep(id, &cad_plop::Shown(kernel).shared_mesh(body), &joint, &others, SWEEP_STEPS);
             self.sweep = Some((inputs, result));
         }
         let first_collision = self
@@ -335,14 +334,14 @@ impl MotionStudio {
         doc: &Document,
         study: &Study,
         id: BodyId,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) -> SweepInputs {
         let others = doc
             .ids()
             .zip(doc.bodies())
             .filter(|(other, _)| *other != id && doc.is_body_shown(*other))
             .map(|(other, body)| {
-                let mesh = Rc::as_ptr(&kernel.shared_mesh(body)) as usize;
+                let mesh = Rc::as_ptr(&cad_plop::Shown(kernel).shared_mesh(body)) as usize;
                 (other, mesh, pose_bits(self.pose(study, other)))
             })
             .collect();
@@ -354,7 +353,7 @@ impl MotionStudio {
     }
 
     /// `id` where it is now.
-    fn part(&mut self, doc: &Document, study: &Study, id: BodyId, kernel: &OcctKernel) -> Part {
+    fn part(&mut self, doc: &Document, study: &Study, id: BodyId, kernel: &dyn cad_plop::Plop) -> Part {
         let body = &doc.bodies()[doc.index_of(id).expect("part exists")];
         let pose = self.pose(study, id);
         self.parts.get(id, body, pose, kernel)
@@ -366,7 +365,7 @@ impl MotionStudio {
         doc: &Document,
         study: &Study,
         id: BodyId,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) -> Vec<Part> {
         let mut parts = Vec::new();
         for (other, body) in doc.ids().zip(doc.bodies()) {
@@ -532,8 +531,8 @@ struct PartCache {
 }
 
 impl PartCache {
-    fn get(&mut self, id: BodyId, body: &Body, pose: Option<Pose>, kernel: &OcctKernel) -> Part {
-        let mesh = kernel.shared_mesh(body);
+    fn get(&mut self, id: BodyId, body: &Body, pose: Option<Pose>, kernel: &dyn cad_plop::Plop) -> Part {
+        let mesh = cad_plop::Shown(kernel).shared_mesh(body);
         let key = (Rc::as_ptr(&mesh) as usize, pose_bits(pose));
         match self.kept.get(&id) {
             Some((m, p, part)) if (*m, *p) == key => part.clone(),
@@ -552,6 +551,7 @@ impl PartCache {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
 
     const EXAMPLE: &str = "../../examples/switch-enclosure.cadscene";
@@ -603,7 +603,7 @@ mod tests {
         let body = &doc.bodies()[doc.index_of(lid).unwrap()];
         let result = sweep(
             lid,
-            &kernel.shared_mesh(body),
+            &cad_plop::Shown(&kernel).shared_mesh(body),
             &study.joints[0].1,
             &others,
             SWEEP_STEPS,

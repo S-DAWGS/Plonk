@@ -5,7 +5,6 @@ use crate::{
     simulation::input,
 };
 use cad_model::{Body, BodyId, Document, Point};
-use cad_occt::OcctKernel;
 use cad_sim::external::fan_sweep_l_min;
 use cad_plop::Plop;
 use egui::{Color32, RichText};
@@ -138,7 +137,7 @@ impl Preview {
         ui: &mut egui::Ui,
         doc: &Document,
         selected: Option<BodyId>,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) {
         let inlet = self
             .inlet
@@ -445,7 +444,7 @@ fn nearby_obstruction(distance: f64, diameter: f64) -> bool {
     distance.is_finite() && diameter.is_finite() && distance >= 0. && diameter > 0. && distance <= diameter
 }
 
-fn centreline_hit(doc: &Document, kernel: &OcctKernel, inlet: Inlet) -> Option<f64> {
+fn centreline_hit(doc: &Document, kernel: &dyn cad_plop::Plop, inlet: Inlet) -> Option<f64> {
     let origin = DVec3::from_array(inlet.source);
     let direction = inlet.direction();
     let mut nearest: Option<f64> = None;
@@ -453,9 +452,7 @@ fn centreline_hit(doc: &Document, kernel: &OcctKernel, inlet: Inlet) -> Option<f
         if !doc.is_body_shown(id) {
             continue;
         }
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else { continue };
-        let mesh = &solid.mesh.mesh;
+        let Ok(mesh) = kernel.mesh(body) else { continue };
         for indices in &mesh.triangles {
             let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
             if let Some(distance) = ray_hit(origin, direction, triangle) {

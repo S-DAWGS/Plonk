@@ -9,7 +9,6 @@
 use crate::print_profile::Material;
 use crate::simulation::input;
 use cad_model::{BodyId, Document, Point, Tessellator};
-use cad_occt::OcctKernel;
 use cad_plop::{Plop, Shown};
 use cad_sim::thermal::{Curve, Enclosure, Estimate, Source, Vents, Wall};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
@@ -164,7 +163,7 @@ impl Panel {
     fn case(
         &self,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         material: &Material,
     ) -> Result<(Enclosure, Vec<BodyId>, Point), String> {
         let ids = candidates(doc);
@@ -285,7 +284,7 @@ impl Panel {
     }
 
     /// Solve again only when an input changed.
-    fn update(&mut self, doc: &Document, kernel: &OcctKernel, material: &Material) {
+    fn update(&mut self, doc: &Document, kernel: &dyn cad_plop::Plop, material: &Material) {
         let (case, ids, size_mm) = match self.case(doc, kernel, material) {
             Ok(found) => found,
             Err(problem) => {
@@ -324,7 +323,7 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         material: &Material,
         airflow_speed: Option<f64>,
     ) {
@@ -862,6 +861,7 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64, crossing: 
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     use crate::print_profile::MATERIALS;
 

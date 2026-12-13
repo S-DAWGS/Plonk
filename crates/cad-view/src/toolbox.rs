@@ -7,7 +7,6 @@
 use crate::commands::Action;
 use crate::modeling::Request as File;
 use cad_model::{Body, BodyId, Curve, Document, ItemInfo, Profile};
-use cad_occt::OcctKernel;
 
 /// Dimensions for a compact row of snap-in cable guides, in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +69,7 @@ fn cable_clip_centre(s: CableClipSettings, index: u32) -> f64 {
 /// Build a row of clips, added together as one undoable operation.
 pub fn add_cable_clips(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     s: CableClipSettings,
 ) -> Result<Vec<BodyId>, String> {
     cable_clip_opening(s.cable_diameter)?;
@@ -81,7 +80,7 @@ pub fn add_cable_clips(
     }
     let bodies: Vec<_> = (0..s.count).map(|i| cable_clip(s, i)).collect::<Result<_, _>>()?;
     for body in &bodies {
-        if !kernel.evaluate(body).as_ref().as_ref().is_ok_and(|solid| solid.facts.valid) {
+        if !kernel.facts(body).is_ok_and(|facts| facts.valid) {
             return Err("A cable clip came out invalid. Try different dimensions.".into());
         }
     }
@@ -103,7 +102,7 @@ pub struct CableClipPanel {
 }
 
 impl CableClipPanel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         egui::CollapsingHeader::new("Cable clips")
             .id_source("cable-clips-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -1228,6 +1227,7 @@ fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>, tooltips: boo
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]

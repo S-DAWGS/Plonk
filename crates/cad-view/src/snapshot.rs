@@ -1,5 +1,4 @@
 use cad_model::Document;
-use cad_occt::OcctKernel;
 use std::{
     fs,
     io::{self, Write},
@@ -9,16 +8,16 @@ use std::{
 /// Allocate a fresh snapshot name. Concurrent saves cannot replace an earlier file.
 /// An OBJ snapshot fails, writing nothing, if Open CASCADE cannot build a body:
 /// its mesh would be the viewport's stand-in box, not the part.
-pub fn save(doc: &Document, kernel: &OcctKernel, obj: bool, dir: &Path) -> io::Result<PathBuf> {
+pub fn save(doc: &Document, kernel: &dyn cad_plop::Plop, obj: bool, dir: &Path) -> io::Result<PathBuf> {
     let mut bytes = Vec::new();
     let ext = if obj {
         for (id, body) in doc.ids().zip(doc.bodies()) {
-            if let Err(error) = kernel.evaluate(body).as_ref() {
+            if let Err(error) = kernel.check(body) {
                 let name = doc.body_info(id).name;
                 return Err(io::Error::other(format!("{name}: {error}")));
             }
         }
-        cad_io::write_obj(doc, kernel, &mut bytes)?;
+        cad_io::write_obj(doc, &cad_plop::Shown(kernel), &mut bytes)?;
         "obj"
     } else {
         cad_io::encode(doc, &mut bytes)?;
@@ -52,6 +51,7 @@ fn write_fresh(dir: &Path, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     #[test]
     fn snapshot_reopens_and_preserves_existing_output() {

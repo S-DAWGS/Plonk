@@ -113,6 +113,14 @@ First slice (done):
   edges, editing calls or the boolean counter, plus most tests and
   `offscreen.rs`. Suggested next slice: add `Plop::edges(&Body)` and move the
   callers that only read edges (snapping, inspector).
+- Sixth slice (done): catch-up after the later branches merged (the count had
+  risen to 376 because features written before the seam named `OcctKernel`
+  directly). Moved onto `&dyn Plop` with `mesh`, `check` and `facts`:
+  `toolbox.rs` (cable clips), `battery_holder.rs`, `snapshot.rs`, `flow.rs`
+  (centreline hit), `ar_export.rs`, `fit_check.rs`, `motion_studio.rs` and the
+  remaining signatures in `thermal.rs`. Code that needs a `Tessellator` wraps
+  the engine in `Shown`. Behaviour is the same. Uses went from 339 (after the
+  merge) to 316.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

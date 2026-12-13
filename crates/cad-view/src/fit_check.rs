@@ -7,7 +7,6 @@ use crate::camera::{Line, View};
 use cad_fit::measured_fit::{self, SampleShape};
 use cad_fit::{Allowance, FeatureKind, FeatureRef, FitCheck, FitReport, Part, Study};
 use cad_model::{BodyId, Document, FaceId, Point, Surface, Tessellator};
-use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use glam::DVec3;
 use std::rc::Rc;
@@ -57,14 +56,14 @@ impl MeasuredTest {
         ui: &mut egui::Ui,
         doc: &Document,
         selected_face: Option<(BodyId, FaceId)>,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
     ) {
         ui.collapsing("Fit Test: Match a real part", |ui| {
             ui.label("Select the curved face of a round socket or peg (press 3 for faces).");
             if ui.add_enabled(selected_face.is_some(), egui::Button::new("Use selected face")).clicked() {
                 self.picked = selected_face.and_then(|(id, face)| {
                     let body = doc.bodies().get(doc.index_of(id)?)?;
-                    let mesh = kernel.shared_mesh(body);
+                    let mesh = cad_plop::Shown(kernel).shared_mesh(body);
                     let Surface::Cylinder { radius } = *mesh.faces.get(face.0)? else { return None };
                     let shape = SampleShape::from_feature(Part::new(id, &mesh).feature_kind(face))?;
                     Some((id, face, shape, radius * 2.))
@@ -74,7 +73,7 @@ impl MeasuredTest {
             }
             if let Some((id, face, shape, diameter)) = self.picked {
                 let current = doc.index_of(id).and_then(|idx| {
-                    kernel.shared_mesh(&doc.bodies()[idx]).faces.get(face.0).copied()
+                    cad_plop::Shown(kernel).shared_mesh(&doc.bodies()[idx]).faces.get(face.0).copied()
                 });
                 if !matches!(current, Some(Surface::Cylinder { radius }) if (2. * radius - diameter).abs() < 1e-8) {
                     self.picked = None;
@@ -163,24 +162,23 @@ fn samples_document(samples: [measured_fit::Sample; 3]) -> Document {
     doc
 }
 
-fn sample_bytes(doc: &Document, kernel: &OcctKernel, format: &str) -> Result<Vec<u8>, String> {
+fn sample_bytes(doc: &Document, kernel: &dyn cad_plop::Plop, format: &str) -> Result<Vec<u8>, String> {
     for body in doc.bodies() {
-        let evaluated = kernel.evaluate(body);
-        match evaluated.as_ref() {
-            Ok(solid) if solid.facts.valid && solid.facts.solids == 1 => {}
+        match kernel.facts(body) {
+            Ok(facts) if facts.valid && facts.solids == 1 => {}
             _ => return Err("One fit sample could not be made as a closed solid.".into()),
         }
     }
     if format == "3mf" {
-        Ok(cad_io::write_3mf(doc, kernel)?.bytes)
+        Ok(cad_io::write_3mf(doc, &cad_plop::Shown(kernel))?.bytes)
     } else {
-        Ok(cad_io::prepare_stl(doc, kernel)?.0)
+        Ok(cad_io::prepare_stl(doc, &cad_plop::Shown(kernel))?.0)
     }
 }
 
 fn export_measured_samples(
     samples: [measured_fit::Sample; 3],
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     format: &str,
 ) -> Option<String> {
     let doc = samples_document(samples);
@@ -227,7 +225,7 @@ impl FitCheckPanel {
         doc: &mut Document,
         study: &mut Study,
         selected_face: Option<(BodyId, FaceId)>,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         allowance: Allowance,
         material: &str,
     ) {
@@ -252,7 +250,7 @@ impl FitCheckPanel {
 
         // Picking the two faces.
         let picked = selected_face.and_then(|(body, face)| {
-            let mesh = kernel.shared_mesh(&doc.bodies()[doc.index_of(body)?]);
+            let mesh = cad_plop::Shown(kernel).shared_mesh(&doc.bodies()[doc.index_of(body)?]);
             point_on_face(&mesh, face).map(|point| FeatureRef { body, point })
         });
         if picked.is_none() && self.first.is_none() {
@@ -421,12 +419,12 @@ impl FitCheckPanel {
     }
 
     /// Work out any check whose inputs changed.
-    fn refresh(&mut self, doc: &Document, study: &Study, kernel: &OcctKernel) {
+    fn refresh(&mut self, doc: &Document, study: &Study, kernel: &dyn cad_plop::Plop) {
         self.reports.truncate(study.fits.len());
         for (index, fit) in study.fits.iter().enumerate() {
             let meshes = fit.features.map(|f| {
                 let body = &doc.bodies()[doc.index_of(f.body).expect("kept above")];
-                kernel.shared_mesh(body)
+                cad_plop::Shown(kernel).shared_mesh(body)
             });
             let key = meshes.clone().map(|m| Rc::as_ptr(&m) as usize);
             let current = self
@@ -549,6 +547,7 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
 
 #[cfg(test)]
 mod measured_tests {
+    use cad_occt::OcctKernel;
     use super::*;
 
     #[test]

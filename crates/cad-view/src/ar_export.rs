@@ -1,7 +1,6 @@
 //! Export committed solid meshes as a metre-scale, Y-up asset for AR Quick Look.
 use crate::scratch::Scratch;
 use cad_model::{BodyId, Document, Mesh, Point};
-use cad_occt::OcctKernel;
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
@@ -13,7 +12,7 @@ use std::{
 pub fn export(
     doc: &Document,
     selection: &[BodyId],
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     path: &Path,
 ) -> Result<usize, String> {
     let usdzip = Path::new("/usr/bin/usdzip");
@@ -54,7 +53,7 @@ pub fn export(
 fn visible_meshes(
     doc: &Document,
     selection: &[BodyId],
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
 ) -> Result<Vec<Rc<Mesh>>, String> {
     let meshes = doc
         .ids()
@@ -63,11 +62,8 @@ fn visible_meshes(
             doc.is_body_shown(*id) && (selection.is_empty() || selection.contains(id))
         })
         .map(|(id, body)| {
-            let solid = kernel.evaluate(body);
-            solid
-                .as_ref()
-                .as_ref()
-                .map(|solid| Rc::clone(&solid.mesh.mesh))
+            kernel
+                .mesh(body)
                 .map_err(|error| format!("{}: {error}", doc.body_info(id).name))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -175,6 +171,7 @@ fn write_stage(mut out: impl Write, meshes: &[Rc<Mesh>], placement: Placement) -
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
     use cad_model::Body;
 

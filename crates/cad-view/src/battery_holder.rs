@@ -5,7 +5,6 @@
 //! starts at the origin. `layout` is pure arithmetic, so it can be tested
 //! without the kernel; `build` turns it into a body.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Profile};
-use cad_occt::OcctKernel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cell {
@@ -245,10 +244,10 @@ pub fn name(s: &Settings) -> String {
 }
 
 /// Add the holder as one new body (one undo step).
-pub fn add(doc: &mut Document, kernel: &OcctKernel, s: &Settings) -> Result<BodyId, String> {
+pub fn add(doc: &mut Document, kernel: &dyn cad_plop::Plop, s: &Settings) -> Result<BodyId, String> {
     let body = build(s)?;
-    match kernel.evaluate(&body).as_ref() {
-        Ok(solid) if solid.facts.valid => {}
+    match kernel.facts(&body) {
+        Ok(facts) if facts.valid => {}
         _ => return Err("The holder came out invalid. Try different numbers.".into()),
     }
     let ids = doc.add_all(vec![body]);
@@ -269,7 +268,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         egui::CollapsingHeader::new("Battery holder")
             .id_source("battery-holder-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -335,6 +334,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use cad_occt::OcctKernel;
     use super::*;
 
     fn close(a: f64, b: f64) -> bool {
