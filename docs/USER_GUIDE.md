@@ -30,6 +30,8 @@ Choose **All tools → Customise toolbar → Left** to dock the toolbar as a com
 
 Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
 
+While a sketch tool is active, the tool panel lists the area and perimeter of each closed sketch profile in millimetres. Open sketch lines are ignored; dimensions update when the sketch geometry changes.
+
 | Tool | Key | How to use it |
 |---|---|---|
 | Select | Esc | Click a face to select its body. Click empty space to clear the selection. |
