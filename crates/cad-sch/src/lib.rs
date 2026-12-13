@@ -262,6 +262,49 @@ pub struct Schematic {
     pub auto_colour: bool,
 }
 
+/// Total orthogonal wire path length in schematic grid units.
+pub fn wire_length(schematic: &Schematic) -> u64 {
+    schematic
+        .wires
+        .iter()
+        .map(|[a, b]| (i64::from(a[0]) - i64::from(b[0])).unsigned_abs() + (i64::from(a[1]) - i64::from(b[1])).unsigned_abs())
+        .sum()
+}
+
+/// Minimum pin-to-pin jumper count for the schematic nets (a spanning tree per net).
+pub fn jumper_connections(netlist: &Netlist) -> usize {
+    netlist.nets.iter().map(|(_, pins)| pins.len().saturating_sub(1)).sum()
+}
+
+#[cfg(test)]
+mod wire_estimate_tests {
+    use super::*;
+
+    #[test]
+    fn empty_schematic_has_no_wire_estimates() {
+        let schematic = Schematic::default();
+        assert_eq!(wire_length(&schematic), 0);
+        assert_eq!(jumper_connections(&schematic.netlist()), 0);
+    }
+
+    #[test]
+    fn jumper_connections_count_spanning_tree_edges() {
+        let netlist = Netlist { nets: vec![
+            ("two".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into())]),
+            ("three".into(), vec![("A".into(), "2".into()), ("B".into(), "2".into()), ("C".into(), "1".into())]),
+        ] };
+        assert_eq!(jumper_connections(&netlist), 3);
+        assert_eq!(jumper_connections(&Netlist { nets: vec![("two".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into())])] }), 1);
+        assert_eq!(jumper_connections(&Netlist { nets: vec![("three".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into()), ("C".into(), "1".into())])] }), 2);
+    }
+
+    #[test]
+    fn wire_length_sums_l_shaped_segments() {
+        let schematic = Schematic { wires: vec![[[0, 0], [3, 0]], [[3, 0], [3, 4]]], ..Default::default() };
+        assert_eq!(wire_length(&schematic), 7);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WiringRow {
     pub net: String,

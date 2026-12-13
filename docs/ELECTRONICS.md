@@ -88,6 +88,7 @@ Sheets. Give a part a **Price (SGD)** on its card and the Parts list
 shows the total for 1, 5 or 10 boards (parts left off the board are
 skipped). Prices are saved as `price` lines, only when used, so older
 versions of Plonk can't open schematics that have prices.
+The list also estimates jumper wire as 10 cm per pin-to-pin connection on a breadboard; schematic path length is shown in grid units.
 
 ## Test circuit
 
