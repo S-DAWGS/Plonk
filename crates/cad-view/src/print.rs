@@ -1,5 +1,6 @@
 //! Send the current selection to the installed slicer or export a local print file.
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
+use crate::print_preview::{duration, grams, Kind, Toolpath};
 use crate::print_profile::PrintProfile;
 use crate::scratch::Scratch;
 use cad_model::{Body, BodyId, Document};
@@ -278,7 +279,7 @@ pub fn bed_lines(low: [f64; 3], high: [f64; 3], plate: [f64; 2], view: crate::ca
     out
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PreviewInput {
     parts: Vec<(BodyId, Body)>,
     profile: PrintProfile,
@@ -293,8 +294,43 @@ impl PreviewInput {
             && self.bed == panel.bed
             && self.tilt == panel.active_tilt()
             && self.workspace == panel.workspace
-            && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+            && self.matches_parts(doc, selected)
     }
+
+    fn matches_parts(&self, doc: &Document, selected: &[BodyId]) -> bool {
+        self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewSummary {
+    seconds: u64,
+    filament_g: f64,
+    support_g: f64,
+}
+
+impl PreviewSummary {
+    fn from_toolpath(path: &Toolpath, profile: PrintProfile) -> Self {
+        let density = profile.material().density_kg_m3;
+        Self {
+            seconds: path.seconds,
+            filament_g: grams(path.filament_mm, density),
+            support_g: grams(path.support_mm, density),
+        }
+    }
+
+    fn difference(self, baseline: Self) -> (f64, f64, f64) {
+        (
+            (self.seconds as f64 - baseline.seconds as f64) / 60.,
+            self.filament_g - baseline.filament_g,
+            self.support_g - baseline.support_g,
+        )
+    }
+}
+
+struct PreviewBaseline {
+    input: PreviewInput,
+    summary: PreviewSummary,
 }
 
 /// A preview slice running in the background. Dropping it (the setup
@@ -361,6 +397,7 @@ pub struct Panel {
     preview_worker: Option<std::thread::JoinHandle<()>>,
     diagnostics: Diagnostics,
     preview_input: Option<PreviewInput>,
+    preview_baseline: Option<PreviewBaseline>,
     preview_message: Option<String>,
     /// What a 1 kg spool costs (SGD), for the cost estimate.
     spool_sgd: f64,
@@ -529,6 +566,9 @@ impl Panel {
 
     pub fn check_preview(&mut self, doc: &Document, selected: &[BodyId]) {
         let closed = !self.open && !self.workspace;
+        if self.preview_baseline.as_ref().is_some_and(|baseline| closed || !baseline.input.matches_parts(doc, selected)) {
+            self.preview_baseline = None;
+        }
         if self.preview_job.as_ref().is_some_and(|job| closed || !job.input.matches(self, doc, selected)) {
             self.preview_job = None;
             self.preview_message = None;
@@ -788,6 +828,7 @@ impl Panel {
                 ui.weak("Choose the actual filament and support settings in your printer’s slicer.");
             }
             if self.profile.ui(ui) {
+                self.check_preview(doc, selected);
                 self.preview_message = None;
                 self.orient = None;
                 self.confirmed = false;
@@ -1085,7 +1126,6 @@ impl Panel {
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui, count: usize, preview_now: &mut bool) {
-        use crate::print_preview::{duration, grams, Kind};
         ui.strong("Before slicing");
         ui.weak("Geometry estimates, not the printer’s toolpaths.");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
@@ -1143,31 +1183,57 @@ impl Panel {
         if let Some(message) = &self.preview_message {
             ui.colored_label(egui::Color32::LIGHT_RED, message);
         }
-        let material = self.profile.material();
-        let Some(path) = &self.preview.toolpath else {
+        let slice = self.preview_input.as_ref().zip(self.preview.toolpath.as_ref())
+            .map(|(input, path)| (input, path, PreviewSummary::from_toolpath(path, input.profile)));
+        if let Some(baseline) = &self.preview_baseline {
+            let profile = baseline.input.profile;
+            let [x, y] = baseline.input.tilt;
+            ui.strong("Pinned slice");
+            ui.weak(format!("{} · {} · Supports {} · Tilt X {x:.1}° / Y {y:.1}°",
+                profile.material().name, profile.quality().name, profile.supports.label()));
+            ui.label(format!("{} · {:.2} g total · {:.2} g support",
+                duration(baseline.summary.seconds), baseline.summary.filament_g, baseline.summary.support_g));
+            if let Some((_, _, summary)) = slice {
+                let (minutes, filament, support) = summary.difference(baseline.summary);
+                ui.label(format!("Change from pinned · {minutes:+.1} min · {filament:+.2} g total · {support:+.2} g support"))
+                    .on_hover_text("Negative numbers mean the current slice uses less.");
+            } else {
+                ui.weak("Slice the current setup to compare.");
+            }
+            if ui.button("Clear pinned slice").clicked() {
+                self.preview_baseline = None;
+                ui.ctx().request_repaint();
+            }
+        } else if let Some((input, _, summary)) = slice {
+            if ui.button("Pin slice").on_hover_text("Keep this slice to compare with another setup").clicked() {
+                self.preview_baseline = Some(PreviewBaseline { input: input.clone(), summary });
+                ui.ctx().request_repaint();
+            }
+        }
+        let Some((input, path, summary)) = slice else {
             return;
         };
+        let material = input.profile.material();
         let layers = path.layers.len();
-        let weight = grams(path.filament_mm, material.density_kg_m3);
+        let weight = summary.filament_g;
         if self.spool_sgd <= 0. {
             self.spool_sgd = 25.;
         }
         ui.label(format!(
             "{} · {:.1} g of {} · {:.2} m of filament",
-            duration(path.seconds),
+            duration(summary.seconds),
             weight,
             material.name,
             path.filament_mm / 1000.
         ));
-        for (label, mm) in [
-            ("Part", path.part_mm),
-            ("Support", path.support_mm),
+        for (label, g) in [
+            ("Part", grams(path.part_mm, material.density_kg_m3)),
+            ("Support", summary.support_g),
             (
                 "Skirt",
-                (path.filament_mm - path.part_mm - path.support_mm).max(0.),
+                grams((path.filament_mm - path.part_mm - path.support_mm).max(0.), material.density_kg_m3),
             ),
         ] {
-            let g = grams(mm, material.density_kg_m3);
             ui.label(format!(
                 "{label} · {g:.2} g · S${:.2}",
                 g * self.spool_sgd / 1000.
@@ -1998,6 +2064,71 @@ mod tests {
             panel.check_preview(&doc, selection);
             assert!(panel.preview.toolpath.is_none(), "stale input {change} was accepted");
         }
+    }
+
+    #[test]
+    fn preview_differences_are_signed_and_include_total_filament_and_support() {
+        let a = PreviewSummary { seconds: 600, filament_g: 24., support_g: 5. };
+        let b = PreviewSummary { seconds: 450, filament_g: 25.5, support_g: 2. };
+        assert_eq!(b.difference(a), (-2.5, 1.5, -3.));
+        assert_eq!(a.difference(b), (2.5, -1.5, 3.));
+        assert_eq!(a.difference(a), (0., 0., 0.));
+    }
+
+    #[test]
+    fn preview_summary_uses_the_sliced_material_and_all_filament() {
+        let path = Toolpath { seconds: 600, filament_mm: 1000., part_mm: 700., support_mm: 200., ..Toolpath::default() };
+        let profile = PrintProfile { material: 1, ..PrintProfile::default() };
+        let summary = PreviewSummary::from_toolpath(&path, profile);
+        let density = profile.material().density_kg_m3;
+        assert_eq!(summary.seconds, 600);
+        assert_eq!(summary.filament_g, grams(1000., density));
+        assert_eq!(summary.support_g, grams(200., density));
+    }
+
+    #[test]
+    fn a_pinned_slice_survives_setup_changes_until_the_bodies_change_or_the_panel_closes() {
+        let mut doc = block_doc();
+        doc.add(Body::new([50., 0., 0.], [5.; 3]).unwrap());
+        let ids: Vec<_> = doc.ids().collect();
+        let chosen = &ids[..1];
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        let pin = |panel: &mut Panel, doc: &Document| {
+            let input = panel.preview_input(doc, chosen);
+            let summary = PreviewSummary::from_toolpath(&Toolpath::default(), input.profile);
+            panel.preview_baseline = Some(PreviewBaseline { input, summary });
+        };
+
+        pin(&mut panel, &doc);
+        panel.preview_input = Some(panel.preview_input(&doc, chosen));
+        panel.preview.toolpath = Some(Toolpath::default());
+        panel.tilt = [90., 0.];
+        panel.check_preview(&doc, chosen);
+        assert!(panel.preview.toolpath.is_none());
+        assert_eq!(panel.preview_baseline.as_ref().unwrap().input.tilt, [0.; 2]);
+
+        panel.profile.material = 1;
+        panel.profile.quality = 0;
+        panel.profile.supports = crate::print_profile::Supports::Smart;
+        panel.bed = Bed::Custom { width: 200., depth: 200., height: 200. };
+        panel.check_preview(&doc, chosen);
+        let pinned = &panel.preview_baseline.as_ref().unwrap().input;
+        assert_eq!(pinned.profile, PrintProfile::default());
+        assert_eq!(pinned.bed, Bed::Ender3);
+
+        panel.check_preview(&doc, &ids[1..]);
+        assert!(panel.preview_baseline.is_none());
+
+        pin(&mut panel, &doc);
+        doc.resize(ids[0], [20., 20., 20.]).unwrap();
+        panel.check_preview(&doc, chosen);
+        assert!(panel.preview_baseline.is_none());
+
+        pin(&mut panel, &doc);
+        panel.open = false;
+        panel.workspace = false;
+        panel.check_preview(&doc, chosen);
+        assert!(panel.preview_baseline.is_none());
     }
 
     #[test]
