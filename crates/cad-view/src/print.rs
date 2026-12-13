@@ -404,6 +404,8 @@ pub struct Panel {
     spool_empty: String,
     /// Filament and electricity prices (SGD) for the cost estimate.
     pub cost: crate::print_cost::CostSettings,
+    /// "Start at" choice for the done-by time.
+    finish: crate::print_finish::FinishSettings,
     /// The ways up worked out for one body, best first.
     orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
     /// A turn the user chose, for the app to apply to the document.
@@ -1279,6 +1281,7 @@ impl Panel {
         ui.horizontal(|ui| {
             ui.label(crate::print_cost::estimate(weight, path.seconds, &self.cost).summary());
         });
+        self.finish.ui(ui, path.seconds);
         if self.cost.ui(ui) {
             self.cost.save();
         }
