@@ -1,12 +1,12 @@
-//! Enclosure tools panel: screw bosses, lid holes, a lid lip, vents and cable
-//! cut-outs, added to the selected body in one click (and one undo step each).
+//! Enclosure tools panel: screw bosses, lid holes, a lid lip, vents, mounting
+//! slots and cable cut-outs. Each click makes one undoable edit.
 //!
 //! The geometry lives in `cad_fit::enclosure`; this module picks the face, fills
 //! in sensible sizes and applies the result.
 #[path = "box_links.rs"]
 mod box_links;
 
-use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
+use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw, SlotDirection};
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
 use cad_occt::OcctKernel;
@@ -40,6 +40,10 @@ pub struct EnclosurePanel {
     vent_count: usize,
     vent_width: f64,
     vent_length: f64,
+    slot_width: f64,
+    slot_length: f64,
+    slot_offset: [f64; 2],
+    slot_direction: SlotDirection,
     opening: Opening,
     round: f64,
     rectangle: [f64; 2],
@@ -65,6 +69,10 @@ impl Default for EnclosurePanel {
             vent_count: 5,
             vent_width: 2.,
             vent_length: 12.,
+            slot_width: 4.,
+            slot_length: 12.,
+            slot_offset: [0., 0.],
+            slot_direction: SlotDirection::Horizontal,
             opening: Opening::UsbC,
             round: 6.,
             rectangle: [10., 5.],
@@ -116,7 +124,7 @@ impl EnclosurePanel {
         }
         // Changes are collected while the panel is drawn and applied at the end.
         let mut apply: Option<(BodyId, Result<Vec<Feature>, String>, String)> = None;
-        let mut lid_holes: Option<(BodyId, Result<Vec<Feature>, String>)> = None;
+        let mut add_bosses = None;
 
         egui::CollapsingHeader::new("Screw bosses")
             .default_open(true)
@@ -190,27 +198,7 @@ impl EnclosurePanel {
                             Where::Corners => t.face.corners(inset),
                             Where::Centre => vec![[0., 0.]],
                         };
-                        let count = spots.len();
-                        apply = Some((
-                            t.body,
-                            enclosure::bosses(&t.face, &spots, &boss, allowance),
-                            format!(
-                                "Added {count} {} boss{}",
-                                self.screw.label(),
-                                if count == 1 { "" } else { "es" }
-                            ),
-                        ));
-                        // Lid holes right above each post.
-                        if let Some(lid) = self.lid.filter(|id| doc.index_of(*id).is_some()) {
-                            let n = DVec3::from_array(t.face.normal);
-                            let tops: Vec<_> = spots
-                                .iter()
-                                .map(|s| (DVec3::from_array(t.face.at(*s)) + n * height).to_array())
-                                .collect();
-                            let holes =
-                                enclosure::lid_holes(&tops, t.face.normal, self.screw, allowance);
-                            lid_holes = Some((lid, holes));
-                        }
+                        add_bosses = Some((t, spots, boss));
                     }
                 }
             });
@@ -275,6 +263,65 @@ impl EnclosurePanel {
                         depth,
                     );
                     apply = Some((t.body, cut, format!("Cut {} vent slots", self.vent_count)));
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("Mounting slot").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Width");
+                ui.add(
+                    egui::DragValue::new(&mut self.slot_width)
+                        .speed(0.05)
+                        .suffix(" mm")
+                        .clamp_range(0.5..=200.0),
+                );
+                ui.label("Overall length");
+                ui.add(
+                    egui::DragValue::new(&mut self.slot_length)
+                        .speed(0.1)
+                        .suffix(" mm")
+                        .clamp_range(0.5..=200.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.slot_direction,
+                    SlotDirection::Horizontal,
+                    "Horizontal",
+                );
+                ui.selectable_value(
+                    &mut self.slot_direction,
+                    SlotDirection::Vertical,
+                    "Vertical",
+                );
+            });
+            ui.label("Offset from face centre");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.slot_offset[0])
+                        .speed(0.1)
+                        .prefix("Horizontal ")
+                        .suffix(" mm"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.slot_offset[1])
+                        .speed(0.1)
+                        .prefix("Vertical ")
+                        .suffix(" mm"),
+                );
+            });
+            if let Some(t) = target.as_ref() {
+                if ui.button("Cut mounting slot").clicked() {
+                    let cut = enclosure::mounting_slot(
+                        &t.face,
+                        self.slot_offset,
+                        self.slot_width,
+                        self.slot_length,
+                        self.slot_direction,
+                        depth,
+                    );
+                    apply = Some((t.body, cut.map(|f| vec![f]), "Cut a mounting slot".into()));
                 }
             }
         });
@@ -376,13 +423,10 @@ impl EnclosurePanel {
             }
         });
 
-        if let Some((id, features, done)) = apply {
-            let mut result = apply_features(doc, kernel, id, features, &done);
-            if let (Ok(_), Some((lid, holes))) = (&result, lid_holes) {
-                result = apply_features(doc, kernel, lid, holes, "the lid holes")
-                    .map(|_| format!("{done}, and drilled the lid to match"));
-            }
-            self.message = Some(result);
+        if let Some((t, spots, boss)) = add_bosses {
+            self.message = Some(apply_bosses(doc, kernel, t, &spots, &boss, allowance, self.lid));
+        } else if let Some((id, features, done)) = apply {
+            self.message = Some(apply_features(doc, kernel, id, features, &done));
         }
         if let Some(result) = self.board_links.ui(
             ui,
@@ -415,6 +459,42 @@ fn body(doc: &Document, id: BodyId) -> Body {
     doc.bodies()[doc.index_of(id).expect("live body")].clone()
 }
 
+fn apply_bosses(
+    doc: &mut Document,
+    kernel: &OcctKernel,
+    target: &Target,
+    spots: &[[f64; 2]],
+    boss: &Boss,
+    allowance: Allowance,
+    lid: Option<BodyId>,
+) -> Result<String, String> {
+    if lid == Some(target.body) {
+        return Err("Choose a different body for the lid".into());
+    }
+    let features = enclosure::bosses(&target.face, spots, boss, allowance)?;
+    let base = build_with_features(doc, kernel, target.body, features, "the bosses")?;
+    let mut changes = vec![(target.body, base)];
+    let mut done = format!(
+        "Added {} {} boss{}",
+        spots.len(),
+        boss.screw.label(),
+        if spots.len() == 1 { "" } else { "es" }
+    );
+    if let Some(lid) = lid {
+        let n = DVec3::from_array(target.face.normal);
+        let tops: Vec<_> = spots
+            .iter()
+            .map(|s| (DVec3::from_array(target.face.at(*s)) + n * boss.height).to_array())
+            .collect();
+        let holes = enclosure::lid_holes(&tops, target.face.normal, boss.screw, allowance)?;
+        let drilled = build_with_features(doc, kernel, lid, holes, "the lid holes")?;
+        changes.push((lid, drilled));
+        done.push_str(", and drilled the lid to match");
+    }
+    doc.modify_all(changes).map_err(str::to_owned)?;
+    Ok(done)
+}
+
 /// Add `features` to body `id` as one undo step, if the kernel can build it.
 fn apply_features(
     doc: &mut Document,
@@ -423,8 +503,23 @@ fn apply_features(
     features: Result<Vec<Feature>, String>,
     what: &str,
 ) -> Result<String, String> {
-    let mut changed = body(doc, id);
-    for feature in features? {
+    let changed = build_with_features(doc, kernel, id, features?, what)?;
+    doc.modify(id, changed).map_err(str::to_owned)?;
+    Ok(what.to_string())
+}
+
+fn build_with_features(
+    doc: &Document,
+    kernel: &OcctKernel,
+    id: BodyId,
+    features: Vec<Feature>,
+    what: &str,
+) -> Result<Body, String> {
+    let index = doc
+        .index_of(id)
+        .ok_or_else(|| format!("Couldn't add {what}: the body no longer exists"))?;
+    let mut changed = doc.bodies()[index].clone();
+    for feature in features {
         changed = changed.with_feature(feature).map_err(str::to_owned)?;
     }
     kernel
@@ -432,8 +527,7 @@ fn apply_features(
         .as_ref()
         .as_ref()
         .map_err(|e| format!("Couldn't add {what}: {e}"))?;
-    doc.modify(id, changed).map_err(str::to_owned)?;
-    Ok(what.to_string())
+    Ok(changed)
 }
 
 /// The selected face as a [`Target`], if it's flat.
@@ -489,8 +583,16 @@ mod tests {
         (base, FaceId(face))
     }
 
+    fn screw_boss(height: f64) -> Boss {
+        Boss {
+            screw: Screw::M3,
+            fastening: Fastening::SelfTap,
+            height,
+        }
+    }
+
     #[test]
-    fn bosses_and_lid_holes_go_in_as_undoable_steps() {
+    fn bosses_and_lid_holes_undo_together() {
         let kernel = OcctKernel::default();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
@@ -500,55 +602,90 @@ mod tests {
         assert!((t.reach - 23.).abs() < 1e-6, "{}", t.reach);
 
         let allowance = Allowance::default();
-        let boss = Boss {
-            screw: Screw::M3,
-            fastening: Fastening::SelfTap,
-            height: t.reach,
-        };
+        let boss = screw_boss(t.reach);
         let spots = t.face.corners(boss.outside(allowance) / 2. + 1.);
-        let before = doc.history_depth();
+        let lid = doc.id_at(1).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+
+        apply_bosses(&mut doc, &kernel, &t, &spots, &boss, allowance, Some(lid)).unwrap();
+
+        assert_eq!(doc.history_depth(), history + 1);
+        assert_eq!(
+            doc.bodies()[0].features().len(),
+            before[0].features().len() + 8
+        );
+        assert_eq!(
+            doc.bodies()[1].features().len(),
+            before[1].features().len() + 4
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
+    fn failed_lid_cut_leaves_both_bodies_unchanged() {
+        let kernel = OcctKernel::default();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
+        let lid = doc.id_at(1).unwrap();
+        // Move the lid sideways so the drill can't reach it.
+        let far_lid = Body::extrude_rectangle([100., 0., 25.], 60., 40., 2.).unwrap();
+        doc.modify(lid, far_lid).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+
+        let error = apply_bosses(
+            &mut doc,
+            &kernel,
+            &t,
+            &[[0., 0.]],
+            &screw_boss(t.reach),
+            Allowance::default(),
+            Some(lid),
+        )
+        .unwrap_err();
+
+        assert!(error.starts_with("Couldn't add the lid holes:"), "{error}");
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
+    fn mounting_slot_undo_restores_the_body() {
+        let kernel = OcctKernel::default();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+        let cut = enclosure::mounting_slot(
+            &t.face,
+            [5., -3.],
+            4.,
+            12.,
+            SlotDirection::Horizontal,
+            t.wall,
+        );
+
         apply_features(
             &mut doc,
             &kernel,
             base,
-            enclosure::bosses(&t.face, &spots, &boss, allowance),
-            "bosses",
+            cut.map(|f| vec![f]),
+            "Cut a mounting slot",
         )
         .unwrap();
-        let lid = doc.id_at(1).unwrap();
-        let tops: Vec<_> = spots
-            .iter()
-            .map(|s| {
-                let p = t.face.at(*s);
-                [p[0], p[1], p[2] + t.reach]
-            })
-            .collect();
-        apply_features(
-            &mut doc,
-            &kernel,
-            lid,
-            enclosure::lid_holes(&tops, t.face.normal, Screw::M3, allowance),
-            "holes",
-        )
-        .unwrap();
-        assert_eq!(doc.history_depth(), before + 2);
+
+        assert_eq!(doc.history_depth(), history + 1);
         assert_eq!(
             doc.bodies()[0].features().len(),
-            cad_fit::demo::switch_enclosure().0.bodies()[0]
-                .features()
-                .len()
-                + 8
+            before[0].features().len() + 1
         );
-
-        // Something the kernel can't build leaves the body alone.
-        let bad = apply_features(&mut doc, &kernel, base, Err("nope".into()), "x");
-        assert!(bad.is_err());
-        assert_eq!(doc.history_depth(), before + 2);
-        doc.undo();
-        doc.undo();
-        assert_eq!(
-            doc.bodies()[0],
-            cad_fit::demo::switch_enclosure().0.bodies()[0]
-        );
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
     }
 }
