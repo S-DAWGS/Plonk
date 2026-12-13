@@ -154,6 +154,7 @@ After slicing in **3D Print**, the preview shows print time, filament weight and
 The print profile also shows a reminder for warm rooms (30 °C and above) to watch first-layer adhesion. It is informational; Plonk keeps the selected material's bed target in the Cura settings unchanged.
 Under the cost, **Start at** shows when the print will finish, such as "Done by about 2:45 AM tomorrow (Sun)", from your computer's clock. It starts from **Now**; choose **A set time** and enter an hour and minute (24-hour) to see when it would finish if you start then. If that time has already passed today, Plonk uses tomorrow. When the finish falls between 11 PM and 7 AM you also get "Finishes overnight — check your printer is safe to leave."
 In **3D Print → Prepare**, enable **Remember material used** to save the filament type and the nozzle and bed temperatures you used. Choose PLA, PETG or ABS and enter the temperatures from your printer or slicer. The note is optional and is remembered with the print profile; it does not change the slicing preset.
+The preview also has a **Spool exposure reminder** for PETG or nylon. Choose the material and set the ambient relative humidity to get a rough suggested time to dry an exposed spool (the default is 80% RH). This is a practical nudge, not a moisture measurement or an exact prediction; dry the filament sooner if printing results show moisture-related problems.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
