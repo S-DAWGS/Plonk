@@ -152,9 +152,57 @@ impl Facets {
         })
     }
 
+    /// The same mesh with every point multiplied by `factor` (about the origin).
+    fn scaled(&self, factor: f64) -> Self {
+        let points: Vec<Point> = self.points.iter().map(|p| p.map(|x| x * factor)).collect();
+        let mut hash = DefaultHasher::new();
+        for &[a, b, c] in &self.triangles {
+            for i in [a, b, c] {
+                points[i].map(f64::to_bits).hash(&mut hash);
+            }
+        }
+        Self {
+            points,
+            triangles: self.triangles.clone(),
+            fingerprint: hash.finish(),
+            volume: self.volume * factor.powi(3),
+            ..*self
+        }
+    }
+
     pub fn printable(&self) -> bool {
         self.unmatched_edges == 0 && self.overused_edges == 0 && self.oriented && self.volume > 0.
     }
+}
+
+/// The largest length a measured size may be: 10 m.
+pub const MAX_MEASURED_MM: f64 = 10_000.;
+
+/// The width, depth and height (mm) of a mesh body, for the Inspector.
+pub fn mesh_size(body: &Body) -> Option<Point> {
+    body.is_mesh().then(|| body.size())
+}
+
+/// The axis with the longest side (the default for "Scale to measured size").
+pub fn longest_axis(size: Point) -> usize {
+    (1..3).fold(0, |best, i| if size[i] > size[best] { i } else { best })
+}
+
+/// The factor that makes a body of `size` measure `target_mm` along `axis`.
+pub fn measured_scale_factor(size: Point, axis: usize, target_mm: f64) -> Result<f64, &'static str> {
+    if axis > 2 {
+        return Err("Pick X, Y or Z.");
+    }
+    if !target_mm.is_finite() || target_mm <= 0. {
+        return Err("Type the length you measured, in mm. It must be more than 0.");
+    }
+    if target_mm > MAX_MEASURED_MM {
+        return Err("That is longer than 10 m. Check the number you typed.");
+    }
+    if !size[axis].is_finite() || size[axis] <= 1e-9 {
+        return Err("This mesh has no thickness along that direction. Pick another one.");
+    }
+    Ok(target_mm / size[axis])
 }
 
 /// The most points one patch of zero-area facets may join. Real T-junctions
@@ -324,6 +372,32 @@ impl Body {
         })
     }
 
+    /// Scale a mesh uniformly so its `axis` (0 = X width, 1 = Y depth, 2 = Z
+    /// height) measures `target_mm`. The body grows or shrinks about its own
+    /// centre; if it sat on the bed (lowest point at Z 0) it stays on the bed.
+    pub fn scaled_to_measured(&self, axis: usize, target_mm: f64) -> Result<Self, &'static str> {
+        let Self::ImportedMesh { facets, placement, block } = self else {
+            return Err("Scale to measured size works on STL meshes only.");
+        };
+        let factor = measured_scale_factor(block.size, axis, target_mm)?;
+        let scaled = Arc::new(facets.scaled(factor));
+        let moved = Self::placed_mesh(scaled.clone(), *placement)?;
+        let Self::ImportedMesh { block: now, .. } = &moved else {
+            unreachable!()
+        };
+        let on_bed = block.origin[2].abs() < 1e-9;
+        let mut shifted = *placement;
+        for i in 0..3 {
+            let centre = |b: &Block| b.origin[i] + b.size[i] / 2.;
+            shifted[9 + i] += if i == 2 && on_bed {
+                block.origin[2] - now.origin[2]
+            } else {
+                centre(block) - centre(now)
+            };
+        }
+        Self::placed_mesh(scaled, shifted)
+    }
+
     pub fn is_mesh(&self) -> bool {
         matches!(self, Self::ImportedMesh { .. })
     }
@@ -390,5 +464,96 @@ mod tests {
         // Same chain but one sliver missing: still open, never hidden.
         let open = Facets::new(real.into_iter().chain([slivers[0]])).unwrap();
         assert!(!open.printable());
+    }
+
+    /// A closed box mesh from `low` with `size`.
+    fn box_mesh(low: [f32; 3], size: [f32; 3]) -> Body {
+        let p = |x: usize, y: usize, z: usize| {
+            [
+                low[0] + size[0] * x as f32,
+                low[1] + size[1] * y as f32,
+                low[2] + size[2] * z as f32,
+            ]
+        };
+        let quads = [
+            [p(0, 0, 0), p(0, 1, 0), p(1, 1, 0), p(1, 0, 0)],
+            [p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1)],
+            [p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1)],
+            [p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), p(1, 0, 1)],
+            [p(1, 1, 0), p(0, 1, 0), p(0, 1, 1), p(1, 1, 1)],
+            [p(0, 1, 0), p(0, 0, 0), p(0, 0, 1), p(0, 1, 1)],
+        ];
+        let tris: Vec<StlTriangle> = quads
+            .iter()
+            .flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
+            .collect();
+        Body::imported_mesh(tris).unwrap()
+    }
+
+    #[test]
+    fn longest_axis_defaults_to_the_biggest_side() {
+        assert_eq!(longest_axis([10., 30., 20.]), 1);
+        assert_eq!(longest_axis([5., 5., 5.]), 0);
+    }
+
+    #[test]
+    fn scale_reaches_the_measured_size_and_keeps_proportions() {
+        let body = box_mesh([5., -3., 0.], [20., 30., 10.]);
+        for axis in 0..3 {
+            let after = body.scaled_to_measured(axis, 42.0).unwrap();
+            let (s0, s1) = (body.size(), after.size());
+            assert!((s1[axis] - 42.0).abs() < 1e-6);
+            for i in 0..3 {
+                assert!((s1[i] / s1[axis] - s0[i] / s0[axis]).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn scale_keeps_the_centre_and_the_bed() {
+        let on_bed = box_mesh([5., -3., 0.], [20., 30., 10.]);
+        let after = on_bed.scaled_to_measured(1, 45.).unwrap();
+        let (a, b) = (on_bed.bounds(), after.bounds());
+        assert!(b.0[2].abs() < 1e-9);
+        for i in 0..2 {
+            assert!(((a.0[i] + a.1[i]) - (b.0[i] + b.1[i])).abs() < 1e-9);
+        }
+        let floating = box_mesh([1., 1., 4.], [10., 10., 10.]);
+        let (a, b) = (floating.bounds(), floating.scaled_to_measured(0, 25.).unwrap().bounds());
+        for i in 0..3 {
+            assert!(((a.0[i] + a.1[i]) - (b.0[i] + b.1[i])).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn bad_measurements_are_rejected_with_a_plain_message() {
+        let body = box_mesh([0.; 3], [10.; 3]);
+        for bad in [0., -5., f64::NAN, f64::INFINITY, 10_000.5, 1e12] {
+            assert!(body.scaled_to_measured(0, bad).is_err(), "{bad}");
+        }
+        assert!(body.scaled_to_measured(3, 10.).is_err());
+        assert!(measured_scale_factor([10., 10., 0.], 2, 5.).is_err());
+        assert!(measured_scale_factor([10., 10., 0.], 0, 5.).is_ok());
+        assert!(Body::new([0.; 3], [1.; 3]).unwrap().scaled_to_measured(0, 5.).is_err());
+    }
+
+    #[test]
+    fn document_scale_is_one_undo_step_and_rejections_change_nothing() {
+        let mut doc = crate::Document::default();
+        doc.add(box_mesh([5., -3., 0.], [20., 30., 10.]));
+        let id = doc.id_at(0).unwrap();
+        let original = doc.bodies()[0].clone();
+        for bad in [0., -1., f64::NAN, 20_000.] {
+            assert!(doc.scale_to_measured(id, 0, bad).is_err());
+        }
+        assert_eq!(doc.bodies()[0], original);
+        assert!(doc.steps().0.len() == 1);
+        doc.scale_to_measured(id, 0, 42.).unwrap();
+        assert!((doc.bodies()[0].size()[0] - 42.).abs() < 1e-6);
+        assert_eq!(doc.steps().0.len(), 2);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[0], original);
+        assert!(doc.redo());
+        assert!((doc.bodies()[0].size()[0] - 42.).abs() < 1e-6);
     }
 }

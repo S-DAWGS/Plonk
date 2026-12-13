@@ -155,6 +155,11 @@ The print profile also shows a reminder for warm rooms (30 °C and above) to wat
 Under the cost, **Start at** shows when the print will finish, such as "Done by about 2:45 AM tomorrow (Sun)", from your computer's clock. It starts from **Now**; choose **A set time** and enter an hour and minute (24-hour) to see when it would finish if you start then. If that time has already passed today, Plonk uses tomorrow. When the finish falls between 11 PM and 7 AM you also get "Finishes overnight — check your printer is safe to leave."
 In **3D Print → Prepare**, enable **Remember material used** to save the filament type and the nozzle and bed temperatures you used. Choose PLA, PETG or ABS and enter the temperatures from your printer or slicer. The note is optional and is remembered with the print profile; it does not change the slicing preset.
 The preview also has a **Spool exposure reminder** for PETG or nylon. Choose the material and set the ambient relative humidity to get a rough suggested time to dry an exposed spool (the default is 80% RH). This is a practical nudge, not a moisture measurement or an exact prediction; dry the filament sooner if printing results show moisture-related problems.
+
+## Scale a mesh to a measured size
+
+If a scanned or downloaded STL comes in the wrong size, select it and open **Scale to measured size** in the Inspector. It shows the size now (W × D × H). Pick the side you measured (**X width**, **Y depth** or **Z height**; the longest side is picked for you), type the real length in mm, such as 42.0 from your calipers, and click **Scale to measured size**. The whole body scales evenly, so its shape stays the same. It scales around its own centre, and a body sitting on the bed stays on the bed. Lengths of 0 or less, or over 10 m, are refused. ⌘Z undoes it in one step.
+
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
