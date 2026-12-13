@@ -18,6 +18,44 @@ const TOP: Color32 = Color32::from_rgb(243, 119, 104);
 const BOTTOM: Color32 = Color32::from_rgb(111, 160, 245);
 const OTHER: Color32 = Color32::from_rgb(66, 78, 97);
 
+/// Nominal battery-pack dimensions from one cell's V and mAh rating.
+pub(crate) fn battery_pack_size(cell_v: f64, cell_mah: f64, series: u32, parallel: u32) -> Option<(f64, f64, f64)> {
+    if series == 0 || parallel == 0 || !cell_v.is_finite() || !cell_mah.is_finite() || cell_v < 0.0 || cell_mah < 0.0 {
+        return None;
+    }
+    let volts = cell_v * f64::from(series);
+    let amp_hours = cell_mah * f64::from(parallel) / 1000.0;
+    Some((volts, amp_hours, volts * amp_hours))
+}
+
+#[cfg(test)]
+mod battery_pack_tests {
+    use super::battery_pack_size;
+
+    #[test]
+    fn battery_pack_cases() {
+        let cases = [
+            (3.7, 2500.0, 1, 1, Some((3.7, 2.5, 9.25))),
+            (3.7, 2500.0, 3, 2, Some((11.1, 5.0, 55.5))),
+            (12.0, 1000.0, 2, 4, Some((24.0, 4.0, 96.0))),
+            (3.7, 2500.0, 0, 1, None),
+            (3.7, 2500.0, 1, 0, None),
+            (3.7, 2500.0, 0, 0, None),
+        ];
+        for (v, mah, s, p, expected) in cases {
+            match (battery_pack_size(v, mah, s, p), expected) {
+                (Some(actual), Some(expected)) => {
+                    for (actual, expected) in [actual.0, actual.1, actual.2].into_iter().zip([expected.0, expected.1, expected.2]) {
+                        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
+                    }
+                }
+                (None, None) => {}
+                (actual, expected) => panic!("{actual:?} != {expected:?}"),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
     Schematic,

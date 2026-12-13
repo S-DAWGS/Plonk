@@ -202,6 +202,10 @@ pub(crate) struct Editor {
     multimeter: Multimeter,
     /// Battery capacity for the battery-life readout, in mAh.
     battery_mah: f64,
+    pack_cell_v: f64,
+    pack_cell_mah: f64,
+    pack_series: u32,
+    pack_parallel: u32,
     /// Share of the time the circuit is on, in percent.
     duty_percent: f64,
     tool: Tool,
@@ -270,6 +274,10 @@ impl Default for Editor {
             test: None,
             multimeter: Multimeter::default(),
             battery_mah: 2000.,
+            pack_cell_v: 3.7,
+            pack_cell_mah: 2500.,
+            pack_series: 1,
+            pack_parallel: 1,
             duty_percent: 100.,
             tool: Tool::Inspect,
             label: "SIGNAL".into(),
@@ -1558,6 +1566,21 @@ impl Editor {
                     );
                 });
                 ui.label(sim::battery_life(supply, self.battery_mah, self.duty_percent));
+                ui.separator();
+                ui.strong("Battery pack sizer");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.pack_cell_v).speed(0.1).clamp_range(0.0..=1000.0).suffix(" V/cell"));
+                    ui.add(egui::DragValue::new(&mut self.pack_cell_mah).speed(10.0).clamp_range(0.0..=1_000_000.0).suffix(" mAh/cell"));
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.pack_series).clamp_range(0..=1000).prefix("S "));
+                    ui.add(egui::DragValue::new(&mut self.pack_parallel).clamp_range(0..=1000).prefix("P "));
+                });
+                if let Some((v, ah, wh)) = crate::board_editor::battery_pack_size(self.pack_cell_v, self.pack_cell_mah, self.pack_series, self.pack_parallel) {
+                    ui.label(format!("{v:.2} V · {ah:.2} Ah · {wh:.2} Wh (nominal)"));
+                } else {
+                    ui.weak("Series and parallel counts must be above zero.");
+                }
                 egui::ScrollArea::vertical()
                     .id_source("circuit-test")
                     .max_height(260.)

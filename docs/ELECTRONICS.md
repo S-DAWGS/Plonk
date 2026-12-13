@@ -112,6 +112,8 @@ In **Multimeter**, choose **Red probe** and click a pin, then choose **Black pro
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
 
+The **Battery pack sizer** in **Test circuit** estimates pack voltage, amp-hours and watt-hours from one cell's voltage and capacity plus the series (S) and parallel (P) counts. Enter capacity in mAh per cell. These are nominal figures; real cell voltage and usable capacity vary with chemistry, load and state of charge.
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
