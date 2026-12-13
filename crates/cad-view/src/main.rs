@@ -2038,6 +2038,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 // 3D Print: the parts as they'll print (tilted); the model isn't changed.
                 shown = print_panel.displayed(shown);
+                // Use the whole body for the balance point in section view.
+                let balance_dot = inspector.balance_dot(&shown, &kernel);
                 if let Some(axis) = modeling
                     .section
                     .filter(|_| !animator.open && !exploded.active(shown.len()))
@@ -2173,6 +2175,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 points
                     .lines
                     .extend(modeling.face_lines(&doc, &kernel, face, render_view));
+                if let Some(dot) = balance_dot.and_then(|(id, point)| {
+                    let body = points.bodies.iter().find(|body| body.id == id)?;
+                    balance_dot_shape(workspace, body.view.project(point))
+                }) {
+                    // Keep the dot visible through the solid and behind viewport controls.
+                    output.shapes.insert(0, dot);
+                }
                 if simulation.showing_stress() {
                     simulation.stress.decorate(&doc, &mut points, render_view);
                 }
@@ -2730,6 +2739,26 @@ fn allow_cached_move(section: bool, print_workspace: bool, exploded: bool, motio
     !section && !print_workspace && !exploded && !motion
 }
 
+fn balance_dot_shape(
+    workspace: egui::Rect,
+    [x, y, depth]: [f32; 3],
+) -> Option<egui::epaint::ClippedShape> {
+    if !(-1. ..=1.).contains(&x) || !(-1. ..=1.).contains(&y) || !(0. ..=1.).contains(&depth) {
+        return None;
+    }
+    let center = workspace.center()
+        + egui::vec2(x * workspace.width() * 0.5, -y * workspace.height() * 0.5);
+    Some(egui::epaint::ClippedShape {
+        clip_rect: workspace,
+        shape: egui::Shape::Circle(egui::epaint::CircleShape {
+            center,
+            radius: 5.,
+            fill: egui::Color32::GOLD,
+            stroke: egui::Stroke::new(1.5, egui::Color32::from_gray(30)),
+        }),
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn mesh_budget_fixture() -> Body {
     let face = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
@@ -2740,6 +2769,19 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_dot_maps_to_the_viewport_and_stays_clipped() {
+        let workspace = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(200., 100.));
+        let dot = balance_dot_shape(workspace, [0.5, 0.5, 0.4]).unwrap();
+        assert_eq!(dot.clip_rect, workspace);
+        let egui::Shape::Circle(circle) = dot.shape else {
+            panic!("Expected a circle");
+        };
+        assert_eq!(circle.center, egui::pos2(160., 45.));
+        assert!(balance_dot_shape(workspace, [1.5, 0., 0.4]).is_none());
+        assert!(balance_dot_shape(workspace, [0., 0., -0.1]).is_none());
+    }
 
     #[test]
     fn viewport_preview_guards_exploded_yields_to_standalone_print() {

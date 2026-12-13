@@ -201,6 +201,10 @@ ShapeFacts inspect(const TopoDS_Shape& shape) {
         GProp_GProps properties;
         BRepGProp::VolumeProperties(shape, properties, Standard_True, Standard_True, Standard_False);
         out.volume = properties.Mass();
+        if (out.solids == 1 && out.volume > 0.) {
+            const gp_Pnt centre = properties.CentreOfMass();
+            out.volume_centroid = {centre.X(), centre.Y(), centre.Z()};
+        }
         return out;
     });
 }

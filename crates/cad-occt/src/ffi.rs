@@ -32,6 +32,8 @@ pub(crate) mod bridge {
         other_edges: u32,
         seam_edges: u32,
         volume: f64,
+        /// Volume centroid in world millimetres for a single solid with positive volume.
+        volume_centroid: [f64; 3],
         lower: [f64; 3],
         upper: [f64; 3],
         cylinders: Vec<CylinderFace>,
