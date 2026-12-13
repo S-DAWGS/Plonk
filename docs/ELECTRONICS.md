@@ -98,6 +98,10 @@ while testing. Parts the test can't model yet are listed on their card as
 battery capacity (mAh) and how much of the time the circuit is on (%) to see
 roughly how long it runs, like "About 18 h (110 mA average)".
 
+LED symbols show a minus mark at the cathode. If the test finds the anode
+below the cathode, the LED card warns that the LED is reversed and will stay
+off; flip the symbol or swap its wires.
+
 In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).

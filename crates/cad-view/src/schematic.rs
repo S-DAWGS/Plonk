@@ -2049,6 +2049,18 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
                 p.line_segment([xy(x, 1.25), tip], stroke);
                 p.line_segment([tip, xy(x - 0.22, 1.8)], stroke);
             }
+            // Pin 1 is the cathode. Keep this mark in the symbol's local
+            // frame so it follows rotations and mirroring with the diode.
+            p.text(
+                canvas.screen([
+                    f64::from(s.at[0] + led_cathode_marker(s).unwrap()[0]),
+                    f64::from(s.at[1] + led_cathode_marker(s).unwrap()[1]),
+                ]),
+                egui::Align2::CENTER_CENTER,
+                "−",
+                egui::FontId::monospace(11.),
+                MINT,
+            );
             1.
         }
         _ => {
@@ -2138,10 +2150,28 @@ fn paint_symbol(p: &Painter, canvas: Canvas, s: &Symbol, selected: bool) {
     }
 }
 
+fn led_cathode_marker(symbol: &Symbol) -> Option<[i32; 2]> {
+    matches!(symbol.part.as_str(), "LED_0805" | "LED_0603" | "LED_5mm")
+        .then(|| symbol.orient([-3, 0]))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use super::*;
+
+    #[test]
+    fn led_polarity_marker_stays_at_the_cathode_when_turned_or_flipped() {
+        let mut symbol = cad_sch::Symbol::new("LED_0805", "D1", "LED red", [10, 20]);
+        assert_eq!(led_cathode_marker(&symbol), Some([-3, 0]));
+        symbol.rotation = 1;
+        assert_eq!(led_cathode_marker(&symbol), Some([0, -3]));
+        symbol.rotation = 0;
+        symbol.mirrored = true;
+        assert_eq!(led_cathode_marker(&symbol), Some([3, 0]));
+        symbol.part = "R_0805".into();
+        assert_eq!(led_cathode_marker(&symbol), None);
+    }
 
     #[test]
     fn opening_a_repaired_schematic_reports_renames_and_needs_save() {
