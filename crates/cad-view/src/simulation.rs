@@ -134,7 +134,7 @@ impl Panel {
         kernel: &OcctKernel,
     ) {
         ui.horizontal(|ui| {
-            ui.heading("Simulation");
+            crate::units::section_header(ui, "Simulation");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.);
                 if ui.small_button("Close").clicked() {
@@ -398,7 +398,7 @@ fn tipping_panel(ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>, ke
         }
     }
     match tipping_angle_deg(lower, upper, com) {
-        Some(angle) => ui.strong(format!("Estimated first tipping angle: {angle:.1}°")),
+        Some(angle) => ui.strong(format!("Estimated first tipping angle: {}", crate::units::deg(angle))),
         None => ui.label("Could not calculate an angle for this footprint and centre of mass."),
     };
 }

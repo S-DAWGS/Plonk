@@ -403,7 +403,7 @@ impl Panel {
         selected: Option<BodyId>,
     ) {
         if !self.inspector.open && !self.release_open {
-            ui.heading("Air around the part");
+            crate::units::section_header(ui, "Air around the part");
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.case.moving, false, "Wind past part");
                 ui.selectable_value(&mut self.case.moving, true, "Moving part");
@@ -538,7 +538,7 @@ impl Panel {
 
         if let Some(field) = self.field.as_ref().filter(|_| self.inspector.open) {
             ui.horizontal(|ui| {
-                ui.heading("Inspect airflow");
+                crate::units::section_header(ui, "Inspect airflow");
                 if ui.small_button("Back to setup").clicked() {
                     self.inspector.open = false;
                     ui.ctx().request_repaint();

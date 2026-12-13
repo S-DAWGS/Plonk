@@ -190,7 +190,7 @@ impl Editor {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, doc: &mut Document, selected: Option<BodyId>) {
-        ui.heading("Animate");
+        crate::units::section_header(ui, "Animate");
         let Some(id) = selected else {
             ui.label("Pick a body to animate.");
             return;

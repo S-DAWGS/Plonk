@@ -728,7 +728,7 @@ impl Editor {
         egui::SidePanel::right("board-settings")
             .default_width(235.)
             .show(ctx, |ui| {
-                ui.heading("Board");
+                crate::units::section_header(ui, "Board");
                 if stale {
                     ui.colored_label(
                         AMBER,
@@ -897,7 +897,7 @@ impl Editor {
         });
         match trace_width(calc.request) {
             Ok(w) => {
-                ui.strong(format!("{:.2} mm minimum, {:.2} mm suggested", w.minimum_mm, w.suggested_mm));
+                ui.strong(format!("{} minimum, {} suggested", crate::units::mm(w.minimum_mm), crate::units::mm(w.suggested_mm)));
                 if pcb.rules.track_width + 1e-9 < w.minimum_mm {
                     ui.colored_label(AMBER, format!(
                         "Your default track width ({:.2} mm) is too thin for this current.",
@@ -918,7 +918,7 @@ impl Editor {
                         .filter(|t| t.net == net && t.width + 1e-9 < w.minimum_mm)
                         .count();
                     if thin > 0 {
-                        ui.colored_label(AMBER, format!("{thin} track(s) on {} are narrower than {:.2} mm.", pcb.net_name(net), w.minimum_mm));
+                        ui.colored_label(AMBER, format!("{thin} track(s) on {} are narrower than {}.", pcb.net_name(net), crate::units::mm(w.minimum_mm)));
                     } else {
                         ui.weak("Every track on this net is wide enough.");
                     }

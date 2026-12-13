@@ -111,7 +111,7 @@ impl History {
         }
         let body = doc.bodies()[index].clone();
         let steps = body.features().to_vec();
-        ui.strong("History");
+        crate::units::section_header(ui, "History");
         ui.label(RichText::new(format!("0  {}", base(&body))).weak());
         let mut rebuilt: Option<Vec<Feature>> = None;
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));

@@ -1076,7 +1076,7 @@ impl Panel {
                 }
             }
             if direct && !busy {
-                ui.label(format!("Last saved G-code · {weight:.1} g of filament"));
+                ui.label(format!("Last saved G-code · {} of filament", crate::units::grams(weight)));
                 self.filament_ui(ui, weight);
             }
         }
@@ -1160,7 +1160,7 @@ impl Panel {
                 let support = crate::orient::support_grams(c.support_mm3, density);
                 let mut notes = c.notes.join(" · ");
                 if support > 0.05 {
-                    notes.push_str(&format!(" · ≈{support:.1} g of support"));
+                    notes.push_str(&format!(" · ≈{} of support", crate::units::grams(support)));
                 }
                 ui.label(egui::RichText::new(notes).weak());
                 if c.degrees != 0. && ui.small_button("Turn it this way").clicked() {
@@ -1250,8 +1250,8 @@ impl Panel {
             let profile = baseline.input.profile;
             let [x, y] = baseline.input.tilt;
             ui.strong("Pinned slice");
-            ui.weak(format!("{} · {} · Supports {} · Tilt X {x:.1}° / Y {y:.1}°",
-                profile.material().name, profile.quality().name, profile.supports.label()));
+            ui.weak(format!("{} · {} · Supports {} · Tilt X {} / Y {}",
+                profile.material().name, profile.quality().name, profile.supports.label(), crate::units::deg(f64::from(x)), crate::units::deg(f64::from(y))));
             ui.label(format!("{} · {:.2} g total · {:.2} g support",
                 duration(baseline.summary.seconds), baseline.summary.filament_g, baseline.summary.support_g));
             if let Some((_, _, summary)) = slice {
@@ -1363,11 +1363,11 @@ impl Panel {
         match crate::print_cost::remaining_filament(&self.spool_remaining, weight) {
             Ok(Some(estimate)) => {
                 if !estimate.fits {
-                    ui.colored_label(amber, format!("Doesn’t fit: about {:.1} g short.", -estimate.remaining_g));
+                    ui.colored_label(amber, format!("Doesn’t fit: about {} short.", crate::units::grams(-estimate.remaining_g)));
                 } else if estimate.below_reserve {
-                    ui.colored_label(amber, format!("Fits, with about {:.1} g left. That’s below the {:.0} g reserve.", estimate.remaining_g, crate::print_cost::FILAMENT_RESERVE_G));
+                    ui.colored_label(amber, format!("Fits, with about {} left. That’s below the {} reserve.", crate::units::grams(estimate.remaining_g), crate::units::grams(crate::print_cost::FILAMENT_RESERVE_G)));
                 } else {
-                    ui.label(format!("Fits, with about {:.1} g left.", estimate.remaining_g));
+                    ui.label(format!("Fits, with about {} left.", crate::units::grams(estimate.remaining_g)));
                 }
             }
             Ok(None) => {}

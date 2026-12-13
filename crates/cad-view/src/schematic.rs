@@ -1380,7 +1380,7 @@ impl Editor {
             .width_range(240.0..=560.)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_source("schematic-side").show(ui, |ui| {
-                    ui.heading("Schematic");
+                    crate::units::section_header(ui, "Schematic");
                     ui.weak(
                         self.path
                             .as_ref()

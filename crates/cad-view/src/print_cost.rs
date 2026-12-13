@@ -81,8 +81,8 @@ impl Cost {
     /// "About S$1.84 (filament S$1.60, power S$0.24)".
     pub fn summary(&self) -> String {
         format!(
-            "About S${:.2} (filament S${:.2}, power S${:.2})",
-            self.total, self.filament, self.power
+            "About {} (filament {}, power {})",
+            crate::units::sgd(self.total), crate::units::sgd(self.filament), crate::units::sgd(self.power)
         )
     }
 }

@@ -142,7 +142,7 @@ impl Preview {
         let inlet = self
             .inlet
             .get_or_insert_with(|| default_inlet(doc, selected));
-        ui.heading("Inlet conditions");
+        crate::units::section_header(ui, "Inlet conditions");
         ui.weak("See where incoming air or water first contacts your part.");
         ui.weak("Quick fan check (air): compare a gentle and a stronger setting.");
         ui.horizontal(|ui| {
@@ -253,13 +253,13 @@ impl Preview {
                 if nearby_obstruction(distance, inlet.diameter) {
                     ui.colored_label(
                         Color32::YELLOW,
-                        format!("Nearby obstruction: {:.1} mm ahead", distance),
+                        format!("Nearby obstruction: {} ahead", crate::units::mm(distance)),
                     );
                 } else {
-                    ui.weak(format!("Clear for at least {:.1} mm", inlet.length.min(distance)));
+                    ui.weak(format!("Clear for at least {}", crate::units::mm(inlet.length.min(distance))));
                 }
             } else {
-                ui.weak(format!("Clear for at least {:.1} mm", inlet.length));
+                ui.weak(format!("Clear for at least {}", crate::units::mm(inlet.length)));
             }
         }
     }

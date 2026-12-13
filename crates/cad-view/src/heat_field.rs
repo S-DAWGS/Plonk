@@ -527,7 +527,7 @@ fn show_result(
         field.temperature_c[cell_index(field, hottest)],
     ];
     let [x, y, z] = result.grid.center_mm(hottest).to_array();
-    ui.strong(format!("Hottest point {:.1} °C", range[1]));
+    ui.strong(format!("Hottest point {}", crate::units::celsius(f64::from(range[1]))));
     ui.label(format!("X {x:.1} · Y {y:.1} · Z {z:.1} mm"));
     if field.vent_heat_w > 0.005 {
         ui.weak(format!(
@@ -580,9 +580,9 @@ fn show_result(
         );
     }
     ui.horizontal(|ui| {
-        ui.weak(format!("{:.1} °C", range[0]));
+        ui.weak(crate::units::celsius(f64::from(range[0])));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(format!("{:.1} °C", range[1]));
+            ui.weak(crate::units::celsius(f64::from(range[1])));
         });
     });
     if let Some(cell) = sample {

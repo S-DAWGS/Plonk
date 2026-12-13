@@ -86,7 +86,7 @@ impl MotionStudio {
         selected: Option<BodyId>,
         kernel: &OcctKernel,
     ) {
-        ui.heading("Motion Studio");
+        crate::units::section_header(ui, "Motion Studio");
         study.joints.retain(|(id, _)| doc.index_of(*id).is_some());
         let name = |id: BodyId| doc.body_info(id).name;
 
@@ -263,7 +263,7 @@ impl MotionStudio {
             // tightest gap only says something when the part moves freely.
             if let Some((at, gap)) = result.tightest.filter(|_| result.first_collision.is_none()) {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Tightest {:.3} mm at {at:.1}{unit}", gap.mm));
+                    ui.label(format!("Tightest {} at {at:.1}{unit}", crate::units::mm(gap.mm)));
                     if ui.small_button("Go").clicked() {
                         go_to = Some(at);
                     }

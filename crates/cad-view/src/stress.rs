@@ -393,7 +393,7 @@ impl Panel {
         if self.studies[self.active].result().is_none() {
             self.results = false;
         }
-        ui.heading("Static stress");
+        crate::units::section_header(ui, "Static stress");
         ui.weak("Linear elasticity · one solid");
         if let Some(id) = self.current_body(doc) {
             ui.label(doc.body_info(id).name);

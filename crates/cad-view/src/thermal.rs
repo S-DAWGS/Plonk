@@ -399,7 +399,7 @@ impl Panel {
             );
             let colour = heat_colour(t, ambient);
             painter.circle(at, 6., colour, Stroke::new(1.5, Color32::WHITE));
-            let text = format!("{t:.0} °C");
+            let text = crate::units::celsius(t);
             let galley =
                 painter.layout_no_wrap(text, egui::FontId::proportional(13.), Color32::WHITE);
             let rect =
@@ -580,17 +580,18 @@ fn results(
     if !case.sources.is_empty() {
         ui.add_space(4.);
         let crossing = first_crossing(warm, target_c);
+        let tc = crate::units::celsius(target_c);
         ui.label(match crossing.as_ref().map(|hit| hit.time_s) {
-            Some(0.) => format!("The hottest part is already at or above {target_c} °C at switch-on."),
+            Some(0.) => format!("The hottest part is already at or above {tc} at switch-on."),
             Some(seconds) => {
                 let elapsed = if seconds < 90. {
                     format!("{seconds:.1} s")
                 } else {
                     format!("{:.1} min", seconds / 60.)
                 };
-                format!("The hottest part is estimated to reach {target_c} °C {elapsed} after switch-on.")
+                format!("The hottest part is estimated to reach {tc} {elapsed} after switch-on.")
             }
-            None => format!("The hottest part stays below {target_c} °C during the simulated warm-up."),
+            None => format!("The hottest part stays below {tc} during the simulated warm-up."),
         });
         ui.label("Switched on, then off: how far each has got to its settled temperature");
         chart(ui, warm, cool, case.ambient_c, crossing);
