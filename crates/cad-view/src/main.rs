@@ -286,6 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = pollster::block_on(render::Renderer::new(window.clone()))?;
     let mut camera = Camera::default();
     let mut plane_view = display::PlaneView::default();
+    let mut pinned_view = display::PinnedView::default();
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut ui = egui_winit::State::new(
@@ -1300,6 +1301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut render_view = view;
                 let mut selected_command = None;
                 let mut plane_choice = None;
+                let mut pin_choice = None;
                 let mut shelf_pick = None;
                 let mut recovery_choice = None;
                 let mut reopen_recovery = false;
@@ -1518,7 +1520,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let restored = restore_version(&mut doc, files.path.as_deref(), &version);
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
-                            scene_generation = scene_generation.wrapping_add(1);
+                            advance_scene(&mut scene_generation, &mut pinned_view);
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
@@ -1584,8 +1586,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     simulation.heat_overlay(ctx, workspace, render_view);
                     scans.draw(ctx, workspace, render_view, &doc);
 
-                    let (picked_view, picked_plane) = if palette.is_open() {
-                        (None, None)
+                    let (picked_view, picked_plane, picked_pin) = if palette.is_open() {
+                        (None, None, None)
                     } else {
                         display_mode.toolbar(ctx, workspace);
                         if let Some(axis) = modeling
@@ -1602,9 +1604,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 range,
                             );
                         }
-                        display::camera_bar(ctx, workspace, &camera, &mut plane_view)
+                        display::camera_bar(ctx, workspace, &camera, &mut plane_view, &pinned_view)
                     };
                     plane_choice = picked_plane;
+                    pin_choice = picked_pin;
 
                     let touch_command = match touch_bar.show(ctx, workspace, modeling.active()) {
                         Some(touch::Key::Values) => {
@@ -1635,6 +1638,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(choice) = plane_choice {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
                     modeling.status = Some(status.into());
+                }
+                match pin_choice {
+                    Some(display::PinChoice::Pin) => {
+                        pinned_view.pin(&camera, &plane_view);
+                        modeling.status = Some("View pinned".into());
+                        window.request_redraw();
+                    }
+                    Some(display::PinChoice::Recall) => {
+                        if pinned_view.recall(&mut camera, &mut plane_view) {
+                            modeling.status = Some("Returned to the pinned view".into());
+                            window.request_redraw();
+                        }
+                    }
+                    None => {}
                 }
                 let recovered_or_opened = if let Some(choice) = recovery_choice {
                     // Recovery swaps the scene board, but leaves the separately saved schematic alone.
@@ -1698,7 +1715,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
-                    scene_generation = scene_generation.wrapping_add(1);
+                    advance_scene(&mut scene_generation, &mut pinned_view);
                     electronics.reset_scene_board(&doc);
                     reload_study = true;
                     new_scene = true;
@@ -1706,6 +1723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modeling.cancel();
                     inspector.select(&doc, None);
                     camera = Camera::default();
+                    plane_view = display::PlaneView::default();
                     outliner = outliner::Outliner::default();
                     simulation = simulation::Panel::default();
                     window.request_redraw();
@@ -1792,7 +1810,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::Open => {
                             let (opened, message) = files.open(&mut doc);
                             if opened {
-                                scene_generation = scene_generation.wrapping_add(1);
+                                advance_scene(&mut scene_generation, &mut pinned_view);
                                 electronics.reset_scene_board(&doc);
                                 reload_study = true;
                                 new_scene = true;
@@ -1800,6 +1818,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 modeling.cancel();
                                 inspector.select(&doc, None);
                                 camera = Camera::default();
+                                plane_view = display::PlaneView::default();
                                 outliner = outliner::Outliner::default();
                                 simulation.inlet = flow::Preview::default();
                                 simulation.wind = wind::Panel::default();
@@ -2317,6 +2336,11 @@ fn movable(
         .filter(|&id| doc.is_body_shown(id) && !doc.is_body_locked(id))
 }
 
+fn advance_scene(generation: &mut u64, pinned_view: &mut display::PinnedView) {
+    *generation = generation.wrapping_add(1);
+    *pinned_view = display::PinnedView::default();
+}
+
 /// Swap the scene for a saved version, keeping what was there as a version
 /// first so nothing is lost. `Ok` means the scene was replaced.
 fn restore_version(
@@ -2740,6 +2764,22 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_another_scene_clears_the_pinned_view() {
+        let mut generation = 0;
+        let mut camera = Camera::default();
+        let mut plane = display::PlaneView::default();
+        let mut pinned = display::PinnedView::default();
+        pinned.pin(&camera, &plane);
+
+        advance_scene(&mut generation, &mut pinned);
+
+        assert_eq!(generation, 1);
+        camera.zoom = 2.;
+        assert!(!pinned.recall(&mut camera, &mut plane));
+        assert_eq!(camera.zoom, 2.);
+    }
 
     #[test]
     fn viewport_preview_guards_exploded_yields_to_standalone_print() {
