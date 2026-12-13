@@ -42,6 +42,7 @@ mod weld_speed_tests;
 mod part_tester;
 mod print;
 mod print_preview;
+mod print_cost;
 mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
@@ -310,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The material and quality chosen last time.
     print_panel.profile = print_profile::PrintProfile::load();
     print_panel.load_beds();
+    print_panel.cost = print_cost::CostSettings::load();
     let mut outliner = outliner::Outliner::default();
     let mut touch_bar = touch::Bar::default();
     let mut show_roadmap = false;

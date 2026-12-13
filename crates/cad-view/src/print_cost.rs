@@ -1,0 +1,163 @@
+//! What a print costs in SGD: filament plus the electricity the printer uses.
+//! The prices are remembered between launches, like the print profile.
+
+/// Prices the estimate uses. All editable in the 3D Print panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostSettings {
+    /// A 1 kg spool, S$.
+    pub price_per_kg: f64,
+    /// What the printer draws while printing, W.
+    pub printer_watts: f64,
+    /// Electricity tariff, S$ per kWh.
+    pub price_per_kwh: f64,
+}
+
+impl Default for CostSettings {
+    fn default() -> Self {
+        Self {
+            price_per_kg: 25.,
+            printer_watts: 120.,
+            price_per_kwh: 0.30,
+        }
+    }
+}
+
+/// An estimate in whole cents' worth of dollars. `total` is the sum of the
+/// two rounded parts, so the line on screen always adds up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cost {
+    pub filament: f64,
+    pub power: f64,
+    pub total: f64,
+}
+
+fn cents(value: f64) -> f64 {
+    (value * 100.).round() / 100.
+}
+
+/// Cost of `grams` of filament and `seconds` of printing.
+pub fn estimate(grams: f64, seconds: u64, settings: &CostSettings) -> Cost {
+    let filament = cents(grams.max(0.) / 1000. * settings.price_per_kg.max(0.));
+    let kwh = settings.printer_watts.max(0.) * seconds as f64 / 3600. / 1000.;
+    let power = cents(kwh * settings.price_per_kwh.max(0.));
+    Cost {
+        filament,
+        power,
+        total: cents(filament + power),
+    }
+}
+
+impl Cost {
+    /// "About S$1.84 (filament S$1.60, power S$0.24)".
+    pub fn summary(&self) -> String {
+        format!(
+            "About S${:.2} (filament S${:.2}, power S${:.2})",
+            self.total, self.filament, self.power
+        )
+    }
+}
+
+impl CostSettings {
+    fn from_text(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(v) = value.trim().parse::<f64>() else {
+                continue;
+            };
+            if !v.is_finite() || v < 0. {
+                continue;
+            }
+            match key.trim() {
+                "price_per_kg" => s.price_per_kg = v,
+                "printer_watts" => s.printer_watts = v,
+                "price_per_kwh" => s.price_per_kwh = v,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn to_text(self) -> String {
+        format!(
+            "price_per_kg={}\nprinter_watts={}\nprice_per_kwh={}\n",
+            self.price_per_kg, self.printer_watts, self.price_per_kwh
+        )
+    }
+
+    /// The prices chosen last time, or the defaults.
+    pub fn load() -> Self {
+        std::fs::read_to_string(file()).map_or_else(|_| Self::default(), |t| Self::from_text(&t))
+    }
+
+    /// Remember these prices. A failure only costs the memory.
+    pub fn save(&self) {
+        let file = file();
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(file, self.to_text());
+    }
+
+    /// The three editable prices. Returns true when one changed.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let before = *self;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::DragValue::new(&mut self.price_per_kg).prefix("S$").suffix(" / kg").speed(0.5).clamp_range(0. ..=500.))
+                .on_hover_text("Filament price per kg");
+            ui.add(egui::DragValue::new(&mut self.printer_watts).suffix(" W").speed(1.).clamp_range(0. ..=2000.))
+                .on_hover_text("Printer power while printing");
+            ui.add(egui::DragValue::new(&mut self.price_per_kwh).prefix("S$").suffix(" / kWh").speed(0.01).clamp_range(0. ..=5.))
+                .on_hover_text("Electricity price per kWh");
+        });
+        *self != before
+    }
+}
+
+fn file() -> std::path::PathBuf {
+    crate::recovery::application_data().join("print-cost.txt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filament_plus_power_in_dollars() {
+        // 64 g at S$25/kg = S$1.60; 2 h at 120 W = 0.24 kWh at S$0.30 = S$0.072.
+        let c = estimate(64., 7200, &CostSettings::default());
+        assert_eq!(c.filament, 1.60);
+        assert_eq!(c.power, 0.07);
+        assert_eq!(c.total, 1.67);
+        assert_eq!(
+            c.summary(),
+            "About S$1.67 (filament S$1.60, power S$0.07)"
+        );
+    }
+
+    #[test]
+    fn rounds_each_part_to_the_cent_and_the_total_adds_up() {
+        // 10 h at 120 W = 1.2 kWh = S$0.36 exactly; 3.3 g = S$0.0825 -> S$0.08.
+        let c = estimate(3.3, 36_000, &CostSettings::default());
+        assert_eq!((c.filament, c.power, c.total), (0.08, 0.36, 0.44));
+        // Half a cent rounds up.
+        let s = CostSettings { price_per_kg: 10., ..Default::default() };
+        assert_eq!(estimate(0.5, 0, &s).filament, 0.01);
+    }
+
+    #[test]
+    fn nothing_printed_costs_nothing_and_bad_prices_do_not_go_negative() {
+        assert_eq!(estimate(0., 0, &CostSettings::default()).total, 0.);
+        let bad = CostSettings { price_per_kg: -5., printer_watts: -1., price_per_kwh: -1. };
+        assert_eq!(estimate(50., 3600, &bad).total, 0.);
+    }
+
+    #[test]
+    fn prices_are_remembered_as_text() {
+        let s = CostSettings { price_per_kg: 31.5, printer_watts: 200., price_per_kwh: 0.28 };
+        assert_eq!(CostSettings::from_text(&s.to_text()), s);
+        assert_eq!(CostSettings::from_text("junk\nprice_per_kg=abc\nprinter_watts=-3"), CostSettings::default());
+    }
+}

@@ -120,6 +120,10 @@ Both tools add one body and keep the source sketches. Undo removes the solid in 
 
 Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
 
+## Print a part
+
+After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
 ## Preview stress or flow
 
 Open `examples/drilled-block.cadscene` and choose **Simulation → Airflow → Run airflow**. The default case shows one second of airflow at 0.08 m/s. Press **Pause** and drag the timeline to compare how the air moves at different times. Turn off **Streamlines** to watch only the moving air tracers.
