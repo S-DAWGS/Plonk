@@ -130,6 +130,8 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+In **3D Print → Prepare**, enable **Remember material used** to save the filament type and the nozzle and bed temperatures you used. Choose PLA, PETG or ABS and enter the temperatures from your printer or slicer. The note is optional and is remembered with the print profile; it does not change the slicing preset.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

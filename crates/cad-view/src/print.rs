@@ -818,7 +818,7 @@ impl Panel {
         }
         ui.group(|ui| {
             ui.strong(if self.direct_slicing_available() {
-                "Filament, quality & supports"
+                "Filament, quality, supports & material note"
             } else {
                 "Estimates in Plonk"
             });
