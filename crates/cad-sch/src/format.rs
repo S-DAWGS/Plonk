@@ -238,4 +238,37 @@ mod tests {
         assert!(notice.is_none());
         assert_eq!(encode(&schematic), text);
     }
+
+    #[test]
+    fn malformed_text_is_an_error_not_a_panic() {
+        for bad in [
+            "",
+            "\n\n# only a comment\n",
+            "cassch 2\n",
+            "cassch\n",
+            "symbol R_0805 R1 0 0 10k\n",
+            "cassch 1\nsymbol\n",
+            "cassch 1\nsymbol R_0805\n",
+            "cassch 1\nsymbol Not_A_Part R1 0 0 10k\n",
+            "cassch 1\nsymbol R_0805 R1 x y 10k\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k r9\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k q1\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k r1 extra\n",
+            "cassch 1\nsymbol R_0805 R1 NaN inf 10k\n",
+            "cassch 1\nwire 1 2\n",
+            "cassch 1\nwire a b c d\n",
+            "cassch 1\nnonsense line here\n",
+        ] {
+            assert!(decode(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_of_a_good_schematic_decodes_or_errors_without_panicking() {
+        let text = "cassch 1\nsymbol R_0805 R1 0 0 10k r1m\nsymbol C_0805 C3 20 0 100n\nuse R1 Pull-up\noffboard C3\n";
+        assert!(decode(text).is_ok());
+        for end in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let _ = decode(&text[..end]);
+        }
+    }
 }
