@@ -531,6 +531,16 @@ impl Evaluated {
     pub fn solid(&self) -> Result<&Solid, String> {
         self.solid.as_ref().ok_or_else(|| "STL meshes have no editable CAD solid.".into())
     }
+
+    /// Where the solid balances at uniform density, in world millimetres.
+    pub fn balance_point(&self) -> Option<Point> {
+        let point = self.facts.volume_centroid;
+        (self.solid.is_some()
+            && self.facts.volume.is_finite()
+            && self.facts.volume > 0.
+            && point.iter().all(|v| v.is_finite()))
+        .then_some(point)
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -1180,6 +1190,7 @@ impl OcctKernel {
                     faces: 1, planar_faces: 0, cylindrical_faces: 0, other_faces: 1,
                     line_edges: 0, circle_edges: 0, other_edges: 0, seam_edges: 0,
                     volume: if closed && facets.oriented { facets.volume } else { 0. },
+                    volume_centroid: [0.; 3],
                     lower, upper, cylinders: Vec::new(),
                 },
                 mesh: TriMesh {
@@ -1549,6 +1560,43 @@ mod tests {
             .unwrap()
             .subtract(Cylinder::new([x, y, -1.], 2., 10.).unwrap())
             .unwrap()
+    }
+
+    fn assert_balance_point(kernel: &OcctKernel, body: &Body, expected: Point) {
+        let evaluated = kernel.evaluate(body);
+        let actual = evaluated.as_ref().as_ref().unwrap().balance_point().unwrap();
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-8, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn block_balances_at_its_centre() {
+        let block = Body::new([-3., 7., 2.], [20., 10., 8.]).unwrap();
+        assert_balance_point(&OcctKernel::default(), &block, [7., 12., 6.]);
+    }
+
+    #[test]
+    fn off_centre_through_hole_shifts_balance_away_from_the_hole() {
+        let hole_volume = 32. * PI;
+        let expected = [
+            10. + 4. * hole_volume / EXPECTED,
+            5. + hole_volume / EXPECTED,
+            4.,
+        ];
+        assert_balance_point(&OcctKernel::default(), &drilled(6., 4.), expected);
+    }
+
+    #[test]
+    fn translating_a_body_translates_its_balance_point() {
+        let kernel = OcctKernel::default();
+        let body = drilled(6., 4.);
+        let evaluated = kernel.evaluate(&body);
+        let [x, y, z] = evaluated.as_ref().as_ref().unwrap().balance_point().unwrap();
+        let moved = body
+            .moved(&cad_model::Motion::translation([30., -5., 2.]))
+            .unwrap();
+        assert_balance_point(&kernel, &moved, [x + 30., y - 5., z + 2.]);
     }
 
     fn signed_volume(mesh: &Mesh) -> f64 {

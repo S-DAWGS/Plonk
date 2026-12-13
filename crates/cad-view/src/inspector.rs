@@ -1,5 +1,5 @@
 use crate::selection::EdgeHit;
-use cad_model::{Body, BodyId, Document, FaceId, Feature, Surface};
+use cad_model::{Body, BodyId, Document, FaceId, Feature, Point, Surface};
 use cad_occt::OcctKernel;
 
 #[derive(Default)]
@@ -15,6 +15,7 @@ pub struct Inspector {
     /// More edges picked with Shift-click or a box in Edge mode, after `edge`.
     more_edges: Vec<EdgeHit>,
     fields: [String; 3],
+    show_balance_dot: bool,
     history: crate::history::History,
 }
 
@@ -96,6 +97,17 @@ impl Inspector {
 
     pub fn selected(&self) -> Option<BodyId> {
         self.selected
+    }
+
+    pub fn balance_dot(
+        &self,
+        shown: &[(BodyId, Body)],
+        kernel: &OcctKernel,
+    ) -> Option<(BodyId, Point)> {
+        let selected = self.selected.filter(|_| self.show_balance_dot)?;
+        let (_, body) = shown.iter().find(|(id, _)| *id == selected)?;
+        let shape = kernel.evaluate(body);
+        Some((selected, shape.as_ref().as_ref().ok()?.balance_point()?))
     }
 
     pub fn delete(&mut self, doc: &mut Document) {
@@ -263,7 +275,7 @@ impl Inspector {
                         }
                     });
                     ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
-                    self.metrics(ui, &solid.facts, doc, kernel);
+                    self.metrics(ui, solid, doc, kernel);
                 }
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
@@ -310,7 +322,7 @@ impl Inspector {
         if let Some(index) = self.index(doc) {
             let shape = kernel.evaluate(&doc.bodies()[index]);
             match shape.as_ref() {
-                Ok(solid) => self.metrics(ui, &solid.facts, doc, kernel),
+                Ok(solid) => self.metrics(ui, solid, doc, kernel),
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
                 }
@@ -319,15 +331,22 @@ impl Inspector {
     }
 
     fn metrics(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
-        facts: &cad_occt::ShapeFacts,
+        shape: &cad_occt::Evaluated,
         doc: &Document,
         kernel: &OcctKernel,
     ) {
+        let facts = &shape.facts;
         ui.separator();
         ui.strong("Volume");
         ui.label(format!("{:.3} mm³", facts.volume));
+        if let Some([x, y, z]) = shape.balance_point() {
+            ui.strong("Balance point (mm)");
+            ui.label(format!("X {x:.3} · Y {y:.3} · Z {z:.3}"));
+            ui.checkbox(&mut self.show_balance_dot, "Show balance dot")
+                .on_hover_text("Assumes uniform density.");
+        }
         ui.separator();
         ui.strong("Faces");
         ui.label(format!(
@@ -398,6 +417,32 @@ mod tests {
         assert_eq!(inspector.single_face(), None);
         inspector.toggle_body(&doc, other);
         assert_eq!(inspector.single_face(), Some(face));
+    }
+
+    #[test]
+    fn balance_dot_requires_an_enabled_visible_solid_selection() {
+        let solid = Body::new([0.; 3], [2.; 3]).unwrap();
+        let (a, b, c, d) = ([0.; 3], [2., 0., 0.], [0., 2., 0.], [0., 0., 2.]);
+        let stl = Body::imported_mesh([[a, c, b], [a, b, d], [a, d, c], [b, c, d]]).unwrap();
+        let kernel = OcctKernel::default();
+        let mesh = kernel.evaluate(&stl);
+        assert!(mesh.as_ref().as_ref().unwrap().facts.volume > 0.);
+        let doc = Document::from_bodies(vec![solid, stl]);
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let mut inspector = Inspector::default();
+        let solid_id = shown[0].0;
+
+        inspector.select_body(&doc, solid_id);
+        assert_eq!(inspector.balance_dot(&shown, &kernel), None);
+
+        inspector.show_balance_dot = true;
+        let (id, point) = inspector.balance_dot(&shown, &kernel).unwrap();
+        assert_eq!(id, solid_id);
+        assert!(point.into_iter().all(|v| (v - 1.).abs() < 1e-8));
+        assert_eq!(inspector.balance_dot(&shown[1..], &kernel), None);
+
+        inspector.select_body(&doc, shown[1].0);
+        assert_eq!(inspector.balance_dot(&shown, &kernel), None);
     }
 
     #[test]
