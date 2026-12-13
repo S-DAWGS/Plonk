@@ -154,3 +154,5 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+In **Stress**, expand **Quick bracket sag estimate** for a fast cantilever check. Enter the unsupported span, tip load, rectangular width and vertical thickness, plus Young’s modulus in MPa. The result uses the Euler–Bernoulli estimate `δ = 4 P L³ / (E b h³)` and reports tip deflection in mm. It assumes a uniform, isotropic rectangular beam fixed at one end, a point load at the tip and small deflection; it does not model printed layer direction, joints or local bracket geometry.
