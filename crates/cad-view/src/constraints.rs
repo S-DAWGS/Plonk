@@ -485,7 +485,7 @@ impl Panel {
         second: Option<usize>,
     ) {
         let Some(curve) = doc.curves().get(first).copied() else { return };
-        ui.heading("Sketch curve");
+        crate::units::section_header(ui, "Sketch curve");
         // Sketch into solid, in one click.
         if self.thickness == 0. {
             self.thickness = 5.;

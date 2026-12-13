@@ -231,7 +231,7 @@ impl FitCheckPanel {
         allowance: Allowance,
         material: &str,
     ) {
-        ui.heading("Fit Check");
+        crate::units::section_header(ui, "Fit Check");
         self.measured_test.ui(ui, doc, selected_face, kernel);
         if self.judged_by != Some(allowance) {
             self.reports.clear();
@@ -318,7 +318,7 @@ impl FitCheckPanel {
                 .show(ui, |ui| {
                     match &report {
                         Some(Ok(r)) => {
-                            ui.label(format!("As modelled {:.3} mm", r.design.mm));
+                            ui.label(format!("As modelled {}", crate::units::mm(r.design.mm)));
                             if r.overlapping {
                                 ui.colored_label(
                                     Color32::LIGHT_RED,

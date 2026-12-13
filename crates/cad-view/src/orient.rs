@@ -149,15 +149,15 @@ pub fn choices(tris: &[Tri], pivot: Point, mode: Supports) -> Vec<Choice> {
             if overhang_mm2 < 1. {
                 notes.push("no supports".to_owned());
             } else {
-                notes.push(format!("{overhang_mm2:.0} mm² needs support"));
+                notes.push(format!("{} needs support", crate::units::mm2(overhang_mm2)));
             }
             if contact_mm2 < 20. {
                 score += 40.;
                 notes.push("small footprint, may tip or lift".to_owned());
             } else {
-                notes.push(format!("{contact_mm2:.0} mm² on the bed"));
+                notes.push(format!("{} on the bed", crate::units::mm2(contact_mm2)));
             }
-            notes.push(format!("{height:.1} mm tall"));
+            notes.push(format!("{} tall", crate::units::mm(height)));
             // Tall and thin: layers stack up the thin way and snap easily.
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
             for p in turned.iter().flatten() {

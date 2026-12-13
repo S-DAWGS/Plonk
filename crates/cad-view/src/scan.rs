@@ -151,7 +151,7 @@ impl Scans {
             return;
         }
         ui.separator();
-        ui.heading("Scans");
+        crate::units::section_header(ui, "Scans");
         let mut visible = self.visible(doc);
         ui.horizontal(|ui| {
             if ui.checkbox(&mut visible, "Show layer").changed() {

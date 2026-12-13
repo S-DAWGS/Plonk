@@ -153,7 +153,7 @@ impl Panel {
             .copied()
             .filter(|&id| !doc.is_body_locked(id) && !crate::board::is_board_piece(doc, id))
             .collect();
-        ui.strong(format!("Align {} bodies", ids.len()));
+        crate::units::section_header(ui, &format!("Align {} bodies", ids.len()));
         if movable.len() < ids.len() {
             ui.weak(format!(
                 "{} can't move (locked or part of the circuit board).",
