@@ -7,6 +7,32 @@ const DRAG: Color32 = Color32::from_rgb(255, 183, 94);
 const SIDE: Color32 = Color32::from_rgb(109, 216, 255);
 const LIFT: Color32 = Color32::from_rgb(203, 164, 255);
 
+/// Time from rest under a constant force to reach a positive speed or distance.
+/// `None` means the force cannot move toward that target.
+pub(super) fn constant_force_time(
+    force_n: f64,
+    mass_g: f64,
+    target: f64,
+    distance: bool,
+) -> Option<f64> {
+    if !force_n.is_finite()
+        || force_n <= 0.
+        || !mass_g.is_finite()
+        || mass_g <= 0.
+        || !target.is_finite()
+        || target <= 0.
+    {
+        return None;
+    }
+    let acceleration = force_n / (mass_g / 1000.);
+    let time = if distance {
+        (2. * (target / 1000.) / acceleration).sqrt()
+    } else {
+        target / acceleration
+    };
+    time.is_finite().then_some(time)
+}
+
 pub(super) fn show(ui: &mut egui::Ui, field: &Recording, owner: usize, name: &str, time: f64) {
     if field.force_centres.is_empty() {
         ui.weak("Bodies share grid cells. Separate them to measure individual forces.");
@@ -89,4 +115,22 @@ pub(super) fn arrow(
         line(tip, tip + back + side),
         line(tip, tip + back - side),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_force_time;
+
+    #[test]
+    fn constant_force_estimate_matches_rest_motion_equations() {
+        // 100 g under 10 mN gives 0.1 m/s²: 1 s to 0.1 m/s and 1 s to 50 mm.
+        assert!((constant_force_time(0.010, 100., 0.1, false).unwrap() - 1.).abs() < 1e-12);
+        assert!((constant_force_time(0.010, 100., 50., true).unwrap() - 1.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_or_opposing_force_has_no_positive_target_estimate() {
+        assert_eq!(constant_force_time(0., 100., 1., false), None);
+        assert_eq!(constant_force_time(-0.01, 100., 1., true), None);
+    }
 }
