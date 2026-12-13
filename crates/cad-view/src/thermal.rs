@@ -816,8 +816,13 @@ mod tests {
         assert_eq!(roles, [Role::Box, Role::Box, Role::Inside]);
         let knob = doc.id_at(2).unwrap();
         panel.watts.insert(knob, 0.5);
+        // A fan only moves air through vents; the default box has none, so
+        // open some or the fan comparison would be equal by design.
+        panel.low_vents_mm2 = 2_000.;
+        panel.high_vents_mm2 = 2_000.;
         panel.update(&doc, &kernel, &MATERIALS[0]);
         let solved = panel.solved.as_ref().unwrap();
+        assert!(solved.case.fan_m3_s > 0.);
         // The demo's walls are 2 mm; bosses and ribs add a little.
         let wall_mm = solved.case.wall.thickness_m * 1e3;
         assert!((1.8..3.5).contains(&wall_mm), "{wall_mm} mm");
