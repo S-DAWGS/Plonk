@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn a_case_has_a_cable_hole_and_a_lid_that_drops_in() {
         let kernel = OcctKernel::default();
-        let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+        let volume = |b: &Body| cad_plop::Plop::facts(&kernel, b).unwrap().volume;
         let (low, high) = ([-41., -25., 0.], [41., 25., 18.]);
         let plain = box_around(low, high, 1., 2.).unwrap();
         let options = CaseOptions { lid: true, cable: Some(1), cable_d: 8., cable_z: 5. };

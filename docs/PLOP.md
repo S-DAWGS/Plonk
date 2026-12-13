@@ -96,23 +96,23 @@ First slice (done):
   through `impl Tessellator` already). `offscreen.rs` was skipped: its
   render path builds a raw kernel and reads `evaluate` facts for the
   offscreen render.
-  What is left: tests, plus code that needs facts, edges, editing calls or
-  the boolean counter. Suggested next slice: `board.rs` (its other
-  `&OcctKernel` functions only use `check` and `mesh`), then
-  `modeling/quick.rs`, and widen the trait with `facts` for the rest.
-
-- Fourth slice (done): the rest of `board.rs` (`build`, `update`, `import`,
-  the part-move code and the test helper `low_corner`) now takes
-  `&dyn Plop`, using `check` and `mesh`. `modeling/quick.rs` takes it too, and
-  so does the whole commit path it calls in `modeling/input.rs` (`commit`,
-  `commit_step`, `commit_part_motion`, `commit_motion`): every kernel call
-  there only asked "does this body build?", which is `check`. Callers still
-  pass `&OcctKernel`. Uses went from 345 to 332. The `facts` widening was not
-  started.
   What is left: tests, plus code that needs facts, edges, editing calls or the
   boolean counter (the rest of `modeling/input.rs`, `offscreen.rs`). Suggested
-  next slice: add `Plop::facts(&Body)` (volume, centroid, bounds as
-  `evaluate` gives them today), then move the callers that only read facts.
+  next slice: add `Plop::facts(&Body)`, then move the callers that only read
+  facts.
+- Fifth slice (done): `Plop::facts(&Body) -> Result<Facts, String>`. `Facts`
+  and `CylinderFace` live in `cad-plop` (valid, solid/shell/face/edge counts,
+  volume, volume centroid, lower and upper bounds, cylinders), so `cad-view`
+  does not name `cad_occt` for them. `OcctKernel` fills it from the same cached
+  build as `mesh`. Moved onto `&dyn Plop`: `mold.rs` (`bounds`, `make`,
+  `check`, `ui`), `text.rs` (all signatures), `thermal.rs` (`volume_mm3`,
+  `surface_mm2`) and `gear.rs` (`add`, `ui`), plus the facts reads in the
+  `history.rs`, `scan.rs`, `mold.rs`, `text.rs` and `gear.rs` tests. Uses went
+  from 332 to 317.
+  What is left: code that reads the solid itself (`evaluate(..).solid()`),
+  edges, editing calls or the boolean counter, plus most tests and
+  `offscreen.rs`. Suggested next slice: add `Plop::edges(&Body)` and move the
+  callers that only read edges (snapping, inspector).
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

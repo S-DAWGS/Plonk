@@ -10,6 +10,7 @@ use crate::print_profile::Material;
 use crate::simulation::input;
 use cad_model::{BodyId, Document, Point, Tessellator};
 use cad_occt::OcctKernel;
+use cad_plop::{Plop, Shown};
 use cad_sim::thermal::{Curve, Enclosure, Estimate, Source, Vents, Wall};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 use std::collections::HashMap;
@@ -79,17 +80,16 @@ fn candidates(doc: &Document) -> Vec<BodyId> {
     doc.ids().filter(|&id| doc.is_body_shown(id)).collect()
 }
 
-fn volume_mm3(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Option<f64> {
+fn volume_mm3(doc: &Document, kernel: &dyn Plop, id: BodyId) -> Option<f64> {
     let body = &doc.bodies()[doc.index_of(id)?];
-    let evaluated = kernel.evaluate(body);
-    evaluated.as_ref().as_ref().ok().map(|e| e.facts.volume)
+    kernel.facts(body).ok().map(|f| f.volume)
 }
 
-fn surface_mm2(doc: &Document, kernel: &OcctKernel, id: BodyId) -> f64 {
+fn surface_mm2(doc: &Document, kernel: &dyn Plop, id: BodyId) -> f64 {
     let Some(index) = doc.index_of(id) else {
         return 0.;
     };
-    let mesh = kernel.shared_mesh(&doc.bodies()[index]);
+    let mesh = Shown(kernel).shared_mesh(&doc.bodies()[index]);
     mesh.triangles
         .iter()
         .map(|t| {

@@ -229,7 +229,7 @@ mod tests {
             .unwrap();
         let mut doc = Document::from_bodies(vec![body.clone()]);
         let id = doc.ids().next().unwrap();
-        let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+        let volume = |b: &Body| cad_plop::Plop::facts(&kernel, b).unwrap().volume;
         // Widen the hole to 6 mm: the fillet is rebuilt after it.
         let steps = body.features().to_vec();
         let wider = body
