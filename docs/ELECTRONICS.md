@@ -17,6 +17,15 @@ motors/pumps/heaters, and connectors and power. Every part has its real
 pins and its real size, so it comes out the right size on the board and
 in 3D.
 
+## Connector fit in an enclosure
+
+In **3D Design → Enclosure tools → Cable openings**, choose **Rectangle** and
+set the opening size. The **Connector fit** section compares that opening with
+the selected connector's library courtyard (its board footprint envelope) and
+shows the per-side clearance or interference. The comparison assumes the
+connector is centred and aligned with the opening; rotate the part or opening
+as needed, and leave extra room for the physical plug and printing tolerances.
+
 The film developer parts are all in there too: ESP32-WROOM-32 DevKitC,
 PCA9685 servo driver, MG90S servo, JGA25-370 gear motor, Pololu TB6612FNG
 carrier, R385 pump, 12 V heater, 30 A and D4184 MOSFET modules, DS18B20
