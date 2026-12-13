@@ -130,6 +130,10 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 ## Print a part
 
 After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+### Check overhangs before slicing
+
+In **3D Print → Preview**, tick **Show overhangs**. The model's faces are outlined green (fine), yellow (borderline) or red (needs support), measured from the way the part sits on the bed. Faces lying on the bed are never counted. Drag **Limit** (default 45°) to change how far a face may lean from vertical; yellow covers the next 15°, red is beyond that. The panel says, for example, "Overhang area 320 mm² (4% of the surface) — supports suggested", or "No steep overhangs". Turn the part in **Prepare** and watch the colours change.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

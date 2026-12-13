@@ -1170,6 +1170,21 @@ impl Panel {
         ui.weak("Geometry estimates, not the printer’s toolpaths.");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
             .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, before slicing.");
+        ui.checkbox(&mut self.preview.overhangs, "Show overhangs")
+            .on_hover_text("Green is fine, yellow is borderline, red needs support. Faces on the bed don't count.");
+        if self.preview.overhangs {
+            if self.preview.overhang_limit < 1. {
+                self.preview.overhang_limit = crate::overhang::DEFAULT_THRESHOLD;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Limit");
+                ui.add(egui::Slider::new(&mut self.preview.overhang_limit, 20. ..=70.).suffix("°"))
+                    .on_hover_text("How far a face can lean from vertical before it needs support (default 45°)");
+            });
+            let s = self.preview.overhang_summary;
+            let colour = if s.needs_mm2 < 0.5 { egui::Color32::from_rgb(110, 200, 130) } else { egui::Color32::from_rgb(250, 120, 110) };
+            ui.colored_label(colour, s.sentence());
+        }
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
             .on_hover_text("Orange pillars from each overhang down to the bed");
         if self.preview.supports {
