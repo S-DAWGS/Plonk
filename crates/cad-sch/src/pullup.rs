@@ -32,9 +32,9 @@ pub fn estimate(supply_v: f64, threshold_v: f64, leakage_a: f64, capacitance_f: 
         .into_iter()
         .map(|n| n * decade)
         .filter(|r| *r <= ceiling)
-        .last()
+        .next_back()
         .or_else(|| [1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2]
-            .into_iter().map(|n| n * decade / 10.0).filter(|r| *r <= ceiling).last())
+            .into_iter().map(|n| n * decade / 10.0).filter(|r| *r <= ceiling).next_back())
         .ok_or("Could not choose an E12 pull-up value.")?;
     Ok(Estimate { max_ohms, suggested_ohms, rise_seconds: 0.8473 * suggested_ohms * capacitance_f })
 }
