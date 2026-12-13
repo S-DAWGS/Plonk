@@ -186,6 +186,9 @@ The preview also has a **Spool exposure reminder** for PETG or nylon. Choose the
 
 If a scanned or downloaded STL comes in the wrong size, select it and open **Scale to measured size** in the Inspector. It shows the size now (W × D × H). Pick the side you measured (**X width**, **Y depth** or **Z height**; the longest side is picked for you), type the real length in mm, such as 42.0 from your calipers, and click **Scale to measured size**. The whole body scales evenly, so its shape stays the same. It scales around its own centre, and a body sitting on the bed stays on the bed. Lengths of 0 or less, or over 10 m, are refused. ⌘Z undoes it in one step.
 
+After slicing in **3D Print**, the preview shows print time, filament weight and an estimated cost in SGD, such as "About S$1.84 (filament S$1.60, power S$0.24)". Edit the filament price per kg (default S$25), printer watts (default 120 W) and electricity price per kWh (default S$0.30) under it; Plonk remembers them next time.
+
+In **Prepare**, choose **New custom bed…** to enter your printer's usable width, depth and height in millimetres, then save it with a name. This works for common hobby printers in Singapore too; enter the dimensions for your exact model and usable build area. **Prepare** estimates the edge margins if the part is centred; after slicing, **Preview** reports margins for the actual sliced placement. A negative margin means that side extends beyond the entered bed. The check does not rotate the part for you.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
