@@ -11,7 +11,7 @@ use crate::snapping::{self, SnapKind, Snapped, Target};
 use cad_model::{
     closed_loop_perimeter, closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
 };
-use cad_occt::{EdgeKind, OcctKernel, Plane};
+use cad_occt::{OcctKernel, Plane};
 use egui::{Color32, Pos2, Stroke};
 
 mod curve_edits;
@@ -219,10 +219,10 @@ pub struct EdgePick {
 }
 
 impl EdgePick {
-    fn from_edge(id: BodyId, edge: &cad_occt::Edge) -> Self {
+    fn from_edge(id: BodyId, edge: &cad_plop::Edge) -> Self {
         let points = &edge.points;
         let (start, end) = (points[0], points[points.len() - 1]);
-        let curved = edge.kind != EdgeKind::Line;
+        let curved = edge.kind != cad_plop::EdgeKind::Line;
         let mid = if curved {
             points[points.len() / 2]
         } else {
@@ -1147,7 +1147,7 @@ impl Modeling {
     pub fn use_selected_edges(
         &mut self,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         hits: &[crate::selection::EdgeHit],
     ) {
         let Some(first) = hits.first() else {
@@ -1159,14 +1159,13 @@ impl Modeling {
         if !doc.is_body_shown(first.body) || doc.is_body_locked(first.body) {
             return;
         }
-        let result = kernel.evaluate(&doc.bodies()[index]);
-        let Ok(solid) = result.as_ref() else {
+        let Ok(edges) = kernel.edges(&doc.bodies()[index]) else {
             return;
         };
         let mut picks = hits
             .iter()
             .filter(|hit| hit.body == first.body)
-            .filter_map(|hit| solid.edges.get(hit.index))
+            .filter_map(|hit| edges.get(hit.index))
             .map(|edge| EdgePick::from_edge(first.body, edge));
         let Some(edge) = picks.next() else {
             return;
@@ -2737,7 +2736,7 @@ pub fn edge_under(
     view: View,
     display: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     viewport: [f32; 2],
     threshold_px: f32,
 ) -> Option<EdgePick> {
@@ -2749,11 +2748,10 @@ pub fn edge_under(
         if !doc.is_body_shown(id) || doc.is_body_locked(id) {
             continue;
         }
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(body) else {
             continue;
         };
-        for edge in &solid.edges {
+        for edge in &edges {
             // Nearest point of the edge's polyline to the cursor, on screen.
             let mut nearest: Option<(f32, f32)> = None;
             for w in edge.points.windows(2) {

@@ -1557,6 +1557,25 @@ impl cad_plop::Plop for OcctKernel {
             Err(error) => Err(error.clone()),
         }
     }
+
+    /// The cached build's edges, converted one for one, or the cached error.
+    fn edges(&self, body: &Body) -> Result<Vec<cad_plop::Edge>, String> {
+        match self.evaluate(body).as_ref() {
+            Ok(evaluated) => Ok(evaluated
+                .edges
+                .iter()
+                .map(|e| cad_plop::Edge {
+                    kind: match e.kind {
+                        EdgeKind::Line => cad_plop::EdgeKind::Line,
+                        EdgeKind::Circle => cad_plop::EdgeKind::Circle,
+                        EdgeKind::Other => cad_plop::EdgeKind::Other,
+                    },
+                    points: e.points.clone(),
+                })
+                .collect()),
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// Binary search for the largest size below `failed` that `works`, assuming small

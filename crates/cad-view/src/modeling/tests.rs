@@ -1355,8 +1355,7 @@ fn max_rounds_both_rims_until_the_strip_is_gone() {
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 10.).unwrap());
         let id = doc.ids().next().unwrap();
-        let built = kernel.evaluate(&doc.bodies()[0]);
-        let edges = &built.as_ref().as_ref().unwrap().edges;
+        let edges = cad_plop::Plop::edges(&kernel, &doc.bodies()[0]).unwrap();
         // The front face's top and bottom rims, along X at y = 0.
         let rim = |z: f64| {
             let e = edges

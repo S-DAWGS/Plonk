@@ -121,6 +121,17 @@ First slice (done):
   remaining signatures in `thermal.rs`. Code that needs a `Tessellator` wraps
   the engine in `Shown`. Behaviour is the same. Uses went from 339 (after the
   merge) to 316.
+- Seventh slice (done): `Plop::edges(&Body) -> Result<Vec<Edge>, String>`.
+  `Edge` (kind `Line`, `Circle` or `Other`, plus its points in mm, and a
+  `length()` along them) and `EdgeKind` live in `cad-plop`. `OcctKernel` converts
+  its cached edges one for one, in the same order, so edge numbers stay the
+  same. Moved onto `&dyn Plop`: `snapping.rs` (`targets`, which now also reads
+  flat faces from the mesh's face kinds), `selection.rs` (`edge_at`,
+  `edges_in_box`, `EdgeHit::label` and `outline`) and the edge picking in
+  `modeling.rs` (`use_selected_edges`, `edge_under`, `EdgePick::from_edge`).
+  Behaviour is the same. Uses went from 316 to 307.
+  What is left: code that reads the solid itself, editing calls, the boolean
+  counter, `measure_point`, `gizmo.rs`, most tests and `offscreen.rs`.
 
 1. Add a `crates/cad-plop` crate with a `Plop` trait that lists the jobs
    Plonk needs from an engine. Start from the API that `cad-occt` already

@@ -1,8 +1,8 @@
 //! Snapping to existing geometry: edge end points, edge midpoints and the centres of
-//! circular edges, plus alignment guides. All points come from OCCT edge topology.
+//! circular edges, plus alignment guides. All points come from the engine's edges.
 use crate::{camera::View, modeling::Snap};
-use cad_model::{Curve, Document, FaceId, Mesh, Point};
-use cad_occt::{EdgeKind, OcctKernel};
+use cad_model::{Curve, Document, FaceId, Mesh, Point, Surface};
+use cad_plop::{EdgeKind, Plop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
@@ -39,8 +39,8 @@ pub struct Snapped {
     pub guides: Vec<(Point, Point)>,
 }
 
-/// Snap targets of every body, from its cached OCCT edges.
-pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
+/// Snap targets of every body, from the engine's edges.
+pub fn targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
     let mut out = Vec::new();
     // Hidden bodies and sketches offer no snap points.
     let shown: Vec<_> = doc
@@ -50,11 +50,10 @@ pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
         .map(|(_, b)| b)
         .collect();
     for body in shown.iter().copied() {
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(body) else {
             continue;
         };
-        for edge in &solid.edges {
+        for edge in &edges {
             let points = &edge.points;
             let (first, last) = (points[0], points[points.len() - 1]);
             match edge.kind {
@@ -110,13 +109,12 @@ pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
     }
     // The middle of every flat face (centre of its bounding box).
     for body in shown.iter().copied() {
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(mesh) = kernel.mesh(body) else {
             continue;
         };
-        for (face, plane) in solid.mesh.planes.iter().enumerate() {
-            if plane.is_some() {
-                if let Some((low, high)) = face_bounds(&solid.mesh.mesh, FaceId(face)) {
+        for (face, surface) in mesh.faces.iter().enumerate() {
+            if *surface == Surface::Plane {
+                if let Some((low, high)) = face_bounds(&mesh, FaceId(face)) {
                     let point = [0, 1, 2].map(|i| 0.5 * (low[i] + high[i]));
                     out.push(Target {
                         point,
@@ -396,7 +394,7 @@ mod tests {
 
     #[test]
     fn targets_include_corners_midpoints_and_hole_centres() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let all = targets(&block(), &kernel);
         let has = |p: Point, k: SnapKind| {
             all.iter()
@@ -425,7 +423,7 @@ mod tests {
 
     #[test]
     fn near_a_corner_the_point_jumps_onto_it() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
         let all = targets(&doc, &kernel);
@@ -454,7 +452,7 @@ mod tests {
 
     #[test]
     fn aligning_with_two_midpoints_centres_a_hole_on_the_top_face() {
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let doc =
             Document::from_bodies(vec![Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap()]);
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -512,7 +510,7 @@ mod tests {
     fn hidden_points_off_the_plane_are_ignored() {
         // Over the top face, right next to where the hidden back vertical edge's
         // midpoint (0, 10, 4) appears on screen: no jump, no alignment with it.
-        let kernel = OcctKernel::default();
+        let kernel = cad_occt::OcctKernel::default();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 832. / 624.);
         let all = targets(&doc, &kernel);

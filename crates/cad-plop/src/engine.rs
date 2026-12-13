@@ -62,6 +62,34 @@ pub struct Facts {
     pub cylinders: Vec<CylinderFace>,
 }
 
+/// What kind of curve an edge follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeKind {
+    Line,
+    Circle,
+    Other,
+}
+
+/// One topological edge of a built body, in world millimetres. A line carries
+/// its two end points; a circle or other curve is a polyline sampled along it.
+/// A closed circle ends where it starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Edge {
+    pub kind: EdgeKind,
+    pub points: Vec<[f64; 3]>,
+}
+
+impl Edge {
+    /// Length in millimetres along the points (for a curve, of the sampled
+    /// polyline, so a little under the true arc length).
+    pub fn length(&self) -> f64 {
+        self.points
+            .windows(2)
+            .map(|w| (0..3).map(|i| (w[1][i] - w[0][i]).powi(2)).sum::<f64>().sqrt())
+            .sum()
+    }
+}
+
 /// What the UI asks of an engine: one body's mesh, whether it builds, and its
 /// measured facts.
 pub trait Plop {
@@ -81,6 +109,12 @@ pub trait Plop {
     /// volume, centroid, bounds), or the engine's own message when it cannot
     /// build it. An engine that caches answers from the same build as `mesh`.
     fn facts(&self, body: &Body) -> Result<Facts, String>;
+
+    /// The body's edges in the engine's own order (the order picks and the
+    /// Inspector use as edge numbers), or the engine's own message when it
+    /// cannot build it. An imported mesh has none. An engine that caches
+    /// answers from the same build as `mesh`.
+    fn edges(&self, body: &Body) -> Result<Vec<Edge>, String>;
 }
 
 /// An engine as a [`Tessellator`], for code that draws meshes. When the engine
@@ -133,6 +167,18 @@ mod tests {
                 .map(|_| Facts { valid: true, volume: 5., ..Facts::default() })
                 .ok_or_else(|| "no shape".to_string())
         }
+
+        fn edges(&self, _: &Body) -> Result<Vec<Edge>, String> {
+            self.mesh
+                .as_ref()
+                .map(|_| {
+                    vec![
+                        Edge { kind: EdgeKind::Line, points: vec![[0.; 3], [3., 4., 0.]] },
+                        Edge { kind: EdgeKind::Other, points: vec![[0.; 3], [1., 0., 0.], [1., 2., 0.]] },
+                    ]
+                })
+                .ok_or_else(|| "no shape".to_string())
+        }
     }
 
     fn block() -> Body {
@@ -174,6 +220,18 @@ mod tests {
         assert_eq!(ok.facts(&block()).unwrap().volume, 5.);
         let bad = Fake { mesh: None, calls: Cell::new(0) };
         assert_eq!(bad.facts(&block()).unwrap_err(), "no shape");
+    }
+
+    #[test]
+    fn edges_come_from_the_engine_or_its_error() {
+        let ok = Fake { mesh: Some(Rc::new(BoxKernel.tessellate(&block()))), calls: Cell::new(0) };
+        let edges = ok.edges(&block()).unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].kind, EdgeKind::Line);
+        assert_eq!(edges[0].length(), 5.);
+        assert_eq!(edges[1].length(), 3.);
+        let bad = Fake { mesh: None, calls: Cell::new(0) };
+        assert_eq!(bad.edges(&block()).unwrap_err(), "no shape");
     }
 
     #[test]

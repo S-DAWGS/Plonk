@@ -12,7 +12,7 @@
 pub mod engine;
 pub mod weld;
 
-pub use engine::{CylinderFace, Engine, Facts, Plop, Shown};
+pub use engine::{CylinderFace, Edge, EdgeKind, Engine, Facts, Plop, Shown};
 
 /// A point in millimetres: x, y, z.
 pub type Point = [f64; 3];
