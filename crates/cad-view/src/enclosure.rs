@@ -5,6 +5,7 @@
 //! in sensible sizes and applies the result.
 #[path = "box_links.rs"]
 mod box_links;
+mod nut_pocket;
 
 use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
 use cad_fit::Allowance;
@@ -49,6 +50,7 @@ pub struct EnclosurePanel {
     depth: Option<f64>,
     message: Option<Result<String, String>>,
     board_links: box_links::Panel,
+    nut_pocket: nut_pocket::Panel,
 }
 
 impl Default for EnclosurePanel {
@@ -72,6 +74,7 @@ impl Default for EnclosurePanel {
             depth: None,
             message: None,
             board_links: box_links::Panel::default(),
+            nut_pocket: nut_pocket::Panel::default(),
         }
     }
 }
@@ -382,6 +385,9 @@ impl EnclosurePanel {
                 result = apply_features(doc, kernel, lid, holes, "the lid holes")
                     .map(|_| format!("{done}, and drilled the lid to match"));
             }
+            self.message = Some(result);
+        }
+        if let Some(result) = self.nut_pocket.ui(ui, doc, target.as_ref(), kernel, allowance) {
             self.message = Some(result);
         }
         if let Some(result) = self.board_links.ui(

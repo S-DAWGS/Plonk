@@ -118,6 +118,16 @@ Both tools add one body and keep the source sketches. Undo removes the solid in 
 
 Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**, select **Elbow centreline**, enter **8 mm** outside diameter and **1 mm** wall, then apply. The closed solid should measure **518.154 mm³**. Sweep and Pipe accept open paths made from lines and arcs whose segments meet with matching tangents.
 
+## Add a hex nut pocket
+
+Select an undrilled flat face on the nut side of a lid, bracket or mounting
+tab. Open **Enclosure tools** with **⌘K**, then expand **Hex nut pocket** and
+choose **M3**, **M4** or **M5**. Set the width across flats, depth and offsets
+from the face centre as needed, then click **Cut nut pocket**. The recess
+holds the nut while the matching screw hole goes through the whole body.
+Leave enough material beside and below the pocket to support the nut.
+Undo removes both cuts together.
+
 ## Preview stress or flow
 
 Open `examples/drilled-block.cadscene` and choose **Simulation → Airflow → Run airflow**. The default case shows one second of airflow at 0.08 m/s. Press **Pause** and drag the timeline to compare how the air moves at different times. Turn off **Streamlines** to watch only the moving air tracers.
