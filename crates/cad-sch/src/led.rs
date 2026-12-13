@@ -83,6 +83,10 @@ pub struct LedResistor {
     pub ohms: f64,
     pub amps: f64,
     pub watts: f64,
+    /// A common through-hole resistor rating used for the simple pass/fail check.
+    pub rating_watts: f64,
+    /// Whether the estimated dissipation fits the assumed rating.
+    pub within_rating: bool,
     pub rating: &'static str,
     pub bands: [&'static str; 4],
 }
@@ -101,6 +105,8 @@ pub fn led_resistor(supply_v: f64, vf: f64, amps: f64) -> Result<LedResistor, St
     let ohms = e12_round_up(exact).ok_or("That works out to a resistor too small to pick.")?;
     let real = (supply_v - vf) / ohms;
     let watts = real * real * ohms;
+    const RATING_WATTS: f64 = 0.25;
+    let within_rating = watts <= RATING_WATTS * (1. + 1e-12);
     let rating = if watts <= 0.125 {
         "1/4 W"
     } else if watts <= 0.25 {
@@ -109,7 +115,7 @@ pub fn led_resistor(supply_v: f64, vf: f64, amps: f64) -> Result<LedResistor, St
         "1 W or more"
     };
     let bands = colour_bands(ohms).ok_or("No colour code for that value.")?;
-    Ok(LedResistor { exact_ohms: exact, ohms, amps: real, watts, rating, bands })
+    Ok(LedResistor { exact_ohms: exact, ohms, amps: real, watts, rating_watts: RATING_WATTS, within_rating, rating, bands })
 }
 
 /// The index of a resistor wired in series with the LED `led_ref`: a net that
@@ -192,6 +198,21 @@ mod tests {
         let r = led_resistor(24., 2., 0.1).unwrap();
         assert_eq!(r.ohms, 220.);
         assert_eq!(r.rating, "1 W or more");
+        assert!(!r.within_rating);
+        assert_eq!(r.rating_watts, 0.25);
+    }
+
+    #[test]
+    fn power_rating_limit_includes_exact_boundary() {
+        let below = led_resistor(5., 2., 0.01).unwrap();
+        assert!(below.within_rating);
+        let over = led_resistor(24., 2., 0.1).unwrap();
+        assert!(over.watts > over.rating_watts);
+        assert!(!over.within_rating);
+        // 100 Ω at 50 mA dissipates exactly 0.25 W.
+        let edge = led_resistor(5., 0., 0.05).unwrap();
+        assert!((edge.watts - 0.25).abs() < 1e-12);
+        assert!(edge.within_rating);
     }
 
     #[test]

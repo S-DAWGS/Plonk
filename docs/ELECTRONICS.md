@@ -102,6 +102,8 @@ In **Multimeter**, choose **Red probe** and click a pin, then choose **Black pro
 
 An LED's card has an **LED resistor** helper: set the supply, the LED's drop (it starts from the colour in the LED's value) and the current, and it picks the next E12 resistor up, with its colour bands and power rating. If a resistor is wired in series with the LED, one button sets its value (one undo).
 
+The helper estimates resistor heat from the rounded resistor value and actual current, then checks it against a simple 1/4 W rating. It warns when the estimate is over that rating; use a resistor with a higher stated rating for that circuit. Treat this as a guide, and check the actual part's datasheet, especially for small surface-mount resistors.
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
