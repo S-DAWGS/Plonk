@@ -32,6 +32,7 @@ impl Modeling {
             }
         });
         let Some(chosen) = self.insert else {
+            self.hole_preset_ui(ui);
             round_fields(ui, &mut self.diameter);
             return;
         };

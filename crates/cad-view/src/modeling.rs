@@ -18,6 +18,7 @@ mod curve_edits;
 mod dimensions;
 mod drawing;
 mod gizmo;
+mod hole_presets;
 mod input;
 mod insert_ui;
 mod panel;
