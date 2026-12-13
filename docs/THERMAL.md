@@ -28,6 +28,7 @@ get, while you edit. It answers "is this safe?", not "exactly how hot?".
    - a warning when a part passes 125 °C;
    - the warm-up and cool-down chart, and how long the box takes to warm up and
      to lose its heat.
+   - Set **Part temperature limit** to see when the hottest part is estimated to reach it after switch-on, marked on the warm-up curve.
 
 ## How it works
 
