@@ -43,6 +43,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
 | Pull | P | Press a flat outer face of an axis-aligned block, drag and release to resize along the face normal. |
 | Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. Pick a screw preset (M2 to M5, clearance, tap or heat-set insert) to fill in the diameter for 3D printing. For a blind pocket, use Circle and Extrude. |
+
 | Fillet | L | Point to a straight edge until it highlights, click it, then set the radius. If the radius fails, try the smaller value shown by the tool. |
 | Chamfer | K | Pick a straight edge and set the bevel distance. |
 | Shell | W | Pick a flat face to leave open and set the wall thickness. |
@@ -56,6 +57,8 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
 | Inspect print layers | Slice & Export → Preview → Slice preview | Click **First layer** to jump to the bottom, or choose a layer with the slider and tick **This layer only** to isolate its toolpaths. **Print Z** shows the nozzle height in millimetres. |
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
+
+When drawing a Line or Spline, click within the endpoint snap reach of the first point to close the profile. This avoids leaving a tiny gap that would prevent extrusion.
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
