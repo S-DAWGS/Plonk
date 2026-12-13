@@ -10,6 +10,7 @@ pub struct Inspector {
     align: crate::align::Panel,
     mold: crate::mold::Panel,
     gear: crate::gear::Panel,
+    battery_holder: crate::battery_holder::Panel,
     text: crate::text::Panel,
     face: Option<(FaceId, Surface)>,
     edge: Option<EdgeHit>,
@@ -171,6 +172,11 @@ impl Inspector {
         self.gear.unfold = true;
     }
 
+    /// Unfold the Battery holder section (the ⌘K command).
+    pub fn open_battery_holder(&mut self) {
+        self.battery_holder.unfold = true;
+    }
+
     /// Unfold the Text section (the ⌘K command).
     pub fn open_text(&mut self) {
         self.text.unfold = true;
@@ -244,6 +250,8 @@ impl Inspector {
         self.draw_body(ui, doc, kernel);
         ui.separator();
         self.gear.ui(ui, doc, kernel);
+        ui.separator();
+        self.battery_holder.ui(ui, doc, kernel);
         if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
             if all.len() == 1 {
                 ui.separator();
