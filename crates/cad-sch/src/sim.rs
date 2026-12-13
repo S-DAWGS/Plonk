@@ -42,6 +42,7 @@ pub struct PartResult {
 pub struct Report {
     /// Volts on each net, from GND.
     pub volts: BTreeMap<String, f64>,
+    pin_volts: BTreeMap<(String, String), f64>,
     pub parts: Vec<PartResult>,
     /// Worst first.
     pub findings: Vec<Finding>,
@@ -58,6 +59,11 @@ impl Report {
 
     pub fn part(&self, reference: &str) -> Option<&PartResult> {
         self.parts.iter().find(|p| p.reference == reference)
+    }
+
+    /// Volts on a (part reference, pin number), when its voltage is known.
+    pub fn pin_voltage(&self, pin: &(String, String)) -> Option<f64> {
+        self.pin_volts.get(pin).copied()
     }
 }
 
@@ -1079,6 +1085,11 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
         .collect();
     Report {
         volts,
+        pin_volts: pins
+            .iter()
+            .filter(|&(_, &n)| held[n])
+            .map(|(pin, &n)| (pin.clone(), v(n)))
+            .collect(),
         parts,
         findings,
     }
@@ -1576,6 +1587,22 @@ mod tests {
     fn label(s: &mut Schematic, reference: &str, number: &str, net: &str) {
         let at = pin(s, reference, number);
         s.labels.insert(at, net.into());
+    }
+
+    #[test]
+    fn pin_voltages_include_driven_unwired_pins_and_omit_floating_pins() {
+        let mut s = Schematic::default();
+        s.place("JST_PH_2", [0, 0]).unwrap();
+        s.symbols[0].value = "5V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        label(&mut s, "R1", "1", "FLOATING");
+
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        let read = |reference: &str, number: &str| report.pin_voltage(&(reference.into(), number.into()));
+        assert!((read("J1", "1").unwrap() - read("J1", "2").unwrap() - 5.).abs() < 1e-6);
+        assert_eq!(read("R1", "1"), None);
+        assert_eq!(read("R1", "2"), None);
     }
 
     /// USB-C → resistor → LED → GND, with CC resistors.

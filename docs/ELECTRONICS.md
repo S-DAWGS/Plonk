@@ -93,6 +93,8 @@ checks each part against its ratings. Click a button symbol to press it
 while testing. Parts the test can't model yet are listed on their card as
 "Test circuit leaves this part out for now".
 
+In **Multimeter**, choose **Red probe** and click a pin, then choose **Black probe** and click another pin to see the voltage between them. Press a button on the sheet to see the reading change, or click **Clear probes** to start over.
+
 ## Board and 3D
 
 **Send to board →** puts every part on the circuit board and wires up the
