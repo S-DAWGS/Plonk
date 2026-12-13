@@ -834,6 +834,9 @@ impl Panel {
             }
             if self.direct_slicing_available() {
                 ui.weak(self.profile.summary());
+                if let Some(note) = crate::print_profile::ambient_bed_note(30.0) {
+                    ui.weak(note);
+                }
             }
         });
         ui.add_space(6.);
