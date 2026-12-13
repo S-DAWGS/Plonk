@@ -45,6 +45,7 @@ mod part_tester;
 mod print;
 mod print_preview;
 mod print_cost;
+mod print_finish;
 mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
