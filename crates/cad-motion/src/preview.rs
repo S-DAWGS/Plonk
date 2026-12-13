@@ -33,6 +33,8 @@ pub struct ReleasePreview {
     /// Clock reading of the last frame, to advance the playhead in real time.
     last_clock: Option<f64>,
     error: Option<String>,
+    target_speed_m_s: f64,
+    target_distance_mm: f64,
 }
 
 impl Default for ReleasePreview {
@@ -45,6 +47,8 @@ impl Default for ReleasePreview {
             playing: false,
             last_clock: None,
             error: None,
+            target_speed_m_s: 0.1,
+            target_distance_mm: 50.,
         }
     }
 }
@@ -228,6 +232,38 @@ impl ReleasePreview {
                     );
                 }
             }
+            ui.horizontal(|ui| {
+                ui.label("Estimate target");
+                ui.add(
+                    egui::DragValue::new(&mut self.target_speed_m_s)
+                        .speed(0.01)
+                        .clamp_range(0.001..=100.)
+                        .suffix(" m/s"),
+                );
+            });
+            ui.label(
+                target_estimate(self.motion.as_ref().unwrap(), self.target_speed_m_s, false)
+                    .map_or_else(
+                        || "Target speed is not reached during this recording.".to_owned(),
+                        |t| format!("Target speed in {t:.2} s"),
+                    ),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Or travel");
+                ui.add(
+                    egui::DragValue::new(&mut self.target_distance_mm)
+                        .speed(1.)
+                        .clamp_range(0.1..=1.0e7)
+                        .suffix(" mm"),
+                );
+            });
+            ui.label(
+                target_estimate(self.motion.as_ref().unwrap(), self.target_distance_mm, true)
+                    .map_or_else(
+                        || "Target distance is not reached during this recording.".to_owned(),
+                        |t| format!("Target distance in {t:.2} s"),
+                    ),
+            );
         }
         ui.separator();
         ui.label(
@@ -245,6 +281,36 @@ impl ReleasePreview {
     }
 }
 
+fn target_estimate(motion: &crate::ReleaseMotion, target: f64, distance: bool) -> Option<f64> {
+    let reached = |time: f64| {
+        let state = motion.at(time);
+        if distance {
+            state.travel_mm >= target
+        } else {
+            state.speed_m_s >= target
+        }
+    };
+    let end = motion.duration_s();
+    let mut lo = 0.;
+    for step in 1..=1000 {
+        let hi = end * step as f64 / 1000.;
+        if reached(hi) {
+            let (mut a, mut b) = (lo, hi);
+            for _ in 0..48 {
+                let mid = (a + b) * 0.5;
+                if reached(mid) {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            return Some((a + b) * 0.5);
+        }
+        lo = hi;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +322,26 @@ mod tests {
                 force_n: [force_x, 0., 0.],
             })
             .collect()
+    }
+
+    #[test]
+    fn target_estimates_match_constant_force_analytic_motion() {
+        let motion = ReleaseMotion::compute(
+            100., RollingDirection::from_degrees(0.).unwrap(), &push(0.010, 2.),
+        ).unwrap();
+        assert!((target_estimate(&motion, 0.1, false).unwrap() - 1.).abs() < 1e-8);
+        assert!((target_estimate(&motion, 50., true).unwrap() - 1.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn zero_or_opposing_force_does_not_claim_a_positive_target() {
+        for force in [0., -0.010] {
+            let motion = ReleaseMotion::compute(
+                100., RollingDirection::from_degrees(0.).unwrap(), &push(force, 2.),
+            ).unwrap();
+            assert_eq!(target_estimate(&motion, 0.1, false), None);
+            assert_eq!(target_estimate(&motion, 50., true), None);
+        }
     }
 
     #[test]

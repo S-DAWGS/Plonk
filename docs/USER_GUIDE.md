@@ -148,6 +148,8 @@ Choose **Moving part** to translate the model through still air. Set its speed a
 
 If the solver stops, read the measured reason in the side panel. A red marker identifies the cell when a running calculation fails. The suggested speed button applies a new input for you to run.
 
+Choose **Release on wheels** after a fixed-part airflow run to replay the recorded force on a level surface. Enter the printed part's mass and rolling direction. The preview starts from rest and uses only force along that direction; an opposing force pushes backwards. This ideal estimate ignores wheel inertia, friction and rolling resistance, and only covers the recorded airflow duration.
+
 1. Choose **Inlet** and select **Air** or **Water** to visualize a circular inlet.
 2. Click **Show preview** to see the default inlet. Use **Pick inlet** to place it and **Pick target** to aim at a surface or the active grid plane. The target sets travel distance as well as direction. Press **Esc** if you want to cancel a pick.
 3. Type exact inlet XYZ coordinates, yaw from +X, pitch from the XY plane, and speed in m/s. Set the inlet diameter and travel distance in millimetres. The animation shows straight incident paths through open space up to their first contact with visible solids. Playback is slowed for readability.
