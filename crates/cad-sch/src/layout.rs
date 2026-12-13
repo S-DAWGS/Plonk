@@ -1,7 +1,7 @@
 //! Tidy: lay parts out in neat rows, spread across the space or packed close,
 //! with parts that share connections kept next to each other. Works on the
 //! board (footprints) and on the schematic (symbols, re-wired afterwards).
-use super::{on_segment, place_footprint, plain_rectangle, route, set_rectangle, Point, Schematic, WireColour};
+use super::{place_footprint, plain_rectangle, route, set_rectangle, Point, Schematic, WireColour};
 use cad_pcb::{Footprint, NetId, Pcb};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -239,11 +239,164 @@ fn finish(pcb: &mut Pcb, mut next: Pcb, grown: Option<[f64; 2]>) -> Tidied {
     Tidied { moved, cleared, grown }
 }
 
+/// One net to redraw: its pins, its name if the user (or a rail) named it,
+/// and its colour.
+struct Net {
+    name: String,
+    named: bool,
+    pins: Vec<(String, String)>,
+    colour: Option<WireColour>,
+}
+
+/// How far each pin's stub wire leaves its symbol, in grid steps.
+const STUB: i32 = 2;
+/// What a bend costs in the wire search, in steps of wire.
+const BEND: u32 = 3;
+/// What crossing another net's wire costs, in steps of wire.
+const CROSS: u32 = 4;
+const NOBODY: u32 = 0;
+const AROUND: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+
+/// The sheet as a grid, for finding wire paths. Nets are numbered from 1.
+struct Board {
+    lo: Point,
+    w: i32,
+    h: i32,
+    /// Inside a symbol (its edge and pins included): no wire may go here.
+    solid: Vec<bool>,
+    /// Who owns a spot where a wire starts, ends or bends, or a stub runs.
+    node: Vec<u32>,
+    /// Who has a wire running straight through, left-right and up-down.
+    run: [Vec<u32>; 2],
+}
+
+impl Board {
+    fn new(lo: Point, hi: Point) -> Self {
+        let (w, h) = (hi[0] - lo[0] + 1, hi[1] - lo[1] + 1);
+        let n = (w * h) as usize;
+        Self { lo, w, h, solid: vec![false; n], node: vec![NOBODY; n], run: [vec![NOBODY; n], vec![NOBODY; n]] }
+    }
+
+    fn at(&self, p: Point) -> Option<usize> {
+        let (x, y) = (p[0] - self.lo[0], p[1] - self.lo[1]);
+        (x >= 0 && y >= 0 && x < self.w && y < self.h).then(|| (y * self.w + x) as usize)
+    }
+
+    fn point(&self, i: usize) -> Point {
+        [self.lo[0] + i as i32 % self.w, self.lo[1] + i as i32 / self.w]
+    }
+
+    /// Another net's wire runs through this spot.
+    fn foreign(&self, i: usize, me: u32) -> bool {
+        self.run.iter().any(|r| r[i] != NOBODY && r[i] != me)
+    }
+
+    /// The cheapest square path from `from` (leaving in direction `facing`)
+    /// to `to`. It never goes through symbols or other nets' pins and wire
+    /// ends, never runs along another net's wire, and only crosses one head on.
+    fn route(&self, me: u32, from: Point, facing: usize, to: Point) -> Option<Vec<Point>> {
+        let (start, goal) = (self.at(from)?, self.at(to)?);
+        let total = (self.w * self.h) as usize;
+        let mut best = vec![u32::MAX; total * 4];
+        let mut parent = vec![usize::MAX; total * 4];
+        let mut heap = std::collections::BinaryHeap::new();
+        let goal_at = self.point(goal);
+        let guess = |i: usize| {
+            let p = self.point(i);
+            ((p[0] - goal_at[0]).abs() + (p[1] - goal_at[1]).abs()) as u32
+        };
+        for d in 0..4 {
+            if d == (facing + 2) % 4 {
+                continue;
+            }
+            let g = if d == facing { 0 } else { BEND };
+            best[start * 4 + d] = g;
+            heap.push(std::cmp::Reverse((g + guess(start), g, start * 4 + d)));
+        }
+        while let Some(std::cmp::Reverse((_, g, s))) = heap.pop() {
+            if g > best[s] {
+                continue;
+            }
+            let (c, d) = (s / 4, s % 4);
+            if c == goal {
+                let mut cells = vec![c];
+                let mut at = s;
+                while parent[at] != usize::MAX {
+                    at = parent[at];
+                    cells.push(at / 4);
+                }
+                cells.reverse();
+                let points: Vec<Point> = cells.iter().map(|&i| self.point(i)).collect();
+                let mut path = vec![points[0]];
+                for k in 1..points.len() - 1 {
+                    let (a, b, n) = (points[k - 1], points[k], points[k + 1]);
+                    if (b[0] - a[0], b[1] - a[1]) != (n[0] - b[0], n[1] - b[1]) {
+                        path.push(b);
+                    }
+                }
+                path.push(points[points.len() - 1]);
+                return Some(path);
+            }
+            let here = self.point(c);
+            for d2 in 0..4 {
+                if d2 == (d + 2) % 4 {
+                    continue;
+                }
+                let bend = d2 != d;
+                // A bend is a wire end, so it can't sit on another net's wire.
+                if bend && c != start && self.foreign(c, me) {
+                    continue;
+                }
+                let Some(c2) = self.at([here[0] + AROUND[d2][0], here[1] + AROUND[d2][1]]) else { continue };
+                if self.solid[c2] || (c2 != goal && self.node[c2] != NOBODY) {
+                    continue;
+                }
+                let run = &self.run[d2 % 2];
+                if run[c2] != NOBODY && run[c2] != me {
+                    continue;
+                }
+                let across = &self.run[1 - d2 % 2];
+                let crossing = across[c2] != NOBODY && across[c2] != me;
+                if crossing && c2 == goal {
+                    continue;
+                }
+                let cost = g + 1 + if bend { BEND } else { 0 } + if crossing { CROSS } else { 0 };
+                let t = c2 * 4 + d2;
+                if cost < best[t] {
+                    best[t] = cost;
+                    parent[t] = s;
+                    heap.push(std::cmp::Reverse((cost + guess(c2), cost, t)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Mark a drawn path as taken.
+    fn claim(&mut self, me: u32, path: &[Point]) {
+        for w in path.windows(2) {
+            let axis = usize::from(w[0][0] == w[1][0]);
+            let steps = (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs());
+            let (dx, dy) = ((w[1][0] - w[0][0]).signum(), (w[1][1] - w[0][1]).signum());
+            for k in 0..=steps {
+                if let Some(i) = self.at([w[0][0] + dx * k, w[0][1] + dy * k]) {
+                    if k == 0 || k == steps {
+                        self.node[i] = me;
+                    } else {
+                        self.run[axis][i] = me;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Schematic {
     /// Lay the symbols out in neat rows and redraw the wires between them.
     /// Every connection stays the same: where a clean wire can't be drawn,
-    /// the two ends get matching net labels instead. Labels, colours and
-    /// names are kept. Returns how many symbols moved.
+    /// the two ends get matching net labels instead, at the end of a short
+    /// stub so they never sit on a pin. Labels, colours and names are kept.
+    /// Returns how many symbols moved.
     pub fn tidy(&mut self, spacing: Spacing) -> Result<usize, String> {
         if self.symbols.is_empty() {
             return Err("Nothing to tidy yet. Add some parts first.".into());
@@ -252,14 +405,6 @@ impl Schematic {
         let netlist = self.netlist();
         let before = super::edit::groups(&netlist);
 
-        // Each net: its pins, its name if the user (or a rail) named it,
-        // and its colour.
-        struct Net {
-            name: String,
-            named: bool,
-            pins: Vec<(String, String)>,
-            colour: Option<WireColour>,
-        }
         let mut connected = self.connect();
         let mut colour_of = BTreeMap::new();
         for (&at, &colour) in &self.colours {
@@ -272,18 +417,17 @@ impl Schematic {
             if group.pins.is_empty() {
                 continue;
             }
-            let pins: Vec<_> = group
+            let mut pins: Vec<_> = group
                 .pins
                 .iter()
                 .map(|t| (t.symbol.reference.clone(), t.pin.number.clone()))
                 .collect();
+            pins.sort();
             // Only nets the netlist keeps (a lone unwired pin is no net).
             let Some((name, _)) = netlist.nets.iter().find(|(_, p)| {
                 let mut a = p.clone();
-                let mut b = pins.clone();
                 a.sort();
-                b.sort();
-                a == b
+                a == pins
             }) else {
                 continue;
             };
@@ -295,8 +439,35 @@ impl Schematic {
             });
         }
         drop(connected);
+        // A fixed order, so tidying twice draws the same thing twice.
+        nets.sort_by(|a, b| a.pins.cmp(&b.pins));
 
-        // Lay the symbols out.
+        // Try the layout as asked; if some wires can't be drawn, leave wider
+        // channels between the parts and try again.
+        let mut chosen: Option<(Schematic, usize, usize)> = None;
+        for extra in [0, 4, 8, 12, 16, 24, 32] {
+            let mut attempt = original.clone();
+            let (moved, failed) = attempt.arrange(&nets, spacing, extra)?;
+            if chosen.as_ref().is_none_or(|(_, _, f)| failed < *f) {
+                chosen = Some((attempt, moved, failed));
+            }
+            if failed == 0 {
+                break;
+            }
+        }
+        let (done, moved, _) = chosen.expect("one attempt was made");
+        *self = done;
+        if super::edit::groups(&self.netlist()) != before {
+            *self = original;
+            return Err("Tidy couldn't keep every connection, so nothing changed.".into());
+        }
+        Ok(moved)
+    }
+
+    /// Lay the symbols out (with `extra` more space between them) and redraw
+    /// every net. Returns how many symbols moved and how many connections
+    /// had to be joined by name because no wire path was left.
+    fn arrange(&mut self, nets: &[Net], spacing: Spacing, extra: i32) -> Result<(usize, usize), String> {
         let boxes: Vec<(Point, Point)> = self.symbols.iter().map(|s| s.extent()).collect();
         let sizes: Vec<[f64; 2]> = boxes
             .iter()
@@ -309,7 +480,7 @@ impl Schematic {
             .map(|(i, s)| (s.reference.clone(), i))
             .collect();
         let mut shared = vec![vec![0usize; sizes.len()]; sizes.len()];
-        for net in &nets {
+        for net in nets {
             let members: BTreeSet<usize> =
                 net.pins.iter().filter_map(|(r, _)| index.get(r.as_str()).copied()).collect();
             for &a in &members {
@@ -326,6 +497,7 @@ impl Schematic {
             Spacing::Spread => (14., 1.6),
             Spacing::Compact => (6., 1.),
         };
+        let gap = gap + f64::from(extra);
         let wrap = block_width(&sizes, gap, stretch);
         let rows = shelves(&order, &sizes, wrap, gap);
         let start = [
@@ -365,43 +537,94 @@ impl Schematic {
         self.junctions.clear();
         self.labels.clear();
         self.colours.clear();
-        let pin_at = |symbols: &[super::Symbol], (reference, number): &(String, String)| {
-            let symbol = &symbols[index[reference.as_str()]];
-            symbol
-                .pins()
-                .into_iter()
-                .find(|p| p.number == *number)
-                .map(|p| symbol.pin_at(&p))
-        };
+
+        // Where every pin is, and which way it faces (away from its symbol).
+        let mut facing: BTreeMap<Point, usize> = BTreeMap::new();
+        let mut place: BTreeMap<(String, String), Point> = BTreeMap::new();
+        for symbol in &self.symbols {
+            let local = symbol.local_pins();
+            let oriented = symbol.pins();
+            for (pin, local) in oriented.iter().zip(&local) {
+                let at = symbol.pin_at(pin);
+                let out = symbol.orient([local.offset[0].signum(), 0]);
+                let d = AROUND.iter().position(|a| *a == out).unwrap_or(0);
+                facing.insert(at, d);
+                place.insert((symbol.reference.clone(), pin.number.clone()), at);
+            }
+        }
         let net_pins: Vec<Vec<Point>> = nets
             .iter()
             .map(|net| {
-                let mut points: Vec<Point> =
-                    net.pins.iter().filter_map(|p| pin_at(&self.symbols, p)).collect();
+                let mut points: Vec<Point> = net
+                    .pins
+                    .iter()
+                    .filter_map(|key| place.get(key).copied())
+                    .collect();
                 points.sort();
                 points.dedup();
                 points
             })
             .collect();
-        let every_pin: Vec<Point> = self
-            .symbols
-            .iter()
-            .flat_map(|s| s.pins().into_iter().map(move |p| s.pin_at(&p)))
-            .collect();
+
+        // The grid: the design with room around it for stubs and channels.
         let bodies: Vec<(Point, Point)> = self.symbols.iter().map(|s| s.extent()).collect();
-        // Wires drawn so far, with the net each belongs to.
-        let mut drawn: Vec<([Point; 2], usize)> = Vec::new();
+        let margin = 12 + 2 * nets.len().min(40) as i32;
+        let lo = [
+            bodies.iter().map(|b| b.0[0]).min().unwrap_or(0) - margin,
+            bodies.iter().map(|b| b.0[1]).min().unwrap_or(0) - margin,
+        ];
+        let hi = [
+            bodies.iter().map(|b| b.1[0]).max().unwrap_or(0) + margin,
+            bodies.iter().map(|b| b.1[1]).max().unwrap_or(0) + margin,
+        ];
+        let mut board = Board::new(lo, hi);
+        for (a, b) in &bodies {
+            for yy in a[1]..=b[1] {
+                for xx in a[0]..=b[0] {
+                    if let Some(i) = board.at([xx, yy]) {
+                        board.solid[i] = true;
+                    }
+                }
+            }
+        }
+        // Every pin of a net leaves with a short straight stub, the room
+        // where its wire starts or its label sits. Nets' stubs are kept clear
+        // of each other.
+        let mut stub_end: BTreeMap<Point, Point> = BTreeMap::new();
+        for (n, points) in net_pins.iter().enumerate() {
+            let me = n as u32 + 1;
+            for &pin in points {
+                let d = AROUND[facing[&pin]];
+                let mut len = 0;
+                for k in 1..=STUB {
+                    let cell = [pin[0] + d[0] * k, pin[1] + d[1] * k];
+                    match board.at(cell) {
+                        Some(i) if !board.solid[i] && board.node[i] == NOBODY => len = k,
+                        _ => break,
+                    }
+                }
+                for k in 1..=len {
+                    let i = board.at([pin[0] + d[0] * k, pin[1] + d[1] * k]).expect("checked above");
+                    board.node[i] = me;
+                }
+                stub_end.insert(pin, [pin[0] + d[0] * len, pin[1] + d[1] * len]);
+            }
+        }
+
+        // Wires drawn so far, and the pins whose stubs are in use.
+        let mut drawn: Vec<[Point; 2]> = Vec::new();
+        let mut stubbed: BTreeSet<Point> = BTreeSet::new();
+        let mut failed = 0;
         // Biggest nets first: they're hardest to fit.
         let mut by_size: Vec<usize> = (0..nets.len()).collect();
-        by_size.sort_by_key(|&n| std::cmp::Reverse(net_pins[n].len()));
+        by_size.sort_by_key(|&n| (std::cmp::Reverse(net_pins[n].len()), n));
         for &n in &by_size {
+            let me = n as u32 + 1;
             let points = &net_pins[n];
             let Some(&first) = points.first() else { continue };
-            let label = |labels: &mut BTreeMap<Point, String>, at: Point| {
-                labels.insert(at, nets[n].name.clone());
-            };
             if nets[n].named {
-                label(&mut self.labels, first);
+                stubbed.insert(first);
+                self.labels.insert(stub_end[&first], nets[n].name.clone());
             }
             let mut tree = vec![first];
             let mut left: Vec<Point> = points[1..].to_vec();
@@ -415,96 +638,51 @@ impl Schematic {
                     .min_by_key(|&(_, p, t)| (distance(p, t), p, t))
                     .expect("pins are left");
                 left.remove(k);
-                let others: Vec<Point> = every_pin
-                    .iter()
-                    .copied()
-                    .filter(|p| !points.contains(p))
-                    .collect();
-                let cost = |path: &[Point]| route_cost(path, n, &others, &drawn, &bodies);
-                let mut paths = vec![
-                    vec![from, [to[0], from[1]], to],
-                    vec![from, [from[0], to[1]], to],
-                ];
-                for d in [2, -2, 4, -4, 6, -6, 8, -8] {
-                    paths.push(vec![from, [from[0] + d, from[1]], [from[0] + d, to[1]], to]);
-                    paths.push(vec![from, [from[0], from[1] + d], [to[0], from[1] + d], to]);
-                }
-                let (best, hits) = paths
-                    .into_iter()
-                    .map(|p| {
-                        let c = cost(&p);
-                        (p, c)
-                    })
-                    .min_by_key(|(_, c)| *c)
-                    .expect("there are paths");
+                stubbed.insert(from);
+                stubbed.insert(to);
                 // A named net (GND, a labelled signal) joins far-off pins by name.
                 let far = distance(from, to) > 60 && nets[n].named;
-                if hits.0 > 0 || far {
-                    // Join by name instead of a wire.
-                    label(&mut self.labels, from);
-                    label(&mut self.labels, to);
+                let path = if far || stub_end[&from] == from || stub_end[&to] == to {
+                    None
                 } else {
-                    for w in best.windows(2) {
-                        if w[0] != w[1] {
-                            drawn.push(([w[0], w[1]], n));
+                    board.route(me, stub_end[&from], facing[&from], stub_end[&to])
+                };
+                match path {
+                    Some(path) => {
+                        board.claim(me, &path);
+                        for w in path.windows(2) {
+                            drawn.push([w[0], w[1]]);
+                        }
+                    }
+                    None => {
+                        if !far {
+                            failed += 1;
+                        }
+                        // Join by name instead of a wire.
+                        for end in [from, to] {
+                            self.labels.insert(stub_end[&end], nets[n].name.clone());
                         }
                     }
                 }
                 tree.push(from);
             }
         }
-        self.wires = drawn.iter().map(|(w, _)| *w).collect();
+        for pin in stubbed {
+            if stub_end[&pin] != pin {
+                drawn.push([pin, stub_end[&pin]]);
+            }
+        }
+        self.wires = drawn;
         // Colours go back on a pin of their net, which every wire touches.
         for (net, points) in nets.iter().zip(&net_pins) {
             if let (Some(colour), Some(&at)) = (net.colour, points.first()) {
                 self.colours.insert(at, colour);
             }
         }
-        if super::edit::groups(&self.netlist()) != before {
-            *self = original;
-            return Err("Tidy couldn't keep every connection, so nothing changed.".into());
-        }
-        Ok(moved)
+        Ok((moved, failed))
     }
 }
 
-/// How bad a wire path is: first, how many other nets it would touch (which
-/// would join them); then, how many symbols it runs through; then its length.
-fn route_cost(
-    path: &[Point],
-    net: usize,
-    other_pins: &[Point],
-    drawn: &[([Point; 2], usize)],
-    bodies: &[(Point, Point)],
-) -> (usize, usize, i32) {
-    let segments: Vec<[Point; 2]> = path.windows(2).filter(|w| w[0] != w[1]).map(|w| [w[0], w[1]]).collect();
-    let foreign: Vec<[Point; 2]> = drawn.iter().filter(|(_, n)| *n != net).map(|(w, _)| *w).collect();
-    let on_path = |p: Point| segments.iter().any(|s| on_segment(p, s[0], s[1]));
-    let touches = other_pins.iter().filter(|&&p| on_path(p)).count()
-        + foreign.iter().flatten().filter(|&&p| on_path(p)).count()
-        + path
-            .iter()
-            .filter(|&&p| foreign.iter().any(|w| on_segment(p, w[0], w[1])))
-            .count();
-    let through = bodies
-        .iter()
-        .filter(|(lo, hi)| {
-            segments.iter().any(|s| {
-                // A segment crossing the inside of a symbol (not just its edge).
-                let (a, b) = (s[0], s[1]);
-                let x = (a[0].min(b[0]), a[0].max(b[0]));
-                let y = (a[1].min(b[1]), a[1].max(b[1]));
-                // Strict, so a wire along an edge doesn't count.
-                x.0 < hi[0] && x.1 > lo[0] && y.0 < hi[1] && y.1 > lo[1]
-            })
-        })
-        .count();
-    let length = segments
-        .iter()
-        .map(|s| (s[0][0] - s[1][0]).abs() + (s[0][1] - s[1][1]).abs())
-        .sum();
-    (touches, through, length)
-}
 
 #[cfg(test)]
 mod tests {
@@ -722,6 +900,75 @@ mod tests {
             assert!(issues.iter().all(|i| i.rule == route::Rule::Unrouted), "{issues:?}");
             assert_eq!(route::ratsnest(&pcb).len(), done.unrouted.len());
             assert!(done.routed * 10 >= links * 8, "{done:?}");
+        }
+    }
+
+    /// An ESP32 module and a 62-pin PCA9685 board, `count` pin pairs joined
+    /// by wires that cross each other on the way.
+    fn two_big_chips(count: usize) -> Schematic {
+        let mut s = Schematic::default();
+        s.place("ESP32_DevKitC", [0, 0]).unwrap();
+        s.place("PCA9685_Servo", [60, 1]).unwrap();
+        for k in 0..count {
+            let a = pin(&s, "U1", 19 + k);
+            let b = pin(&s, "U2", count - 1 - k);
+            let channel = 10 + 2 * k as i32;
+            for w in [[a, [channel, a[1]]], [[channel, a[1]], [channel, b[1]]], [[channel, b[1]], b]] {
+                s.wires.push(w);
+            }
+        }
+        s
+    }
+
+    fn check_labels(s: &Schematic) {
+        let pins: BTreeSet<Point> = s
+            .symbols
+            .iter()
+            .flat_map(|x| x.pins().into_iter().map(move |p| x.pin_at(&p)))
+            .collect();
+        let names: Vec<(Point, &String)> = s.labels.iter().map(|(p, n)| (*p, n)).collect();
+        for (i, (a, an)) in names.iter().enumerate() {
+            assert!(!pins.contains(a), "label {an} sits on a pin at {a:?}");
+            for (b, bn) in &names[i + 1..] {
+                if an != bn {
+                    let apart = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+                    assert!(apart >= 2, "labels {an} and {bn} are only {apart} apart");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_big_chips_keep_their_wires_and_labels_stay_clear() {
+        for (count, named) in [(10, false), (19, false), (10, true), (19, true)] {
+            for spacing in [Spacing::Spread, Spacing::Compact] {
+                let mut s = two_big_chips(count);
+                if named {
+                    // Every net carries a name, so each gets a label too.
+                    for k in 0..count {
+                        let at = pin(&s, "U1", 19 + k);
+                        s.labels.insert(at, format!("SIG{k}"));
+                    }
+                }
+                let nets = crate::edit::groups(&s.netlist());
+                assert_eq!(nets.len(), count);
+                let start = std::time::Instant::now();
+                s.tidy(spacing).unwrap();
+                println!("{count} {spacing:?}: {} labels, {:?}", s.labels.len(), start.elapsed());
+                assert_eq!(crate::edit::groups(&s.netlist()), nets, "{spacing:?}");
+                let labelled: BTreeSet<&String> = s.labels.values().collect();
+                if named {
+                    assert_eq!(labelled.len(), count);
+                } else {
+                    assert!(labelled.len() * 5 <= count, "{} of {count} nets need labels", labelled.len());
+                }
+                assert!(s.wires.iter().all(|[a, b]| a[0] == b[0] || a[1] == b[1]));
+                check_labels(&s);
+                // Tidy again: already neat.
+                assert_eq!(s.tidy(spacing).unwrap(), 0);
+                assert_eq!(crate::edit::groups(&s.netlist()), nets);
+                check_labels(&s);
+            }
         }
     }
 }

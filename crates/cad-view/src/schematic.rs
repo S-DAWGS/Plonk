@@ -1815,13 +1815,48 @@ impl Editor {
             let p = pos(at);
             let colour = if trace.contains(&at) { AMBER } else { MINT };
             painter.circle_filled(p, 2.7, colour);
-            painter.text(
-                p + Vec2::new(3., -3.),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::monospace(12.),
-                colour,
-            );
+            // Sized to the pin pitch (two grid steps), so labels on
+            // neighbouring pins never touch.
+            let font = egui::FontId::monospace((canvas.scale * 2. * 0.8).clamp(7., 12.));
+            // The one wire that ends here, if any: the text goes the other
+            // way, in line with it, clear of the part.
+            let mut away = self
+                .design
+                .wires
+                .iter()
+                .filter_map(|w| {
+                    let other = if w[0] == at { w[1] } else if w[1] == at { w[0] } else { return None };
+                    Some([(at[0] - other[0]).signum(), (at[1] - other[1]).signum()])
+                })
+                .collect::<Vec<_>>();
+            away.dedup();
+            match away.as_slice() {
+                [[dx, 0]] if *dx != 0 => {
+                    let (anchor, shift) = if *dx > 0 {
+                        (egui::Align2::LEFT_CENTER, 5.)
+                    } else {
+                        (egui::Align2::RIGHT_CENTER, -5.)
+                    };
+                    painter.text(p + Vec2::new(shift, 0.), anchor, label, font, colour);
+                }
+                [[0, dy]] if *dy != 0 => {
+                    // Pins run along the top or bottom: stand the text up.
+                    let galley = painter.layout_no_wrap(label.clone(), font, colour);
+                    let size = galley.size();
+                    let shape = if *dy > 0 {
+                        // World up is screen up: text reads upwards.
+                        egui::epaint::TextShape::new(Pos2::new(p.x - size.y / 2., p.y - 5.), galley, colour)
+                            .with_angle(-std::f32::consts::FRAC_PI_2)
+                    } else {
+                        egui::epaint::TextShape::new(Pos2::new(p.x + size.y / 2., p.y + 5.), galley, colour)
+                            .with_angle(std::f32::consts::FRAC_PI_2)
+                    };
+                    painter.add(shape);
+                }
+                _ => {
+                    painter.text(p + Vec2::new(3., -3.), egui::Align2::LEFT_BOTTOM, label, font, colour);
+                }
+            }
         }
         for (i, s) in self.design.symbols.iter().enumerate() {
             paint_symbol(&painter, canvas, s, self.selected == Some(i));
