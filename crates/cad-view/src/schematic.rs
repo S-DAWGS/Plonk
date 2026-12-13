@@ -745,9 +745,6 @@ impl Editor {
             library::Category::Sensors | library::Category::Switches | library::Category::Chips)) {
             self.pullup_helper(ui);
         }
-        if !rail && symbol.part.starts_with("R_") {
-            self.resistor_bands(ui, i, &symbol);
-        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Turn  R").clicked() {
                 self.turn_selected(false);
@@ -794,6 +791,10 @@ impl Editor {
                         }
                     });
             });
+        // After the pin list so the pins stay visible on a short window.
+        if symbol.part.starts_with("R_") {
+            self.resistor_bands(ui, i, &symbol);
+        }
     }
 
     /// Colour bands for a resistor's value, and a reader that sets the value
