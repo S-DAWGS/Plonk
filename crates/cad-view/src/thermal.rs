@@ -52,6 +52,8 @@ pub struct Panel {
     problem: Option<String>,
     /// Centre and temperature of each heat source, for the viewport labels.
     labels: Vec<(Point, f64)>,
+    /// Result of the last "Save curve as CSV…".
+    csv_message: Option<String>,
 }
 
 impl Default for Panel {
@@ -70,6 +72,7 @@ impl Default for Panel {
             solved: None,
             problem: None,
             labels: Vec::new(),
+            csv_message: None,
         }
     }
 }
@@ -344,7 +347,16 @@ impl Panel {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
             Ok((estimate, warm, cool)) => {
-                results(ui, solved, estimate, warm, cool, material, self.target_c);
+                results(
+                    ui,
+                    solved,
+                    estimate,
+                    warm,
+                    cool,
+                    material,
+                    self.target_c,
+                    &mut self.csv_message,
+                );
             }
         }
     }
@@ -438,6 +450,7 @@ fn results(
     cool: &Curve,
     material: &Material,
     target_c: f64,
+    csv_message: &mut Option<String>,
 ) {
     let case = &solved.case;
     let power: f64 = case.sources.iter().map(|s| s.power_w).sum();
@@ -537,6 +550,27 @@ fn results(
         });
         ui.label("Switched on, then off: how far each has got to its settled temperature");
         chart(ui, warm, cool, case.ambient_c, crossing);
+        if ui.small_button("Save curve as CSV…").clicked() {
+            let hottest = case
+                .sources
+                .iter()
+                .zip(&e.sources_c)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or("Hottest part".to_string(), |(s, _)| {
+                    format!("{} (hottest)", s.name)
+                });
+            let text = curve_csv(
+                &warm.times_s,
+                &[(hottest, &warm.hottest_c[..]), ("Air inside".into(), &warm.air_c[..])],
+                case.ambient_c,
+            );
+            if let Some(message) = save_csv(&text, warm.times_s.len()) {
+                *csv_message = Some(message);
+            }
+        }
+        if let Some(message) = csv_message.as_ref() {
+            ui.weak(message);
+        }
     }
     if power > 0. {
         let minutes = |s: Option<f64>| {
@@ -555,6 +589,62 @@ fn results(
         ));
     }
     ui.weak("Estimate for still room air and simple shapes: expect the rise within about ±30%.");
+}
+
+/// One CSV field, quoted when it holds a comma, quote or line break (RFC 4180).
+fn csv_field(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// The warm-up curve as CSV: `time_s`, `time_min`, one column per named
+/// temperature (°C, 1 decimal), then the room temperature. Missing or NaN
+/// values are left as empty cells.
+fn curve_csv(times_s: &[f64], series: &[(String, &[f64])], ambient_c: f64) -> String {
+    let mut out = String::from("time_s,time_min");
+    for (name, _) in series {
+        out.push(',');
+        out.push_str(&csv_field(name));
+    }
+    out.push_str(",ambient\r\n");
+    let temp = |v: Option<f64>| match v {
+        Some(v) if v.is_finite() => format!("{v:.1}"),
+        _ => String::new(),
+    };
+    for (i, &t) in times_s.iter().enumerate() {
+        out.push_str(&format!("{:.1},{:.2}", t, t / 60.));
+        for (_, values) in series {
+            out.push(',');
+            out.push_str(&temp(values.get(i).copied()));
+        }
+        out.push(',');
+        out.push_str(&temp(Some(ambient_c)));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Ask where to save, then write the CSV. `None` when the dialog is cancelled.
+fn save_csv(text: &str, rows: usize) -> Option<String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Save warm-up curve")
+        .set_file_name("warmup.csv")
+        .add_filter("CSV", &["csv"])
+        .save_file()?;
+    let path = path.with_extension("csv");
+    Some(match crate::recovery::write_export(&path, text.as_bytes(), None) {
+        Ok(()) => format!(
+            "Saved {rows} rows to {}",
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned()
+            )
+        ),
+        Err(err) => format!("Could not save the curve: {err}"),
+    })
 }
 
 /// The warm-up curve, then the cool-down curve after it, each drawn as how far
@@ -667,6 +757,35 @@ mod tests {
 
     fn crossing_time(warm: &Curve, target_c: f64) -> Option<f64> {
         first_crossing(warm, target_c).map(|hit| hit.time_s)
+    }
+
+    #[test]
+    fn csv_has_header_and_one_decimal_rows() {
+        let hot = [30., 41.26];
+        let csv = curve_csv(&[0., 90.], &[("Chip".into(), &hot[..])], 30.);
+        assert_eq!(
+            csv,
+            "time_s,time_min,Chip,ambient\r\n0.0,0.00,30.0,30.0\r\n90.0,1.50,41.3,30.0\r\n"
+        );
+    }
+
+    #[test]
+    fn csv_names_with_commas_and_quotes_are_escaped() {
+        let v = [1.];
+        let csv = curve_csv(&[0.], &[("A, B".into(), &v[..]), ("5\" fan".into(), &v[..])], 30.);
+        assert!(csv.starts_with("time_s,time_min,\"A, B\",\"5\"\" fan\",ambient\r\n"));
+    }
+
+    #[test]
+    fn csv_empty_curve_is_header_only() {
+        assert_eq!(curve_csv(&[], &[("Chip".into(), &[][..])], 30.), "time_s,time_min,Chip,ambient\r\n");
+    }
+
+    #[test]
+    fn csv_nan_is_an_empty_cell() {
+        let v = [f64::NAN];
+        let csv = curve_csv(&[0.], &[("Chip".into(), &v[..])], 30.);
+        assert!(csv.ends_with("0.0,0.00,,30.0\r\n"));
     }
 
     #[test]

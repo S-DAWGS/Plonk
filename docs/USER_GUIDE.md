@@ -154,3 +154,7 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+## Save the heat warm-up as a spreadsheet
+
+Open **Simulation → Heat**, mark your parts as **Inside** and give one some watts. Under the warm-up chart, click **Save curve as CSV…** and pick a place. The file (default `warmup.csv`) opens in Numbers or Excel. It has the columns `time_s`, `time_min`, the hottest part and the air inside in °C (one decimal), then the room temperature. Plonk then says, for example, "Saved 120 rows to warmup.csv".
