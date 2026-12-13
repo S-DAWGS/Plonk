@@ -16,6 +16,7 @@
 pub mod kicad;
 pub mod library;
 pub mod references;
+pub mod trace_width;
 mod sexpr;
 
 pub type Xy = [f64; 2];
