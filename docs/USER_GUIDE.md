@@ -75,6 +75,10 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Import / Export STEP | ⇧I / ⇧E | Exchange exact solids with other CAD apps. |
 | Import SVG as Sketch | File → Import SVG as Sketch… | Turn a simple logo or cut-out outline into an editable sketch in millimetres. It reads rectangles, circles, ellipses, lines, polygons and paths (curves become short straight lines). Set the size in the SVG with mm, cm or in, or px (96 px = 1 inch). Move and scale are kept; rotated shapes, text, images and styles are skipped, and the status bar says how many. |
 
+### Importing a scanned mesh
+
+Choose **File → Import STL** or drop an STL file into the 3D view. STL coordinates are interpreted as millimetres. After import, the status bar reports the mesh's X, Y and Z bounds and its longest overall dimension; use these dimensions to check scan scale before positioning the part.
+
 Terminal launches write snapshots into the launch directory. Finder launches write to `~/Documents/CAD Workbench`. The status bar shows the filename. Save a scene to keep editing it later. STL and OBJ are for sharing the triangle mesh with another app.
 
 ## Import a DXF drawing

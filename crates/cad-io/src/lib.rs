@@ -22,7 +22,7 @@ pub use svg_read::{read_svg, SvgImport};
 mod profile_solid;
 mod stl;
 mod stl_import;
-pub use stl_import::{import_stl, import_stl_with_budget};
+pub use stl_import::{import_stl, import_stl_with_budget, imported_mesh_bounds};
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use drill_template::write_drill_template_svg;

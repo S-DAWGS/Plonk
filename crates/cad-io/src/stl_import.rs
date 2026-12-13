@@ -8,6 +8,11 @@ use std::{
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const HEX_TRIANGLE: usize = 72;
 
+/// Axis-aligned bounds for an imported STL mesh, in millimetres.
+pub fn imported_mesh_bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
+    matches!(body, Body::ImportedMesh { .. }).then(|| body.bounds())
+}
+
 /// Load a binary or text STL, interpreting its unitless coordinates as mm.
 pub fn import_stl(path: &Path) -> Result<Body, String> {
     import_stl_with_budget(path, MAX_MESH_TRIANGLES)
@@ -188,6 +193,14 @@ mod tests {
     fn parse(bytes: &[u8]) -> Result<Body, String> {
         parse_with_budget(bytes, MAX_MESH_TRIANGLES)
     }
+    #[test]
+    fn imported_bounds_keep_stl_coordinates_in_millimetres() {
+        let body = Body::imported_mesh(vec![[[1., -2., 0.5], [5., -2., 0.5], [1., 4., 3.]]]).unwrap();
+        assert_eq!(imported_mesh_bounds(&body), Some(([1., -2., 0.5], [5., 4., 3.])));
+        let size = body.size();
+        assert_eq!(size, [4., 6., 2.5]);
+    }
+
     #[test]
     fn binary_header_starting_with_solid_and_text_both_import() {
         let mut binary = vec![0; 84];
