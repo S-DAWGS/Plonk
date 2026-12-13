@@ -500,6 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::ExportStl => Some(Request::ExportStl),
                 Menu::Export3mf => Some(Request::Export3mf),
                 Menu::ExportManifest => Some(Request::ExportManifest),
+                Menu::ExportPartsReport => Some(Request::ExportPartsReport),
                 Menu::ExportStep => Some(Request::ExportStep),
                 Menu::Undo => Some(Request::Undo),
                 Menu::Redo => Some(Request::Redo),
@@ -1991,6 +1992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ExportStl => files.export_stl(&doc, &kernel),
                         Request::Export3mf => files.export_3mf(&doc, &kernel),
                         Request::ExportManifest => files.export_manifest(&doc),
+                        Request::ExportPartsReport => files.export_parts_report(&doc, &kernel),
                         Request::OpenCura => Some(
                             print_panel
                                 .open_in_cura(&doc, &inspector.all(&doc), &kernel)

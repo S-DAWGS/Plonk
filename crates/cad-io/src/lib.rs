@@ -6,6 +6,8 @@ use std::io::{self, Write};
 
 mod csv;
 pub use csv::csv_field;
+mod parts_report;
+pub use parts_report::{write_parts_report, PartRow, PLA_DENSITY_G_CM3};
 mod drill_template;
 mod excellon;
 pub use excellon::{read_excellon, ExcellonHole, ExcellonImport};

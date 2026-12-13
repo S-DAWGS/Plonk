@@ -204,6 +204,10 @@ In **3D Print → Prepare**, Plonk shows a quick filament estimate for a 5 mm br
 In **3D Print → Preview**, tick **Show overhangs**. The model's faces are outlined green (fine), yellow (borderline) or red (needs support), measured from the way the part sits on the bed. Faces lying on the bed are never counted. Drag **Limit** (default 45°) to change how far a face may lean from vertical; yellow covers the next 15°, red is beyond that. The panel says, for example, "Overhang area 320 mm² (4% of the surface) — supports suggested", or "No steep overhangs". Turn the part in **Prepare** and watch the colours change.
 When several bodies are sliced together, the preview also estimates each part's filament weight and cost. The slicer reports filament for the full job, so Plonk allocates that estimate by each body's solid volume; per-part values are approximate and their costs add up to the total filament cost.
 To estimate a batch, enter the number of copies beside the cost estimate. The preview scales total filament, print time and estimated cost from the current slice; the part, support and skirt breakdown remains per print. Blank, zero or invalid copy counts are treated as one.
+## Export a parts report (CSV)
+
+Choose **File → Export → Parts Report (CSV)…** (or press ⌘K and type "parts report") to save a spreadsheet with one row per body: name, layer, width, depth and height in mm, volume in cm³, surface area in cm², and an estimated PLA weight in grams (1.24 g/cm³), plus a hidden yes/no column and a TOTAL row at the end. Hidden bodies are included. Surface area is measured from the display mesh, so curved parts are a close estimate. Open it in Numbers, Excel or Google Sheets to send to a maker space or to compare two designs.
+
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting

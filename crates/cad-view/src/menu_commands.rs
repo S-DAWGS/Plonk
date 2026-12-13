@@ -77,6 +77,7 @@ menu_commands! {
     DetailFull = 62,
     EngineOcct = 50,
     EnginePlop = 51,
+    ExportPartsReport = 52,
     ShowSchematic = 80,
     ShowBoard = 81,
     ShowDesign = 82,

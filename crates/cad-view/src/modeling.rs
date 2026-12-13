@@ -551,6 +551,7 @@ pub enum Request {
     ExportStl,
     Export3mf,
     ExportManifest,
+    ExportPartsReport,
     OpenCura,
     SlicePrint,
     ExportStep,
