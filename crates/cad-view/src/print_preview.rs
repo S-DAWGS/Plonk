@@ -403,6 +403,13 @@ pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> 
 #[derive(Default)]
 pub struct Preview {
     pub layer_lines: bool,
+    /// Colour the model's faces by how steeply they overhang.
+    pub overhangs: bool,
+    /// Overhang limit in degrees from vertical (0 means not set yet: 45).
+    pub overhang_limit: f64,
+    /// Last summary for the map.
+    pub overhang_summary: crate::overhang::Summary,
+    map: Option<(Vec<BodyId>, u64, Vec<([[f64; 3]; 2], crate::overhang::Class)>)>,
     /// Show where supports would go, as pillars under the overhangs.
     pub supports: bool,
     /// Rough support plastic for the shown bodies as they sit now (mm³).
@@ -428,6 +435,7 @@ impl Preview {
     /// Work the layer lines out again next time (the parts or their tilt changed).
     pub fn forget(&mut self) {
         self.cache = None;
+        self.map = None;
     }
 
     /// Show a toolpath read and lined up off the UI thread, for `bodies`.
@@ -462,8 +470,36 @@ impl Preview {
         if let Some(path) = &self.toolpath {
             return self.toolpath_lines(path, view);
         }
-        if !(self.layer_lines || self.supports) || ids.is_empty() {
+        if ids.is_empty() {
             return Vec::new();
+        }
+        let mut map_lines: Vec<Line> = Vec::new();
+        if self.overhangs {
+            if self.overhang_limit < 1. {
+                self.overhang_limit = crate::overhang::DEFAULT_THRESHOLD;
+            }
+            let limit = self.overhang_limit;
+            let key = (limit * 1e3) as u64;
+            if !self.map.as_ref().is_some_and(|(c, k, _)| c == ids && *k == key) {
+                let tris = triangles(doc, kernel, ids);
+                self.overhang_summary = crate::overhang::summarise(&tris, limit);
+                self.map = Some((ids.to_vec(), key, crate::overhang::colour_lines(&tris, limit, 6000)));
+            }
+            if let Some((_, _, segs)) = &self.map {
+                map_lines = segs
+                    .iter()
+                    .map(|(s, c)| Line {
+                        a: view.project(s[0]),
+                        b: view.project(s[1]),
+                        color: c.colour(),
+                        width: 1.4,
+                        bias: 0.0015,
+                    })
+                    .collect();
+            }
+        }
+        if !(self.layer_lines || self.supports) {
+            return map_lines;
         }
         let key = (layer_mm * 1e6) as u64;
         let fresh = self.cache.as_ref().is_some_and(|(cached, k, _)| cached == ids && *k == key);
@@ -490,6 +526,7 @@ impl Preview {
         } else {
             Vec::new()
         };
+        lines.extend(map_lines);
         if self.supports {
             lines.extend(self.pillars.iter().map(|p| Line {
                 a: view.project(p[0]),

@@ -199,6 +199,9 @@ After slicing in **3D Print**, the preview shows print time, filament weight and
 
 In **Prepare**, choose **New custom bed…** to enter your printer's usable width, depth and height in millimetres, then save it with a name. This works for common hobby printers in Singapore too; enter the dimensions for your exact model and usable build area. **Prepare** estimates the edge margins if the part is centred; after slicing, **Preview** reports margins for the actual sliced placement. A negative margin means that side extends beyond the entered bed. The check does not rotate the part for you.
 In **3D Print → Prepare**, Plonk shows a quick filament estimate for a 5 mm brim to help plan extra bed adhesion. Adjust the brim width or select **Brim disabled**; the estimate uses the rectangular XY outline and 0.4 mm line width, so irregular outlines may use less filament than shown. This estimate is for planning and does not change the slicer's skirt setting.
+### Check overhangs before slicing
+
+In **3D Print → Preview**, tick **Show overhangs**. The model's faces are outlined green (fine), yellow (borderline) or red (needs support), measured from the way the part sits on the bed. Faces lying on the bed are never counted. Drag **Limit** (default 45°) to change how far a face may lean from vertical; yellow covers the next 15°, red is beyond that. The panel says, for example, "Overhang area 320 mm² (4% of the surface) — supports suggested", or "No steep overhangs". Turn the part in **Prepare** and watch the colours change.
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
