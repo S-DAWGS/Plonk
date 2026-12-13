@@ -725,6 +725,21 @@ impl Editor {
                 {
                     ui.separator();
                     ui.label(format!("{} · {}", part.reference, part.value));
+                    let named_pins = |fp: &cad_pcb::Footprint| fp.pads.iter().map(|pad| cad_pcb::library::pin_name(&fp.value, &pad.number)).collect::<Vec<_>>();
+                    let first_pins = named_pins(part);
+                    for other in pcb.footprints.iter().filter(|other| other.reference != part.reference && !other.pads.is_empty()) {
+                        let second_pins = named_pins(other);
+                        // Only show a comparison when both parts have at least one library-defined pin name.
+                        if first_pins.iter().any(Option::is_some) && second_pins.iter().any(Option::is_some) {
+                            let message = match cad_pcb::library::compare_pin_order(&first_pins, &second_pins) {
+                                cad_pcb::library::PinOrderCheck::Match => "pin names and order match".to_owned(),
+                                cad_pcb::library::PinOrderCheck::CountMismatch { first, second } => format!("pin count differs ({first} vs {second})"),
+                                cad_pcb::library::PinOrderCheck::MissingName { pin, .. } => format!("pin {pin} has no name to compare"),
+                                cad_pcb::library::PinOrderCheck::Reordered { pin, first, second } => format!("pin {pin} differs: {first} vs {second}"),
+                            };
+                            ui.weak(format!("{} ↔ {}: {message}", part.reference, other.reference));
+                        }
+                    }
                     if !part.purpose.is_empty() {
                         ui.label(egui::RichText::new(format!("Used for: {}", part.purpose)).color(crate::schematic::PURPOSE));
                     }

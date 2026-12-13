@@ -17,6 +17,12 @@ motors/pumps/heaters, and connectors and power. Every part has its real
 pins and its real size, so it comes out the right size on the board and
 in 3D.
 
+When a named module is selected on the board, Plonk compares its pin names
+and order with other named modules on the board. A different pin count, an
+unnamed pin, or a different name at the same pin position is shown in the
+part details. This is a quick check before layout; it does not prove that two
+connectors physically mate or that their electrical ratings are suitable.
+
 The film developer parts are all in there too: ESP32-WROOM-32 DevKitC,
 PCA9685 servo driver, MG90S servo, JGA25-370 gear motor, Pololu TB6612FNG
 carrier, R385 pump, 12 V heater, 30 A and D4184 MOSFET modules, DS18B20

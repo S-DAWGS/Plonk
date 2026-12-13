@@ -737,6 +737,29 @@ pub fn pin_name(part: &str, number: &str) -> Option<&'static str> {
     }
 }
 
+/// Compare two connector pin-name sequences in physical pin order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinOrderCheck {
+    Match,
+    CountMismatch { first: usize, second: usize },
+    MissingName { pin: usize, first: Option<String>, second: Option<String> },
+    Reordered { pin: usize, first: String, second: String },
+}
+
+pub fn compare_pin_order(first: &[Option<&str>], second: &[Option<&str>]) -> PinOrderCheck {
+    if first.len() != second.len() {
+        return PinOrderCheck::CountMismatch { first: first.len(), second: second.len() };
+    }
+    for (index, (a, b)) in first.iter().zip(second).enumerate() {
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => return PinOrderCheck::Reordered { pin: index + 1, first: (*a).into(), second: (*b).into() },
+            (None, _) | (_, None) => return PinOrderCheck::MissingName { pin: index + 1, first: a.map(|s| s.to_string()), second: b.map(|s| s.to_string()) },
+            _ => {}
+        }
+    }
+    PinOrderCheck::Match
+}
+
 /// Whether a module's pin drives its net (a supply or regulator output).
 /// Only one pin of a set the board ties together counts, so wiring them all
 /// up isn't taken for two outputs fighting.
@@ -788,6 +811,14 @@ pub fn height_for(lib_id: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_order_comparison_reports_match_missing_and_reordered_pins() {
+        assert_eq!(compare_pin_order(&[Some("GND"), Some("VCC")], &[Some("GND"), Some("VCC")]), PinOrderCheck::Match);
+        assert_eq!(compare_pin_order(&[Some("GND"), Some("VCC")], &[Some("GND")]), PinOrderCheck::CountMismatch { first: 2, second: 1 });
+        assert_eq!(compare_pin_order(&[Some("GND"), None], &[Some("GND"), Some("VCC")]), PinOrderCheck::MissingName { pin: 2, first: None, second: Some("VCC".into()) });
+        assert_eq!(compare_pin_order(&[Some("GND"), Some("VCC")], &[Some("VCC"), Some("GND")]), PinOrderCheck::Reordered { pin: 1, first: "GND".into(), second: "VCC".into() });
+    }
 
     #[test]
     fn every_listed_part_can_be_made() {
