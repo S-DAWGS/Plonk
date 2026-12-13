@@ -620,6 +620,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FileCommand::ExportDrillTemplate
                     if electronics.tab.is_some() || print_panel.workspace => None,
                 FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
+                FileCommand::ExportSketchSvg => Some(Request::ExportSketchSvg),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
@@ -1968,6 +1969,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ExportUsdz => {
                             files.export_usdz(&doc, &kernel, &inspector.all(&doc))
                         }
+                        Request::ExportSketchSvg => files.export_sketch_svg(&doc, modeling.selected_curve),
                         Request::ExportFaceDxf | Request::ExportDrillTemplate => {
                             let (format, face) = if request == Request::ExportFaceDxf {
                                 (files::FaceExport::Dxf, inspector.selected_face())

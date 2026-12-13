@@ -368,6 +368,7 @@ const COMMANDS: &[Command] = &[
         "",
         "export print drilling holes a4 full scale",
     ),
+    command(Request(File::ExportSketchSvg), "Export sketch outline as SVG…", "", "laser cut 2d outline millimetres fabrication"),
 ];
 
 const fn command(

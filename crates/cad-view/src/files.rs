@@ -702,6 +702,30 @@ impl Files {
         })
     }
 
+    /// Export the sketch containing the currently selected curve as a 1:1 SVG.
+    pub fn export_sketch_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
+        let Some(index) = selected_curve else {
+            return Some("Select a curve in the sketch to export its outline as SVG.".into());
+        };
+        let Some(id) = doc.curve_sketch(index) else {
+            return Some("The selected sketch curve is no longer available.".into());
+        };
+        let Some((_, members)) = doc.sketches().into_iter().find(|(sketch, _)| *sketch == id) else {
+            return Some("The selected sketch is empty.".into());
+        };
+        let curves: Vec<Curve> = members.into_iter().filter_map(|i| doc.curves().get(i).copied()).collect();
+        let name = doc.sketch_info(id).name;
+        let svg = match cad_io::write_sketch_svg(&curves, &name) {
+            Ok(svg) => svg,
+            Err(error) => return Some(format!("SVG export failed: {error}")),
+        };
+        let path = self.export_path("Export sketch outline as SVG", "SVG drawing", &["svg"])?;
+        Some(match self.write_export(&path, svg.as_bytes()) {
+            Ok(()) => format!("Exported the sketch outline at 1:1 in millimetres to {}", path.display()),
+            Err(error) => format!("SVG export failed: {error}"),
+        })
+    }
+
     /// A DXF drawing as one sketch on the ground (XY) plane, in millimetres.
     pub fn import_dxf(&self, doc: &mut Document) -> Option<String> {
         let path = rfd::FileDialog::new()

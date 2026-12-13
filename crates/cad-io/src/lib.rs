@@ -28,6 +28,49 @@ pub use stl::{
 };
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
+
+/// Write closed sketch contours as a 1:1 SVG drawing in millimetres.
+pub fn write_sketch_svg(curves: &[Curve], label: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let profiles = cad_model::closed_loops(curves);
+    if profiles.is_empty() {
+        return Err("This sketch has no closed outline to export.".into());
+    }
+    let mut paths = Vec::new();
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for profile in profiles {
+        let (u, v) = dxf::plane_axes(profile.normal);
+        let points: Vec<[f64; 2]> = profile.curves.iter().flat_map(|curve| curve.samples())
+            .map(|p| [p[0]*u[0]+p[1]*u[1]+p[2]*u[2], p[0]*v[0]+p[1]*v[1]+p[2]*v[2]])
+            .collect();
+        if points.is_empty() { continue; }
+        for p in &points {
+            min_x = min_x.min(p[0]); min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]); max_y = max_y.max(p[1]);
+        }
+        paths.push(points);
+    }
+    if paths.is_empty() || ![min_x,min_y,max_x,max_y].iter().all(|v| v.is_finite()) {
+        return Err("This sketch has no exportable outline.".into());
+    }
+    let width = (max_x-min_x).max(0.001);
+    let height = (max_y-min_y).max(0.001);
+    let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.6}mm\" height=\"{height:.6}mm\" viewBox=\"0 0 {width:.6} {height:.6}\">\n<title>");
+    for c in label.chars() { match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"), '\'' => out.push_str("&apos;"), _ => out.push(c) } }
+    out.push_str("</title>\n<g fill=\"none\" stroke=\"black\" stroke-width=\"0.1\">\n");
+    for points in paths {
+        out.push_str("<path d=\"");
+        for (i,p) in points.iter().enumerate() {
+            let x=p[0]-min_x; let y=max_y-p[1];
+            let _ = write!(out, "{} {:.6} {:.6}", if i==0 {"M"} else {"L"}, x, y);
+            if i+1 < points.len() { out.push(' '); }
+        }
+        out.push_str(" Z\"/>\n");
+    }
+    out.push_str("</g>\n</svg>\n");
+    Ok(out)
+}
 const FACES: &str = "cadscene 14 mm";
 /// Version 15 adds `study` lines: Motion Studio joints and Fit Check entries.
 const STUDY: &str = "cadscene 15 mm";
@@ -1152,6 +1195,25 @@ pub fn write_obj(doc: &Document, kernel: &impl Tessellator, mut out: impl Write)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sketch_svg_is_closed_scaled_in_mm_and_escapes_label() {
+        let mut doc = Document::default();
+        let curves = vec![
+            Curve::Line { a: [0.,0.,0.], b: [12.,0.,0.] },
+            Curve::Line { a: [12.,0.,0.], b: [12.,5.,0.] },
+            Curve::Line { a: [12.,5.,0.], b: [0.,5.,0.] },
+            Curve::Line { a: [0.,5.,0.], b: [0.,0.,0.] },
+        ];
+        doc.load_sketch(curves.clone(), None);
+        let svg = write_sketch_svg(&curves, "A <B & C>").unwrap();
+        assert!(svg.contains("width=\"12.000000mm\" height=\"5.000000mm\""));
+        assert!(svg.contains("viewBox=\"0 0 12.000000 5.000000\""));
+        assert!(svg.contains("A &lt;B &amp; C&gt;"));
+        assert_eq!(svg.matches("<path ").count(), 1);
+        assert!(svg.contains(" Z\"/>"));
+        let open = vec![Curve::Line { a: [0.,0.,0.], b: [1.,0.,0.] }];
+        assert!(write_sketch_svg(&open, "Open").unwrap_err().contains("no closed outline"));
+    }
     #[test]
     fn scene_round_trip_and_index_offset() {
         let mut doc = decode(DEMO).unwrap();
