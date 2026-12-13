@@ -312,6 +312,12 @@ const COMMANDS: &[Command] = &[
     command(Request(File::ExportStl), "Export STL…", "", "mesh print"),
     command(Request(File::Export3mf), "Export 3MF…", "", "mesh print 3mf slicer cura prusa bambu"),
     command(
+        Request(File::ExportPartsReport),
+        "Export Parts Report (CSV)…",
+        "",
+        "csv spreadsheet bom list weight mass pla volume maker space compare",
+    ),
+    command(
         Request(File::ExportUsdz),
         "Export USDZ for iPhone AR…",
         "",

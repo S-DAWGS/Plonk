@@ -632,6 +632,25 @@ impl Files {
         })
     }
 
+    /// One CSV row per body (hidden ones too), with a TOTAL row.
+    pub fn export_parts_report(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
+        let rows = match parts_report_rows(doc, kernel) {
+            Ok(rows) => rows,
+            Err(error) => return Some(format!("Parts report failed: {error}")),
+        };
+        let text = cad_io::write_parts_report(&rows);
+        let path = self.export_path("Export Parts Report", "CSV spreadsheet", &["csv"])?;
+        Some(match self.write_export(&path, text.as_bytes()) {
+            Ok(()) => format!(
+                "Exported a parts report ({} part{}) to {}",
+                rows.len(),
+                if rows.len() == 1 { "" } else { "s" },
+                path.display()
+            ),
+            Err(error) => format!("Parts report failed: {error}"),
+        })
+    }
+
     /// Choose STL meshes for the shared import path.
     pub fn choose_stl(&self) -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
@@ -925,6 +944,53 @@ fn visible_export_volume(doc: &Document, kernel: &OcctKernel) -> Result<f64, Str
     } else {
         Ok(total)
     }
+}
+
+/// Measure every body, shown or hidden. Surface area is the sum of the
+/// triangles of the display mesh, so curved faces are a close estimate.
+fn parts_report_rows(doc: &Document, kernel: &OcctKernel) -> Result<Vec<cad_io::PartRow>, String> {
+    let mut rows = Vec::new();
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        let info = doc.body_info(id);
+        let evaluated = kernel.evaluate(body);
+        let solid = evaluated
+            .as_ref()
+            .as_ref()
+            .map_err(|error| format!("{}: {error}", info.name))?;
+        let mesh = &solid.mesh.mesh;
+        let surface_mm2: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i]);
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+            })
+            .sum();
+        let (low, high) = (solid.facts.lower, solid.facts.upper);
+        let layer = doc
+            .layers()
+            .get(info.layer)
+            .or_else(|| doc.layers().first())
+            .map_or(String::new(), |l| l.name.clone());
+        rows.push(cad_io::PartRow {
+            name: info.name,
+            layer,
+            width_mm: (high[0] - low[0]).max(0.),
+            depth_mm: (high[1] - low[1]).max(0.),
+            height_mm: (high[2] - low[2]).max(0.),
+            volume_mm3: solid.facts.volume,
+            surface_mm2,
+            hidden: !doc.is_body_shown(id),
+        });
+    }
+    Ok(rows)
 }
 
 fn prepare_visible_stl(

@@ -100,6 +100,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeCustom = 46,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
+    PlonkMenuExportPartsReport = 52,
     PlonkMenuShowSchematic = 80,
     PlonkMenuShowBoard = 81,
     PlonkMenuShowDesign = 82,
@@ -170,6 +171,7 @@ void cascade_install_menu(void) {
     command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
     command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
     command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);
+    command(export, @"Parts Report (CSV)…", @"", 0, PlonkMenuExportPartsReport);
     [export addItem:NSMenuItem.separatorItem];
     command(export, @"Open in Cura", @"", 0, PlonkMenuOpenCura);
     command(export, @"Slice & Export…", @"", 0, PlonkMenuSlicePrint);

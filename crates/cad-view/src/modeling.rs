@@ -549,6 +549,7 @@ pub enum Request {
     SaveAs,
     ExportStl,
     Export3mf,
+    ExportPartsReport,
     OpenCura,
     SlicePrint,
     ExportStep,

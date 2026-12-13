@@ -4,6 +4,8 @@ use cad_model::{
 };
 use std::io::{self, Write};
 
+mod parts_report;
+pub use parts_report::{write_parts_report, PartRow, PLA_DENSITY_G_CM3};
 mod drill_template;
 mod dxf;
 mod limits;

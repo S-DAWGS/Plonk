@@ -194,6 +194,7 @@ impl Modeling {
                                 ("Import STL…", Request::ImportStl),
                                 ("Export STL…", Request::ExportStl),
                                 ("Export 3MF…", Request::Export3mf),
+                                ("Export Parts Report (CSV)…", Request::ExportPartsReport),
                                 ("Export STEP…", Request::ExportStep),
                             ] {
                                 if ui.button(label).clicked() {
