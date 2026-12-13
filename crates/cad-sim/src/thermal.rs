@@ -440,6 +440,22 @@ impl Enclosure {
         self.run(t, duration_s, samples, false)
     }
 
+    /// Compute both curves, using parallel solves for larger enclosures.
+    pub fn temperature_curves(
+        &self,
+        duration_s: f64,
+        samples: usize,
+    ) -> Result<(Curve, Curve), String> {
+        if self.sources.len() < 4 {
+            return Ok((self.warm_up(duration_s, samples)?, self.cool_down(duration_s, samples)?));
+        }
+        let (warm, cool) = rayon::join(
+            || self.warm_up(duration_s, samples),
+            || self.cool_down(duration_s, samples),
+        );
+        Ok((warm?, cool?))
+    }
+
     fn run(
         &self,
         mut t: Vec<f64>,
@@ -641,6 +657,50 @@ mod tests {
             ..small_box(2.)
         };
         assert!(windy.steady().unwrap().air_c < sealed);
+    }
+
+    fn multi_source_box() -> Enclosure {
+        let mut case = small_box(0.125);
+        case.sources.resize(8, case.sources[0].clone());
+        case
+    }
+
+    #[test]
+    fn parallel_temperature_curves_match_individual_solves() {
+        for case in [small_box(1.), multi_source_box()] {
+            let span = case.settling_scale_s();
+            let (warm, cool) = case.temperature_curves(span, 120).unwrap();
+            for (actual, expected) in [
+                (warm, case.warm_up(span, 120).unwrap()),
+                (cool, case.cool_down(span, 120).unwrap()),
+            ] {
+                assert_eq!(actual.times_s, expected.times_s);
+                assert_eq!(actual.hottest_c, expected.hottest_c);
+                assert_eq!(actual.air_c, expected.air_c);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "prints solver timing"]
+    fn benchmark_temperature_curves() {
+        let case = multi_source_box();
+        let span = case.settling_scale_s();
+        case.temperature_curves(span, 120).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(case.warm_up(span, 120).unwrap());
+            std::hint::black_box(case.cool_down(span, 120).unwrap());
+        }
+        let serial = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(case.temperature_curves(span, 120).unwrap());
+        }
+        println!(
+            "Heat curves (eight sources, 100 pairs): {serial:?} serial, {:?} parallel",
+            start.elapsed()
+        );
     }
 
     #[test]

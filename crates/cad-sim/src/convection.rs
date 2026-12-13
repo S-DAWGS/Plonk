@@ -2,6 +2,7 @@
 //! The enclosure solver targets a steady field. Its wall relaxation has no physical time scale.
 
 use crate::external::index;
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 pub const PLA_W_M_K: f64 = 0.13;
@@ -65,6 +66,7 @@ const W: [f32; Q] = [
 ];
 const WT: [f32; QT] = [0.25, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125];
 const OUTSIDE: usize = usize::MAX;
+const CELLS_PER_TASK: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -382,15 +384,20 @@ impl Walls {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Populations {
+    flow: [f32; Q],
+    heat: [f32; QT],
+}
+
 struct Lattice<'a> {
     shape: [usize; 3],
     owners: &'a [usize],
     neighbors: Vec<[usize; Q]>,
     boundary: Boundary,
-    flow: Vec<[f32; Q]>,
-    next_flow: Vec<[f32; Q]>,
-    heat: Vec<[f32; QT]>,
-    next_heat: Vec<[f32; QT]>,
+    population: Vec<Populations>,
+    next: Vec<Populations>,
+    vent_by_chunk: Vec<f64>,
     temperature: Vec<f32>,
     next_temperature: Vec<f32>,
     alpha: f32,
@@ -447,10 +454,9 @@ impl<'a> Lattice<'a> {
             owners,
             neighbors,
             boundary,
-            flow: vec![[0.; Q]; cells],
-            next_flow: vec![[0.; Q]; cells],
-            heat: vec![[0.; QT]; cells],
-            next_heat: vec![[0.; QT]; cells],
+            population: vec![Populations::default(); cells],
+            next: vec![Populations::default(); cells],
+            vent_by_chunk: vec![0.; cells.div_ceil(CELLS_PER_TASK)],
             temperature: vec![0.; cells],
             next_temperature: vec![0.; cells],
             alpha,
@@ -489,57 +495,71 @@ impl<'a> Lattice<'a> {
     }
 
     fn advance(&mut self, walls: Option<&Walls>) -> Result<(), ([usize; 3], &'static str)> {
-        let mut vent_delta = 0.;
-        for (i, &owner) in self.owners.iter().enumerate() {
-            let neighbors = self.neighbors[i];
-            if owner != 0 {
-                let walls = walls.expect("enclosure solids require wall properties");
-                let mut flux = walls.source[i];
-                let mut conductance = 0.;
-                let t = self.temperature[i];
-                for &neighbor in &neighbors[1..QT] {
-                    let (k, adjacent) = if neighbor == OUTSIDE {
-                        (walls.exterior(owner), 0.)
-                    } else {
-                        (
-                            walls.link(owner, self.owners[neighbor]),
-                            self.temperature[neighbor],
-                        )
-                    };
-                    flux += k * (adjacent - t);
-                    conductance += k;
-                }
-                for &partner in &walls.radiation_to[i] {
-                    if partner != OUTSIDE {
-                        let adjacent = self.temperature[partner];
-                        let own_k = t + walls.ambient_k;
-                        let other_k = adjacent + walls.ambient_k;
-                        let k = GRAY_PAIR_EMISSIVITY
-                            * STEFAN_BOLTZMANN
-                            * (own_k + other_k)
-                            * (own_k * own_k + other_k * other_k)
-                            * walls.spacing_m;
+        let shape = self.shape;
+        let owners = self.owners;
+        let neighbors = &self.neighbors;
+        let temperature = &self.temperature;
+        let boundary = self.boundary;
+        let (alpha, buoyancy) = (self.alpha, self.buoyancy);
+        let (flow_even, flow_odd) = (self.flow_even, self.flow_odd);
+        let (heat_even, heat_odd) = (self.heat_even, self.heat_odd);
+
+        // Collide locally, then pull each incoming population into its own cell.
+        let collide = |chunk: usize,
+                       cells: &mut [Populations],
+                       next_temperature: &mut [f32],
+                       vent_delta: &mut f64| {
+            *vent_delta = 0.;
+            for (local, (cell, next_t)) in cells.iter_mut().zip(next_temperature).enumerate() {
+                let i = chunk * CELLS_PER_TASK + local;
+                let owner = owners[i];
+                let adjacent_cells = &neighbors[i];
+                let t = temperature[i];
+                if owner != 0 {
+                    let walls = walls.expect("enclosure solids require wall properties");
+                    let mut flux = walls.source[i];
+                    let mut conductance = 0.;
+                    for &neighbor in &adjacent_cells[1..QT] {
+                        let (k, adjacent) = if neighbor == OUTSIDE {
+                            (walls.exterior(owner), 0.)
+                        } else {
+                            (walls.link(owner, owners[neighbor]), temperature[neighbor])
+                        };
                         flux += k * (adjacent - t);
                         conductance += k;
                     }
+                    for &partner in &walls.radiation_to[i] {
+                        if partner != OUTSIDE {
+                            let adjacent = temperature[partner];
+                            let own_k = t + walls.ambient_k;
+                            let other_k = adjacent + walls.ambient_k;
+                            let k = GRAY_PAIR_EMISSIVITY
+                                * STEFAN_BOLTZMANN
+                                * (own_k + other_k)
+                                * (own_k * own_k + other_k * other_k)
+                                * walls.spacing_m;
+                            flux += k * (adjacent - t);
+                            conductance += k;
+                        }
+                    }
+                    // Relax the solid conduction equation toward steady state.
+                    *next_t = t + 0.9 * flux / conductance;
+                    if !next_t.is_finite() {
+                        return Some((
+                            coordinates(shape, i),
+                            "Solid temperature became non-finite",
+                        ));
+                    }
+                    continue;
                 }
-                // Relax the solid conduction equation toward steady state.
-                self.next_temperature[i] = t + 0.9 * flux / conductance;
-                if !self.next_temperature[i].is_finite() {
-                    return Err((
-                        coordinates(self.shape, i),
-                        "Solid temperature became non-finite",
-                    ));
-                }
-                continue;
-            }
 
-            let t = self.temperature[i];
-            let force = self.buoyancy * t;
-            let [rho, x, y, z] = moments(&self.flow[i]);
-            let velocity = [x / rho, y / rho, (z + 0.5 * force) / rho];
-            let detail =
-                if !t.is_finite() || !rho.is_finite() || velocity.iter().any(|v| !v.is_finite()) {
+                let force = buoyancy * t;
+                let [rho, x, y, z] = moments(&cell.flow);
+                let velocity = [x / rho, y / rho, (z + 0.5 * force) / rho];
+                let detail = if !t.is_finite()
+                    || !rho.is_finite()
+                    || velocity.iter().any(|v| !v.is_finite())
+                {
                     Some("Air temperature, density or velocity became non-finite")
                 } else if !(0.9..=1.1).contains(&rho) {
                     Some("Air density deviated by more than 10%")
@@ -548,81 +568,116 @@ impl<'a> Lattice<'a> {
                 } else {
                     None
                 };
-            if let Some(detail) = detail {
-                return Err((coordinates(self.shape, i), detail));
-            }
-            let post = collide_flow(
-                self.flow[i],
-                rho,
-                velocity,
-                force,
-                self.flow_even,
-                self.flow_odd,
-            );
-            self.next_flow[i][0] = post[0];
-            for direction in 1..Q {
-                let neighbor = neighbors[direction];
-                if neighbor != OUTSIDE && self.owners[neighbor] == 0 {
-                    self.next_flow[neighbor][direction] = post[direction];
-                } else {
-                    let back = opposite(direction);
-                    self.next_flow[i][back] =
-                        if neighbor == OUTSIDE && matches!(self.boundary, Boundary::Enclosure) {
-                            // A stationary ambient reservoir supplies its equilibrium
-                            // populations. Flow out of the domain streams away freely.
-                            0.
-                        } else {
-                            post[direction]
+                if let Some(detail) = detail {
+                    return Some((coordinates(shape, i), detail));
+                }
+                cell.flow = collide_flow(cell.flow, rho, velocity, force, flow_even, flow_odd);
+                cell.heat = collide_heat(cell.heat, t, velocity, heat_even, heat_odd);
+                for direction in 1..QT {
+                    let neighbor = adjacent_cells[direction];
+                    let post = cell.heat[direction];
+                    if neighbor == OUTSIDE {
+                        cell.heat[direction] = match boundary {
+                            Boundary::Enclosure => {
+                                let vent_t = if dot(C[direction], velocity) > 0. {
+                                    t
+                                } else {
+                                    0.
+                                };
+                                let incoming = 2. * WT[direction] * vent_t - post;
+                                *vent_delta += f64::from(post - incoming);
+                                incoming
+                            }
+                            Boundary::Cavity if direction <= 2 => {
+                                let wall_t = if direction == 1 { -0.5 } else { 0.5 };
+                                2. * WT[direction] * wall_t - post
+                            }
+                            Boundary::Cavity => post,
                         };
+                    } else if owners[neighbor] != 0 {
+                        let walls = walls.expect("enclosure solids require wall properties");
+                        let flux = alpha * walls.link(0, owners[neighbor]) / walls.air_k
+                            * (temperature[neighbor] - t);
+                        cell.heat[direction] = post + flux;
+                    }
                 }
             }
-            let post = collide_heat(self.heat[i], t, velocity, self.heat_even, self.heat_odd);
-            self.next_heat[i][0] = post[0];
-            for direction in 1..QT {
-                let neighbor = neighbors[direction];
-                if neighbor == OUTSIDE {
-                    let reflected = match self.boundary {
-                        Boundary::Enclosure => {
-                            let vent_t = if dot(C[direction], velocity) > 0. {
-                                t
-                            } else {
+            None
+        };
+
+        let parallel = self.vent_by_chunk.len() > 1;
+        let failure = if parallel {
+            self.population
+                .par_chunks_mut(CELLS_PER_TASK)
+                .zip(self.next_temperature.par_chunks_mut(CELLS_PER_TASK))
+                .zip(&mut self.vent_by_chunk)
+                .enumerate()
+                .find_map_first(|(i, ((cells, temperatures), vent))| {
+                    collide(i, cells, temperatures, vent)
+                })
+        } else {
+            collide(
+                0,
+                &mut self.population,
+                &mut self.next_temperature,
+                &mut self.vent_by_chunk[0],
+            )
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+
+        let population = &self.population;
+        let stream = |chunk: usize, cells: &mut [Populations], next_temperature: &mut [f32]| {
+            for (local, (cell, next_t)) in cells.iter_mut().zip(next_temperature).enumerate() {
+                let i = chunk * CELLS_PER_TASK + local;
+                if owners[i] != 0 {
+                    continue;
+                }
+                let own = &population[i];
+                cell.flow[0] = own.flow[0];
+                cell.heat[0] = own.heat[0];
+                for direction in 1..Q {
+                    let back = opposite(direction);
+                    let source = neighbors[i][back];
+                    if source != OUTSIDE && owners[source] == 0 {
+                        cell.flow[direction] = population[source].flow[direction];
+                        if direction < QT {
+                            cell.heat[direction] = population[source].heat[direction];
+                        }
+                    } else {
+                        cell.flow[direction] =
+                            if source == OUTSIDE && matches!(boundary, Boundary::Enclosure) {
                                 0.
+                            } else {
+                                own.flow[back]
                             };
-                            let incoming = 2. * WT[direction] * vent_t - post[direction];
-                            vent_delta += f64::from(post[direction] - incoming);
-                            incoming
+                        if direction < QT {
+                            cell.heat[direction] = own.heat[back];
                         }
-                        Boundary::Cavity if direction <= 2 => {
-                            let wall_t = if direction == 1 { -0.5 } else { 0.5 };
-                            2. * WT[direction] * wall_t - post[direction]
-                        }
-                        Boundary::Cavity => post[direction],
-                    };
-                    self.next_heat[i][opposite(direction)] = reflected;
-                } else if self.owners[neighbor] == 0 {
-                    self.next_heat[neighbor][direction] = post[direction];
-                } else {
-                    let walls = walls.expect("enclosure solids require wall properties");
-                    let flux = self.alpha * walls.link(0, self.owners[neighbor]) / walls.air_k
-                        * (self.temperature[neighbor] - t);
-                    self.next_heat[i][opposite(direction)] = post[direction] + flux;
+                    }
+                }
+                *next_t = cell.heat.iter().sum();
+                if !next_t.is_finite() {
+                    return Some((coordinates(shape, i), "Air temperature became non-finite"));
                 }
             }
+            None
+        };
+        let failure = if parallel {
+            self.next
+                .par_chunks_mut(CELLS_PER_TASK)
+                .zip(self.next_temperature.par_chunks_mut(CELLS_PER_TASK))
+                .enumerate()
+                .find_map_first(|(i, (cells, temperatures))| stream(i, cells, temperatures))
+        } else {
+            stream(0, &mut self.next, &mut self.next_temperature)
+        };
+        if let Some(error) = failure {
+            return Err(error);
         }
-        for (i, &owner) in self.owners.iter().enumerate() {
-            if owner == 0 {
-                self.next_temperature[i] = self.next_heat[i].iter().sum();
-                if !self.next_temperature[i].is_finite() {
-                    return Err((
-                        coordinates(self.shape, i),
-                        "Air temperature became non-finite",
-                    ));
-                }
-            }
-        }
-        self.vent_delta = vent_delta;
-        std::mem::swap(&mut self.flow, &mut self.next_flow);
-        std::mem::swap(&mut self.heat, &mut self.next_heat);
+        self.vent_delta = self.vent_by_chunk.iter().sum();
+        std::mem::swap(&mut self.population, &mut self.next);
         std::mem::swap(&mut self.temperature, &mut self.next_temperature);
         Ok(())
     }
@@ -688,6 +743,44 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "prints solver timing"]
+    fn benchmark_heat_field() {
+        check_enclosure(2, 96.6752, true);
+    }
+
+    #[test]
+    fn vented_heat_field_is_identical_across_worker_counts() {
+        let (settings, owners, _) = enclosure_case(2, true);
+        let settings = Settings {
+            steps: 500,
+            ..settings
+        };
+        let solve = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| {
+                    settings
+                        .run(
+                            &owners,
+                            &[0., 0., 1.],
+                            &AtomicBool::new(false),
+                            &AtomicU32::new(0),
+                        )
+                        .unwrap()
+                })
+        };
+        let one = solve(1);
+        let four = solve(4);
+        assert_eq!(one.temperature_c, four.temperature_c);
+        assert_eq!(one.hottest_cell, four.hottest_cell);
+        assert_eq!(one.residual_c, four.residual_c);
+        assert_eq!(one.vent_heat_w, four.vent_heat_w);
+        assert!(one.vent_heat_w > 0.);
+    }
+
+    #[test]
     fn closed_pla_enclosure() {
         let closed = check_enclosure(2, 96.6752, false);
         let vented = check_enclosure(2, 96.6752, true);
@@ -701,7 +794,7 @@ mod tests {
         check_enclosure(1, 103.3594, false);
     }
 
-    fn check_enclosure(mm: usize, reference_c: f64, vented: bool) -> Field {
+    fn enclosure_case(mm: usize, vented: bool) -> (Settings, Vec<usize>, [usize; 3]) {
         let shape = [60 / mm, 40 / mm, 30 / mm];
         let [nx, ny, nz] = shape;
         let wall = 2 / mm;
@@ -743,6 +836,14 @@ mod tests {
             wall_conductivity_w_m_k: PLA_W_M_K,
             steps: MAX_STEPS,
         };
+        (settings, owners, origin)
+    }
+
+    fn check_enclosure(mm: usize, reference_c: f64, vented: bool) -> Field {
+        let (settings, owners, origin) = enclosure_case(mm, vented);
+        let shape @ [nx, ny, _] = settings.shape;
+        let wall = 2 / mm;
+        let height = 5_usize.div_ceil(mm);
         let start = std::time::Instant::now();
         let field = settings
             .run(
@@ -887,7 +988,7 @@ mod tests {
             );
             for (i, t) in grid.temperature.iter_mut().enumerate() {
                 *t = 0.5 - (i % n) as f32 / n as f32 - 0.5 / n as f32;
-                grid.heat[i] = WT.map(|w| w * *t);
+                grid.population[i].heat = WT.map(|w| w * *t);
             }
             let mut previous_nu = 0.;
             let mut nusselt = 0.;
