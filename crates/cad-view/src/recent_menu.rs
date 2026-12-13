@@ -11,7 +11,7 @@ pub enum FileCommand {
     ExportDxf,
     ExportSketchSvg,
     ExportDrillTemplate,
-    ExportSketchSvg,
+    ExportSketchOutlineSvg,
     ImportDxf,
     ImportCsv,
     ImportSvg,
@@ -66,7 +66,8 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         11 => FileCommand::ExportKicad,
         12 => FileCommand::ExportDrillTemplate,
         13 => FileCommand::ImportCsv,
-        13 => FileCommand::ExportSketchSvg,
+        15 => FileCommand::ExportSketchSvg,
+        16 => FileCommand::ExportSketchOutlineSvg,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -192,7 +193,7 @@ impl RecentMenu {
                     send!(export, c"submenu" => Object),
                     "Sketch as SVG…",
                     "",
-                    13,
+                    15,
                     target,
                 );
                 drill_template = add(
@@ -203,7 +204,7 @@ impl RecentMenu {
                     target,
                 );
                 send!(drill_template, c"setHidden:" => (), true => bool);
-                add(send!(export, c"submenu" => Object), "Sketch outline as SVG…", "", 13, target);
+                add(send!(export, c"submenu" => Object), "Sketch outline as SVG…", "", 16, target);
                 add(
                     send!(export, c"submenu" => Object),
                     "KiCad Board…",

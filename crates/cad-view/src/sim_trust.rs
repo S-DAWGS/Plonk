@@ -8,6 +8,7 @@ pub enum Sim {
     Inlet,
     Stress,
     PrintStrength,
+    Buckling,
     Pipe,
     Heat,
     HeatField,
@@ -18,11 +19,12 @@ pub enum Sim {
     Fit,
 }
 
-pub const ALL: [Sim; 12] = [
+pub const ALL: [Sim; 13] = [
     Sim::Airflow,
     Sim::Inlet,
     Sim::Stress,
     Sim::PrintStrength,
+    Sim::Buckling,
     Sim::Pipe,
     Sim::Heat,
     Sim::HeatField,
@@ -63,6 +65,11 @@ pub fn trust(sim: Sim) -> Trust {
             headline: "Layered, orthotropic estimate from coupon data. Strength within about +/-30 %.",
             more: "Uses PLA/PETG coupon values, your infill, walls and skins.\nFirst-failure load is a scaled linear result, not a break test.\nCheck important parts with a real print.",
             docs: "Print strength",
+        },
+        Sim::Buckling => Trust {
+            headline: "Ideal straight round column, elastic, centred load. An upper bound, not a safe load.",
+            more: "Euler load = pi^2 E I / (K L)^2 with the end-condition factor K.\nReal posts are crooked and creep, so keep well below it.\nIgnores print layers, short columns and material failure.",
+            docs: "Euler buckling",
         },
         Sim::Pipe => Trust {
             headline: "Steady, straight, round pipe, laminar (Re under 2300). Within 0.1 %.",

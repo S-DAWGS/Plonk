@@ -11,6 +11,7 @@ pub(crate) enum Sim {
     Wind,
     Inlet,
     Tension,
+    Buckling,
     Pipe,
     Heat,
     HeatField,
@@ -42,11 +43,12 @@ pub(crate) struct Row {
     pub auto: bool,
 }
 
-pub(crate) const ROWS: [Row; 11] = [
+pub(crate) const ROWS: [Row; 12] = [
     Row { sim: Sim::Wind, name: "Airflow", tells: "How air moves around your part.", needs: "a visible body", place: Where::Tab("Airflow"), uses_scene: true, auto: false },
     Row { sim: Sim::Inlet, name: "Inlet", tells: "Where incoming air or water first hits the part.", needs: "an inlet position", place: Where::Tab("Inlet"), uses_scene: true, auto: false },
     Row { sim: Sim::Pipe, name: "Pipe flow", tells: "Pressure drop and speed profile in a straight pipe.", needs: "a fluid, diameter and length", place: Where::Tab("Pipe"), uses_scene: false, auto: true },
     Row { sim: Sim::Tension, name: "Stress", tells: "Where a part bends or breaks under a load.", needs: "a clamped face, a loaded face and a material", place: Where::Tab("Stress"), uses_scene: true, auto: false },
+    Row { sim: Sim::Buckling, name: "Buckling", tells: "The load at which a slender rod or post starts to bow.", needs: "a length, diameter, modulus and end condition", place: Where::Tab("Buckling"), uses_scene: false, auto: true },
     Row { sim: Sim::Heat, name: "Heat", tells: "How hot the box and the parts inside get.", needs: "a box, a material and watts on a part", place: Where::Tab("Heat"), uses_scene: true, auto: true },
     Row { sim: Sim::HeatField, name: "Heat field", tells: "Where the hot spots are inside the box.", needs: "an enclosure body and watts on a part", place: Where::Tab("Heat Field"), uses_scene: true, auto: false },
     Row { sim: Sim::Flex, name: "Flex", tells: "How fast a thin beam wobbles.", needs: "length, width, thickness and a material", place: Where::Tab("Flex"), uses_scene: false, auto: true },
@@ -288,13 +290,13 @@ mod tests {
     #[test]
     fn table_has_every_sim_once() {
         let all = [
-            Sim::Wind, Sim::Inlet, Sim::Tension, Sim::Pipe, Sim::Heat, Sim::HeatField,
+            Sim::Wind, Sim::Inlet, Sim::Tension, Sim::Buckling, Sim::Pipe, Sim::Heat, Sim::HeatField,
             Sim::Flex, Sim::Tipping, Sim::FitCheck, Sim::Motion, Sim::Circuit,
         ];
         // Exhaustive match: adding a variant without listing it above fails to compile.
         for s in all {
             match s {
-                Sim::Wind | Sim::Inlet | Sim::Tension | Sim::Pipe | Sim::Heat | Sim::HeatField
+                Sim::Wind | Sim::Inlet | Sim::Tension | Sim::Buckling | Sim::Pipe | Sim::Heat | Sim::HeatField
                 | Sim::Flex | Sim::Tipping | Sim::FitCheck | Sim::Motion | Sim::Circuit => {}
             }
             assert_eq!(ROWS.iter().filter(|r| r.sim == s).count(), 1, "{s:?}");

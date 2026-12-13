@@ -794,6 +794,7 @@ impl Editor {
                             };
                             ui.weak(format!("{} ↔ {}: {message}", part.reference, other.reference));
                         }
+                    }
                     if let Some(pitch) = cad_pcb::library::pitch(part) {
                         ui.label(format!("Pin pitch: {:.2} mm", pitch));
                     }

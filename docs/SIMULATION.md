@@ -150,6 +150,14 @@ Every analysis shows a small grey "Assumes: ..." line with a "?" that explains m
 **Assumes** gravity only, even density, a rigid body, no friction.
 **Do not trust** it with cable pulls, attached mass or hollow shells where the centre of mass is not where CAD says.
 
+### Trust: Euler buckling
+
+**Models** the load at which an ideal slender circular column starts to bow sideways.
+**Method** critical load = pi^2 E I / (K L)^2, with I = pi d^4 / 64 and K = 1 for pinned ends, 0.699 fixed-pinned, 0.5 fixed-fixed and 2 fixed-free.
+**Hand check** a 5 mm rod, 100 mm long, E = 3000 MPa, pinned at both ends: I = 30.68 mm^4, so the load is about 90.8 N.
+**Assumes** a perfectly straight, centred, elastic column that is long enough for Euler theory.
+**Do not trust** it as a safe load: crookedness, creep, print layers and short stubby columns all lower the real figure.
+
 ### Trust: Circuit test
 
 **Models** DC voltages and currents in a schematic, and checks every part against its ratings.

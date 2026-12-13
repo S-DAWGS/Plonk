@@ -586,9 +586,6 @@ impl Preview {
 
 /// The triangles of a whole body.
 #[cfg(test)]
-pub fn body_triangles(kernel: &OcctKernel, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
-    let mesh = kernel.shared_mesh(body);
-    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect()
 pub fn body_triangles(kernel: &dyn Plop, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
     let mesh = Shown(kernel).shared_mesh(body);
     mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i as usize])).collect()

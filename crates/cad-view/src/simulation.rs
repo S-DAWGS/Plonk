@@ -9,21 +9,8 @@ use cad_model::{BodyId, Document};
 use cad_occt::OcctKernel;
 use cad_sim::{elasticity::{rectangular_cantilever_frequency_hz, tipping_angle_deg}, pipe::{Drive, Fluid, Pipe, PipeResult}};
 use cad_sim::elasticity::ColumnEndCondition;
-use cad_sim::pipe::{Drive, Fluid, Pipe, PipeResult};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Analysis {
-    Wind,
-    Inlet,
-    Tension,
-    Buckling,
-    Pipe,
-    Heat,
-    HeatField,
-    Flex,
-    Tipping,
-}
 use crate::sim_hub::{self, Sim as Analysis, Verdict};
 
 impl Analysis {
@@ -33,11 +20,15 @@ impl Analysis {
             Self::Wind => Sim::Airflow,
             Self::Inlet => Sim::Inlet,
             Self::Tension => Sim::Stress,
+            Self::Buckling => Sim::Buckling,
             Self::Pipe => Sim::Pipe,
             Self::Heat => Sim::Heat,
             Self::HeatField => Sim::HeatField,
             Self::Flex => Sim::Flex,
             Self::Tipping => Sim::Tipping,
+            Self::FitCheck => Sim::Fit,
+            Self::Motion => Sim::Motion,
+            Self::Circuit => Sim::Circuit,
         }
     }
 }
@@ -183,15 +174,6 @@ impl Panel {
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.analysis, Analysis::Wind, "Airflow");
-            ui.selectable_value(&mut self.analysis, Analysis::Inlet, "Inlet");
-            ui.selectable_value(&mut self.analysis, Analysis::Pipe, "Pipe");
-            ui.selectable_value(&mut self.analysis, Analysis::Tension, "Stress");
-            ui.selectable_value(&mut self.analysis, Analysis::Buckling, "Buckling");
-            ui.selectable_value(&mut self.analysis, Analysis::Heat, "Heat");
-            ui.selectable_value(&mut self.analysis, Analysis::HeatField, "Heat Field");
-            ui.selectable_value(&mut self.analysis, Analysis::Flex, "Flex");
-            ui.selectable_value(&mut self.analysis, Analysis::Tipping, "Tipping");
             for (sim, label) in sim_hub::tabs() {
                 ui.selectable_value(&mut self.analysis, sim, label);
             }
@@ -222,8 +204,10 @@ impl Panel {
             }
             Analysis::Pipe => self.flow_controls(ui),
             Analysis::Flex => self.flex_controls(ui),
-            Analysis::Tension => self.stress.show(ui, doc, kernel),
-            Analysis::Buckling => self.buckling_controls(ui, doc, selected),
+            Analysis::Buckling => {
+                self.buckling_controls(ui, doc, selected);
+                None
+            }
             Analysis::Tension => {
                 self.stress.show(ui, doc, kernel);
                 self.stress.verdict()
@@ -354,7 +338,6 @@ impl Panel {
         ui.weak("Euler theory ignores imperfections, creep, print anisotropy and material failure.");
     }
 
-    fn flow_controls(&mut self, ui: &mut egui::Ui) {
     fn flow_controls(&mut self, ui: &mut egui::Ui) -> Option<Verdict> {
         ui.label("Straight circular pipe · steady, fully developed laminar flow.");
         let previous = self.fluid_choice;
@@ -546,11 +529,8 @@ fn tipping_panel(
         }
     }
     match tipping_angle_deg(lower, upper, com) {
-        Some(angle) => ui.strong(format!("Estimated first tipping angle: {}", crate::units::deg(angle))),
-        None => ui.label("Could not calculate an angle for this footprint and centre of mass."),
-    };
         Some(angle) => {
-            ui.strong(format!("Estimated first tipping angle: {angle:.1}°"));
+            ui.strong(format!("Estimated first tipping angle: {}", crate::units::deg(angle)));
             Some(sim_hub::tipping_verdict(angle))
         }
         None => {

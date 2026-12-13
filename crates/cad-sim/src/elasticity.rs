@@ -7,40 +7,6 @@ pub use printed::{Filament, PrintFailure, PrintSettings};
 pub use solid::{tipping_angle_deg, Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
 
-/// First bending frequency of a uniform rectangular cantilever with a tip mass.
-/// Dimensions are in mm, Young's modulus in MPa, density in kg/m³, and tip mass in g.
-/// The estimate uses the static cantilever shape as a Rayleigh mode, with 0.236
-/// of the beam mass as its effective first-mode mass.
-pub fn rectangular_cantilever_frequency_hz(
-    length_mm: f64,
-    width_mm: f64,
-    thickness_mm: f64,
-    young_mpa: f64,
-    density_kg_m3: f64,
-    tip_mass_g: f64,
-) -> Result<f64, &'static str> {
-    let inputs = [length_mm, width_mm, thickness_mm, young_mpa, density_kg_m3, tip_mass_g];
-    if !inputs.into_iter().all(f64::is_finite)
-        || length_mm <= 0.
-        || width_mm <= 0.
-        || thickness_mm <= 0.
-        || young_mpa <= 0.
-        || density_kg_m3 <= 0.
-        || tip_mass_g < 0.
-    {
-        return Err("Use positive dimensions, modulus and density, and a non-negative tip mass.");
-    }
-    let (length, width, thickness) = (length_mm * 1e-3, width_mm * 1e-3, thickness_mm * 1e-3);
-    let young_pa = young_mpa * 1e6;
-    let area = width * thickness;
-    let second_moment = width * thickness.powi(3) / 12.;
-    let stiffness = 3. * young_pa * second_moment / length.powi(3);
-    let effective_mass = tip_mass_g * 1e-3 + 0.236 * density_kg_m3 * area * length;
-    let frequency = (stiffness / effective_mass).sqrt() / (2. * std::f64::consts::PI);
-    if frequency.is_finite() {
-        Ok(frequency)
-    } else {
-        Err("The frequency estimate is outside the supported numeric range.")
 /// End deflection of a rectangular cantilever under a point load at its tip.
 /// Dimensions are in mm, force in N, and Young's modulus in MPa (N/mm²).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,22 +39,6 @@ impl Cantilever {
             Ok(deflection)
         } else {
             Err("The deflection is outside the calculation's numeric range.")
-/// Effective-length factor for the ideal Euler column end conditions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColumnEndCondition {
-    PinnedPinned,
-    FixedPinned,
-    FixedFixed,
-    FixedFree,
-}
-
-impl ColumnEndCondition {
-    fn effective_length_factor(self) -> f64 {
-        match self {
-            Self::PinnedPinned => 1.0,
-            Self::FixedPinned => 0.699,
-            Self::FixedFixed => 0.5,
-            Self::FixedFree => 2.0,
         }
     }
 }
@@ -128,6 +78,30 @@ mod cantilever_tests {
             Cantilever { span_mm: f64::MAX, ..beam },
         ] {
             assert!(invalid.tip_deflection_mm().is_err());
+        }
+    }
+}
+
+/// Effective-length factor for the ideal Euler column end conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnEndCondition {
+    PinnedPinned,
+    FixedPinned,
+    FixedFixed,
+    FixedFree,
+}
+
+impl ColumnEndCondition {
+    fn effective_length_factor(self) -> f64 {
+        match self {
+            Self::PinnedPinned => 1.0,
+            Self::FixedPinned => 0.699,
+            Self::FixedFixed => 0.5,
+            Self::FixedFree => 2.0,
+        }
+    }
+}
+
 /// Ideal Euler load for a circular column, using mm, MPa and N.
 /// Returns `None` when dimensions or modulus are non-positive or non-finite.
 pub fn euler_buckling_load_n(length_mm: f64, diameter_mm: f64, young_mpa: f64, ends: ColumnEndCondition) -> Option<f64> {
@@ -178,10 +152,10 @@ mod buckling_tests {
     }
 }
 
-type Vec3 = [f64; 3];
-type Strain = [f64; 6];
-type Stiffness = [[f64; 12]; 12];
-
+/// First bending frequency of a uniform rectangular cantilever with a tip mass.
+/// Dimensions are in mm, Young's modulus in MPa, density in kg/m³, and tip mass in g.
+/// The estimate uses the static cantilever shape as a Rayleigh mode, with 0.236
+/// of the beam mass as its effective first-mode mass.
 /// Maximum number of candidate thicknesses in a quick beam comparison.
 pub const MAX_BEAM_CANDIDATES: usize = 8;
 
@@ -235,6 +209,43 @@ pub fn beam_comparison(
     }
     Ok(estimates)
 }
+
+pub fn rectangular_cantilever_frequency_hz(
+    length_mm: f64,
+    width_mm: f64,
+    thickness_mm: f64,
+    young_mpa: f64,
+    density_kg_m3: f64,
+    tip_mass_g: f64,
+) -> Result<f64, &'static str> {
+    let inputs = [length_mm, width_mm, thickness_mm, young_mpa, density_kg_m3, tip_mass_g];
+    if !inputs.into_iter().all(f64::is_finite)
+        || length_mm <= 0.
+        || width_mm <= 0.
+        || thickness_mm <= 0.
+        || young_mpa <= 0.
+        || density_kg_m3 <= 0.
+        || tip_mass_g < 0.
+    {
+        return Err("Use positive dimensions, modulus and density, and a non-negative tip mass.");
+    }
+    let (length, width, thickness) = (length_mm * 1e-3, width_mm * 1e-3, thickness_mm * 1e-3);
+    let young_pa = young_mpa * 1e6;
+    let area = width * thickness;
+    let second_moment = width * thickness.powi(3) / 12.;
+    let stiffness = 3. * young_pa * second_moment / length.powi(3);
+    let effective_mass = tip_mass_g * 1e-3 + 0.236 * density_kg_m3 * area * length;
+    let frequency = (stiffness / effective_mass).sqrt() / (2. * std::f64::consts::PI);
+    if frequency.is_finite() {
+        Ok(frequency)
+    } else {
+        Err("The frequency estimate is outside the supported numeric range.")
+    }
+}
+
+type Vec3 = [f64; 3];
+type Strain = [f64; 6];
+type Stiffness = [[f64; 12]; 12];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
@@ -599,10 +610,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn beam_estimate_matches_simply_supported_centre_load_solution() {
+        let estimate = beam_comparison(100., 10., 10., 2000., &[2.]).unwrap()[0];
+        // I = 10 * 2^3 / 12; δ = P L^3 / (48 E I) = 15.625 mm.
+        assert!((estimate.deflection_mm - 15.625).abs() < 1e-10);
+    }
+
+    #[test]
     fn rectangular_cantilever_matches_reference_estimate() {
         let frequency = rectangular_cantilever_frequency_hz(100., 10., 2., 2000., 1240., 10.)
             .unwrap();
         assert!((frequency - 9.78).abs() < 0.02);
+    }
+
+    #[test]
+    fn beam_comparison_orders_thicker_candidates_with_lower_sag() {
+        let estimates = beam_comparison(40., 10., 10., 2000., &[1., 2., 4.]).unwrap();
+        assert_eq!(estimates.len(), 3);
+        assert!((estimates[0].deflection_mm / estimates[1].deflection_mm - 8.).abs() < 1e-12);
+        assert!(estimates[1].deflection_mm > estimates[2].deflection_mm);
+    }
+
+    #[test]
+    fn beam_comparison_rejects_zero_dimensions_and_unbounded_candidate_lists() {
+        assert!(beam_comparison(0., 10., 10., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 0., 10., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 0., 2000., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 0., &[1.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[0.]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[]).is_err());
+        assert!(beam_comparison(40., 10., 10., 2000., &[1.; MAX_BEAM_CANDIDATES + 1]).is_err());
     }
 
     #[test]
@@ -626,29 +663,6 @@ mod tests {
         }
         assert!(rectangular_cantilever_frequency_hz(100., 10., 2., 2000., 1240., -1.).is_err());
         assert!(rectangular_cantilever_frequency_hz(0., 10., 2., 2000., 1240., 0.).is_err());
-    fn beam_estimate_matches_simply_supported_centre_load_solution() {
-        let estimate = beam_comparison(100., 10., 10., 2000., &[2.]).unwrap()[0];
-        // I = 10 * 2^3 / 12; δ = P L^3 / (48 E I) = 15.625 mm.
-        assert!((estimate.deflection_mm - 15.625).abs() < 1e-10);
-    }
-
-    #[test]
-    fn beam_comparison_orders_thicker_candidates_with_lower_sag() {
-        let estimates = beam_comparison(40., 10., 10., 2000., &[1., 2., 4.]).unwrap();
-        assert_eq!(estimates.len(), 3);
-        assert!((estimates[0].deflection_mm / estimates[1].deflection_mm - 8.).abs() < 1e-12);
-        assert!(estimates[1].deflection_mm > estimates[2].deflection_mm);
-    }
-
-    #[test]
-    fn beam_comparison_rejects_zero_dimensions_and_unbounded_candidate_lists() {
-        assert!(beam_comparison(0., 10., 10., 2000., &[1.]).is_err());
-        assert!(beam_comparison(40., 0., 10., 2000., &[1.]).is_err());
-        assert!(beam_comparison(40., 10., 0., 2000., &[1.]).is_err());
-        assert!(beam_comparison(40., 10., 10., 0., &[1.]).is_err());
-        assert!(beam_comparison(40., 10., 10., 2000., &[0.]).is_err());
-        assert!(beam_comparison(40., 10., 10., 2000., &[]).is_err());
-        assert!(beam_comparison(40., 10., 10., 2000., &[1.; MAX_BEAM_CANDIDATES + 1]).is_err());
     }
 
     #[test]

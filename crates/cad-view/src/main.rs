@@ -656,7 +656,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FileCommand::ExportDrillTemplate
                     if electronics.tab.is_some() || print_panel.workspace => None,
                 FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
-                FileCommand::ExportSketchSvg => Some(Request::ExportSketchSvg),
+                FileCommand::ExportSketchOutlineSvg => Some(Request::ExportSketchOutlineSvg),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
                 FileCommand::ImportCsv => Some(Request::ImportCsv),
                 FileCommand::ImportSvg => Some(Request::ImportSvg),
@@ -1410,6 +1410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     theme::colours::editor(ctx);
                     if let Some(message) = files.show_dxf_layer_picker(ctx, &mut doc) {
                         modeling.status = Some(message);
+                    }
                     if let Some(engine) = settings_window.show(
                         ctx,
                         &mut settings_panel::Live {
@@ -2094,8 +2095,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             files.export_usdz(&doc, &kernel, &inspector.all(&doc))
                         }
                         Request::ExportFaceDxf | Request::ExportDrillTemplate | Request::ExportHoleCoordinatesCsv => {
-                        Request::ExportSketchSvg => files.export_sketch_svg(&doc, modeling.selected_curve),
-                        Request::ExportFaceDxf | Request::ExportDrillTemplate => {
                             let (format, face) = if request == Request::ExportFaceDxf {
                                 (files::FaceExport::Dxf, inspector.selected_face())
                             } else if request == Request::ExportHoleCoordinatesCsv {
@@ -2110,6 +2109,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message
                         }
                         Request::ExportSketchSvg => files.export_sketch_svg(&doc, modeling.selected_curve),
+                        Request::ExportSketchOutlineSvg => {
+                            files.export_sketch_outline_svg(&doc, modeling.selected_curve)
+                        }
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
                         Request::ImportStl if stl_loading =>
                             Some("An STL import is already running.".into()),
@@ -2654,12 +2656,18 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender
-        | Action::CalmMode | Action::DetailSimple | Action::DetailFull => {} // Handled by the viewport event loop.
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::SwitchLayout(_) | Action::ExportRender => {} // Handled by the viewport event loop.
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender | Action::Menu(_) => {} // Handled by the viewport event loop.
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::Settings | Action::ExportRender => {} // Handled by the viewport event loop.
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::KeyboardShortcuts | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_)
+        | Action::CycleDisplay
+        | Action::Thread
+        | Action::CustomiseToolbar
+        | Action::ExportRender
+        | Action::CalmMode
+        | Action::DetailSimple
+        | Action::DetailFull
+        | Action::SwitchLayout(_)
+        | Action::Menu(_)
+        | Action::Settings
+        | Action::KeyboardShortcuts => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle

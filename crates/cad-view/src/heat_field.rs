@@ -786,7 +786,6 @@ meta 0 1 Heater
             // suite shares the cores, so wait on the job itself with a deadline
             // that only a real hang can reach.
             .recv_timeout(Duration::from_secs(600))
-            .recv_timeout(Duration::from_secs(300))
             .unwrap()
             .unwrap();
         assert_eq!(result.field.shape, [30, 20, 15]);

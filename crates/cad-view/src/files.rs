@@ -43,6 +43,8 @@ struct DxfChoice {
     path: PathBuf,
     layers: Vec<String>,
     selected: usize,
+    /// Millimetres per drawing unit chosen at the unit-hint prompt (None keeps the file's own).
+    scale: Option<f64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -653,6 +655,9 @@ impl Files {
         Some(match self.write_export(&path, &bytes) {
             Ok(()) => format!("Exported body name manifest to {}", path.display()),
             Err(error) => format!("Manifest export failed: {error}"),
+        })
+    }
+
     /// One CSV row per body (hidden ones too), with a TOTAL row.
     pub fn export_parts_report(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
         let rows = match parts_report_rows(doc, kernel) {
@@ -798,8 +803,12 @@ impl Files {
         Some(match self.write_export(&path, svg.as_bytes()) {
             Ok(()) => format!("Exported {} closed profile{} at 1:1, {} × {} mm, to {}", summary.paths,
                 if summary.paths == 1 { "" } else { "s" }, round3(summary.width), round3(summary.height), path.display()),
+            Err(error) => format!("SVG export failed: {error}"),
+        })
+    }
+
     /// Export the sketch containing the currently selected curve as a 1:1 SVG.
-    pub fn export_sketch_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
+    pub fn export_sketch_outline_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
         let Some(index) = selected_curve else {
             return Some("Select a curve in the sketch to export its outline as SVG.".into());
         };
@@ -829,8 +838,11 @@ impl Files {
             .set_directory(self.start())
             .add_filter("DXF", &["dxf", "DXF"])
             .pick_file()?;
-        let text = cad_io::read_text_limited(&path, MAX_DXF_BYTES);
-        let scale = match text.as_ref().ok().and_then(|text| cad_io::read_dxf(text).ok()).and_then(|read| read.unit_hint.map(|hint| (hint, read.scale))) {
+        let text = match cad_io::read_text_limited(&path, MAX_DXF_BYTES) {
+            Ok(text) => text,
+            Err(error) => return Some(format!("DXF import failed: {error}")),
+        };
+        let scale = match cad_io::read_dxf(&text).ok().and_then(|read| read.unit_hint.map(|hint| (hint, read.scale))) {
             Some((hint, scale)) if scale != 1. => {
                 let choice = rfd::MessageDialog::new()
                     .set_title("DXF unit hint")
@@ -841,7 +853,13 @@ impl Files {
             }
             _ => None,
         };
-        Some(import_dxf_text_with_scale(doc, &text, &path, scale))
+        match cad_io::read_dxf_with_scale(&text, scale) {
+            Ok(read) => {
+                self.dxf_choice = Some(DxfChoice { text, path, layers: read.layers, selected: 0, scale });
+                None
+            }
+            Err(error) => Some(format!("DXF import failed: {error}")),
+        }
     }
 
     /// Import spreadsheet X,Y coordinates as small circular sketch markers on XY.
@@ -882,17 +900,6 @@ impl Files {
             &cad_io::read_text_limited(&path, MAX_SVG_BYTES),
             &path,
         ))
-        let text = match cad_io::read_text_limited(&path, MAX_DXF_BYTES) {
-            Ok(text) => text,
-            Err(error) => return Some(format!("DXF import failed: {error}")),
-        };
-        match cad_io::read_dxf(&text) {
-            Ok(read) => {
-                self.dxf_choice = Some(DxfChoice { text, path, layers: read.layers, selected: 0 });
-                None
-            }
-            Err(error) => Some(format!("DXF import failed: {error}")),
-        }
     }
 
     /// Show the compact layer picker and import the selected layer when confirmed.
@@ -917,7 +924,7 @@ impl Files {
                 ui.horizontal(|ui| {
                     if ui.button("Import layer").clicked() {
                         let layer = choice.layers.get(choice.selected).cloned().unwrap_or_else(|| "0".into());
-                        result = Some(import_dxf_layer_text(doc, &choice.text, &choice.path, &layer));
+                        result = Some(import_dxf_layer_text(doc, &choice.text, &choice.path, &layer, choice.scale));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() { close = true; }
@@ -1267,6 +1274,7 @@ fn import_dxf_text(
     import_dxf_text_with_scale(doc, text, path, None)
 }
 
+#[cfg(test)]
 fn import_dxf_text_with_scale(
     doc: &mut Document,
     text: &Result<String, String>,
@@ -1284,8 +1292,8 @@ fn import_dxf_text_with_scale(
     import_dxf_read(doc, read, path)
 }
 
-fn import_dxf_layer_text(doc: &mut Document, text: &str, path: &Path, layer: &str) -> String {
-    match cad_io::read_dxf_layer(text, layer) {
+fn import_dxf_layer_text(doc: &mut Document, text: &str, path: &Path, layer: &str, scale: Option<f64>) -> String {
+    match cad_io::read_dxf_layer_with_scale(text, layer, scale) {
         Ok(read) => import_dxf_read(doc, read, path),
         Err(error) => format!("DXF import failed: {error}"),
     }
@@ -1899,12 +1907,12 @@ mod dxf_import_tests {
     fn chosen_dxf_layer_imports_only_its_geometry_and_layer_zero_is_safe() {
         let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n1\n20\n2\n11\n4\n21\n6\n0\nCIRCLE\n8\nNOTES\n10\n20\n20\n30\n40\n5\n0\nENDSEC\n0\nEOF\n";
         let mut doc = Document::default();
-        let message = import_dxf_layer_text(&mut doc, text, Path::new("panel.dxf"), "CUT");
+        let message = import_dxf_layer_text(&mut doc, text, Path::new("panel.dxf"), "CUT", None);
         assert!(message.contains("Imported 1 curve"), "{message}");
         assert_eq!(doc.visible_curves(), vec![Curve::Line { a: [1., 2., 0.], b: [4., 6., 0.] }]);
 
         let unnamed = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
-        let message = import_dxf_layer_text(&mut doc, unnamed, Path::new("plain.dxf"), "0");
+        let message = import_dxf_layer_text(&mut doc, unnamed, Path::new("plain.dxf"), "0", None);
         assert!(message.contains("Imported 1 curve"), "{message}");
         assert_eq!(doc.visible_curves().len(), 2);
     }

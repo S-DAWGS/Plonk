@@ -125,15 +125,20 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
 
 /// Read a DXF, optionally using a caller-confirmed millimetres-per-unit scale.
 pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
-    read_dxf_for_layer(text, None)
+    read_dxf_for_layer(text, scale_override, None)
 }
 
 /// Read only entities on `layer`; absent DXF layer names belong to layer `0`.
 pub fn read_dxf_layer(text: &str, layer: &str) -> Result<DxfImport, String> {
-    read_dxf_for_layer(text, Some(layer))
+    read_dxf_layer_with_scale(text, layer, None)
 }
 
-fn read_dxf_for_layer(text: &str, selected_layer: Option<&str>) -> Result<DxfImport, String> {
+/// Read only entities on `layer`, optionally using a caller-confirmed millimetres-per-unit scale.
+pub fn read_dxf_layer_with_scale(text: &str, layer: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
+    read_dxf_for_layer(text, scale_override, Some(layer))
+}
+
+fn read_dxf_for_layer(text: &str, scale_override: Option<f64>, selected_layer: Option<&str>) -> Result<DxfImport, String> {
     let mut groups = pairs(text).peekable();
     let mut unit_hint = None;
     let mut section = "";

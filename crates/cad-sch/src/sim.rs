@@ -1790,6 +1790,8 @@ pub fn supply_amps(schematic: &Schematic, report: &Report) -> f64 {
 /// exceeds what this idealized battery model can support.
 pub fn voltage_after_sag(nominal_volts: f64, supply_amps: f64, internal_ohms: f64) -> f64 {
     nominal_volts - supply_amps.max(0.) * internal_ohms.max(0.)
+}
+
 /// Estimate voltage lost in a copper lead pair. `length_m` is the one-way
 /// cable length and `area_mm2` is conductor cross-section per lead.
 pub fn copper_lead_drop(amps: f64, length_m: f64, area_mm2: f64) -> Option<(f64, f64)> {
@@ -1872,6 +1874,9 @@ mod tests {
         let five = overloaded.iter().find(|l| l.net == "5V").unwrap();
         assert!(five.amps > five.supply_rating_amps.unwrap());
         assert_eq!(overloaded.iter().find(|l| l.net == "GND").unwrap().amps, 4.);
+    }
+
+    #[test]
     fn circuit_test_reminds_about_missing_chip_decoupling_and_accepts_supply_to_ground_cap() {
         let mut s = Schematic::default();
         s.place("XIAO_ESP32C3", [0, 0]).unwrap();
@@ -2062,6 +2067,9 @@ mod tests {
         assert!((voltage_after_sag(3.7, 10., 0.5) + 1.3).abs() < 1e-12);
         assert_eq!(voltage_after_sag(3.7, -1., 0.2), 3.7);
         assert_eq!(voltage_after_sag(3.7, 1., -0.2), 3.7);
+    }
+
+    #[test]
     fn copper_lead_drop_uses_pair_length_and_copper_area() {
         let (r, drop) = copper_lead_drop(1., 1., 1.).unwrap();
         assert!((r - 0.03448).abs() < 1e-9);

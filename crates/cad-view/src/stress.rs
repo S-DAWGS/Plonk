@@ -6,10 +6,8 @@ use crate::{
 use cad_model::{Body, BodyId, Document, FaceId, Mesh};
 use cad_occt::OcctKernel;
 use cad_sim::elasticity::{
-    Cantilever, Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult,
-    SolidStudy, SurfaceTriangle,
-    beam_comparison, Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
-    SurfaceTriangle,
+    beam_comparison, Cantilever, Filament, Material, Orthotropic, PrintFailure, PrintSettings,
+    SolidResult, SolidStudy, SurfaceTriangle,
 };
 use egui::Color32;
 use glam::{DVec3, Vec2};
@@ -272,7 +270,7 @@ pub struct Panel {
     deform: bool,
     exaggeration: f64,
     beam: BeamEstimate,
-    beam: QuickBeam,
+    quick_beam: QuickBeam,
 }
 
 #[derive(Clone)]
@@ -523,19 +521,19 @@ impl Panel {
             ui.collapsing("Quick beam comparison", |ui| {
                 ui.weak("Simply supported flat bar · centre point load · linear elastic estimate");
                 egui::Grid::new("quick-beam-inputs").show(ui, |ui| {
-                    input(ui, "Span", &mut self.beam.span_mm, " mm", 1.);
-                    input(ui, "Width", &mut self.beam.width_mm, " mm", 0.5);
-                    input(ui, "Centre load", &mut self.beam.force_n, " N", 1.);
-                    input(ui, "Young’s modulus", &mut self.beam.young_mpa, " MPa", 100.);
-                    input(ui, "First thickness", &mut self.beam.first_thickness_mm, " mm", 0.2);
+                    input(ui, "Span", &mut self.quick_beam.span_mm, " mm", 1.);
+                    input(ui, "Width", &mut self.quick_beam.width_mm, " mm", 0.5);
+                    input(ui, "Centre load", &mut self.quick_beam.force_n, " N", 1.);
+                    input(ui, "Young’s modulus", &mut self.quick_beam.young_mpa, " MPa", 100.);
+                    input(ui, "First thickness", &mut self.quick_beam.first_thickness_mm, " mm", 0.2);
                 });
-                let first = self.beam.first_thickness_mm;
+                let first = self.quick_beam.first_thickness_mm;
                 let candidates = [first, first * 1.25, first * 1.5, first * 2., first * 3.];
                 match beam_comparison(
-                    self.beam.span_mm,
-                    self.beam.width_mm,
-                    self.beam.force_n,
-                    self.beam.young_mpa,
+                    self.quick_beam.span_mm,
+                    self.quick_beam.width_mm,
+                    self.quick_beam.force_n,
+                    self.quick_beam.young_mpa,
                     &candidates,
                 ) {
                     Ok(estimates) => {

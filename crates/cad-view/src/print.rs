@@ -96,6 +96,8 @@ fn dry_reminder_hours(material: DryMaterial, humidity_percent: f64) -> Option<u3
 fn dry_reminder_text(material: DryMaterial, humidity_percent: f64) -> Option<String> {
     let hours = dry_reminder_hours(material, humidity_percent)?;
     Some(format!("At {:.0}% RH, consider drying {} after about {hours} hours exposed. Heuristic reminder only; it does not measure filament moisture.", humidity_percent.clamp(0., 100.), match material { DryMaterial::Petg => "PETG", DryMaterial::Nylon => "nylon" }))
+}
+
 /// Clearance from an XY part bounding box to a bed whose lower-left corner is
 /// (0, 0), ordered [left, right, front, back]. Negative values mean outside.
 pub fn bed_margins(bounds: ([f64; 2], [f64; 2]), bed: [f64; 2]) -> Option<[f64; 4]> {
@@ -1990,9 +1992,15 @@ mod tests {
         assert_eq!(bed_margins(([0., 0.], [100., 80.]), [100., 80.]), Some([0., 0., 0., 0.]));
         assert_eq!(bed_margins(([-2., 4.], [105., 82.]), [100., 80.]), Some([-2., -5., 4., -2.]));
         assert_eq!(bed_margins(([2., 0.], [1., 5.]), [100., 80.]), None);
+    }
+
+    #[test]
     fn bed_outline_perimeter_uses_the_xy_bounds() {
         assert_eq!(bed_outline_perimeter(([2., 3., 0.], [12., 8., 4.])), 30.);
         assert_eq!(bed_outline_perimeter(([0.; 3], [0.; 3])), 0.);
+    }
+
+    #[test]
     fn overhang_angle_handles_horizontal_vertical_sloped_and_empty_facets() {
         let horizontal_down = [[0., 0., 0.], [0., 1., 0.], [1., 0., 0.]];
         let vertical = [[0., 0., 0.], [0., 0., 1.], [0., 1., 0.]];

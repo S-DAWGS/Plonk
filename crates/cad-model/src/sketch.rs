@@ -387,24 +387,6 @@ impl Profile {
         (0.5 * twice).abs()
     }
 
-    /// Length of the closed outline in millimetres. Lines, circles and arcs use
-    /// their exact lengths; cubic curves use the same drawing samples as previews.
-    pub fn perimeter(&self) -> f64 {
-        self.curves
-            .iter()
-            .map(|curve| match *curve {
-                Curve::Line { a, b } => length(sub(b, a)),
-                Curve::Circle { radius, .. } => TAU * radius,
-                Curve::Arc { .. } => curve.radius().unwrap_or(0.) * curve.sweep().unwrap_or(0.),
-                Curve::Bezier { .. } => curve
-                    .samples()
-                    .windows(2)
-                    .map(|pair| length(sub(pair[1], pair[0])))
-                    .sum(),
-            })
-            .sum()
-    }
-
     /// Whether `point` (on the profile's plane) lies inside the outline.
     pub fn contains(&self, point: Point) -> bool {
         let [a, b] = self.axes();

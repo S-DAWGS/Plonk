@@ -180,6 +180,9 @@ impl Inspector {
     /// Unfold the Battery holder section (the ⌘K command).
     pub fn open_battery_holder(&mut self) {
         self.battery_holder.unfold = true;
+    }
+
+    /// Unfold the Cable clips section (the ⌘K command).
     pub fn open_cable_clips(&mut self) {
         self.cable_clips.unfold = true;
     }
@@ -259,20 +262,6 @@ impl Inspector {
         if self.persist {
             self.layout.save();
         }
-        self.draw_body(ui, doc, kernel);
-        ui.separator();
-        self.gear.ui(ui, doc, kernel);
-        ui.separator();
-        self.battery_holder.ui(ui, doc, kernel);
-        self.cable_clips.ui(ui, doc, kernel);
-        if let Some(id) = self.selected.filter(|&id| doc.index_of(id).is_some()) {
-            if all.len() == 1 {
-                ui.separator();
-                self.mold.ui(ui, doc, kernel, id);
-                ui.separator();
-                self.text.ui(ui, doc, kernel, id);
-                self.measured.ui(ui, doc, id);
-            }
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
@@ -364,6 +353,7 @@ impl Inspector {
             Section::Measurements => self.draw_measurements(ui, doc, kernel),
             Section::Gear => self.gear.ui(ui, doc, kernel),
             Section::BatteryHolder => self.battery_holder.ui(ui, doc, kernel),
+            Section::CableClips => self.cable_clips.ui(ui, doc, kernel),
             Section::Mold => {
                 if let Some(id) = selected {
                     self.mold.ui(ui, doc, kernel, id);

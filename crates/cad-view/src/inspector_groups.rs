@@ -58,11 +58,12 @@ pub enum Section {
     Text,
     Mold,
     BatteryHolder,
+    CableClips,
     MeasuredScale,
     History,
 }
 
-pub const ALL_SECTIONS: [Section; 9] = [
+pub const ALL_SECTIONS: [Section; 10] = [
     Section::Align,
     Section::Size,
     Section::Measurements,
@@ -70,6 +71,7 @@ pub const ALL_SECTIONS: [Section; 9] = [
     Section::Text,
     Section::Mold,
     Section::BatteryHolder,
+    Section::CableClips,
     Section::MeasuredScale,
     Section::History,
 ];
@@ -83,6 +85,7 @@ pub const SECTIONS: &[(Section, Group)] = &[
     (Section::MeasuredScale, Group::SizePosition),
     (Section::Mold, Group::Print),
     (Section::BatteryHolder, Group::Electronics),
+    (Section::CableClips, Group::Electronics),
     (Section::Measurements, Group::Analysis),
     (Section::History, Group::Other),
 ];
@@ -104,7 +107,7 @@ pub struct Context {
 pub fn section_applies(section: Section, cx: Context) -> bool {
     match section {
         Section::Align => cx.bodies >= 2,
-        Section::Gear | Section::BatteryHolder => true,
+        Section::Gear | Section::BatteryHolder | Section::CableClips => true,
         Section::Size | Section::Measurements | Section::History => cx.bodies >= 1,
         Section::Text | Section::Mold | Section::MeasuredScale => cx.bodies == 1,
     }

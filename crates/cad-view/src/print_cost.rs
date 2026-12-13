@@ -59,6 +59,8 @@ pub fn remaining_filament(spool_g: &str, needed_g: f64) -> Result<Option<Remaini
         fits: remaining_g >= 0.,
         below_reserve: (0. ..FILAMENT_RESERVE_G).contains(&remaining_g),
     }))
+}
+
 /// A requested copy count, defaulting to one when the field is empty or invalid.
 pub fn copy_count(text: &str) -> u32 {
     text.trim().parse::<u32>().ok().filter(|n| *n > 0).unwrap_or(1)
@@ -97,6 +99,8 @@ pub fn part_filament_costs(weights_g: &[f64], settings: &CostSettings) -> Vec<f6
         allocated[i] += 1;
     }
     allocated.into_iter().map(|c| c as f64 / 100.).collect()
+}
+
 /// Cost of a batch from a single-part slice result.
 pub fn estimate_batch(grams: f64, seconds: u64, copies: u32, settings: &CostSettings) -> Cost {
     estimate(grams.max(0.) * copies as f64, seconds.saturating_mul(copies as u64), settings)
@@ -234,6 +238,9 @@ mod tests {
         assert!(remaining_filament("-1", 5.).is_err());
         assert!(remaining_filament("5", f64::NAN).is_err());
         assert_eq!(remaining_filament("", 5.).unwrap(), None);
+    }
+
+    #[test]
     fn batch_scales_filament_and_power_and_rounds_to_sgd_cents() {
         let settings = CostSettings::default();
         // Fixed slice: 3.3 g and 10 hours per copy; each line rounds to cents.

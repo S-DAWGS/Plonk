@@ -20,16 +20,14 @@ pub use limits::{
     MAX_STEP_BYTES,
 };
 mod dxf_read;
-pub use dxf_read::{read_dxf, read_dxf_with_scale, DxfImport, DxfUnitHint};
+pub use dxf_read::{read_dxf, read_dxf_layer, read_dxf_layer_with_scale, read_dxf_with_scale, DxfImport, DxfUnitHint};
 mod svg_read;
 pub use svg_read::{read_svg, SvgImport};
-pub use dxf_read::{read_dxf, read_dxf_layer, DxfImport};
 mod profile_solid;
 mod stl;
 mod stl_import;
 pub use stl_import::{import_stl, import_stl_with_budget, imported_mesh_bounds};
 mod svg;
-pub use stl_import::{import_stl, import_stl_with_budget};
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
 pub use drill_template::write_drill_template_svg;
