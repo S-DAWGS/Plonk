@@ -250,6 +250,12 @@ fn fit_bounds(bounds: Option<([f64; 3], [f64; 3])>, bed: Bed) -> ([f64; 3], Vec<
     (size, over)
 }
 
+/// Perimeter of the rectangular XY outline used for the quick brim estimate.
+fn bed_outline_perimeter(bounds: ([f64; 3], [f64; 3])) -> f64 {
+    let (low, high) = bounds;
+    2. * ((high[0] - low[0]).max(0.) + (high[1] - low[1]).max(0.))
+}
+
 /// The print bed under the parts, as lines: the edge and a 10 mm grid, centred
 /// under them (slicing centres the parts on the plate) at their lowest point.
 pub fn bed_lines(low: [f64; 3], high: [f64; 3], plate: [f64; 2], view: crate::camera::View, edge: [f32; 3], grid: [f32; 3]) -> Vec<crate::camera::Line> {
@@ -387,6 +393,8 @@ pub struct Panel {
     prep: Option<PrintPrep>,
     /// Material and quality for direct slicing; its fit allowance feeds Fit Check.
     pub profile: PrintProfile,
+    brim_disabled: bool,
+    brim_width_mm: f64,
     confirmed: bool,
     last: Option<(PathBuf, f64)>,
     previews: Vec<Scratch>,
@@ -909,6 +917,9 @@ impl Panel {
 
     /// The bed and the print-only tilt (3D Print workspace).
     fn setup_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
+        if self.brim_width_mm <= 0. {
+            self.brim_width_mm = 5.;
+        }
         ui.strong("Printer & bed");
         let previous_bed = self.bed;
         self.bed_ui(ui);
@@ -951,6 +962,16 @@ impl Panel {
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 110, 100), format!("Too big in {}: {text}", over.join(" and ")));
             }
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.brim_disabled, "Brim disabled");
+                if !self.brim_disabled {
+                    ui.add(egui::DragValue::new(&mut self.brim_width_mm).speed(0.2).clamp_range(0.5..=20.).suffix(" mm wide"));
+                }
+            });
+            let perimeter = bed_outline_perimeter(bounds);
+            let filament_mm = crate::print_preview::brim_filament_mm(perimeter, self.brim_width_mm, 0.4, !self.brim_disabled);
+            let filament_g = crate::print_preview::grams(filament_mm, self.profile.material().density_kg_m3);
+            ui.weak(format!("Approx. brim: {filament_g:.2} g · {:.0} cm of 1.75 mm filament (rectangular outline)", filament_mm / 10.));
         } else if body_count(doc, selected) > 0 {
             ui.weak("Couldn’t check print size. Check the selected bodies before exporting.");
         }
@@ -1846,6 +1867,12 @@ fn check_slice(gcode: &str, log: &str, series: EngineSeries) -> Result<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bed_outline_perimeter_uses_the_xy_bounds() {
+        assert_eq!(bed_outline_perimeter(([2., 3., 0.], [12., 8., 4.])), 30.);
+        assert_eq!(bed_outline_perimeter(([0.; 3], [0.; 3])), 0.);
+    }
 
     #[test]
     fn an_active_preview_worker_prevents_a_second_launch() {

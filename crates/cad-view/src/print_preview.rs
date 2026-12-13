@@ -210,6 +210,17 @@ pub fn grams(mm: f64, density_kg_m3: f64) -> f64 {
     mm * area_mm2 / 1000. * density_kg_m3 / 1000.
 }
 
+/// Approximate 1.75 mm filament used by a brim around the bed outline.
+/// The line count is treated continuously so small width changes are reflected.
+pub fn brim_filament_mm(perimeter_mm: f64, brim_width_mm: f64, line_width_mm: f64, enabled: bool) -> f64 {
+    if !enabled || !perimeter_mm.is_finite() || !brim_width_mm.is_finite() || !line_width_mm.is_finite()
+        || perimeter_mm <= 0. || brim_width_mm <= 0. || line_width_mm <= 0.
+    {
+        return 0.;
+    }
+    perimeter_mm * brim_width_mm / line_width_mm
+}
+
 pub const FILAMENT_RESERVE_G: f64 = 10.;
 
 #[derive(Debug, PartialEq)]
@@ -551,6 +562,21 @@ G1 E4.5 ; prime
 G1 X110 Y105 E5
 ;End of Gcode
 ";
+
+    #[test]
+    fn brim_estimate_grows_with_outline_and_width_and_is_zero_when_disabled() {
+        let base = brim_filament_mm(100., 5., 0.4, true);
+        assert!(brim_filament_mm(200., 5., 0.4, true) > base);
+        assert!(brim_filament_mm(100., 10., 0.4, true) > base);
+        assert_eq!(brim_filament_mm(100., 5., 0.4, false), 0.);
+    }
+
+    #[test]
+    fn brim_estimate_handles_invalid_dimensions_as_zero() {
+        assert_eq!(brim_filament_mm(100., 5., 0., true), 0.);
+        assert_eq!(brim_filament_mm(f64::NAN, 5., 0.4, true), 0.);
+        assert_eq!(brim_filament_mm(100., -1., 0.4, true), 0.);
+    }
 
     #[test]
     fn prepare_reads_and_lines_the_toolpath_up_with_the_model() {
