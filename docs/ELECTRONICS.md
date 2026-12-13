@@ -153,6 +153,7 @@ resistor that stays within the leakage limit, then estimates its 30–70% RC
 rise time. Treat this as a first pass: check the device's sink-current
 rating and the bus timing limit before wiring it up.
 The schematic sidebar also has a **Voltage divider** helper. Enter the supply and target output to see the unloaded divider voltage and three nearby E12 resistor pairs. Rtop goes from supply to output; Rbottom goes from output to ground. A connected load changes the output voltage, so use this as a starting point and account for the load when choosing values.
+The helper estimates resistor heat from the rounded resistor value and actual current, then checks it against a simple 1/4 W rating. It warns when the estimate is over that rating; use a resistor with a higher stated rating for that circuit. Treat this as a guide, and check the actual part's datasheet, especially for small surface-mount resistors.
 
 ## Board and 3D
 

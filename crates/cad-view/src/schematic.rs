@@ -909,6 +909,12 @@ impl Editor {
                     r.watts * 1000.,
                     r.rating
                 ));
+                if !r.within_rating {
+                    ui.colored_label(
+                        Color32::from_rgb(240, 110, 90),
+                        format!("Warning: {:.0} mW exceeds the 1/4 W resistor rating. Use a higher-rated part.", r.watts * 1000.),
+                    );
+                }
                 if let Some(ri) = led::series_resistor(&self.design, &symbol.reference) {
                     let name = self.design.symbols[ri].reference.clone();
                     let value = led::ohms_value(r.ohms);
