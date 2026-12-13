@@ -82,19 +82,15 @@ const ENDER3_BED_LABEL: &str = "Ender-3 (preset)";
 const NEW_BED_LABEL: &str = "New custom bed…";
 
 /// The printer bed the parts are set out on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Bed {
     /// The tested Creality Ender-3 / Ender-3 v2: the only one Plonk makes G-code for.
+    #[default]
     Ender3,
     /// Any FDM printer: shown and checked here, sliced elsewhere (3MF, STL, Cura).
     Custom { width: f64, depth: f64, height: f64 },
 }
 
-impl Default for Bed {
-    fn default() -> Self {
-        Bed::Ender3
-    }
-}
 
 impl Bed {
     /// The plate's width and depth, mm.

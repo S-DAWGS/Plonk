@@ -215,6 +215,7 @@ impl Inspector {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn preview(&self, doc: &Document) -> Vec<Body> {
         let mut bodies = doc.bodies().to_vec();
         if let Some(index) = self.index(doc) {

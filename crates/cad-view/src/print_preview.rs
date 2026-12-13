@@ -295,7 +295,7 @@ fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Vec<[[f64; 
         };
         let mesh = kernel.shared_mesh(&doc.bodies()[index]);
         for t in &mesh.triangles {
-            out.push(t.map(|i| mesh.vertices[i as usize]));
+            out.push(t.map(|i| mesh.vertices[i]));
         }
     }
     out
@@ -332,7 +332,7 @@ pub fn overhang_area(tris: &[[[f64; 3]; 3]]) -> f64 {
     };
     tris.iter()
         .filter(|t| t.iter().any(|p| p[2] > low[2] + 0.3))
-        .map(|t| normal(t))
+        .map(normal)
         .filter(|(n, _)| n[2] < -std::f64::consts::FRAC_1_SQRT_2)
         .map(|(_, area)| area)
         .sum()
@@ -519,7 +519,7 @@ impl Preview {
 #[cfg(test)]
 pub fn body_triangles(kernel: &OcctKernel, body: &cad_model::Body) -> Vec<[[f64; 3]; 3]> {
     let mesh = kernel.shared_mesh(body);
-    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i as usize])).collect()
+    mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect()
 }
 
 #[cfg(test)]

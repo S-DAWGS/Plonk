@@ -29,6 +29,7 @@ impl Purpose {
 pub(crate) struct Screw {
     pub name: &'static str,
     /// Thread minor diameter (the smallest a tapped hole may be).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub minor: f64,
     pub clearance: f64,
     pub tap: f64,
