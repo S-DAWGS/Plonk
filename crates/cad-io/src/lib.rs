@@ -12,7 +12,7 @@ pub use limits::{
     MAX_STEP_BYTES,
 };
 mod dxf_read;
-pub use dxf_read::{read_dxf, DxfImport};
+pub use dxf_read::{read_dxf, read_dxf_layer, DxfImport};
 mod profile_solid;
 mod stl;
 mod stl_import;

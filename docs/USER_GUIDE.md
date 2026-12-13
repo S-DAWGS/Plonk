@@ -58,6 +58,7 @@ Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut wit
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
 | Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
+| Import DXF | File → Import → DXF | Choose a layer in the import popup. Only its lines, arcs, circles and polylines become one editable sketch; entities without a layer name are treated as layer `0`. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
 | Test block | B | Add a 12 mm test cube. |
 | Reset view | F | Restore the default camera. |

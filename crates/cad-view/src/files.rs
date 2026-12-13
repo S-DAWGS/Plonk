@@ -33,6 +33,14 @@ pub struct Files {
     backup: Option<Backup>,
     autosave_at: Option<Instant>,
     autosave_status: AutosaveStatus,
+    dxf_choice: Option<DxfChoice>,
+}
+
+struct DxfChoice {
+    text: String,
+    path: PathBuf,
+    layers: Vec<String>,
+    selected: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -216,6 +224,7 @@ impl Files {
             backup: None,
             autosave_at: None,
             autosave_status: AutosaveStatus::Clean,
+            dxf_choice: None,
         }
     }
 
@@ -703,17 +712,56 @@ impl Files {
     }
 
     /// A DXF drawing as one sketch on the ground (XY) plane, in millimetres.
-    pub fn import_dxf(&self, doc: &mut Document) -> Option<String> {
+    pub fn import_dxf(&mut self, _doc: &mut Document) -> Option<String> {
         let path = rfd::FileDialog::new()
             .set_title("Import a DXF drawing as a sketch")
             .set_directory(self.start())
             .add_filter("DXF", &["dxf", "DXF"])
             .pick_file()?;
-        Some(import_dxf_text(
-            doc,
-            &cad_io::read_text_limited(&path, MAX_DXF_BYTES),
-            &path,
-        ))
+        let text = match cad_io::read_text_limited(&path, MAX_DXF_BYTES) {
+            Ok(text) => text,
+            Err(error) => return Some(format!("DXF import failed: {error}")),
+        };
+        match cad_io::read_dxf(&text) {
+            Ok(read) => {
+                self.dxf_choice = Some(DxfChoice { text, path, layers: read.layers, selected: 0 });
+                None
+            }
+            Err(error) => Some(format!("DXF import failed: {error}")),
+        }
+    }
+
+    /// Show the compact layer picker and import the selected layer when confirmed.
+    pub(crate) fn show_dxf_layer_picker(&mut self, ctx: &egui::Context, doc: &mut Document) -> Option<String> {
+        let choice = self.dxf_choice.as_mut()?;
+        let mut result = None;
+        let mut close = false;
+        let mut open = true;
+        egui::Window::new("Import DXF layer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Choose which layer becomes an editable sketch.");
+                egui::ComboBox::from_id_source("dxf-import-layer")
+                    .selected_text(choice.layers.get(choice.selected).map_or("(none)", String::as_str))
+                    .show_ui(ui, |ui| {
+                        for (index, layer) in choice.layers.iter().enumerate() {
+                            ui.selectable_value(&mut choice.selected, index, layer);
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Import layer").clicked() {
+                        let layer = choice.layers.get(choice.selected).cloned().unwrap_or_else(|| "0".into());
+                        result = Some(import_dxf_layer_text(doc, &choice.text, &choice.path, &layer));
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() { close = true; }
+                });
+            });
+        if !open { close = true; }
+        if close { self.dxf_choice = None; }
+        result
     }
 
     /// Export the exact outline and return any edges that need highlighting.
@@ -988,6 +1036,17 @@ fn import_dxf_text(
         Ok(read) => read,
         Err(e) => return format!("DXF import failed: {e}"),
     };
+    import_dxf_read(doc, read, path)
+}
+
+fn import_dxf_layer_text(doc: &mut Document, text: &str, path: &Path, layer: &str) -> String {
+    match cad_io::read_dxf_layer(text, layer) {
+        Ok(read) => import_dxf_read(doc, read, path),
+        Err(error) => format!("DXF import failed: {error}"),
+    }
+}
+
+fn import_dxf_read(doc: &mut Document, read: cad_io::DxfImport, path: &Path) -> String {
     let closed = cad_model::closed_loops(&read.curves).len();
     let count = read.curves.len();
     if let Err(e) = doc.sketch(read.curves) {
@@ -1543,6 +1602,20 @@ mod dxf_import_tests {
         assert_eq!(cad_model::closed_loops(&doc.visible_curves()).len(), 5);
         let bad = import_dxf_text(&mut doc, &Ok("junk".into()), std::path::Path::new("x.dxf"));
         assert!(bad.starts_with("DXF import failed"), "{bad}");
+    }
+
+    #[test]
+    fn chosen_dxf_layer_imports_only_its_geometry_and_layer_zero_is_safe() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n1\n20\n2\n11\n4\n21\n6\n0\nCIRCLE\n8\nNOTES\n10\n20\n20\n30\n40\n5\n0\nENDSEC\n0\nEOF\n";
+        let mut doc = Document::default();
+        let message = import_dxf_layer_text(&mut doc, text, Path::new("panel.dxf"), "CUT");
+        assert!(message.contains("Imported 1 curve"), "{message}");
+        assert_eq!(doc.visible_curves(), vec![Curve::Line { a: [1., 2., 0.], b: [4., 6., 0.] }]);
+
+        let unnamed = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
+        let message = import_dxf_layer_text(&mut doc, unnamed, Path::new("plain.dxf"), "0");
+        assert!(message.contains("Imported 1 curve"), "{message}");
+        assert_eq!(doc.visible_curves().len(), 2);
     }
 
     #[test]
