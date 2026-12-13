@@ -23,6 +23,7 @@ mod mac_menu;
 mod menu_commands;
 mod mesh_import;
 mod modeling;
+mod gear;
 mod mold;
 mod render_studio;
 mod line_pass;
@@ -2654,6 +2655,10 @@ fn execute_action(
             } else {
                 "Select the part to put text on, then Add text again".into()
             });
+        }
+        Action::Gear => {
+            inspector.open_gear();
+            modeling.status = Some("Set up the gear in the Inspector".into());
         }
         Action::Mold => {
             inspector.open_mold();
