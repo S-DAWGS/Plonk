@@ -232,11 +232,8 @@ impl Panel {
         }
         let result = case.steady().and_then(|estimate| {
             let span = case.settling_scale_s();
-            Ok((
-                estimate,
-                case.warm_up(span, 120)?,
-                case.cool_down(span, 120)?,
-            ))
+            let (warm, cool) = case.temperature_curves(span, 120)?;
+            Ok((estimate, warm, cool))
         });
         self.labels = match &result {
             Ok((estimate, ..)) => ids
@@ -764,9 +761,10 @@ mod tests {
         // The demo's walls are 2 mm; bosses and ribs add a little.
         let wall_mm = solved.case.wall.thickness_m * 1e3;
         assert!((1.8..3.5).contains(&wall_mm), "{wall_mm} mm");
-        let (estimate, warm, _) = solved.result.as_ref().unwrap();
+        let (estimate, warm, cool) = solved.result.as_ref().unwrap();
         assert!(estimate.sources_c[0] > estimate.air_c && estimate.air_c > 30.);
         assert!(warm.time_to(0.9).is_some());
+        assert!(cool.time_to(0.9).is_some());
         assert_eq!(panel.labels.len(), 1);
         let pla = estimate.air_c;
         // PETG walls conduct a little better: a touch cooler inside.
