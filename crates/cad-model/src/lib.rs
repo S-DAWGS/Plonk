@@ -1194,6 +1194,11 @@ impl Document {
         let mut swaps = swaps;
         // From the back, so earlier indices stay valid.
         swaps.sort_by(|a, b| b.0.cmp(&a.0));
+        // Two swaps of one curve would each remember the same original and
+        // leave the sketch out of step after undo.
+        if swaps.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("A sketch curve can only be replaced once per step");
+        }
         let mut edits = Vec::new();
         for (index, after) in swaps {
             if index >= self.curves.len() {
@@ -1852,6 +1857,22 @@ mod tests {
         check(&doc, true, [4.; 3]);
         assert!(doc.redo());
         check(&doc, false, [4.; 3]);
+    }
+
+    #[test]
+    fn replacing_one_curve_twice_is_refused_and_leaves_history_alone() {
+        let line = |x: f64| Curve::Line { a: [0.; 3], b: [x, 0., 0.] };
+        let mut doc = Document::default();
+        doc.sketch(vec![line(1.), line(2.)]).unwrap();
+        let depth = doc.history_depth();
+        assert!(doc
+            .replace_curves(vec![(0, vec![line(3.)]), (0, vec![line(4.), line(5.)])])
+            .is_err());
+        assert_eq!(doc.history_depth(), depth);
+        assert_eq!(doc.curves(), &[line(1.), line(2.)]);
+        doc.replace_curves(vec![(0, vec![line(3.)]), (1, vec![])]).unwrap();
+        assert!(doc.undo());
+        assert_eq!(doc.curves(), &[line(1.), line(2.)]);
     }
 
     #[test]
