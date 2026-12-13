@@ -106,7 +106,7 @@ pub(crate) const IMPORTS: &[(&str, crate::modeling::Request)] = &[
 pub(crate) const EXPORTS: &[(&str, crate::modeling::Request)] = &[
     ("STL…", crate::modeling::Request::ExportStl),
     ("3MF…", crate::modeling::Request::Export3mf),
-    ("Body name manifest…", crate::modeling::Request::ExportManifest),
+    ("Body Name Manifest…", crate::modeling::Request::ExportManifest),
     ("STEP…", crate::modeling::Request::ExportStep),
     ("USDZ for iPhone AR…", crate::modeling::Request::ExportUsdz),
     ("Face as DXF…", crate::modeling::Request::ExportFaceDxf),

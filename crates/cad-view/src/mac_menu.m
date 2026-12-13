@@ -179,8 +179,8 @@ void cascade_install_menu(void) {
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, PlonkMenuExportStl);
     command(export, @"3MF…", @"", 0, PlonkMenuExport3mf);
-    command(export, @"Body name manifest…", @"", 0, PlonkMenuExportManifest);
-    command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
+    command(export, @"Body Name Manifest…", @"", 0, PlonkMenuExportManifest);
+    command(export, @"Render (PNG)…", @"", 0, PlonkMenuExportRender);
     command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
     command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);
     command(export, @"Parts Report (CSV)…", @"", 0, PlonkMenuExportPartsReport);
@@ -197,7 +197,7 @@ void cascade_install_menu(void) {
     command(edit, @"Select All", @"a", cmd, PlonkMenuSelectAll);
 
     NSMenu *view = submenu(bar, @"View");
-    layers = command(view, @"Layers Sidebar", @"", 0, PlonkMenuToggleLayers);
+    layers = command(view, @"Layers", @"", 0, PlonkMenuToggleLayers);
     inspector = command(view, @"Inspector", @"", 0, PlonkMenuToggleInspector);
     [view addItem:NSMenuItem.separatorItem];
     grid = command(view, @"Show Grid", @"", 0, PlonkMenuToggleGrid);
@@ -233,10 +233,10 @@ void cascade_install_menu(void) {
     NSMenu *theme = submenu(view, @"Theme");
     command(theme, @"Dark", @"", 0, PlonkMenuThemeDark);
     command(theme, @"Light", @"", 0, PlonkMenuThemeLight);
-    command(theme, @"Midnight blue", @"", 0, PlonkMenuThemeMidnight);
+    command(theme, @"Midnight Blue", @"", 0, PlonkMenuThemeMidnight);
     command(theme, @"Sakura", @"", 0, PlonkMenuThemeSakura);
     command(theme, @"Matcha", @"", 0, PlonkMenuThemeMatcha);
-    command(theme, @"High contrast", @"", 0, PlonkMenuThemeHighContrast);
+    command(theme, @"High Contrast", @"", 0, PlonkMenuThemeHighContrast);
     command(theme, @"Custom…", @"", 0, PlonkMenuThemeCustom);
     opacity = command(view, @"Reduce Transparency", @"", 0, PlonkMenuToggleTransparency);
     NSMenu *engine = submenu(view, @"Geometry Engine");
@@ -249,7 +249,7 @@ void cascade_install_menu(void) {
     command(electronics, @"Schematic", @"", 0, PlonkMenuShowSchematic);
     command(electronics, @"Board Editor", @"", 0, PlonkMenuShowBoard);
     [electronics addItem:NSMenuItem.separatorItem];
-    command(electronics, @"3D Design", @"", 0, PlonkMenuShowDesign);
+    command(electronics, @"Back to 3D Design", @"", 0, PlonkMenuShowDesign);
 
     NSMenu *window = submenu(bar, @"Window");
     standard(window, @"Minimise", @selector(performMiniaturize:), @"m");

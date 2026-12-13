@@ -132,6 +132,12 @@ impl Action {
     }
 }
 
+/// The one display name for a command: its palette title without the trailing
+/// "…" that marks "opens a dialog". The toolbox reads names from here.
+pub fn display_name(action: Action) -> &'static str {
+    action.title().trim_end_matches('…')
+}
+
 struct Command {
     action: Action,
     title: &'static str,
@@ -144,7 +150,7 @@ use Action::*;
 use crate::menu_commands::MenuCommand as M;
 
 const COMMANDS: &[Command] = &[
-    command(Select, "Select / cancel tool", "Esc", "pointer"),
+    command(Select, "Select", "Esc", "pointer cancel escape tool"),
     command(Line, "Line", "I", "sketch"),
     command(Circle, "Circle", "C", "sketch radius"),
     command(Arc, "Arc", "A", "sketch curve"),
@@ -153,17 +159,17 @@ const COMMANDS: &[Command] = &[
     command(Loft, "Loft", "J", "profiles sections taper"),
     command(Sweep, "Sweep", "", "profile path"),
     command(Pipe, "Pipe", "", "tube path sweep"),
-    command(DripLip, "Drip lip", "", "rain shield edge water deflector"),
-    command(Rectangle, "Rectangle", "R", "box"),
-    command(SketchRectangle, "Sketch rectangle", "⇧R", "outline"),
-    command(Polygon, "Sketch polygon", "⇧P", "outline"),
+    command(DripLip, "Drip Lip", "", "rain shield edge water deflector"),
+    command(Rectangle, "Block", "R", "box rectangle cube solid ground"),
+    command(SketchRectangle, "Sketch Rectangle", "⇧R", "outline rectangle"),
+    command(Polygon, "Sketch Polygon", "⇧P", "outline polygon"),
     command(
         Pattern,
-        "Pattern / mirror",
+        "Pattern",
         "N",
-        "repeat array linear radial",
+        "repeat array linear radial mirror",
     ),
-    command(Pull, "Pull face", "P", "resize press"),
+    command(Pull, "Pull", "P", "resize press face"),
     command(Hole, "Hole", "H", "drill bore"),
     command(Thread, "Thread", "", "screw bolt nut helix tap"),
     command(Fillet, "Fillet", "L", "round edge"),
@@ -172,9 +178,9 @@ const COMMANDS: &[Command] = &[
     command(Move, "Move", "M", "translate"),
     command(
         Center,
-        "Center on XY origin",
+        "Centre on Origin",
         "⇧C",
-        "align move centre translate",
+        "align move centre translate center xy origin",
     ),
     command(Rotate, "Rotate", "T", "turn angle"),
     command(Combine, "Combine", "U", "boolean union subtract intersect"),
@@ -182,55 +188,55 @@ const COMMANDS: &[Command] = &[
     command(Spline, "Spline", "⇧S", "sketch curve smooth bezier"),
     command(
         DeleteFace,
-        "Delete face",
+        "Delete Face",
         "⇧V",
         "remove heal defeature fillet hole boss",
     ),
     command(
         OffsetFace,
-        "Offset face",
+        "Offset Face",
         "⇧O",
         "move face neighbours follow",
     ),
     command(OffsetSolid, "Offset Solid", "", "expand grow shrink all sides box cylinder"),
     command(
         OffsetOutline,
-        "Offset outline",
+        "Offset Outline",
         "⇧L",
         "sketch expand grow shrink circle profile inset outset wall",
     ),
-    command(Trim, "Trim curve", "⇧T", "sketch cut remove piece"),
+    command(Trim, "Trim", "⇧T", "sketch cut remove piece curve"),
     command(
         Corner,
-        "Round sketch corner",
+        "Round Corner",
         "⇧A",
-        "sketch fillet corner arc",
+        "sketch fillet corner arc round sketch corner",
     ),
-    command(Split, "Split body by plane", "⇧K", "cut knife slice"),
-    command(Draft, "Draft face", "⇧D", "tilt angle mould slope"),
-    command(ViewTop, "Top view", "5", "camera plan"),
-    command(ViewBottom, "Bottom view", "⇧5", "camera underside below flat"),
-    command(ViewFront, "Front view", "6", "camera elevation"),
-    command(ViewBack, "Back view", "⇧6", "camera rear elevation"),
-    command(ViewLeft, "Left view", "⇧7", "camera side"),
-    command(ViewRight, "Right view", "7", "camera side"),
-    command(ViewIso, "Isometric view", "8", "camera 3d"),
+    command(Split, "Split", "⇧K", "cut knife slice body by plane"),
+    command(Draft, "Draft", "⇧D", "tilt angle mould slope face"),
+    command(ViewTop, "Top View", "5", "camera plan"),
+    command(ViewBottom, "Bottom View", "⇧5", "camera underside below flat"),
+    command(ViewFront, "Front View", "6", "camera elevation"),
+    command(ViewBack, "Back View", "⇧6", "camera rear elevation"),
+    command(ViewLeft, "Left View", "⇧7", "camera side"),
+    command(ViewRight, "Right View", "7", "camera side"),
+    command(ViewIso, "Isometric View", "8", "camera 3d"),
     command(
         Perspective,
-        "Perspective / flat view",
+        "Perspective / Flat View",
         "9",
         "camera orthographic",
     ),
-    command(ZoomSelection, "Zoom to selection", ".", "frame focus fit"),
+    command(ZoomSelection, "Zoom to Selection", ".", "frame focus fit"),
     command(
         Section,
-        "Section view (cycles X, Y, Z, off)",
+        "Section",
         "⇧X",
-        "cut away clip",
+        "cut away clip view cycles x y z off",
     ),
-    command(Hide, "Hide selected", "⇧H", "visibility"),
-    command(ShowAll, "Show all bodies", "⇧G", "unhide visibility"),
-    command(Isolate, "Isolate selected", "⇧F", "solo visibility"),
+    command(Hide, "Hide Selected", "⇧H", "visibility"),
+    command(ShowAll, "Show All Bodies", "⇧G", "unhide visibility"),
+    command(Isolate, "Isolate Selected", "⇧F", "solo visibility"),
     command(
         Request(File::ExplodedView),
         "Exploded View",
@@ -245,9 +251,9 @@ const COMMANDS: &[Command] = &[
     ),
     command(
         Request(File::Simulation),
-        "Simulation preview",
+        "Simulate",
         "",
-        "fea cfd stress tension air fluid flow",
+        "fea cfd stress tension air fluid flow simulation preview",
     ),
     command(
         Request(File::BenchbrickPlumbing),
@@ -255,11 +261,11 @@ const COMMANDS: &[Command] = &[
         "",
         "film processor water pump rinse bottle tank",
     ),
-    command(Grid, "Toggle grid", "G", "ground"),
-    command(Snap, "Toggle snap", "", "step"),
+    command(Grid, "Show Grid", "G", "ground toggle"),
+    command(Snap, "Snap to Grid", "", "step toggle"),
     command(
         Display(crate::display::DisplayMode::ShadedEdges),
-        "Display: Shaded with edges",
+        "Display: Shaded with Edges",
         "",
         "viewport display model",
     ),
@@ -277,7 +283,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(
         Display(crate::display::DisplayMode::Xray),
-        "Display: X-ray",
+        "Display: X-Ray",
         "",
         "viewport display transparent",
     ),
@@ -287,37 +293,37 @@ const COMMANDS: &[Command] = &[
         "",
         "viewport display matcap",
     ),
-    command(CycleDisplay, "Cycle display mode", "⌥Z", "viewport display"),
-    command(ResetView, "Reset view", "F", "fit camera"),
-    command(AddBlock, "Add test block", "B", "cube"),
-    command(Delete, "Delete selected bodies", "Backspace", "remove"),
+    command(CycleDisplay, "Cycle Display Mode", "⌥Z", "viewport display"),
+    command(ResetView, "Reset View", "F", "fit camera"),
+    command(AddBlock, "Add Test Block", "B", "cube"),
+    command(Delete, "Delete Selected Bodies", "Backspace", "remove"),
     command(Duplicate, "Duplicate", "⌘D", "copy clone paste repeat"),
-    command(SelectAll, "Select all", "⌘A", "every body pick everything"),
-    command(Mold, "Make a mold", "", "cast casting resin silicone negative cavity two part"),
-    command(BatteryHolder, "Battery holder", "", "cell aa aaa 18650 cr2032 coin esp32 robot power pack case"),
-    command(Gear, "Spur gear", "", "involute teeth module cog pinion mesh gearbox"),
-    command(CableClips, "Cable clips", "", "USB power cord desk cable tidy clips row"),
-    command(Text, "Add text", "", "emboss engrave letters label words logo name font"),
-    command(ExportRender, "Export render (PNG)…", "", "picture image png logo render screenshot studio"),
-    command(CalmMode, "Calm mode: hide or show all panels", "\\", "calm hide panels toolbar status focus clean minimal zen"),
+    command(SelectAll, "Select All", "⌘A", "every body pick everything"),
+    command(Mold, "Mold", "", "cast casting resin silicone negative cavity two part make"),
+    command(BatteryHolder, "Battery Holder", "", "cell aa aaa 18650 cr2032 coin esp32 robot power pack case"),
+    command(Gear, "Spur Gear", "", "involute teeth module cog pinion mesh gearbox"),
+    command(CableClips, "Cable Clips", "", "USB power cord desk cable tidy clips row"),
+    command(Text, "Text", "", "emboss engrave letters label words logo name font add"),
+    command(ExportRender, "Export Render (PNG)…", "", "picture image png logo render screenshot studio"),
+    command(CalmMode, "Calm Mode", "\\", "calm hide panels toolbar status focus clean minimal zen hide show all panels"),
     command(DetailSimple, "Detail: Simple", "", "detail simple basic beginner fewer fields advanced hide"),
     command(DetailFull, "Detail: Full", "", "detail full expert all fields advanced show"),
-    command(CustomiseToolbar, "Customise toolbar", "", "toolbar tools shelf pin buttons size position"),
-    command(Settings, "Settings", "⌘,", "preferences options theme dark light colour opacity touch grid snap toolbar printer autosave engine folder"),
+    command(CustomiseToolbar, "Customise Toolbar…", "", "toolbar tools shelf pin buttons size position"),
+    command(Settings, "Settings…", "⌘,", "preferences options theme dark light colour opacity touch grid snap toolbar printer autosave engine folder"),
     command(KeyboardShortcuts, "Keyboard Shortcuts…", "", "keys keyboard bindings hotkeys shortcut customise rebind"),
-    command(TestKit, "Printer test kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
+    command(TestKit, "Printer Test Kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
-    command(Request(File::Open), "Open scene…", "⌘O", "load file"),
-    command(Request(File::Save), "Save scene", "⌘S", "file"),
-    command(Request(File::SaveAs), "Save scene as…", "⇧⌘S", "file"),
+    command(Request(File::Open), "Open…", "⌘O", "load file scene"),
+    command(Request(File::Save), "Save", "⌘S", "file scene"),
+    command(Request(File::SaveAs), "Save As…", "⇧⌘S", "file scene"),
     command(
         Request(File::SaveVersion),
-        "Save version…",
+        "Save Version…",
         "⌥⌘S",
         "history snapshot checkpoint backup restore",
     ),
-    command(Snapshot, "Save scene snapshot", "S", "file"),
+    command(Snapshot, "Save Scene Snapshot", "S", "file"),
     command(Obj, "Export OBJ", "O", "file mesh"),
     command(
         Request(File::OpenCura),
@@ -333,7 +339,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(Request(File::ExportStl), "Export STL…", "", "mesh print"),
     command(Request(File::Export3mf), "Export 3MF…", "", "mesh print 3mf slicer cura prusa bambu"),
-    command(Request(File::ExportManifest), "Export body name manifest…", "", "csv parts labels manifest"),
+    command(Request(File::ExportManifest), "Export Body Name Manifest…", "", "csv parts labels manifest"),
     command(
         Request(File::ExportPartsReport),
         "Export Parts Report (CSV)…",
@@ -358,7 +364,7 @@ const COMMANDS: &[Command] = &[
     ),
     command(
         Request(File::Enclosure),
-        "Enclosure tools",
+        "Enclosure Tools",
         "",
         "screw boss insert standoff lid lip vent slot usb cable hole box case",
     ),
@@ -366,83 +372,83 @@ const COMMANDS: &[Command] = &[
         Request(File::FitCheck),
         "Fit Check",
         "",
-        "clearance gap tolerance measured diameter print fit",
+        "clearance gap tolerance measured diameter print fit test",
     ),
     command(
         Request(File::ImportDxf),
-        "Import DXF as sketch…",
+        "Import DXF as Sketch…",
         "",
         "laser drawing 2d outline open",
     ),
     command(
         Request(File::ImportCsv),
-        "Import XY CSV as sketch…",
+        "Import XY CSV as Sketch…",
         "",
         "spreadsheet measured hole centres jig coordinates points",
     ),
     command(
         Request(File::ImportSvg),
-        "Import SVG as sketch…",
+        "Import SVG as Sketch…",
         "",
         "logo laser cut outline vector inkscape 2d open",
     ),
     command(
         Request(File::ImportKicad),
-        "Import KiCad board…",
+        "Import KiCad Board…",
         "",
         "pcb circuit electronics kicad_pcb open",
     ),
     command(
         Request(File::ExportKicad),
-        "Export KiCad board…",
+        "Export KiCad Board…",
         "",
         "pcb circuit electronics kicad_pcb save",
     ),
     command(
         Request(File::ExportFaceDxf),
-        "Export face as DXF…",
+        "Export Face as DXF…",
         "",
         "laser cut drawing flat outline 2d sheet",
     ),
-    command(Request(File::ExportSketchSvg), "Export sketch as SVG…", "", "laser cut vector outline 1:1 profile"),
+    command(Request(File::ExportSketchSvg), "Export Sketch as SVG…", "", "laser cut vector outline 1:1 profile"),
     command(
         Request(File::ExportDrillTemplate),
-        "Drill template (SVG)…",
+        "Export Drill Template (SVG)…",
         "",
-        "export print drilling holes a4 full scale",
+        "export print drilling holes a4 full scale drill template",
     ),
     command(
         Request(File::ExportHoleCoordinatesCsv),
-        "Export hole coordinates as CSV…",
+        "Export Hole Coordinates as CSV…",
         "",
         "holes centres diameters hand drill",
     ),
-    command(Request(File::ExportSketchOutlineSvg), "Export sketch outline as SVG…", "", "laser cut 2d outline millimetres fabrication"),
+    command(Request(File::ExportSketchOutlineSvg), "Export Sketch Outline as SVG…", "", "laser cut 2d outline millimetres fabrication"),
     command(
         Request(File::PrintWorkspace),
-        "3D Print workspace",
+        "3D Print",
         "",
-        "slice prepare preview export printer cura bambu prusa",
+        "slice prepare preview export printer cura bambu prusa workspace",
     ),
-    menu(M::ToggleLayers, "Show or hide Layers", "outliner sidebar bodies panel left"),
-    menu(M::ToggleInspector, "Show or hide Inspector", "properties panel right sizes"),
-    menu(M::ToggleTransparency, "Reduce transparency", "opaque panels accessibility see-through"),
+    menu(M::ToggleLayers, "Layers", "outliner sidebar bodies panel left show hide toggle"),
+    menu(M::ToggleInspector, "Inspector", "properties panel right sizes show hide toggle"),
+    menu(M::ToggleTransparency, "Reduce Transparency", "opaque panels accessibility see-through"),
     menu(M::ThemeDark, "Theme: Dark", "colours appearance"),
     menu(M::ThemeLight, "Theme: Light", "colours appearance bright"),
-    menu(M::ThemeMidnight, "Theme: Midnight blue", "colours appearance navy"),
+    menu(M::ThemeMidnight, "Theme: Midnight Blue", "colours appearance navy"),
     menu(M::ThemeSakura, "Theme: Sakura", "colours appearance pink"),
     menu(M::ThemeMatcha, "Theme: Matcha", "colours appearance green"),
-    menu(M::ThemeHighContrast, "Theme: High contrast", "colours appearance accessibility"),
+    menu(M::ThemeHighContrast, "Theme: High Contrast", "colours appearance accessibility"),
     menu(M::ThemeCustom, "Theme: Custom…", "colours appearance edit file"),
-    menu(M::EngineOcct, "Geometry engine: Open CASCADE", "kernel occt solids"),
-    menu(M::EnginePlop, "Geometry engine: Plop (experimental)", "kernel plop own"),
+    menu(M::EngineOcct, "Geometry Engine: Open CASCADE for CAD Solids", "kernel occt solids"),
+    menu(M::EnginePlop, "Geometry Engine: Plop (Experimental)", "kernel plop own"),
     menu(M::ImportScan, "Import Scan…", "photogrammetry lidar usdz obj object capture iphone"),
     menu(M::ShowSchematic, "Electronics: Schematic", "circuit workspace parts wires"),
-    menu(M::ShowBoard, "Electronics: Board editor", "pcb workspace copper routing"),
-    menu(M::ShowDesign, "Back to 3D design", "electronics leave workspace model"),
+    menu(M::ShowBoard, "Electronics: Board Editor", "pcb workspace copper routing"),
+    menu(M::ShowDesign, "Back to 3D Design", "electronics leave workspace model"),
     menu(M::Roadmap, "Roadmap", "plans upcoming features help"),
-    menu(M::Orthographic, "Flat (orthographic) view", "camera no perspective"),
-    menu(M::Perspective, "Perspective view", "camera depth"),
+    menu(M::Orthographic, "Flat (Orthographic) View", "camera no perspective"),
+    menu(M::Perspective, "Perspective View", "camera depth"),
 ];
 
 const fn menu(
@@ -786,5 +792,214 @@ mod tests {
         assert_eq!(shortcut("z", true, true), Some(Request(File::Redo)));
         assert_eq!(shortcut("s", true, true), Some(Request(File::SaveAs)));
         assert_eq!(shortcut("backspace", false, false), Some(Delete));
+    }
+
+    // ---- naming: one name for one thing, everywhere ----
+
+    /// Menu items in `mac_menu.m` as (parent submenu title, item title, MenuCommand name).
+    fn native_menu_items() -> Vec<(String, String, String)> {
+        let source = include_str!("mac_menu.m");
+        let first_title = |line: &str| -> Option<String> {
+            let start = line.find("@\"")? + 2;
+            let end = start + line[start..].find('"')?;
+            Some(line[start..end].to_string())
+        };
+        let mut parents = std::collections::HashMap::new();
+        let mut items = Vec::new();
+        for line in source.lines().map(str::trim) {
+            if let Some(rest) = line.strip_prefix("NSMenu *") {
+                let var = rest.split_whitespace().next().unwrap_or("");
+                if let Some(title) = first_title(line) {
+                    parents.insert(var.to_string(), title);
+                }
+            }
+            for call in ["command(", "= command("] {
+                let Some(at) = line.find(call) else { continue };
+                if line.starts_with("static") {
+                    continue;
+                }
+                let args = &line[at + call.len()..];
+                let var = args.split(',').next().unwrap_or("").trim();
+                let (Some(title), Some(tag)) = (first_title(args), args.rsplit("PlonkMenu").next()) else { continue };
+                let tag = tag.trim_end_matches(");").trim();
+                if !args.contains("PlonkMenu") {
+                    continue;
+                }
+                items.push((parents.get(var).cloned().unwrap_or_default(), title, tag.to_string()));
+                break;
+            }
+        }
+        items
+    }
+
+    /// The titles a palette entry may have for a native menu item: the same words, plus the
+    /// submenu name where the submenu only makes sense with it ("Import" + "STEP…").
+    fn accepted_palette_titles(parent: &str, title: &str) -> Vec<String> {
+        vec![
+            title.to_string(),
+            format!("{parent} {title}"),
+            format!("{parent}: {title}"),
+            format!("{title} View"),
+        ]
+    }
+
+    #[test]
+    fn menu_palette_and_toolbox_agree_on_names() {
+        let items = native_menu_items();
+        assert!(items.len() > 40, "mac_menu.m parsing found only {} items", items.len());
+        let mut bad = Vec::new();
+        for (parent, title, tag) in &items {
+            let Some(&(_, number)) = M::TAGS.iter().find(|(name, _)| name == tag) else {
+                // Tags from the menu file that are named differently in Rust are
+                // covered by the tag-table test in menu_commands.rs.
+                continue;
+            };
+            let command = M::from_tag(number).unwrap();
+            if NOT_ON_PALETTE.iter().any(|(skip, _)| *skip == command) {
+                continue;
+            }
+            let palette = palette_action_for(command).unwrap().title();
+            if !accepted_palette_titles(parent, title).iter().any(|t| t == palette) {
+                bad.push(format!("menu {parent} > {title:?} vs palette {palette:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn file_menu_tables_use_palette_names() {
+        use crate::menu_commands::{EXPORTS, IMPORTS};
+        for (verb, table) in [("Import", IMPORTS), ("Export", EXPORTS)] {
+            for &(label, request) in table {
+                let palette = Request(request).title();
+                assert!(
+                    palette == label || palette == format!("{verb} {label}"),
+                    "{verb} menu says {label:?}, palette says {palette:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toolbox_names_come_from_the_command_list() {
+        let mut seen = std::collections::HashSet::new();
+        for e in crate::toolbox::ENTRIES {
+            assert!(COMMANDS.iter().any(|c| c.action == e.action), "{} is not in the palette", e.id);
+            assert_eq!(e.name(), display_name(e.action));
+            assert_eq!(e.name(), e.action.title().trim_end_matches('…'));
+            assert!(seen.insert(e.name()), "two tools called {:?}", e.name());
+        }
+    }
+
+    #[test]
+    fn two_commands_never_share_a_title() {
+        let mut seen = std::collections::HashMap::new();
+        for c in COMMANDS {
+            if let Some(other) = seen.insert(c.title, c.action) {
+                panic!("{:?} and {:?} are both called {:?}", other, c.action, c.title);
+            }
+        }
+    }
+
+    #[test]
+    fn titles_are_title_case() {
+        const SMALL: &[&str] = &["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
+        for c in COMMANDS {
+            for (i, word) in c.title.split_whitespace().enumerate() {
+                let word = word.trim_matches(|ch: char| !ch.is_alphanumeric());
+                let Some(first) = word.chars().next() else { continue };
+                if i > 0 && SMALL.contains(&word) {
+                    continue;
+                }
+                assert!(!first.is_lowercase() || word == "iPhone", "{:?}: capitalise {word:?}", c.title);
+            }
+        }
+    }
+
+    #[test]
+    fn old_names_still_find_the_tool() {
+        let find = |q: &str| COMMANDS.iter().filter(|c| matches(c, q)).map(|c| c.action).collect::<Vec<_>>();
+        assert!(find("rectangle").contains(&Rectangle));
+        assert!(find("rectangle").contains(&SketchRectangle));
+        assert!(find("pull face").contains(&Pull));
+        assert!(find("round sketch corner").contains(&Corner));
+        assert!(find("split body by plane").contains(&Split));
+        assert!(find("simulation preview").contains(&Request(File::Simulation)));
+        assert!(find("make a mold").contains(&Mold));
+        assert!(find("center on xy origin").contains(&Center));
+        assert!(find("open scene").contains(&Request(File::Open)));
+        assert!(find("fit test").contains(&Request(File::FitCheck)));
+    }
+
+    /// True if `text` holds the American spelling as a whole word.
+    fn has_american(text: &str) -> bool {
+        const WORDS: &[&str] = &["center", "centers", "centered", "centering", "color", "colors", "colored", "coloring"];
+        text.split(|ch: char| !ch.is_alphabetic())
+            .any(|word| WORDS.contains(&word.to_lowercase().as_str()))
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "m") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn user_facing_text_uses_british_spelling() {
+        assert!(has_american("Center on origin") && has_american("Colors") && !has_american("Centre") && !has_american("Colour"));
+        let mut bad = Vec::new();
+        for c in COMMANDS {
+            if has_american(c.title) {
+                bad.push(format!("palette title {:?}", c.title));
+            }
+        }
+        for e in crate::toolbox::ENTRIES {
+            if has_american(e.tip) {
+                bad.push(format!("toolbox tip {:?}", e.tip));
+            }
+        }
+        // Every quoted string in the app's source that is shown to people.
+        // Code identifiers (Color32, egui colours) are not in quotes, so they pass.
+        // A search-keyword string that also has the British spelling is fine, as are
+        // saved-file keys (exactly "center" / "color").
+        let mut files = Vec::new();
+        rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            if path.file_name().is_some_and(|n| n == "commands.rs") {
+                continue; // this file quotes the American spellings on purpose
+            }
+            for (number, line) in source.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("assert") {
+                    continue;
+                }
+                for (i, literal) in line.split('"').enumerate() {
+                    if i % 2 == 0 || !has_american(literal) {
+                        continue;
+                    }
+                    let lower = literal.to_lowercase();
+                    let key = matches!(lower.as_str(), "center" | "color" | "colors" | "centers");
+                    let keywords = lower.contains("centre") || lower.contains("colour");
+                    let setting = literal.contains('_') || literal.contains('=');
+                    let shader = setting || literal.contains("@fragment") || literal.contains("input.color") || literal.contains("vec4");
+                    if !key && !keywords && !shader {
+                        bad.push(format!("{}:{}: {literal:?}", path.display(), number + 1));
+                    }
+                }
+            }
+        }
+        let guide = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/USER_GUIDE.md")).unwrap();
+        for (number, line) in guide.lines().enumerate() {
+            if has_american(line) {
+                bad.push(format!("USER_GUIDE.md:{}", number + 1));
+            }
+        }
+        assert!(bad.is_empty(), "use Centre / Colour in text people read:\n{}", bad.join("\n"));
     }
 }

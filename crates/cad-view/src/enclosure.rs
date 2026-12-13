@@ -148,7 +148,7 @@ impl EnclosurePanel {
         allowance: Allowance,
         material: &str,
     ) {
-        crate::units::section_header(ui, "Enclosure tools");
+        crate::units::section_header(ui, "Enclosure Tools");
         let target = selected_face.and_then(|(body, face)| target(doc, kernel, body, face));
         let name = |id: BodyId| doc.body_info(id).name;
         match &target {

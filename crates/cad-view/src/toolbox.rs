@@ -183,74 +183,80 @@ impl Group {
 pub struct Entry {
     /// Saved in `toolbar.txt`; never change one.
     pub id: &'static str,
-    pub name: &'static str,
     pub tip: &'static str,
     pub group: Group,
     pub action: Action,
 }
 
+impl Entry {
+    /// The name shown on the shelf: the same one the ⌘K palette and the menus use,
+    /// read from the command list so they cannot drift apart.
+    pub fn name(&self) -> &'static str {
+        crate::commands::display_name(self.action)
+    }
+}
+
 const fn entry(
     id: &'static str,
-    name: &'static str,
     group: Group,
     action: Action,
     tip: &'static str,
 ) -> Entry {
-    Entry { id, name, tip, group, action }
+    Entry { id, tip, group, action }
 }
 
 use Group::*;
 
 /// Every tool, in menu order.
 pub const ENTRIES: &[Entry] = &[
-    entry("select", "Select", Check, Action::Select, "Click to select, drag to orbit, scroll to zoom"),
-    entry("line", "Line", Sketch, Action::Line, "Draw lines; click the first point to close"),
-    entry("sketch-rect", "Rectangle", Sketch, Action::SketchRectangle, "Sketch a rectangle from two corners"),
-    entry("polygon", "Polygon", Sketch, Action::Polygon, "Sketch a regular polygon from its centre"),
-    entry("circle", "Circle", Sketch, Action::Circle, "Click a centre, then a point on the circle"),
-    entry("arc", "Arc", Sketch, Action::Arc, "Centre, start, then end (counter-clockwise)"),
-    entry("spline", "Spline", Sketch, Action::Spline, "A smooth curve through the points you click"),
-    entry("trim", "Trim", Sketch, Action::Trim, "Cut away a piece of a curve between crossings"),
-    entry("round-corner", "Round corner", Sketch, Action::Corner, "Round the corner where two lines meet"),
-    entry("offset-outline", "Offset outline", Sketch, Action::OffsetOutline, "A copy of an outline, bigger or smaller"),
-    entry("block", "Block", Solid, Action::Rectangle, "Draw a rectangle on the ground, then pull it up"),
-    entry("extrude", "Extrude", Solid, Action::Extrude, "Turn a closed sketch into a solid, boss or pocket"),
-    entry("revolve", "Revolve", Solid, Action::Revolve, "Spin a closed profile around an axis"),
-    entry("loft", "Loft", Solid, Action::Loft, "Join two or more closed profiles into a solid"),
-    entry("sweep", "Sweep", Solid, Action::Sweep, "Carry a closed section along a path"),
-    entry("pipe", "Pipe", Solid, Action::Pipe, "A round tube along a path, with optional wall"),
-    entry("drip-lip", "Drip lip", Solid, Action::DripLip, "Create a dimensioned drip edge profile"),
-    entry("pull", "Pull", Edit, Action::Pull, "Drag any flat face out or in"),
-    entry("hole", "Hole", Edit, Action::Hole, "Drill a hole, or a heat-set insert hole"),
-    entry("fillet", "Fillet", Edit, Action::Fillet, "Round edges"),
-    entry("chamfer", "Chamfer", Edit, Action::Chamfer, "Bevel edges with a flat cut"),
-    entry("shell", "Shell", Edit, Action::Shell, "Hollow a body, leaving one face open"),
-    entry("draft", "Draft", Edit, Action::Draft, "Tilt a side face so a part comes out of a mold"),
-    entry("offset-face", "Offset face", Edit, Action::OffsetFace, "Move a face; its neighbours stretch to follow"),
-    entry("offset-solid", "Offset Solid", Edit, Action::OffsetSolid, "Grow or shrink every face of a box or cylinder, pulled sides too"),
-    entry("delete-face", "Delete face", Edit, Action::DeleteFace, "Remove a face and heal the solid"),
-    entry("split", "Split", Edit, Action::Split, "Cut a body in two along a plane"),
-    entry("combine", "Combine", Edit, Action::Combine, "Union, subtract or intersect two bodies"),
-    entry("move", "Move", Arrange, Action::Move, "Slide a body along X, Y or Z"),
-    entry("rotate", "Rotate", Arrange, Action::Rotate, "Turn a body about X, Y or Z"),
-    entry("pattern", "Pattern", Arrange, Action::Pattern, "Mirror, or repeat in a row, grid or circle"),
-    entry("duplicate", "Duplicate", Arrange, Action::Duplicate, "Copy the selection and move the copy"),
-    entry("center", "Centre on origin", Arrange, Action::Center, "Put the body's middle on the XY origin"),
-    entry("thread", "Thread", Make, Action::Thread, "Screw threads on a round face"),
-    entry("text", "Text", Make, Action::Text, "Raise or cut letters into a side"),
-    entry("mold", "Mold", Make, Action::Mold, "A mold around the part, with pour hole and pins"),
-    entry("enclosure", "Enclosure", Make, Action::Request(File::Enclosure), "Screw posts, lid lips, vents and cable holes"),
-    entry("measure", "Measure", Check, Action::Measure, "Distance between two points"),
-    entry("section", "Section", Check, Action::Section, "Cut the view open to see inside"),
-    entry("fit-check", "Fit Check", Check, Action::Request(File::FitCheck), "The gap between two parts, and if they'll fit"),
-    entry("motion", "Motion Studio", Check, Action::Request(File::MotionStudio), "Move hinges and sliders, find collisions"),
-    entry("simulate", "Simulate", Check, Action::Request(File::Simulation), "Stress, airflow and heat"),
-    entry("slice", "Slice & Export", Print, Action::Request(File::SlicePrint), "Preview the print: layers, time, grams, cost"),
-    entry("test-kit", "Printer test kit", Print, Action::TestKit, "Learn your printer's real gaps"),
-    entry("export-3mf", "Export 3MF", Print, Action::Request(File::Export3mf), "For Cura, PrusaSlicer or Bambu Studio"),
-    entry("export-stl", "Export STL", Print, Action::Request(File::ExportStl), "A mesh for any slicer"),
-    entry("export-step", "Export STEP", Print, Action::Request(File::ExportStep), "Exact solids for other CAD apps"),
-    entry("cura", "Open in Cura", Print, Action::Request(File::OpenCura), "Send the part to Cura"),
+    entry("select", Check, Action::Select, "Click to select, drag to orbit, scroll to zoom"),
+    entry("line", Sketch, Action::Line, "Draw lines; click the first point to close"),
+    entry("sketch-rect", Sketch, Action::SketchRectangle, "Sketch a rectangle from two corners"),
+    entry("polygon", Sketch, Action::Polygon, "Sketch a regular polygon from its centre"),
+    entry("circle", Sketch, Action::Circle, "Click a centre, then a point on the circle"),
+    entry("arc", Sketch, Action::Arc, "Centre, start, then end (counter-clockwise)"),
+    entry("spline", Sketch, Action::Spline, "A smooth curve through the points you click"),
+    entry("trim", Sketch, Action::Trim, "Cut away a piece of a curve between crossings"),
+    entry("round-corner", Sketch, Action::Corner, "Round the corner where two lines meet"),
+    entry("offset-outline", Sketch, Action::OffsetOutline, "A copy of an outline, bigger or smaller"),
+    entry("block", Solid, Action::Rectangle, "Draw a rectangle on the ground, then pull it up"),
+    entry("extrude", Solid, Action::Extrude, "Turn a closed sketch into a solid, boss or pocket"),
+    entry("revolve", Solid, Action::Revolve, "Spin a closed profile around an axis"),
+    entry("loft", Solid, Action::Loft, "Join two or more closed profiles into a solid"),
+    entry("sweep", Solid, Action::Sweep, "Carry a closed section along a path"),
+    entry("pipe", Solid, Action::Pipe, "A round tube along a path, with optional wall"),
+    entry("drip-lip", Solid, Action::DripLip, "Create a dimensioned drip edge profile"),
+    entry("pull", Edit, Action::Pull, "Drag any flat face out or in"),
+    entry("hole", Edit, Action::Hole, "Drill a hole, or a heat-set insert hole"),
+    entry("fillet", Edit, Action::Fillet, "Round edges"),
+    entry("chamfer", Edit, Action::Chamfer, "Bevel edges with a flat cut"),
+    entry("shell", Edit, Action::Shell, "Hollow a body, leaving one face open"),
+    entry("draft", Edit, Action::Draft, "Tilt a side face so a part comes out of a mold"),
+    entry("offset-face", Edit, Action::OffsetFace, "Move a face; its neighbours stretch to follow"),
+    entry("offset-solid", Edit, Action::OffsetSolid, "Grow or shrink every face of a box or cylinder, pulled sides too"),
+    entry("delete-face", Edit, Action::DeleteFace, "Remove a face and heal the solid"),
+    entry("split", Edit, Action::Split, "Cut a body in two along a plane"),
+    entry("combine", Edit, Action::Combine, "Union, subtract or intersect two bodies"),
+    entry("move", Arrange, Action::Move, "Slide a body along X, Y or Z"),
+    entry("rotate", Arrange, Action::Rotate, "Turn a body about X, Y or Z"),
+    entry("pattern", Arrange, Action::Pattern, "Mirror, or repeat in a row, grid or circle"),
+    entry("duplicate", Arrange, Action::Duplicate, "Copy the selection and move the copy"),
+    entry("center", Arrange, Action::Center, "Put the body's middle on the XY origin"),
+    entry("thread", Make, Action::Thread, "Screw threads on a round face"),
+    entry("text", Make, Action::Text, "Raise or cut letters into a side"),
+    entry("mold", Make, Action::Mold, "A mold around the part, with pour hole and pins"),
+    entry("enclosure", Make, Action::Request(File::Enclosure), "Screw posts, lid lips, vents and cable holes"),
+    entry("measure", Check, Action::Measure, "Distance between two points"),
+    entry("section", Check, Action::Section, "Cut the view open to see inside"),
+    entry("fit-check", Check, Action::Request(File::FitCheck), "The gap between two parts, and if they'll fit"),
+    entry("motion", Check, Action::Request(File::MotionStudio), "Move hinges and sliders, find collisions"),
+    entry("simulate", Check, Action::Request(File::Simulation), "Stress, airflow and heat"),
+    entry("slice", Print, Action::Request(File::SlicePrint), "Preview the print: layers, time, grams, cost"),
+    entry("test-kit", Print, Action::TestKit, "Learn your printer's real gaps"),
+    entry("export-3mf", Print, Action::Request(File::Export3mf), "For Cura, PrusaSlicer or Bambu Studio"),
+    entry("export-stl", Print, Action::Request(File::ExportStl), "A mesh for any slicer"),
+    entry("export-step", Print, Action::Request(File::ExportStep), "Exact solids for other CAD apps"),
+    entry("cura", Print, Action::Request(File::OpenCura), "Send the part to Cura"),
 ];
 
 /// The drawn icon for each tool.
@@ -811,17 +817,17 @@ impl Shelf {
                         let tip = || {
                             let keys = e.action.keys();
                             if keys.is_empty() {
-                                format!("{}\n{}", e.name, e.tip)
+                                format!("{}\n{}", e.name(), e.tip)
                             } else {
-                                format!("{} · {}\n{}", e.name, crate::commands::shortcut_label(keys), e.tip)
+                                format!("{} · {}\n{}", e.name(), crate::commands::shortcut_label(keys), e.tip)
                             }
                         };
                         let selected = active == Some(e.action);
                         if let (Some(icon), false) = (icon(e.id), labels == Labels::Names) {
-                            let response = icon_button(ui, icon, e.name, selected, highlight, labels, scale, size);
+                            let response = icon_button(ui, icon, e.name(), selected, highlight, labels, scale, size);
                             return tool_hover(response, s.tooltips, tip).clicked();
                         }
-                        let label = egui::RichText::new(e.name).size(text).color(if selected {
+                        let label = egui::RichText::new(e.name()).size(text).color(if selected {
                             ui.visuals().selection.stroke.color
                         } else {
                             shelf_foreground(ui.visuals())
@@ -1055,7 +1061,7 @@ impl Shelf {
                                 swap = Some((k, k + 1));
                             }
                         });
-                        ui.label(e.name);
+                        ui.label(e.name());
                         if k >= s.length {
                             ui.weak("(in All tools)");
                         }
@@ -1084,7 +1090,7 @@ impl Shelf {
                         ui.label(egui::RichText::new(group.label()).small().weak());
                         ui.horizontal_wrapped(|ui| {
                             for e in free {
-                                if ui.small_button(format!("+ {}", e.name)).on_hover_text(e.tip).clicked() {
+                                if ui.small_button(format!("+ {}", e.name())).on_hover_text(e.tip).clicked() {
                                     s.pinned.push(e.id);
                                 }
                             }
@@ -1217,7 +1223,7 @@ fn menu_item(ui: &mut egui::Ui, e: &Entry, active: Option<Action>, tooltips: boo
             icon.paint(ui.painter(), rect.min, 1., colour, accent);
         }
         let response = ui.add(
-            egui::Button::new(e.name)
+            egui::Button::new(e.name())
                 .selected(selected)
                 .shortcut_text(crate::commands::shortcut_label(e.action.keys())),
         );
