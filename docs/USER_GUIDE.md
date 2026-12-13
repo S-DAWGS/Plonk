@@ -154,3 +154,7 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+## Resistor colour bands
+
+Open the schematic and click a resistor. Under **Colour bands** the panel shows the 4-band and 5-band code for its value as coloured swatches, such as "brown black orange gold = 10 kΩ ±5%". A value that can't be written exactly in 4 bands (like 1.234k) says so. To read a loose resistor from your bag, choose **4 bands** or **5 bands** under **Read colour bands**, pick each colour from the drop-downs (first band on the left) and read the value. Click **Use this value** to put it in the selected resistor's Value box. Undo takes it back in one step.
