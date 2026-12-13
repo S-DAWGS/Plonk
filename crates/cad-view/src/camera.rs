@@ -5,6 +5,7 @@ use glam::{DMat3, DVec3, Quat, Vec3};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
