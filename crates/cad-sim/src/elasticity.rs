@@ -73,6 +73,22 @@ impl Cantilever {
             Ok(deflection)
         } else {
             Err("The deflection is outside the calculation's numeric range.")
+/// Effective-length factor for the ideal Euler column end conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnEndCondition {
+    PinnedPinned,
+    FixedPinned,
+    FixedFixed,
+    FixedFree,
+}
+
+impl ColumnEndCondition {
+    fn effective_length_factor(self) -> f64 {
+        match self {
+            Self::PinnedPinned => 1.0,
+            Self::FixedPinned => 0.699,
+            Self::FixedFixed => 0.5,
+            Self::FixedFree => 2.0,
         }
     }
 }
@@ -112,6 +128,52 @@ mod cantilever_tests {
             Cantilever { span_mm: f64::MAX, ..beam },
         ] {
             assert!(invalid.tip_deflection_mm().is_err());
+/// Ideal Euler load for a circular column, using mm, MPa and N.
+/// Returns `None` when dimensions or modulus are non-positive or non-finite.
+pub fn euler_buckling_load_n(length_mm: f64, diameter_mm: f64, young_mpa: f64, ends: ColumnEndCondition) -> Option<f64> {
+    if !length_mm.is_finite() || length_mm <= 0.0
+        || !diameter_mm.is_finite() || diameter_mm <= 0.0
+        || !young_mpa.is_finite() || young_mpa <= 0.0
+    {
+        return None;
+    }
+    let second_moment_mm4 = std::f64::consts::PI * diameter_mm.powi(4) / 64.0;
+    let effective_length_mm = ends.effective_length_factor() * length_mm;
+    let load = std::f64::consts::PI.powi(2) * young_mpa * second_moment_mm4 / effective_length_mm.powi(2);
+    load.is_finite().then_some(load)
+}
+
+#[cfg(test)]
+mod buckling_tests {
+    use super::{euler_buckling_load_n, ColumnEndCondition as Ends};
+
+    #[test]
+    fn matches_pinned_and_fixed_reference_cases() {
+        let pinned = euler_buckling_load_n(100.0, 10.0, 200_000.0, Ends::PinnedPinned).unwrap();
+        let fixed = euler_buckling_load_n(100.0, 10.0, 200_000.0, Ends::FixedFixed).unwrap();
+        let reference = std::f64::consts::PI.powi(2) * 200_000.0
+            * std::f64::consts::PI * 10_f64.powi(4) / 64.0 / 100_f64.powi(2);
+        assert!((pinned - reference).abs() / reference < 1e-12);
+        assert!((fixed / pinned - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn load_scales_with_inverse_square_length() {
+        let short = euler_buckling_load_n(50.0, 5.0, 3000.0, Ends::PinnedPinned).unwrap();
+        let long = euler_buckling_load_n(100.0, 5.0, 3000.0, Ends::PinnedPinned).unwrap();
+        assert!((short / long - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_non_positive_and_non_finite_inputs() {
+        for input in [
+            (0.0, 5.0, 3000.0), (-1.0, 5.0, 3000.0),
+            (10.0, 0.0, 3000.0), (10.0, 5.0, 0.0),
+            (f64::NAN, 5.0, 3000.0), (10.0, f64::INFINITY, 3000.0),
+            (10.0, 5.0, f64::NEG_INFINITY),
+            (f64::MIN_POSITIVE, f64::MAX, f64::MAX),
+        ] {
+            assert!(euler_buckling_load_n(input.0, input.1, input.2, Ends::PinnedPinned).is_none());
         }
     }
 }
