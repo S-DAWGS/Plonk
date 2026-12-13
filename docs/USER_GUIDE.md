@@ -154,3 +154,13 @@ If the solver stops, read the measured reason in the side panel. A red marker id
 4. Choose **Pipe** to calculate a laminar velocity profile using speed, flow rate or pressure drop and the fluid properties. Choose **Stress** for the tension case.
 
 Click **Simulation** or find it with **⌘K**. Run the reference tension case to see **50 MPa** and **0.025 mm** stretch. Run the default water case to see roughly **17 Pa** of pressure drop. The [simulation notes](SIMULATION.md) describe inputs, assumptions and the published benchmarks.
+
+### Estimate enclosure heat
+
+Open **Simulation → Heat** with the enclosure and its contents visible. Mark the
+box walls as **Box**, assign each heat source its wattage, then enter the
+proposed fan rating in **Fan (CFM)**. The results show peak temperature with
+the fan and with fan airflow set to zero, using the same model, heat load,
+vents and room temperature. The warm-up and cool-down chart follows the fan
+case. This is a rough estimate for simple shapes and still room air, not a
+replacement for measuring a finished enclosure.

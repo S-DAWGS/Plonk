@@ -34,7 +34,7 @@ struct Solved {
     ids: Vec<BodyId>,
     /// Outside size of the box (mm).
     size_mm: Point,
-    result: Result<(Estimate, Curve, Curve), String>,
+    result: Result<(Estimate, Curve, Curve, Estimate), String>,
 }
 
 pub struct Panel {
@@ -65,7 +65,8 @@ impl Default for Panel {
             low_vents_mm2: 0.,
             high_vents_mm2: 0.,
             vent_rise_mm: 0.,
-            fan_cfm: 0.,
+            // Gives a useful starting comparison; makers can enter the fan's rating.
+            fan_cfm: 30.,
             wind_m_s: 0.,
             solved: None,
             problem: None,
@@ -230,11 +231,7 @@ impl Panel {
         {
             return;
         }
-        let result = case.steady().and_then(|estimate| {
-            let span = case.settling_scale_s();
-            let (warm, cool) = case.temperature_curves(span, 120)?;
-            Ok((estimate, warm, cool))
-        });
+        let result = solve_pair(&case);
         self.labels = match &result {
             Ok((estimate, ..)) => ids
                 .iter()
@@ -343,8 +340,8 @@ impl Panel {
             Err(error) => {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
-            Ok((estimate, warm, cool)) => {
-                results(ui, solved, estimate, warm, cool, material, self.target_c);
+            Ok((estimate, warm, cool, no_fan)) => {
+                results(ui, solved, estimate, warm, cool, no_fan, material, self.target_c);
             }
         }
     }
@@ -392,6 +389,21 @@ fn heat_colour(t: f64, ambient: f64) -> Color32 {
     }
 }
 
+/// Keep geometry, heat load and room conditions identical between comparisons.
+fn solve_pair(case: &Enclosure) -> Result<(Estimate, Curve, Curve, Estimate), String> {
+    let estimate = case.steady()?;
+    let span = case.settling_scale_s();
+    let (warm, cool) = case.temperature_curves(span, 120)?;
+    let mut no_fan_case = case.clone();
+    no_fan_case.fan_m3_s = 0.;
+    let no_fan = no_fan_case.steady()?;
+    Ok((estimate, warm, cool, no_fan))
+}
+
+fn peak_temperature(estimate: &Estimate) -> f64 {
+    estimate.hottest_c()
+}
+
 struct Crossing {
     time_s: f64,
     end_sample: usize,
@@ -436,11 +448,16 @@ fn results(
     e: &Estimate,
     warm: &Curve,
     cool: &Curve,
+    no_fan: &Estimate,
     material: &Material,
     target_c: f64,
 ) {
     let case = &solved.case;
     let power: f64 = case.sources.iter().map(|s| s.power_w).sum();
+    ui.strong(format!(
+        "Peak temperature: no fan {:.1} °C  ·  with fan ({:.0} CFM) {:.1} °C",
+        peak_temperature(no_fan), case.fan_m3_s / CFM_TO_M3_S, peak_temperature(e)
+    ));
     ui.strong(format!(
         "Air inside {:.1} °C  ·  walls {:.1} °C inside, {:.1} °C outside",
         e.air_c, e.wall_inside_c, e.wall_outside_c
@@ -761,10 +778,21 @@ mod tests {
         // The demo's walls are 2 mm; bosses and ribs add a little.
         let wall_mm = solved.case.wall.thickness_m * 1e3;
         assert!((1.8..3.5).contains(&wall_mm), "{wall_mm} mm");
-        let (estimate, warm, cool) = solved.result.as_ref().unwrap();
+        let (estimate, warm, cool, no_fan) = solved.result.as_ref().unwrap();
         assert!(estimate.sources_c[0] > estimate.air_c && estimate.air_c > 30.);
         assert!(warm.time_to(0.9).is_some());
         assert!(cool.time_to(0.9).is_some());
+        assert!(peak_temperature(estimate) < peak_temperature(no_fan));
+        assert!(cool.air_time_to(0.9) < {
+            let mut case_without_fan = solved.case.clone();
+            case_without_fan.fan_m3_s = 0.;
+            let span = case_without_fan.settling_scale_s();
+            case_without_fan
+                .temperature_curves(span, 120)
+                .unwrap()
+                .1
+                .air_time_to(0.9)
+        });
         assert_eq!(panel.labels.len(), 1);
         let pla = estimate.air_c;
         // PETG walls conduct a little better: a touch cooler inside.
@@ -779,5 +807,46 @@ mod tests {
             .0
             .air_c;
         assert!(petg < pla, "{petg} vs {pla}");
+    }
+
+    #[test]
+    fn paired_cases_change_only_fan_airflow_and_handle_no_heat_sources() {
+        let mut case = Enclosure {
+            ambient_c: 30.,
+            height_m: 0.1,
+            air_m3: 0.001,
+            wall: Wall {
+                area_m2: 0.06,
+                thickness_m: 0.002,
+                conductivity_w_mk: 0.2,
+                density_kg_m3: 1200.,
+                heat_capacity_j_kgk: 1500.,
+                emissivity: 0.9,
+            },
+            sources: Vec::new(),
+            vents: Vents::default(),
+            fan_m3_s: 0.,
+            wind_m_s: 0.,
+        };
+        let result = solve_pair(&case).unwrap();
+        assert_eq!(peak_temperature(&result.0), peak_temperature(&result.3));
+        assert!(result.0.sources_c.is_empty());
+        case.fan_m3_s = 30. * CFM_TO_M3_S;
+        case.sources.push(Source {
+            name: "heater".into(),
+            power_w: 5.,
+            area_m2: 0.01,
+            height_m: 0.02,
+            capacity_j_k: 20.,
+        });
+        let (with_fan, _, fan_cool, without_fan) = solve_pair(&case).unwrap();
+        assert_eq!(with_fan.sources_c.len(), without_fan.sources_c.len());
+        assert!(peak_temperature(&with_fan) < peak_temperature(&without_fan));
+        let no_fan_case = Enclosure { fan_m3_s: 0., ..case.clone() };
+        let no_fan_cool = no_fan_case
+            .temperature_curves(no_fan_case.settling_scale_s(), 120)
+            .unwrap()
+            .1;
+        assert!(fan_cool.air_time_to(0.9) < no_fan_cool.air_time_to(0.9));
     }
 }
