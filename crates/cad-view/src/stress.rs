@@ -1379,7 +1379,7 @@ mod tests {
         };
         let mut panel = Panel::default();
         panel.studies[0].setup.kind = Kind::Print;
-        panel.studies[0].result = Some(Analysis::run(settings, &triangles));
+        panel.studies[0].run.result = Some(Analysis::run(settings, &triangles, &crate::sim_job::Control::new(2000)).map_err(String::from));
         panel.studies[0].probe = Some([30., 6., 5.]);
         let verdict = panel.verdict();
         let csv = panel.sheet(verdict.as_ref()).unwrap().to_csv("Beam");

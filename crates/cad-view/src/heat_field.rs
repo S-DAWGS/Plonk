@@ -77,7 +77,7 @@ impl Panel {
         doc: &Document,
         verdict: Option<&crate::sim_hub::Verdict>,
     ) -> Option<crate::sim_export::Sheet> {
-        let result = self.result.as_ref()?.as_ref().ok()?;
+        let result = self.run.result.as_ref()?.as_ref().ok()?;
         let owner_name = |owner: usize| match self.scene.get(owner.wrapping_sub(1)) {
             Some((id, _)) if owner > 0 => doc.body_info(*id).name,
             _ => "Air".into(),
