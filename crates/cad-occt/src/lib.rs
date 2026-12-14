@@ -36,7 +36,11 @@ pub struct ThreadSite {
 }
 
 /// An exact Open CASCADE shape. Dropping it releases the C++ handle.
-pub struct Solid(UniquePtr<bridge::TopoDS_Shape>);
+pub struct Solid(
+    UniquePtr<bridge::TopoDS_Shape>,
+    /// What `facts` found, kept: the shape never changes, and the checks are slow on threads.
+    std::cell::OnceCell<Result<ShapeFacts, String>>,
+);
 
 impl Solid {
     pub fn cuboid(origin: Point, size: Point) -> Result<Self, String> {
@@ -262,7 +266,9 @@ impl Solid {
     }
 
     pub fn facts(&self) -> Result<ShapeFacts, String> {
-        bridge::inspect(&self.0).map_err(|e| e.to_string())
+        self.1
+            .get_or_init(|| bridge::inspect(&self.0).map_err(|e| e.to_string()))
+            .clone()
     }
 
     /// Meshes with the default engine: Open CASCADE's own C++ weld.
@@ -289,7 +295,7 @@ impl Solid {
         result: Result<UniquePtr<bridge::TopoDS_Shape>, cxx::Exception>,
     ) -> Result<Self, String> {
         match result {
-            Ok(shape) if !shape.is_null() => Ok(Self(shape)),
+            Ok(shape) if !shape.is_null() => Ok(Self(shape, std::cell::OnceCell::new())),
             Ok(_) => Err("Open CASCADE returned no shape".into()),
             Err(error) => Err(error.to_string()),
         }

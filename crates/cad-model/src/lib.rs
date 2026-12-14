@@ -737,8 +737,28 @@ pub const PARTS_LAYER: usize = 0;
 /// Layer every new sketch goes on.
 pub const SKETCH_LAYER: usize = 1;
 
+/// Hands out a number nobody has had before, so a document's `bodies_revision`
+/// never repeats, even across documents or after undo.
+fn fresh_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The revision number, kept out of `Debug` so a scene's Debug text depends on
+/// its contents only.
+#[derive(Clone, Copy)]
+struct Revision(u64);
+
+impl std::fmt::Debug for Revision {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
+    /// Changes whenever `bodies` does (see `bodies_revision`). Debug output skips it.
+    revision: Revision,
     workplanes: Vec<Workplane>,
     active_workplane: Option<usize>,
     bodies: Vec<Body>,
@@ -775,6 +795,7 @@ pub struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
+            revision: Revision(fresh_revision()),
             workplanes: Vec::new(),
             active_workplane: None,
             bodies: Vec::new(),
@@ -1063,6 +1084,14 @@ impl Document {
 
     pub fn bodies(&self) -> &[Body] {
         &self.bodies
+    }
+
+    /// A number that is new every time the bodies change (added, removed, edited,
+    /// undone or redone). Equal numbers mean the bodies are untouched, so
+    /// anything worked out from them can be reused. Not saved; not comparable
+    /// between runs.
+    pub fn bodies_revision(&self) -> u64 {
+        self.revision.0
     }
 
     /// Check the saved-scene limit, counting all meshes including hidden bodies
@@ -1373,11 +1402,13 @@ impl Document {
         let index = self.index_of(id).expect("history refers to a live body");
         self.ids.remove(index);
         self.bodies.remove(index);
+        self.revision = Revision(fresh_revision());
     }
 
     fn replace(&mut self, id: BodyId, body: &Body) {
         let index = self.index_of(id).expect("history refers to a live body");
         self.bodies[index] = body.clone();
+        self.revision = Revision(fresh_revision());
     }
 
     pub fn ids(&self) -> impl Iterator<Item = BodyId> + '_ {
@@ -1463,6 +1494,7 @@ impl Document {
             Edit::Add(id, body) => {
                 self.ids.push(*id);
                 self.bodies.push(body.clone());
+                self.revision = Revision(fresh_revision());
             }
             Edit::Resize(id, _, after) => self.replace(*id, after),
             Edit::Delete { id, .. } => self.remove(*id),
@@ -1529,6 +1561,7 @@ impl Document {
                 });
                 self.ids.insert(index, *id);
                 self.bodies.insert(index, body.clone());
+                self.revision = Revision(fresh_revision());
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
             Edit::Study { before, .. } => self.study = before.clone(),
@@ -1680,6 +1713,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn bodies_revision_changes_with_every_change_to_the_bodies() {
+        let body = Body::new([0.; 3], [2.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![body.clone()]);
+        let other = Document::from_bodies(vec![body.clone()]);
+        assert_ne!(doc.bodies_revision(), other.bodies_revision());
+        let mut seen = vec![doc.bodies_revision()];
+        let mut step = |doc: &Document, seen: &mut Vec<u64>| {
+            let now = doc.bodies_revision();
+            assert!(!seen.contains(&now), "revision repeated");
+            seen.push(now);
+        };
+        doc.add(body.clone());
+        step(&doc, &mut seen);
+        let id = doc.ids().next().unwrap();
+        assert!(doc.delete(id));
+        step(&doc, &mut seen);
+        assert!(doc.undo());
+        step(&doc, &mut seen);
+        assert!(doc.redo());
+        step(&doc, &mut seen);
+        // Nothing to undo or look at: the number stays put.
+        let before = doc.bodies_revision();
+        let _ = doc.bodies();
+        assert_eq!(doc.bodies_revision(), before);
+    }
 
     #[test]
     fn body_lookup_keeps_stable_ids_through_delete_undo_redo_and_add() {

@@ -75,6 +75,8 @@ pub struct Panel {
     pub wind: wind::Panel,
     analysis: Analysis,
     hub: sim_hub::Hub,
+    /// Scene signature worked out for one `Document::bodies_revision`.
+    signature: sim_hub::SceneSignature,
     pub stress: stress::Panel,
     pub heat: thermal::Panel,
     /// The print material (index into `print_profile::MATERIALS`), set by the app.
@@ -109,6 +111,7 @@ impl Default for Panel {
             open: false,
             analysis: Analysis::Wind,
             hub: sim_hub::Hub::default(),
+            signature: sim_hub::SceneSignature::default(),
             wind: wind::Panel::default(),
             inlet: flow::Preview::default(),
             stress: stress::Panel::default(),
@@ -168,7 +171,7 @@ impl Panel {
                 }
             });
         });
-        let signature = sim_hub::scene_signature(&doc.bodies());
+        let signature = self.signature.of(doc);
         if let Some(sim) = self.hub.show(ui, signature) {
             self.analysis = sim;
         }

@@ -1090,4 +1090,38 @@ mod tests {
             .1;
         assert!(fan_cool.air_time_to(0.9) < no_fan_cool.air_time_to(0.9));
     }
+
+    /// Timing only: `cargo test --release -p cad-view perf_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing: run on its own in a release build"]
+    fn perf_quick_heat_estimate_on_the_enclosure_example() {
+        // The switch enclosure example: 60 x 40 x 27 mm box, 2 mm plastic, 3 W inside.
+        let (w, d, h) = (0.060, 0.040, 0.027);
+        let case = Enclosure {
+            ambient_c: 25.,
+            height_m: h,
+            air_m3: w * d * h * 0.8,
+            wall: Wall {
+                area_m2: 2. * (w * d + w * h + d * h),
+                thickness_m: 0.002,
+                conductivity_w_mk: 0.2,
+                density_kg_m3: 1240.,
+                heat_capacity_j_kgk: 1800.,
+                emissivity: 0.9,
+            },
+            sources: vec![Source {
+                name: "regulator".into(),
+                power_w: 3.,
+                area_m2: 0.0004,
+                height_m: 0.01,
+                capacity_j_k: 2.,
+            }],
+            vents: Vents::default(),
+            fan_m3_s: 0.,
+            wind_m_s: 0.,
+        };
+        crate::perf_timing_tests::report("quick heat estimate (solve_pair)", || {
+            std::hint::black_box(solve_pair(&case).unwrap());
+        });
+    }
 }
