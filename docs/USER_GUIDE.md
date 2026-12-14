@@ -392,3 +392,7 @@ text = #222222
 ```
 
 Any colour you leave out, or write wrongly, comes from the theme named in `based on`. Your themes appear in the Settings theme list and in ⌘K as "Theme: <name>". The View > Theme menu keeps the built-in themes. Use Import… and Export… in the editor to share a theme file, and Delete to remove one you saved. The built-in theme names can't be reused.
+
+## What's New
+
+Help → What's New (or ⌘K, "What's New") lists the features of this build in groups: Interface, Printing, Electronics, Simulation, Import/Export and Engine. Each one has a plain line, a "Try it" hint and, where a ⌘K command exists, a "Show me" button that runs it. The window opens by itself once after an update and not again until the next build. The words come from `docs/WHATS_NEW.md`, which you can edit.

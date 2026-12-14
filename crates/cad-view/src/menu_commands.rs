@@ -86,6 +86,7 @@ menu_commands! {
     ShowDesign = 82,
     Roadmap = 83,
     ShowPrint = 85,
+    WhatsNew = 86,
     Quit = 90,
 }
 
@@ -124,6 +125,7 @@ pub(crate) enum MenuRoute {
     OpenBoard,
     OpenDesign,
     Roadmap,
+    WhatsNew,
     ElectronicsFile,
     /// Undo, Redo or Duplicate for the schematic, while not typing.
     ElectronicsEdit,
@@ -144,6 +146,7 @@ impl MenuCommand {
             ShowBoard => MenuRoute::OpenBoard,
             ShowDesign => MenuRoute::OpenDesign,
             Roadmap => MenuRoute::Roadmap,
+            WhatsNew => MenuRoute::WhatsNew,
             Open | Save | SaveAs if electronics_open => MenuRoute::ElectronicsFile,
             Undo | Redo | Duplicate if electronics_open && !typing => MenuRoute::ElectronicsEdit,
             _ if electronics_open => MenuRoute::Ignore,
@@ -222,6 +225,7 @@ mod tests {
                         81 => MenuRoute::OpenBoard,
                         82 => MenuRoute::OpenDesign,
                         83 => MenuRoute::Roadmap,
+                        86 => MenuRoute::WhatsNew,
                         1..=3 if electronics => MenuRoute::ElectronicsFile,
                         7 | 8 | 23 if electronics && !typing => MenuRoute::ElectronicsEdit,
                         _ if electronics => MenuRoute::Ignore,

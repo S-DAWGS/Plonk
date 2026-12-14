@@ -17,6 +17,7 @@ mod enclosure;
 mod exploded;
 mod engine_setting;
 mod settings_panel;
+mod whats_new;
 mod files;
 mod fit_check;
 mod flow;
@@ -339,6 +340,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut outliner = outliner::Outliner::default();
     let mut touch_bar = touch::Bar::default();
     let mut show_roadmap = false;
+    let mut whats_new = whats_new::Window::default();
+    whats_new.open_if_new(&recovery::application_data());
+    let mut whats_new_pick: Option<commands::Action> = None;
     let mut show_layers = true;
     let mut show_inspector = true;
     // Calm mode and Simple/Full detail, saved in ui.txt.
@@ -474,6 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 MenuRoute::OpenBoard => electronics.tab = Some(board_editor::Tab::Board),
                 MenuRoute::OpenDesign => electronics.tab = None,
                 MenuRoute::Roadmap => show_roadmap = true,
+                MenuRoute::WhatsNew => whats_new.open = true,
                 MenuRoute::ElectronicsFile => {
                     if electronics.tab == Some(board_editor::Tab::Board)
                         && matches!(command, Menu::Save | Menu::SaveAs)
@@ -1446,6 +1451,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
                     shortcut_panel.ui(ctx);
+                    if let Some(action) = whats_new.ui(ctx) {
+                        whats_new_pick = Some(action);
+                    }
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.
                     if let Some(job) = render_panel.take_job() {
@@ -1782,7 +1790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let palette_was_open = palette.is_open();
                     palette.layouts = shelf.layout_names();
                     palette.themes = theme::custom::list_in(&theme::custom::themes_dir());
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take());
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take()).or(whats_new_pick.take());
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
