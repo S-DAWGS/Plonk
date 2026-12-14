@@ -2,6 +2,8 @@ use egui::{Color32, Context, Stroke, Visuals};
 
 #[path = "theme_colours.rs"]
 pub mod colours;
+#[path = "theme_custom.rs"]
+pub mod custom;
 
 pub fn apply(ctx: &Context) {
     #[cfg(target_os = "macos")]
@@ -92,8 +94,22 @@ fn visuals(p: colours::Palette) -> Visuals {
         dark.menu_rounding = 10.0.into();
         dark.widgets.noninteractive.fg_stroke.color = colours::ink(p.panel());
     }
-    dark.selection.bg_fill = p.accent();
-    dark.selection.stroke.color = colours::ink(p.accent());
+    if let Some(background) = p.override_of(0) {
+        dark.panel_fill = background;
+    }
+    if p.override_of(1).is_some() {
+        dark.window_fill = p.panel();
+        dark.widgets.noninteractive.fg_stroke.color = colours::ink(p.panel());
+    }
+    let selection = p.override_of(3).unwrap_or_else(|| p.accent());
+    dark.selection.bg_fill = selection;
+    dark.selection.stroke.color = colours::ink(selection);
+    if let Some(warning) = p.override_of(7) {
+        dark.warn_fg_color = warning;
+    }
+    if let Some(error) = p.override_of(8) {
+        dark.error_fg_color = error;
+    }
     // egui also uses the active button foreground for headings on panels.
     let pressed = if colours::ink(p.accent()) == colours::ink(p.panel()) {
         p.accent()
@@ -111,6 +127,13 @@ fn visuals(p: colours::Palette) -> Visuals {
         widget.fg_stroke.color = colours::ink(widget.bg_fill);
         widget.rounding = 7.0.into();
         widget.bg_stroke = Stroke::NONE;
+    }
+    if let Some(text) = p.override_of(2) {
+        dark.override_text_color = Some(text);
+        dark.widgets.noninteractive.fg_stroke.color = text;
+        for widget in [&mut dark.widgets.inactive, &mut dark.widgets.hovered, &mut dark.widgets.open] {
+            widget.fg_stroke.color = text;
+        }
     }
     dark
 }

@@ -1781,6 +1781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let palette_was_open = palette.is_open();
                     palette.layouts = shelf.layout_names();
+                    palette.themes = theme::custom::list_in(&theme::custom::themes_dir());
                     selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take());
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
@@ -1894,6 +1895,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => look.detail = calm::Detail::Full,
                         }
                         let _ = look.save(&recovery::application_data());
+                    } else if let Action::UserTheme(k) = action {
+                        theme::custom::use_index(&ctx, k as usize);
                     } else if let Action::SwitchLayout(k) = action {
                         shelf.apply_layout(k as usize);
                     } else if let Action::Menu(command) = action {
@@ -2329,6 +2332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     let axis_colours = render::viewport_axis_colours(theme::colours::active());
                     points.background_grid = render_view.grid_on(bounds, axis, offset, axis_colours);
+                    theme::custom::recolour_grid(&mut points.background_grid, theme::colours::active());
                 }
                 // Locked bodies are drawn but can't be picked.
                 points.locked = doc.ids().filter(|&id| doc.is_body_locked(id)).collect();
@@ -2691,6 +2695,7 @@ fn execute_action(
         | Action::DetailSimple
         | Action::DetailFull
         | Action::SwitchLayout(_)
+        | Action::UserTheme(_)
         | Action::Menu(_)
         | Action::Settings
         | Action::KeyboardShortcuts => {} // Handled by the viewport event loop.

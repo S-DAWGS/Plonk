@@ -378,3 +378,17 @@ The Inspector is split into groups: **Shape**, **Size & position**, **Print**, *
 ## Settings
 
 Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one window with the settings that used to be scattered around: theme, panel opacity, touch mode, grid and snap, toolbar, geometry engine, print material and cost. Each row has a short explanation, its control and a Reset button. Type in the search box to filter, for example "dark" finds Theme and "sgd" finds the cost rows. Open settings folder shows the plain text files (toolbar.txt, theme.txt and others) that you can edit or share. Settings are still saved in the same files as before.
+
+## Make your own colour theme
+
+Open Settings (⌘,), find Theme in the Look group and click Edit Theme… (or press ⌘K and type "edit theme"). Change Background, Panel, Text, Accent, Selection, Grid, Viewport background, Warning, Error or the model face colours with the colour pickers; the app updates as you go. A small orange warning appears if the text is hard to read on the panel or background (contrast below 4.5:1). Type a name and click Save as… to keep it.
+
+Your themes are plain text files in the app data folder, `themes/<name>.txt`, for example:
+
+```
+based on = Sakura
+accent = #3a8ee6
+text = #222222
+```
+
+Any colour you leave out, or write wrongly, comes from the theme named in `based on`. Your themes appear in the Settings theme list and in ⌘K as "Theme: <name>". The View > Theme menu keeps the built-in themes. Use Import… and Export… in the editor to share a theme file, and Delete to remove one you saved. The built-in theme names can't be reused.
