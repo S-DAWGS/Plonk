@@ -70,6 +70,9 @@ impl FluidChoice {
     }
 }
 
+/// Last tipping result: angle (degrees), footprint low and high corner, centre of mass (mm).
+type Tipping = (f64, [f64; 3], [f64; 3], [f64; 3]);
+
 pub struct Panel {
     pub open: bool,
     pub inlet: flow::Preview,
@@ -81,7 +84,7 @@ pub struct Panel {
     exports: Exports,
     scene_name: String,
     /// Last tipping result: angle (degrees), footprint low and high corner, centre of mass (mm).
-    tipping: Option<(f64, [f64; 3], [f64; 3], [f64; 3])>,
+    tipping: Option<Tipping>,
     pub stress: stress::Panel,
     pub heat: thermal::Panel,
     /// The print material (index into `print_profile::MATERIALS`), set by the app.
@@ -564,7 +567,7 @@ fn tipping_panel(
     doc: &Document,
     selected: Option<BodyId>,
     kernel: &dyn cad_plop::Plop,
-    last: &mut Option<(f64, [f64; 3], [f64; 3], [f64; 3])>,
+    last: &mut Option<Tipping>,
 ) -> Option<Verdict> {
     *last = None;
     ui.weak("Gravity-only estimate · uniform-density CAD body, level rectangular XY footprint.");

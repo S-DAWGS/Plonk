@@ -1721,7 +1721,7 @@ mod tests {
         let other = Document::from_bodies(vec![body.clone()]);
         assert_ne!(doc.bodies_revision(), other.bodies_revision());
         let mut seen = vec![doc.bodies_revision()];
-        let mut step = |doc: &Document, seen: &mut Vec<u64>| {
+        let step = |doc: &Document, seen: &mut Vec<u64>| {
             let now = doc.bodies_revision();
             assert!(!seen.contains(&now), "revision repeated");
             seen.push(now);

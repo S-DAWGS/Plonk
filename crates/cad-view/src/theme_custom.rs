@@ -191,14 +191,14 @@ pub fn use_theme(ctx: &Context, name: &str) -> bool {
     }
 }
 
-/// Use the n-th entry of the custom list (what ⌘K's "Theme: <name>" rows hold).
+/// Use the n-th entry of the custom list (what ⌘K's "`Theme: <name>`" rows hold).
 pub fn use_index(ctx: &Context, n: usize) {
     if let Some(name) = list_in(&themes_dir()).get(n) {
         use_theme(ctx, name);
     }
 }
 
-/// "Theme: <name>" rows for ⌘K, one per custom theme.
+/// "`Theme: <name>`" rows for ⌘K, one per custom theme.
 pub fn theme_commands(names: &[String], query: &str) -> Vec<(String, usize)> {
     names
         .iter()
@@ -249,13 +249,13 @@ pub fn editor(ctx: &Context) {
     egui::Window::new("Edit theme").open(&mut open).resizable(false).show(ctx, |ui| {
         let now = colours::active_custom_name().unwrap_or_else(|| colours::preset_names()[old.base()].to_string());
         ui.weak(format!("Starting from {now}. Changes show straight away."));
-        for key in 0..KEYS.len() {
+        for (key, label) in LABELS.iter().enumerate().take(KEYS.len()) {
             ui.horizontal(|ui| {
                 let mut rgb = old.value(key);
                 if ui.color_edit_button_srgb(&mut rgb).changed() {
                     next.set(key, rgb);
                 }
-                ui.label(LABELS[key]);
+                ui.label(*label);
             });
         }
         if let Some(warning) = contrast_warning(next) {

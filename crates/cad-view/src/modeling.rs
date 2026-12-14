@@ -2594,7 +2594,7 @@ fn flat_face_plane(mesh: &cad_model::Mesh, face: FaceId) -> Option<(Point, Point
             u[0] * v[1] - u[1] * v[0],
         ];
         let twice_area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        if twice_area > 1e-12 && best.as_ref().map_or(true, |(m, ..)| twice_area > *m) {
+        if twice_area > 1e-12 && best.as_ref().is_none_or(|(m, ..)| twice_area > *m) {
             best = Some((twice_area, a, n.map(|x| x / twice_area)));
         }
     }

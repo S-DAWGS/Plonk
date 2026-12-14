@@ -155,7 +155,7 @@ impl Sheet {
     }
 }
 
-/// "<scene> – <sim> results.<ext>", with characters file systems dislike swapped out.
+/// "`<scene> – <sim> results.<ext>`", with characters file systems dislike swapped out.
 pub(crate) fn file_name(scene: &str, sim: &str, ext: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
