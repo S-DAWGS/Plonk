@@ -18,7 +18,7 @@ Use **4** to select a whole body, **3** for a face or **2** for an edge. The ins
 
 ### Hand-drill hole coordinates
 
-Select a flat face, open the command palette, and choose **Export hole coordinates as CSV…**. The CSV lists each round hole's centre in millimetres from the lower-left corner of the face outline, plus its diameter. Use the coordinates to mark a hand-drilled enclosure layout; polygonal openings are omitted.
+Select a flat face, open the command palette, and choose **Export Hole Coordinates as CSV…**. The CSV lists each round hole's centre in millimetres from the lower-left corner of the face outline, plus its diameter. Use the coordinates to mark a hand-drilled enclosure layout; polygonal openings are omitted.
 In Face mode, select a flat face to see its approximate area in mm² in the Inspector. Use it to estimate gasket or adhesive material size; curved faces do not show an area.
 
 Select a CAD solid and turn on **Show balance dot** in the Inspector to see where it would balance at uniform density. The X, Y and Z coordinates are in scene millimetres.
@@ -28,7 +28,7 @@ In the camera dropdown beside **View plane**, choose **Pin this view** to save o
 
 Choose **All tools → Customise toolbar → Left** to dock the toolbar as a compact column along the left edge of the canvas.
 
-Toolbar layouts: in **Customise toolbar**, pick **Full**, **Printing** or **Electronics** under Layouts, or press ⌘K and choose **Layout: Printing**. To keep your own, set the toolbar up, type a name and choose **Save as layout**. Layouts are plain text files in the `layouts` folder of Plonk's data folder (the same format as `toolbar.txt`), so you can edit them; **Export layout…** and **Import layout…** share one with a friend. The three built-in layouts are always there. Untick a group under **Tool groups on the toolbar** (or **Show on toolbar** in its All tools submenu) to hide it from the toolbar; its tools stay in All tools and ⌘K. **Reset to default** returns to Full and keeps your saved layouts. A layout file that can't be read is skipped, with a note in the window.
+Toolbar layouts: in **Customise Toolbar…**, pick **Full**, **Printing** or **Electronics** under Layouts, or press ⌘K and choose **Layout: Printing**. To keep your own, set the toolbar up, type a name and choose **Save as layout**. Layouts are plain text files in the `layouts` folder of Plonk's data folder (the same format as `toolbar.txt`), so you can edit them; **Export layout…** and **Import layout…** share one with a friend. The three built-in layouts are always there. Untick a group under **Tool groups on the toolbar** (or **Show on toolbar** in its All tools submenu) to hide it from the toolbar; its tools stay in All tools and ⌘K. **Reset to default** returns to Full and keeps your saved layouts. A layout file that can't be read is skipped, with a note in the window.
 
 Open Sketch, Create, Modify or Transform in the toolbar, or press a shortcut with the viewport focused. Use **Apply** or **Enter** to commit when the tool offers it. Use **Esc** to cancel and return to Select.
 
@@ -45,11 +45,11 @@ While a sketch tool is active, the tool panel lists the area and perimeter of ea
 | Loft | J | Pick closed sketches in order and apply. The sections are joined with straight transitions. |
 | Sweep | Toolbar or ⌘K | Choose a closed profile on a plane perpendicular to the path’s start. Choose a named open sketch path and apply. |
 | Pipe | Toolbar or ⌘K | Choose a named open sketch path and enter outside diameter and wall thickness. A wall of zero creates a solid rod. |
-| Sketch rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
+| Sketch Rectangle | ⇧R | Sketch a closed rectangle on the active plane. |
 | Polygon | ⇧P | Choose 3–64 sides in the tool panel, click the centre, then click a point at the outer radius. The tool adds one closed sketch profile; type its radius in the panel for an exact size. |
 | Pattern | N | Mirror, repeat in a row, or distribute copies around an axis. |
-| Simulation | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow, run a tension case or estimate a body's tipping angle. |
-| Rectangle | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
+| Simulate | Toolbar or ⌘K | Solve wind around visible parts, preview an inlet, solve straight-pipe flow, run a tension case or estimate a body's tipping angle. |
+| Block | R | Click opposite corners on the XY plane, then move vertically and click to finish. The panel accepts exact width, depth and signed height. |
 | Pull | P | Press a flat outer face of an axis-aligned block, drag and release to resize along the face normal. |
 | Hole | H | Click a flat face. Edit the centre or edge distances and the diameter, then apply a through-hole. Pick a screw preset (M2 to M5, clearance, tap or heat-set insert) to fill in the diameter for 3D printing. For a blind pocket, use Circle and Extrude. |
 
@@ -57,25 +57,25 @@ While a sketch tool is active, the tool panel lists the area and perimeter of ea
 | Chamfer | K | Pick a straight edge and set the bevel distance. |
 | Shell | W | Pick a flat face to leave open and set the wall thickness. The panel shows the face normal as X/Y/Z components; click **Copy** to reuse the direction in a sketch or another CAD tool. |
 | Move | M | Select a body and drag an axis arrow, or type X, Y and Z offsets and press Enter. |
-| Center on XY origin | Shift+C | Select an unlocked body, then move its bounding-box centre to X = 0 and Y = 0 at its current height. Undo with Z. |
+| Centre on Origin | Shift+C | Select an unlocked body, then move its bounding-box centre to X = 0 and Y = 0 at its current height. Undo with Z. |
 | Rotate | T | Select a body, pick its axis and turn it with the ±90° buttons or a typed angle. The turn pivots about the body's centre. To change its overall size with Pull, do that before turning it. |
 | Combine | U | Pick the body to keep and then the other body. Choose Union, Subtract or Intersect and apply. Use Swap to change which body is the starting solid. |
 | Measure | D | Pick two points. Read the total distance and its X, Y and Z components. Start another measurement with the next click. |
 | Grid | G | Show or hide the workplane and planar face grids. In Face mode (3), hover or select a flat face. The grid follows the face up to its edges and holes. |
 | Snap | Canvas menu, Shift | Choose a grid step of 0.5, 1, 2 or 5 mm. Nearby corners, midpoints and centres can provide precise placement. Turn **Snap to grid** off for free placement, or hold Shift to temporarily flip the Snap setting. |
 | Export STL | File → Export → STL | Choose where to save the binary STL in millimetres, then read the closure, orientation and volume check in the status bar. |
-| Export body name manifest | File → Export → Body name manifest (CSV) | Save a CSV listing each visible body’s stable number and name, including names with commas, quotes or Unicode. |
+| Export Body Name Manifest | File → Export → Body Name Manifest… | Save a CSV listing each visible body’s stable number and name, including names with commas, quotes or Unicode. |
 | Export sketch profile | Select a curve in the sketch, then choose **File → Export → Sketch as SVG…** | Saves that closed profile as SVG with millimetre dimensions at 1:1 scale. Also available in ⌘K as **Export sketch as SVG**. |
-| Export sketch outline | Select a curve in a sketch, then File → Export → Sketch outline as SVG… | Saves closed sketch contours as a 1:1 SVG with millimetre dimensions. Open contours are skipped. |
+| Export sketch outline | Select a curve in a sketch, then File → Export → Sketch Outline as SVG… | Saves closed sketch contours as a 1:1 SVG with millimetre dimensions. Open contours are skipped. |
 | Inspect print layers | Slice & Export → Preview → Slice preview | Click **First layer** to jump to the bottom, or choose a layer with the slider and tick **This layer only** to isolate its toolpaths. **Print Z** shows the nozzle height in millimetres. |
 | Compare print setups | 3D Print → Preview | Click **Slice preview**, then **Pin slice**. Change the tilt or print settings in **Prepare**, then slice again in **Preview** to compare print time, total filament and support weight. |
-| Check bed clearance | 3D Print → Prepare | Select a printer bed to see the smallest edge margin for the centered print. A zero margin touches an edge; a negative margin means the part exceeds the bed. |
+| Check bed clearance | 3D Print → Prepare | Select a printer bed to see the smallest edge margin for the centred print. A zero margin touches an edge; a negative margin means the part exceeds the bed. |
 
 When drawing a Line or Spline, click within the endpoint snap reach of the first point to close the profile. This avoids leaving a tiny gap that would prevent extrusion.
-| Save | S | Save the editable scene as a numbered `.cadscene` snapshot. |
+| Save Scene Snapshot | S | Save the editable scene as a numbered `.cadscene` snapshot. |
 | Export OBJ | O | Write an OBJ mesh snapshot. Set the units to millimetres if the importing app asks. |
 | Import OBJ | Command palette → Import OBJ… | OBJ has no reliable unit declaration. Choose millimetres or inches in the import prompt before adding the mesh; inch coordinates are multiplied by 25.4. |
-| Import DXF | File → Import → DXF | Choose a layer in the import popup. Only its lines, arcs, circles and polylines become one editable sketch; entities without a layer name are treated as layer `0`. |
+| Import DXF | File → Import → DXF as Sketch… | Choose a layer in the import popup. Only its lines, arcs, circles and polylines become one editable sketch; entities without a layer name are treated as layer `0`. |
 | Undo / Redo | Z / Y | Step backwards or forwards through model edits. |
 | Test block | B | Add a 12 mm test cube. |
 | Reset view | F | Restore the default camera. |
@@ -84,7 +84,7 @@ When drawing a Line or Spline, click within the endpoint snap reach of the first
 | Commands | ⌘K | Search by name or keyword. Use ↑ / ↓ and Enter to run a result, or Esc to close. |
 | Open / Save / Save As | ⌘O / ⌘S / ⇧⌘S | Use the macOS file dialogs. |
 | Import / Export STEP | ⇧I / ⇧E | Exchange exact solids with other CAD apps. |
-| Import SVG as Sketch | File → Import SVG as Sketch… | Turn a simple logo or cut-out outline into an editable sketch in millimetres. It reads rectangles, circles, ellipses, lines, polygons and paths (curves become short straight lines). Set the size in the SVG with mm, cm or in, or px (96 px = 1 inch). Move and scale are kept; rotated shapes, text, images and styles are skipped, and the status bar says how many. |
+| Import SVG as Sketch | File → Import → SVG as Sketch… | Turn a simple logo or cut-out outline into an editable sketch in millimetres. It reads rectangles, circles, ellipses, lines, polygons and paths (curves become short straight lines). Set the size in the SVG with mm, cm or in, or px (96 px = 1 inch). Move and scale are kept; rotated shapes, text, images and styles are skipped, and the status bar says how many. |
 
 ### Importing a scanned mesh
 
@@ -98,7 +98,9 @@ Terminal launches write snapshots into the launch directory. Finder launches wri
 
 ## File menu: Import and Export
 
-File has two submenus. **File > Import** holds STEP, STL, Scan, DXF, XY CSV, SVG and KiCad Board. **File > Export** holds STL, 3MF, STEP, USDZ, Render PNG, Face as DXF, KiCad Board, Open in Cura and Slice & Export. On Windows and Linux the File menu in the top bar has the same two submenus.
+File has two submenus. **File > Import** holds STEP, STL, Scan, DXF, XY CSV, SVG and KiCad Board. **File > Export** holds STL, 3MF, STEP, USDZ, Render (PNG), Face as DXF, KiCad Board, Open in Cura and Slice & Export. On Windows and Linux the File menu in the top bar has the same two submenus.
+
+One name everywhere: a tool has the same name on the toolbar, in ⌘K and in the menus (Title Case, British spelling). The old name still finds it in ⌘K. For example, **Block** is the solid you pull up from a rectangle on the ground (search "rectangle"), **Sketch Rectangle** draws the flat outline, **Pull** was Pull face, **Round Corner** was Round sketch corner, **Split** was Split body by plane, **Simulate** was Simulation preview, **Mold** was Make a mold, and **Text** was Add text. **Fit Test** is now **Fit Check** and **Enclosure tools** is now **Enclosure Tools**.
 
 Every menu item is also in the command palette (press Cmd+K): themes, Layers and Inspector, each workspace (including 3D Print, also under View > 3D Print), Roadmap, geometry engine and Import Scan. Only Quit and the palette itself are left out.
 
@@ -118,7 +120,7 @@ Lines Plonk can't understand are skipped and listed at the top of the window. Sh
 
 ## Import a DXF drawing
 
-Choose **File → Import DXF as Sketch**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.
+Choose **File → Import → DXF as Sketch…**. Plonk reads the drawing's `$INSUNITS` header when available. For a non-millimetre unit hint, confirm whether to scale the drawing to millimetres; choosing **No** keeps its numeric coordinates unchanged. DXF files without a recognized unit declaration are imported at 1:1, so check a known dimension before building from them.
 
 ## Area and perimeter of a sketch
 
@@ -126,7 +128,7 @@ Draw a closed shape (a rectangle, circle, closed polyline, or lines and arcs tha
 
 ## Import measured coordinates
 
-Choose **File → Import XY CSV as Sketch…** and select a CSV with one X,Y pair per row, in millimetres. An optional `X,Y` header and blank lines are allowed. Each coordinate becomes a 1 mm diameter circular marker on the XY plane, so the centres preserve the spreadsheet coordinates and remain editable as sketch geometry. The import is limited to 1 MiB and 50,000 coordinate rows.
+Choose **File → Import → XY CSV as Sketch…** and select a CSV with one X,Y pair per row, in millimetres. An optional `X,Y` header and blank lines are allowed. Each coordinate becomes a 1 mm diameter circular marker on the XY plane, so the centres preserve the spreadsheet coordinates and remain editable as sketch geometry. The import is limited to 1 MiB and 50,000 coordinate rows.
 
 ## Organize bodies and sketches
 
@@ -155,7 +157,7 @@ Make a drilled mounting plate with one rounded corner. Use `four-hole-mounting-p
 7. Press **L**, hover over a vertical outside edge and click when it highlights. Set **Radius** to **1 mm** and apply. Press **Z** and **Y** once each to see the sharp and rounded versions.
 8. Press **D** and click two hole centres using the centre markers. For two holes in the same row, the distance should be **36 mm** along X. Press **Esc** to return to Select.
 9. In the outliner, double-click the body's name and call it **Mounting plate**. Press **S** with the viewport focused and note the scene path in the status bar.
-10. Choose **File → Export → Export STL…**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
+10. Choose **File → Export → STL…**, choose a location for the STL and look for a closed, oriented mesh in the report. Open the file in your slicer and check that the overall dimensions are **48 × 32 × 5 mm**.
 
 ## Spur gear
 
@@ -211,7 +213,7 @@ Open `examples/profile-tools/sketches/pipe-elbow-path.cadscene`. Choose **Pipe**
 
 **Calm mode** hides every side panel, toolbar and the status bar so only your model is left, with a small hint at the bottom. Press `\`, choose View → Calm Mode, or press ⌘K and type "calm". Press it again and every panel comes back exactly as you left it.
 
-**Detail: Simple / Full** (View → Detail, or ⌘K "Detail") keeps long panels short. In Simple, advanced fields (print tilt angles, custom bed names, printer calibration, airflow and fan settings in the heat panel, part price in the schematic card, lid lip, mounting slot and snap-fit clip in Enclosure tools) sit under a "More…" line. Full shows everything. Nothing is removed.
+**Detail: Simple / Full** (View → Detail, or ⌘K "Detail") keeps long panels short. In Simple, advanced fields (print tilt angles, custom bed names, printer calibration, airflow and fan settings in the heat panel, part price in the schematic card, lid lip, mounting slot and snap-fit clip in Enclosure Tools) sit under a "More…" line. Full shows everything. Nothing is removed.
 
 Both choices are saved in `ui.txt` in the app's data folder (`calm on` / `detail simple`), so they survive a restart. You can edit or share the file.
 
@@ -253,7 +255,7 @@ In **3D Print → Prepare**, the overhang estimate reports the steepest downward
 ## Add a hex nut pocket
 
 Select an undrilled flat face on the nut side of a lid, bracket or mounting
-tab. Open **Enclosure tools** with **⌘K**, then expand **Hex nut pocket** and
+tab. Open **Enclosure Tools** with **⌘K**, then expand **Hex nut pocket** and
 choose **M3**, **M4** or **M5**. Set the width across flats, depth and offsets
 from the face centre as needed, then click **Cut nut pocket**. The recess
 holds the nut while the matching screw hole goes through the whole body.

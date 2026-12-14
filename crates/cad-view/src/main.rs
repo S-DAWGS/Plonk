@@ -2725,10 +2725,10 @@ fn execute_action(
             modeling.cancel();
             modeling.status = Some(match selected {
                 Some(id) => match center_body(doc, kernel, id) {
-                    Ok(()) => "Centered on the XY origin".into(),
-                    Err(error) => format!("Could not center body: {error}"),
+                    Ok(()) => "Centred on the XY origin".into(),
+                    Err(error) => format!("Could not centre body: {error}"),
                 },
-                None => "Select an unlocked body to center it.".into(),
+                None => "Select an unlocked body to centre it.".into(),
             });
             if let Some(id) = selected {
                 inspector.select_body(doc, id);

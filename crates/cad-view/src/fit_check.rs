@@ -58,7 +58,7 @@ impl MeasuredTest {
         selected_face: Option<(BodyId, FaceId)>,
         kernel: &dyn cad_plop::Plop,
     ) {
-        ui.collapsing("Fit Test: Match a real part", |ui| {
+        ui.collapsing("Match a real part", |ui| {
             ui.label("Select the curved face of a round socket or peg (press 3 for faces).");
             if ui.add_enabled(selected_face.is_some(), egui::Button::new("Use selected face")).clicked() {
                 self.picked = selected_face.and_then(|(id, face)| {
@@ -188,7 +188,7 @@ fn export_measured_samples(
     };
     let path = rfd::FileDialog::new()
         .set_title("Export fit samples")
-        .set_file_name(format!("Plonk Fit Test.{format}"))
+        .set_file_name(format!("Plonk Fit Check.{format}"))
         .add_filter(
             if format == "3mf" {
                 "3MF model"
