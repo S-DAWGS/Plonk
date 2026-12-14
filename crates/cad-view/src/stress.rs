@@ -1255,6 +1255,11 @@ fn analysis_surface(mesh: &Mesh, cad_volume: f64) -> Option<Vec<SurfaceTriangle>
 
 #[cfg(test)]
 mod tests {
+    /// One engine for every test here.
+    fn kernel() -> OcctKernel {
+        OcctKernel::default()
+    }
+
     use super::*;
 
     fn face_on(triangles: &[SurfaceTriangle], axis: usize, value: f64) -> usize {
@@ -1271,7 +1276,7 @@ mod tests {
             "../../../examples/parts/filleted-l-bracket.cadscene"
         ))
         .unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let cached = kernel.evaluate(&doc.bodies()[0]);
         let rounded = cached.as_ref().as_ref().unwrap();
         let original = analysis_surface(&rounded.mesh.mesh, rounded.facts.volume).unwrap();
@@ -1331,7 +1336,7 @@ mod tests {
 
     #[test]
     fn picked_face_cantilever_converges_toward_beam_deflection() {
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let beam = Body::new([0.; 3], [100., 10., 10.]).unwrap();
         let triangles = surface(&kernel, &beam).unwrap();
         let settings = SolidStudy {
@@ -1380,7 +1385,7 @@ mod tests {
 
     #[test]
     fn saved_stress_sheet_has_units_verdict_and_points() {
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
         let triangles = surface(&kernel, &beam).unwrap();
         let settings = SolidStudy {
@@ -1406,7 +1411,7 @@ mod tests {
 
     #[test]
     fn printed_beam_has_orientation_and_shell_effects() {
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
         let triangles = surface(&kernel, &beam).unwrap();
         let print = PrintSettings::default();
@@ -1455,7 +1460,7 @@ mod tests {
 
     #[test]
     fn drilling_removes_cells_from_the_load_path() {
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
         let triangles = surface(&kernel, &doc.bodies()[0]).unwrap();
         let result = SolidStudy {
@@ -1486,7 +1491,7 @@ mod tests {
 
     #[test]
     fn filleted_bracket_responds_to_ninety_degree_material_rotation() {
-        let kernel = OcctKernel::default();
+        let kernel = kernel();
         let doc = cad_io::decode(include_str!(
             "../../../examples/parts/filleted-l-bracket.cadscene"
         ))

@@ -1436,7 +1436,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.
                     if let Some(request) = simulation.take_png_request() {
-                        let message = sim_export::run_png(&request, ctx, &doc, &camera, &kernel);
+                        let message = sim_export::run_png(&request, ctx, &doc, &camera, |job| render_studio::render(job, &kernel));
                         simulation.finish_png(message);
                     }
                     if let Some(job) = render_panel.take_job() {

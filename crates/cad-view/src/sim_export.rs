@@ -244,7 +244,7 @@ pub(crate) fn run_png(
     ctx: &egui::Context,
     doc: &cad_model::Document,
     camera: &crate::camera::Camera,
-    kernel: &cad_occt::OcctKernel,
+    render: impl FnOnce(&crate::render_studio::RenderJob) -> Result<(crate::render_studio::Picture, Vec<u8>), String>,
 ) -> String {
     let mut settings = crate::render_studio::Settings::clean();
     settings.view = crate::render_studio::View::Current;
@@ -252,7 +252,7 @@ pub(crate) fn run_png(
     let Some(job) = crate::render_studio::job(doc, camera, &settings) else {
         return "Nothing to draw: show a body first.".into();
     };
-    let picture = match crate::render_studio::render(&job, kernel) {
+    let picture = match render(&job) {
         Ok((picture, _)) => picture,
         Err(error) => return format!("Could not draw the view: {error}"),
     };
