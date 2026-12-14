@@ -1698,6 +1698,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
                             advance_scene(&mut scene_generation, &mut pinned_view);
+                            // Show the restored version's schematic, not the one from before.
+                            electronics.use_scene_schematic(&mut doc, None);
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();

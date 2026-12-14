@@ -435,7 +435,7 @@ impl Editor {
     }
 
     /// Changes since the scene last took a copy, as the scene's `.cassch`
-    /// lines (empty for an empty schematic); none when nothing changed.
+    /// lines; none when nothing changed.
     pub(crate) fn scene_lines(&self) -> Option<Vec<String>> {
         self.dirty().then(|| scene_lines(&self.design))
     }
@@ -2542,11 +2542,10 @@ fn led_cathode_marker(symbol: &Symbol) -> Option<[i32; 2]> {
         .then(|| symbol.orient([-3, 0]))
 }
 
-/// A schematic as the scene stores it: its `.cassch` lines, or none when empty.
+/// A schematic as the scene stores it: its `.cassch` lines. An emptied
+/// schematic still writes its header line, so the scene keeps saying "my
+/// schematic is empty" and an old `.cassch` next to it is not brought back.
 pub(crate) fn scene_lines(design: &Schematic) -> Vec<String> {
-    if *design == Schematic::default() {
-        return Vec::new();
-    }
     cad_sch::encode(design).lines().map(str::to_owned).collect()
 }
 

@@ -1753,6 +1753,14 @@ mod tests {
         std::fs::write(&old, "cassch 1\nsymbol R_0805 R9 0 0 1k\n").unwrap();
         assert_eq!(workspace.use_scene_schematic(&mut doc, Some(&scene)), None);
         assert_eq!(workspace.schematic.design().symbols[0].reference, "R7");
+
+        // Deleting every part keeps an empty schematic in the scene, so the old
+        // file's parts don't come back on the next open.
+        *workspace.schematic.design_mut() = cad_sch::Schematic::default();
+        assert!(workspace.sync_schematic(&mut doc));
+        assert!(!doc.schematic().is_empty());
+        assert_eq!(workspace.use_scene_schematic(&mut doc, Some(&scene)), None);
+        assert!(workspace.schematic.design().symbols.is_empty());
     }
 
     #[test]
