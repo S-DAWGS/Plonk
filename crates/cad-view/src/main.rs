@@ -69,6 +69,7 @@ mod schematic;
 mod scratch;
 mod selection;
 mod shape_tools;
+mod sim_job;
 mod sim_setup;
 mod sim_hub;
 mod sim_trust;

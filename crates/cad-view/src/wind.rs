@@ -316,6 +316,7 @@ pub struct Panel {
     case: Case,
     last: Option<(Case, Scene)>,
     job: Option<Job>,
+    cancelled: bool,
     field: Option<Recording>,
     error: Option<Diagnostic>,
     playback: Playback,
@@ -340,6 +341,7 @@ impl Default for Panel {
             },
             last: None,
             job: None,
+            cancelled: false,
             field: None,
             error: None,
             playback: Playback::default(),
@@ -566,15 +568,18 @@ impl Panel {
         }
         if let Some(job) = &self.job {
             let progress = job.progress.load(Relaxed);
+            let fraction = (progress as f32 / job.steps as f32).clamp(0., 1.);
             ui.add(
-                egui::ProgressBar::new(progress as f32 / job.steps as f32).text(if progress == 0 {
-                    "Preparing wind tunnel"
+                egui::ProgressBar::new(fraction).text(if progress == 0 {
+                    "Preparing wind tunnel…".to_string()
                 } else {
-                    "Recording airflow"
+                    crate::sim_job::label("Solving airflow", fraction)
                 }),
             );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             if ui.button("Cancel").clicked() {
                 self.job = None;
+                self.cancelled = true;
             }
         } else if ui
             .add_enabled(
@@ -591,11 +596,15 @@ impl Panel {
             let scene: Scene = visible().map(|(id, body)| (id, body.clone())).collect();
             self.field = None;
             self.error = None;
+            self.cancelled = false;
             match self.start(kernel, &scene) {
                 Ok(job) => self.job = Some(job),
                 Err(error) => self.error = Some(error),
             }
             self.last = Some((self.case, scene));
+        }
+        if self.cancelled && self.job.is_none() {
+            ui.weak("Cancelled.");
         }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, &error.text);

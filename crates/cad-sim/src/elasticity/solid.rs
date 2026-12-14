@@ -1,9 +1,10 @@
 //! Small-strain elasticity on a Cartesian approximation of a closed CAD surface.
 use super::printed::{utilization, PrintFailure, PrintSettings};
 use super::{
-    cross, dot, mises, multiply, rule, solve, stress, Sparse, Strain, Vec3, PERMUTATIONS,
+    cross, dot, mises, multiply, rule, stress, Sparse, Strain, Vec3, PERMUTATIONS,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Material {
@@ -274,6 +275,17 @@ fn principal([x, y, z, xy, yz, zx]: Strain) -> (f64, f64) {
 
 impl SolidStudy {
     pub fn run(self, tris: &[SurfaceTriangle]) -> Result<SolidResult, &'static str> {
+        self.run_with(tris, &AtomicBool::new(false), &AtomicU32::new(0))
+    }
+
+    /// As `run`, but stops with `CANCELLED` when `cancel` is set and writes a
+    /// 0 to 1000 progress estimate.
+    pub fn run_with(
+        self,
+        tris: &[SurfaceTriangle],
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
+    ) -> Result<SolidResult, &'static str> {
         let c = self.material.matrix()?;
         let force = dot(self.force_n, self.force_n).sqrt();
         if self.support == self.load
@@ -348,7 +360,10 @@ impl SolidStudy {
             shape,
             occupied,
         };
-        grid.solve(self, &rows, c, force)
+        if cancel.load(Relaxed) {
+            return Err(super::CANCELLED);
+        }
+        grid.solve(self, &rows, c, force, cancel, progress)
     }
 }
 
@@ -403,6 +418,8 @@ impl Grid {
         rows: &[Vec<Vec<Hit>>; 3],
         c: [Strain; 6],
         force: f64,
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
     ) -> Result<SolidResult, &'static str> {
         let shape = self.shape;
         let node_shape = shape.map(|n| n + 1);
@@ -510,7 +527,7 @@ impl Grid {
             return Err("The load is entirely on restrained nodes. Try a finer grid.");
         }
         let matrix = Sparse::from_rows(matrix);
-        let (u, _, residual) = solve(&matrix, &load, &fixed)?;
+        let (u, _, residual) = super::solve_with(&matrix, &load, &fixed, cancel, progress)?;
         let load_displacement_mm = u.iter().zip(&load).map(|(a, b)| a * b).sum::<f64>() / force;
         let mut balanced = vec![0.; u.len()];
         multiply(&matrix, &u, &mut balanced);
@@ -701,6 +718,28 @@ mod tests {
             result.tetrahedra,
             result.load_displacement_mm
         );
+    }
+
+    #[test]
+    fn solid_cancel_stops_early_and_progress_is_reported() {
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 40,
+        };
+        let cancel = AtomicBool::new(true);
+        let progress = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        assert_eq!(study.run_with(&tris, &cancel, &progress).err(), Some(super::super::CANCELLED));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Not cancelled: same answer as `run`, progress ends above zero.
+        let cancel = AtomicBool::new(false);
+        let done = study.run_with(&tris, &cancel, &progress).unwrap();
+        assert_eq!(done.load_displacement_mm, study.run(&tris).unwrap().load_displacement_mm);
+        assert!(progress.load(Relaxed) > 0 && progress.load(Relaxed) <= 1000);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Background enclosure solve and interactive temperature slices for Simulate.
-use cad_plop::Plop;
 use cad_model::{Body, BodyId, Document, Mesh};
+use cad_plop::Plop;
 use cad_sim::{
     convection::{self, Field, Settings},
     external::index,
@@ -9,12 +9,7 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::DVec3;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::{self, Receiver, TryRecvError},
-        Arc,
-    },
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,13 +48,23 @@ pub(super) struct Panel {
     layer: Option<usize>,
     probe: Option<[usize; 3]>,
     scene: Scene,
-    job: Option<Job>,
-    result: Option<Result<ResultField, String>>,
+    run: crate::sim_job::SimRun<Inputs, ResultField>,
+}
+
+/// Everything a finished solve depends on, for "No changes since last run".
+#[derive(PartialEq)]
+struct Inputs {
+    scene: Scene,
+    enclosure: BodyId,
+    watts: Vec<(usize, u64)>,
+    numbers: [u64; 3],
+    pcb: Option<BodyId>,
+    resolution: usize,
 }
 
 impl Panel {
     pub(super) fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
-        let field = &self.result.as_ref()?.as_ref().ok()?.field;
+        let field = &self.run.fresh()?.field;
         let hottest = field.temperature_c[cell_index(field, field.hottest_cell)];
         Some(crate::sim_hub::heat_field_verdict(f64::from(hottest), field.converged))
     }
@@ -79,15 +84,14 @@ impl Default for Panel {
             layer: None,
             probe: None,
             scene: Vec::new(),
-            job: None,
-            result: None,
+            run: Default::default(),
         }
     }
 }
 
 impl Panel {
     pub(super) fn hide(&mut self) {
-        self.job = None;
+        self.run.abandon();
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &dyn Plop) {
@@ -123,8 +127,6 @@ impl Panel {
             }
             self.invalidate();
         }
-        self.poll();
-
         ui.weak("Steady temperature inside a voxelized enclosure. Z is up.");
         let mut changed = false;
         egui::Grid::new("heat-field-settings").show(ui, |ui| {
@@ -232,37 +234,38 @@ impl Panel {
             self.invalidate();
         }
         ui.weak("The grid includes all visible solids. Hide anything outside the enclosure. Resolve the thinnest wall and vent.");
-        if let Some(job) = &self.job {
-            let done = job.progress.load(Relaxed);
-            ui.add(
-                egui::ProgressBar::new(done as f32 / convection::MAX_STEPS as f32).text(
-                    if done == 0 {
-                        "Preparing voxel grid…".into()
-                    } else {
-                        format!("{done} steps · stops when settled")
-                    },
-                ),
-            );
-            if ui.button("Cancel").clicked() {
-                self.hide();
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-        } else if let Some(id) = self.enclosure {
-            if ui
-                .add_enabled(
-                    !crate::sim_setup::blocked(&setup),
-                    egui::Button::new("Solve temperature field"),
-                )
-                .clicked()
-            {
-                self.invalidate();
-                match self.start(id, kernel, ui.ctx()) {
-                    Ok(job) => self.job = Some(job),
-                    Err(error) => self.result = Some(Err(error)),
+        self.run.show(ui, "Solving heat");
+        if !self.run.busy() {
+            if let Some(id) = self.enclosure {
+                if ui
+                    .add_enabled(
+                        !crate::sim_setup::blocked(&setup),
+                        egui::Button::new("Solve temperature field"),
+                    )
+                    .clicked()
+                {
+                    let key = self.inputs(id);
+                    if self.run.needs_run(&key) {
+                        self.probe = None;
+                        self.layer = None;
+                        match self.prepare(id, kernel) {
+                            Ok(work) => self.run.launch(
+                                "cascade-heat-field",
+                                key,
+                                convection::MAX_STEPS,
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    move || ctx.request_repaint()
+                                },
+                                move |control| work.run(control),
+                            ),
+                            Err(error) => self.run.fail(error),
+                        }
+                    }
                 }
             }
         }
-        match &self.result {
+        match &self.run.result {
             Some(Ok(result)) => show_result(
                 ui,
                 doc,
@@ -316,30 +319,32 @@ impl Panel {
     }
 
     fn invalidate(&mut self) {
-        self.job = None;
-        self.result = None;
-        self.probe = None;
-        self.layer = None;
+        self.run.abandon();
+        self.run.mark_stale();
     }
 
-    fn poll(&mut self) {
-        let Some(job) = &self.job else { return };
-        self.result = match job.receiver.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err("The thermal solver stopped unexpectedly.".into()))
-            }
-        };
-        self.job = None;
+    fn inputs(&self, enclosure: BodyId) -> Inputs {
+        let mut watts: Vec<_> = self
+            .watts
+            .iter()
+            .map(|(id, w)| (id.number(), w.to_bits()))
+            .collect();
+        watts.sort_unstable();
+        Inputs {
+            scene: self.scene.clone(),
+            enclosure,
+            watts,
+            numbers: [
+                self.ambient.to_bits(),
+                self.conductivity.to_bits(),
+                self.pcb_conductivity.to_bits(),
+            ],
+            pcb: self.pcb,
+            resolution: self.resolution,
+        }
     }
 
-    fn start(
-        &self,
-        enclosure: BodyId,
-        kernel: &dyn Plop,
-        ctx: &egui::Context,
-    ) -> Result<Job, String> {
+    fn prepare(&self, enclosure: BodyId, kernel: &dyn Plop) -> Result<Work, String> {
         // OCCT and its mesh cache stay on the UI thread, as in Airflow.
         let mut meshes = Vec::with_capacity(self.scene.len());
         let mut watts = vec![0.];
@@ -369,47 +374,52 @@ impl Panel {
             wall_conductivity_w_m_k: self.conductivity,
             steps: convection::MAX_STEPS,
         };
-        let (sender, receiver) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(AtomicU32::new(0));
-        let (worker_stop, worker_progress, context) =
-            (Arc::clone(&stop), Arc::clone(&progress), ctx.clone());
-        std::thread::Builder::new()
-            .name("cascade-heat-field".into())
-            .spawn(move || {
-                let result = grid.voxelize(&meshes, &worker_stop).and_then(|owners| {
-                    settings
-                        .run_with_materials(
-                            &owners,
-                            &watts,
-                            &materials,
-                            &worker_stop,
-                            &worker_progress,
-                        )
-                        .map(|field| ResultField { field, grid })
-                        .map_err(|error| error.to_string())
-                });
-                let _ = sender.send(result);
-                context.request_repaint();
-            })
-            .map_err(|error| format!("Could not start the thermal solver. {error}"))?;
-        Ok(Job {
-            stop,
-            progress,
-            receiver,
+        Ok(Work {
+            grid,
+            meshes,
+            watts,
+            materials,
+            settings,
         })
     }
 }
 
-struct Job {
-    stop: Arc<AtomicBool>,
-    progress: Arc<AtomicU32>,
-    receiver: Receiver<Result<ResultField, String>>,
+/// Everything the background thread needs, built on the UI thread.
+struct Work {
+    grid: Grid,
+    meshes: Vec<TriangleMesh>,
+    watts: Vec<f64>,
+    materials: Vec<Option<f64>>,
+    settings: Settings,
 }
 
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+impl Work {
+    fn run(self, control: &crate::sim_job::Control) -> Result<ResultField, String> {
+        let Self {
+            grid,
+            meshes,
+            watts,
+            materials,
+            settings,
+        } = self;
+        let result = grid
+            .voxelize(&meshes, control.cancel_flag())
+            .and_then(|owners| {
+                settings
+                    .run_with_materials(
+                        &owners,
+                        &watts,
+                        &materials,
+                        control.cancel_flag(),
+                        control.progress_cell(),
+                    )
+                    .map(|field| ResultField { field, grid })
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Err(_) if control.cancelled() => Err(crate::sim_job::CANCELLED.into()),
+            other => other,
+        }
     }
 }
 
@@ -767,26 +777,15 @@ meta 0 1 Heater
         let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();
         let enclosure = scene[0].0;
         let heater = scene[1].0;
-        let mut panel = Panel {
+        let panel = Panel {
             scene,
             watts: HashMap::from([(heater, 1.)]),
             ..Panel::default()
         };
-        panel.job = Some(
-            panel
-                .start(enclosure, &crate::test_engine::kernel(), &egui::Context::default())
-                .unwrap(),
-        );
         let result = panel
-            .job
-            .as_ref()
+            .prepare(enclosure, &crate::test_engine::kernel())
             .unwrap()
-            .receiver
-            // The solve takes seconds alone but tens of seconds when the whole
-            // suite shares the cores, so wait on the job itself with a deadline
-            // that only a real hang can reach.
-            .recv_timeout(Duration::from_secs(600))
-            .unwrap()
+            .run(&crate::sim_job::Control::new(convection::MAX_STEPS))
             .unwrap();
         assert_eq!(result.field.shape, [30, 20, 15]);
         assert!(result.field.converged);
@@ -821,7 +820,6 @@ meta 0 1 Heater
         assert_eq!(probe, Some(hot));
     }
 
-    /// Timing only: `cargo test --release -p cad-view perf_ -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing: run on its own in a release build"]
     fn perf_heat_field_solve_on_an_enclosure() {
@@ -834,11 +832,13 @@ meta 0 1 Heater
             watts: HashMap::from([(heater, 1.)]),
             ..Panel::default()
         };
-        let kernel = crate::plop_seam_tests::kernel();
-        let ctx = egui::Context::default();
+        let kernel = crate::test_engine::kernel();
         crate::perf_timing_tests::report("heat field solve (30x20x15 grid, whole job)", || {
-            let job = panel.start(enclosure, &kernel, &ctx).unwrap();
-            let result = job.receiver.recv_timeout(Duration::from_secs(600)).unwrap().unwrap();
+            let result = panel
+                .prepare(enclosure, &kernel)
+                .unwrap()
+                .run(&crate::sim_job::Control::new(convection::MAX_STEPS))
+                .unwrap();
             assert!(result.field.converged);
         });
     }

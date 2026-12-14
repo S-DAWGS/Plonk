@@ -6,6 +6,7 @@ mod solid;
 pub use printed::{Filament, PrintFailure, PrintSettings};
 pub use solid::{tipping_angle_deg, Material, Orthotropic, Probe, SolidResult, SolidStudy, SurfaceTriangle};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 /// End deflection of a rectangular cantilever under a point load at its tip.
 /// Dimensions are in mm, force in N, and Young's modulus in MPa (N/mm²).
@@ -430,10 +431,25 @@ fn inner(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+/// Error text when a solve is stopped through its cancel flag.
+pub const CANCELLED: &str = "Cancelled";
+
 fn solve(
     matrix: &Sparse,
     load: &[f64],
     fixed: &[bool],
+) -> Result<(Vec<f64>, usize, f64), &'static str> {
+    solve_with(matrix, load, fixed, &AtomicBool::new(false), &AtomicU32::new(0))
+}
+
+/// Same solve, stopping early when `cancel` is set. `progress` rises from 0 to
+/// 1000 (per mille) as the residual falls towards its target.
+fn solve_with(
+    matrix: &Sparse,
+    load: &[f64],
+    fixed: &[bool],
+    cancel: &AtomicBool,
+    progress: &AtomicU32,
 ) -> Result<(Vec<f64>, usize, f64), &'static str> {
     // Jacobi-preconditioned conjugate gradients on the free displacement components.
     let diagonal: Vec<_> = (0..matrix.rows()).map(|i| matrix.diagonal(i)).collect();
@@ -454,6 +470,14 @@ fn solve(
     let load_norm = inner(load, load).sqrt();
     let mut rr = inner(&residual, &direction);
     for iteration in 1..=6000 {
+        if iteration % 8 == 1 {
+            if cancel.load(Relaxed) {
+                return Err(CANCELLED);
+            }
+            // Residual 1 down to 1e-10 maps onto 0 to 1000.
+            let ratio = (inner(&residual, &residual).sqrt() / load_norm).max(1e-10);
+            progress.fetch_max(((-ratio.log10() / 10.).clamp(0., 0.99) * 1000.) as u32, Relaxed);
+        }
         multiply(matrix, &direction, &mut product);
         for (entry, &fixed) in product.iter_mut().zip(fixed) {
             if fixed {
