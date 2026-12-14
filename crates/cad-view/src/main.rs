@@ -1,6 +1,7 @@
 mod align;
 mod animation;
 mod calm;
+mod panel_dock;
 mod ar_export;
 mod benchbrick_plumbing;
 mod board;
@@ -342,6 +343,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut show_inspector = true;
     // Calm mode and Simple/Full detail, saved in ui.txt.
     let mut look = calm::Ui::load(&recovery::application_data());
+    // Where Layers, Inspector and Simulation sit, saved in panels.txt.
+    let mut dock = panel_dock::Layout::load(&recovery::application_data());
+    let mut seen_shown = [true, true];
     let mut modeling = modeling::Modeling::default();
     #[cfg(target_os = "macos")]
     if let Some(error) = finder_setup_error {
@@ -561,6 +565,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::CalmMode => {
                     look.toggle_calm();
                     let _ = look.save(&recovery::application_data());
+                }
+                Menu::ResetPanels => {
+                    dock.reset();
+                    show_layers = true;
+                    show_inspector = true;
                 }
                 Menu::DetailSimple | Menu::DetailFull => {
                     look.detail = if command == Menu::DetailSimple {
@@ -1485,29 +1494,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let studio =
                         (motion.open || fits.open || enclosure_tools.open) && !simulation.open;
                     // The 3D Print workspace has its own side panel.
+                    // Turning a hidden panel on from the menu brings it back where it was.
+                    if show_layers && !seen_shown[0] {
+                        dock.reveal(panel_dock::Panel::Layers);
+                    }
+                    if show_inspector && !seen_shown[1] {
+                        dock.reveal(panel_dock::Panel::Inspector);
+                        dock.reveal(panel_dock::Panel::Simulation);
+                    }
+                    seen_shown = [show_layers, show_inspector];
+                    let side_panel = if simulation.open {
+                        panel_dock::Panel::Simulation
+                    } else {
+                        panel_dock::Panel::Inspector
+                    };
                     if !print_panel.workspace
                         && !look.calm
+                        && !dock.is_hidden(side_panel)
                         && (show_inspector
                             || simulation.open
                             || modeling.active()
                             || studio
                             || animator.open)
                     {
-                        egui::SidePanel::right(if simulation.open {
-                            "simulation-inspector"
-                        } else {
-                            "model-inspector"
-                        })
-                        .default_width(if simulation.open || studio {
-                            275.
-                        } else {
-                            205.
-                        })
-                        .width_range(185. ..=365.)
-                        .resizable(true)
-                        .show_separator_line(false)
-                        .frame(theme::sidebar_frame(ctx))
-                        .show(ctx, |ui| {
+                        panel_dock::show(
+                            ctx,
+                            &mut dock,
+                            side_panel,
+                            if simulation.open || studio { 275. } else { 205. },
+                            185. ..=365.,
+                            theme::sidebar_frame(ctx),
+                            |ui| {
                             if !simulation.open && !animator.open {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.;
@@ -1623,18 +1640,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         scans.inspector(ui, &mut doc, &kernel);
                                     }
                                 });
-                        });
+                            },
+                        );
                     }
                     let old_plane = doc.active_workplane().map(|p| (p.axis(), p.offset()));
                     // 3D Print keeps one slim side panel: no layers list.
-                    if let Some(id) = (look.shows(show_layers) && !print_panel.workspace)
+                    if let Some(id) = (look.shows(show_layers) && !dock.is_hidden(panel_dock::Panel::Layers) && !print_panel.workspace)
                         .then(|| {
-                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
+                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref(), &mut dock)
                         })
                         .flatten()
                     {
                         modeling.cancel();
                         inspector.select_body(&doc, id);
+                    }
+                    if dock.is_changed() && !ctx.input(|i| i.pointer.any_down()) {
+                        let _ = dock.take_changed();
+                        let _ = dock.save(&recovery::application_data());
                     }
                     if let Some(message) = outliner.status.take() {
                         modeling.status = Some(message);

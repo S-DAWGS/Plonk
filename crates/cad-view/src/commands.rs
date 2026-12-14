@@ -431,6 +431,7 @@ const COMMANDS: &[Command] = &[
         "slice prepare preview export printer cura bambu prusa workspace",
     ),
     menu(M::ToggleLayers, "Layers", "outliner sidebar bodies panel left show hide toggle"),
+    menu(M::ResetPanels, "Reset Panel Layout", "panels dock float hide layers inspector sidebar left right restore default"),
     menu(M::ToggleInspector, "Inspector", "properties panel right sizes show hide toggle"),
     menu(M::ToggleTransparency, "Reduce Transparency", "opaque panels accessibility see-through"),
     menu(M::ThemeDark, "Theme: Dark", "colours appearance"),

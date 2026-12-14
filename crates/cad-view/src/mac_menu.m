@@ -104,6 +104,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuDetailSimple = 61,
     PlonkMenuDetailFull = 62,
     PlonkMenuSettings = 63,
+    PlonkMenuResetPanels = 64,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
     PlonkMenuExportPartsReport = 52,
@@ -227,6 +228,7 @@ void cascade_install_menu(void) {
     command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);
     [view addItem:NSMenuItem.separatorItem];
     command(view, @"Calm Mode", @"", 0, PlonkMenuCalmMode);
+    command(view, @"Reset Panel Layout", @"", 0, PlonkMenuResetPanels);
     NSMenu *detail = submenu(view, @"Detail");
     command(detail, @"Simple", @"", 0, PlonkMenuDetailSimple);
     command(detail, @"Full", @"", 0, PlonkMenuDetailFull);
