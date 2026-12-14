@@ -465,6 +465,17 @@ impl Panel {
         Some(limit.worst(softening_verdict(material.name, touching, material.softens_c)))
     }
 
+    /// The last estimate as a saveable sheet; none until it has run.
+    pub(crate) fn sheet(
+        &self,
+        material: &Material,
+        verdict: Option<&crate::sim_hub::Verdict>,
+    ) -> Option<crate::sim_export::Sheet> {
+        let solved = self.solved.as_ref()?;
+        let (estimate, ..) = solved.result.as_ref().ok()?;
+        Some(estimate_sheet(&solved.case, estimate, self.target_c, self.fan_cfm, material, verdict))
+    }
+
     /// Temperature labels on the heat sources in the viewport.
     pub fn draw_labels(&self, ctx: &egui::Context, bounds: egui::Rect, view: crate::camera::View) {
         let painter = ctx
@@ -715,6 +726,47 @@ fn results(
         ));
     }
     ui.weak("Estimate for still room air and simple shapes: expect the rise within about ±30%.");
+}
+
+/// Inputs, results and one row per heat source for "Save results…". The
+/// warm-up curve keeps its own "Save curve as CSV…" button.
+fn estimate_sheet(
+    case: &Enclosure,
+    estimate: &Estimate,
+    limit_c: f64,
+    fan_cfm: f64,
+    material: &Material,
+    verdict: Option<&crate::sim_hub::Verdict>,
+) -> crate::sim_export::Sheet {
+    use crate::sim_export::{num, Sheet};
+    let rows = case
+        .sources
+        .iter()
+        .zip(&estimate.sources_c)
+        .map(|(s, t)| vec![s.name.clone(), num(s.power_w, 2), num(*t, 1)])
+        .collect();
+    let p = estimate.paths;
+    Sheet::new("Heat")
+        .input("Room temperature", case.ambient_c, 1, "°C")
+        .input("Part temperature limit", limit_c, 1, "°C")
+        .input_text("Wall material", material.name)
+        .input("Wall conductivity", material.conductivity_w_mk, 3, "W/m·K")
+        .input("Total power", case.sources.iter().map(|s| s.power_w).sum(), 2, "W")
+        .input("Low vents", case.vents.low_m2 * 1e6, 0, "mm²")
+        .input("High vents", case.vents.high_m2 * 1e6, 0, "mm²")
+        .input("Vent height apart", case.vents.rise_m * 1000., 1, "mm")
+        .input("Fan rated", fan_cfm, 1, "CFM")
+        .input("Wind outside", case.wind_m_s, 2, "m/s")
+        .result("Hottest point", estimate.hottest_c(), 1, "°C")
+        .result("Air inside", estimate.air_c, 1, "°C")
+        .result("Inside wall", estimate.wall_inside_c, 1, "°C")
+        .result("Outside wall", estimate.wall_outside_c, 1, "°C")
+        .result("Air through the box", estimate.airflow_m3_s * 60_000., 2, "L/min")
+        .result("Heat leaving by wall convection", p.convection_w, 2, "W")
+        .result("Heat leaving by infrared", p.radiation_w, 2, "W")
+        .result("Heat leaving by vents and fan", p.airflow_w, 2, "W")
+        .verdict(verdict)
+        .points("Heat sources", &["Part", "Power (W)", "Temperature (°C)"], rows)
 }
 
 /// The warm-up curve as CSV: `time_s`, `time_min`, one column per named
@@ -1083,6 +1135,15 @@ mod tests {
         let (with_fan, _, fan_cool, without_fan) = solve_pair(&case).unwrap();
         assert_eq!(with_fan.sources_c.len(), without_fan.sources_c.len());
         assert!(peak_temperature(&with_fan) < peak_temperature(&without_fan));
+        let material = &crate::print_profile::MATERIALS[0];
+        let verdict = crate::sim_hub::heat_verdict("heater", with_fan.sources_c[0], 60.);
+        let csv = estimate_sheet(&case, &with_fan, 60., 30., material, Some(&verdict)).to_csv("Box, lid");
+        assert!(csv.starts_with("Scene,\"Box, lid\"\r\n"));
+        assert!(csv.contains("Section,Name,Value,Unit\r\n"));
+        assert!(csv.contains("Input,Room temperature,30.0,°C\r\n"));
+        assert!(csv.contains("Result,Hottest point,"));
+        assert!(csv.contains("Verdict,"));
+        assert!(csv.contains("heater,5.00,"));
         let no_fan_case = Enclosure { fan_m3_s: 0., ..case.clone() };
         let no_fan_cool = no_fan_case
             .temperature_curves(no_fan_case.settling_scale_s(), 120)

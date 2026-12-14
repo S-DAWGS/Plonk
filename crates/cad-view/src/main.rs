@@ -73,6 +73,7 @@ mod selection;
 mod shape_tools;
 mod sim_job;
 mod sim_setup;
+mod sim_export;
 mod sim_hub;
 mod sim_trust;
 mod simulation;
@@ -1456,6 +1457,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.
+                    if let Some(request) = simulation.take_png_request() {
+                        let message = sim_export::run_png(&request, ctx, &doc, &camera, |job| render_studio::render(job, &kernel));
+                        simulation.finish_png(message);
+                    }
                     if let Some(job) = render_panel.take_job() {
                         let result = render_studio::render(&job, &kernel);
                         render_panel.finish(ctx, result);
@@ -1576,6 +1581,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         preview_error = None;
                                         simulation.material = print_panel.profile.material;
                                         simulation.stress.set_print_profile(print_panel.profile);
+                                        simulation.set_scene_name(files.scene_name());
                                         simulation.show(ui, &doc, inspector.selected(), &kernel);
                                     } else if animator.open {
                                         mode = Mode::Body;

@@ -371,6 +371,15 @@ Heat Field, Stress and Airflow take a few seconds or more, so they run in the ba
 
 Every tab in **Simulation**, plus **Circuit test**, **Motion Studio** and **Fit Check**, shows a small grey "Assumes:" line under its title. It says in one line what the analysis takes for granted and how far to trust it. Hover the **?** for two or three more lines. The full write-up for each one is in [SIMULATION.md](SIMULATION.md).
 
+## Save simulation results
+
+Every simulation tab with a result has a **Save results…** menu under its verdict line.
+
+- **CSV** saves the inputs, the key results with units, the verdict line, and a table of points where the tab has them (heat sources, heat-field hottest point and probe, stress weak spots, airflow forces, inlet paths). Open it in Numbers or Excel. The file is named like "My box – Heat results.csv".
+- **PNG** saves the current view with a caption (verdict and key results) and a colour key under it. Result colours painted on the part are not in the picture yet.
+
+The heat warm-up curve keeps its own **Save curve as CSV…** button.
+
 ## Inspector groups
 
 The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown. Click **Pin** on a group to keep it showing even when it's empty. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.

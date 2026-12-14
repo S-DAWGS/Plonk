@@ -438,6 +438,14 @@ impl Files {
             .unwrap_or_else(|| self.folder.clone())
     }
 
+    /// The scene's file name without its extension, for default names of saved results.
+    pub fn scene_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map_or("Untitled".into(), |s| s.to_string_lossy().into_owned())
+    }
+
     fn stem(&self) -> String {
         self.path
             .as_ref()

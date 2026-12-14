@@ -730,6 +730,40 @@ impl Panel {
         self.last.as_ref().map(|(case, _)| case.speed)
     }
 
+    /// The last run as a saveable sheet: settings, the air speed and, where
+    /// bodies have their own grid cells, the force on each body at the end.
+    pub(crate) fn sheet(&self, doc: &Document, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, Sheet};
+        let field = self.field.as_ref()?;
+        let (case, scene) = self.last.as_ref()?;
+        let mut sheet = Sheet::new("Airflow")
+            .input("Air speed", case.speed, 3, "m/s")
+            .input("Wind direction (yaw)", case.yaw, 1, "°")
+            .input("Wind pitch", case.pitch, 1, "°")
+            .input("Grid resolution", case.resolution as f64, 0, "")
+            .input("Duration", case.duration, 2, "s")
+            .input_text("Part moving", if case.moving { "yes" } else { "no" })
+            .result("Recorded duration", field.elapsed, 3, "s")
+            .result("Frames", field.sample_times().count() as f64, 0, "")
+            .verdict(verdict);
+        if !field.force_centres.is_empty() {
+            let rows = scene
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| {
+                    let [drag, side, lift] = (field.force_local(i + 1, field.elapsed) * 1e6).to_array();
+                    vec![doc.body_info(*id).name, num(drag, 3), num(side, 3), num(lift, 3)]
+                })
+                .collect();
+            sheet = sheet.points(
+                "Estimated force on each body at the end of the run",
+                &["Body", "Drag (µN)", "Side (µN)", "Lift (µN)"],
+                rows,
+            );
+        }
+        Some(sheet)
+    }
+
     /// One plain line once a run has finished or failed.
     pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
         use crate::sim_hub::{Level, Verdict};
