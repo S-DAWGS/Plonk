@@ -122,6 +122,11 @@ Show me: Enclosure Tools
 
 ## Electronics
 
+### One file for everything
+The schematic now saves inside your scene, next to the 3D design and the board. ⌘S saves all of it, and an older scene brings in its .cassch file by itself.
+Try it: Open the schematic, add a part, then press ⌘S.
+Show me: Electronics: Schematic
+
 ### Guided circuit test
 Press T in a schematic to test it. You see loads per supply, polarity hints for LEDs, and reminders such as chip decoupling.
 Try it: Open a schematic and click Test circuit.

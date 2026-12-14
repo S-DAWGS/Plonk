@@ -780,6 +780,9 @@ pub struct Document {
     /// The circuit board, as the lines of a KiCad `.kicad_pcb` file (see
     /// `cad_pcb::kicad`). Saved with the scene; empty without a board.
     pcb: Vec<String>,
+    /// The schematic, as the lines of a `.cassch` file (see `cad_sch`). Saved
+    /// with the scene; empty without one. The schematic keeps its own undo.
+    schematic: Vec<String>,
     /// Named sizes, what they drive, and sketch constraints, as the app writes
     /// them (bodies as `#n`). Saved with the scene; part of undo.
     params: Vec<String>,
@@ -809,6 +812,7 @@ impl Default for Document {
             sketch_info: Default::default(),
             study: Vec::new(),
             pcb: Vec::new(),
+            schematic: Vec::new(),
             params: Vec::new(),
             animation: Animation::default(),
             undo: Vec::new(),
@@ -911,6 +915,16 @@ impl Document {
     /// Attach a circuit board's KiCad file, or remove it with an empty list.
     pub fn set_pcb(&mut self, lines: Vec<String>) {
         self.pcb = lines;
+    }
+
+    /// The schematic's `.cassch` file, line by line (empty without one).
+    pub fn schematic(&self) -> &[String] {
+        &self.schematic
+    }
+
+    /// Attach a schematic's `.cassch` file, or remove it with an empty list.
+    pub fn set_schematic(&mut self, lines: Vec<String>) {
+        self.schematic = lines;
     }
 
     /// The live body with this [`BodyId::number`].

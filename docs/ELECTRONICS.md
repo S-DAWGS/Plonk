@@ -270,16 +270,31 @@ Press **?** on the sheet for this list.
 | C | Auto colours on or off |
 | + / − / 0 | Zoom in / out / fit |
 | Esc | Cancel, then deselect |
-| ⌘Z ⇧⌘Z ⌘D ⌘S ⌘O | Undo, redo, duplicate, save, open |
+| ⌘Z ⇧⌘Z ⌘D ⌘S ⌘O | Undo, redo, duplicate, save the scene, import a schematic |
 
 ## Files
 
-When you import a KiCad board or open a Plonk schematic, the status line lists any references renamed to fix duplicates or replace question marks.
+Your 3D design, circuit board and schematic all live in one file, the
+`.cadscene`. ⌘S in any workspace saves all three, and autosave, version
+history and save on quit cover the schematic too. The scene shows the
+unsaved dot as soon as you change the schematic.
 
-Schematics save as `.cassch` text files. Turned parts, Used for names and
-wire colours are written only when you use them, so a plain schematic
-still opens in older versions of Plonk. Older versions can't open a
-schematic that uses them.
+Opening an older scene with a schematic file of the same name next to it
+(for example `Lamp.cadscene` and `Lamp.cassch`) brings that schematic in
+once and says so on the status line. Save the scene to keep it inside.
+The old `.cassch` file is left where it is.
+
+In the Schematic toolbar, **Import…** brings in a `.cassch` file and
+**Export…** saves the schematic on its own as a `.cassch` file, for
+sharing. When you import a KiCad board or a Plonk schematic, the status
+line lists any references renamed to fix duplicates or replace question
+marks.
+
+A scene with a schematic inside is saved as format 20; older versions of
+Plonk can't open it. Use Export… to give someone on an older version just
+the schematic. In a `.cassch` file, turned parts, Used for names and wire
+colours are written only when you use them, so a plain schematic still
+opens in older versions.
 
 ## Checking component spacing
 

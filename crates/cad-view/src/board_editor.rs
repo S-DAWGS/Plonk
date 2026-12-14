@@ -136,6 +136,61 @@ impl Workspace {
         }
     }
 
+    /// Show the scene's schematic. Older scenes kept theirs in a `.cassch` file
+    /// of the same name next to the scene: that one is brought in, and the
+    /// returned note says so. The scene then needs saving to keep it.
+    pub(crate) fn use_scene_schematic(
+        &mut self,
+        doc: &mut cad_model::Document,
+        scene: Option<&Path>,
+    ) -> Option<String> {
+        if !doc.schematic().is_empty() {
+            let status = match cad_sch::decode_with_notice(&doc.schematic().join("\n")) {
+                Ok((design, notice)) => {
+                    self.schematic.use_scene(design, notice.as_deref().unwrap_or(""));
+                    return None;
+                }
+                Err(error) => format!("The schematic in this scene could not be read: {error}"),
+            };
+            // Leave the scene's lines alone so nothing is lost.
+            self.schematic.use_scene(cad_sch::Schematic::default(), &status);
+            return Some(status);
+        }
+        let old = scene.map(|path| path.with_extension("cassch")).filter(|path| path.is_file());
+        let Some(old) = old else {
+            self.schematic.use_scene(cad_sch::Schematic::default(), "");
+            return None;
+        };
+        const MAX_SCHEMATIC_BYTES: u64 = 16 * 1024 * 1024;
+        let name = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match cad_io::read_text_limited(&old, MAX_SCHEMATIC_BYTES)
+            .and_then(|text| cad_sch::decode_with_notice(&text))
+        {
+            Ok((design, _)) => {
+                let status = format!("Brought in the schematic from {name}. Save the scene to keep it inside the scene file.");
+                doc.set_schematic(crate::schematic::scene_lines(&design));
+                self.schematic.use_scene(design, &status);
+                Some(status)
+            }
+            Err(error) => {
+                let status = format!("Could not bring in {name}: {error}");
+                self.schematic.use_scene(cad_sch::Schematic::default(), &status);
+                Some(status)
+            }
+        }
+    }
+
+    /// Copy schematic edits into the scene, so ⌘S, autosave and save on quit
+    /// keep them. Returns whether anything changed.
+    pub(crate) fn sync_schematic(&mut self, doc: &mut cad_model::Document) -> bool {
+        let Some(lines) = self.schematic.scene_lines() else {
+            return false;
+        };
+        doc.set_schematic(lines);
+        self.schematic.mark_in_scene();
+        true
+    }
+
     pub(crate) fn reset_scene_board(&mut self, doc: &cad_model::Document) {
         let pcb = crate::board::scene_board(doc).unwrap_or_else(|| Pcb::rectangle(70., 55.));
         self.replace_board(pcb);
@@ -204,11 +259,6 @@ impl Workspace {
         }
     }
 
-    /// The window title in Electronics: the schematic you're working on.
-    pub(crate) fn title(&self) -> String {
-        self.schematic.title()
-    }
-
     pub(crate) fn set_status(&mut self, status: String) {
         self.status = status;
     }
@@ -225,9 +275,14 @@ impl Workspace {
         self.board_dirty().then(|| cad_pcb::kicad::write(&self.pcb))
     }
 
-    pub(crate) fn preserve_on_exit(&self, files: &crate::files::Files, board: Option<String>) {
+    pub(crate) fn preserve_on_exit(
+        &self,
+        files: &crate::files::Files,
+        board: Option<String>,
+        schematic: Option<String>,
+    ) {
         for (extension, contents) in [
-            ("cassch", self.schematic.recovery_contents()),
+            ("cassch", schematic.or_else(|| self.schematic.recovery_contents())),
             ("kicad_pcb", board),
         ] {
             if let Some(contents) = contents {
@@ -1656,6 +1711,48 @@ mod tests {
 
         workspace.edit_command(7);
         assert!(workspace.pcb.footprint("R1").unwrap().lcsc.is_empty());
+    }
+
+    #[test]
+    fn the_schematic_lives_in_the_scene_and_edits_flow_back() {
+        let mut workspace = Workspace::default();
+        let mut doc = cad_model::Document::default();
+        doc.set_schematic(vec!["cassch 1".into(), "symbol R_0805 R1 0 0 10k".into()]);
+        assert_eq!(workspace.use_scene_schematic(&mut doc, None), None);
+        assert_eq!(workspace.schematic.design().symbols[0].reference, "R1");
+        assert!(!workspace.sync_schematic(&mut doc), "opening is not an edit");
+
+        workspace.schematic.design_mut().labels.insert([0, 0], "SIGNAL".into());
+        assert!(workspace.sync_schematic(&mut doc));
+        assert!(doc.schematic().iter().any(|line| line.contains("SIGNAL")));
+        assert!(!workspace.sync_schematic(&mut doc), "copied once per change");
+
+        // Another scene without a schematic starts empty, and stays empty in the file.
+        let mut other = cad_model::Document::default();
+        assert_eq!(workspace.use_scene_schematic(&mut other, None), None);
+        assert!(workspace.schematic.design().symbols.is_empty());
+        assert!(!workspace.sync_schematic(&mut other));
+        assert!(other.schematic().is_empty());
+    }
+
+    #[test]
+    fn an_older_scene_brings_in_its_cassch_file_once() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let scene = scratch.path().join("Lamp.cadscene");
+        let old = scratch.path().join("Lamp.cassch");
+        std::fs::write(&old, "cassch 1\nsymbol R_0805 R7 0 0 220\n").unwrap();
+        let mut workspace = Workspace::default();
+        let mut doc = cad_model::Document::default();
+        let note = workspace.use_scene_schematic(&mut doc, Some(&scene)).unwrap();
+        assert!(note.contains("Lamp.cassch"), "{note}");
+        assert!(doc.schematic().iter().any(|line| line.contains("R7")), "now inside the scene");
+        assert_eq!(workspace.schematic.design().symbols[0].reference, "R7");
+        assert!(old.exists(), "the old file is left alone");
+
+        // Once the scene holds a schematic, the file next to it is ignored.
+        std::fs::write(&old, "cassch 1\nsymbol R_0805 R9 0 0 1k\n").unwrap();
+        assert_eq!(workspace.use_scene_schematic(&mut doc, Some(&scene)), None);
+        assert_eq!(workspace.schematic.design().symbols[0].reference, "R7");
     }
 
     #[test]

@@ -196,11 +196,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut opened = args.next().map(PathBuf::from);
     let mut electronics = board_editor::Workspace::default();
     let mut was_electronics = false;
-    if opened
+    let opened_schematic = opened
         .as_ref()
         .and_then(|p| p.extension())
-        .is_some_and(|ext| ext == "cassch")
-    {
+        .is_some_and(|ext| ext == "cassch");
+    if opened_schematic {
         electronics.open_schematic(opened.take().unwrap());
     }
     if args.next().is_some() {
@@ -241,6 +241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut files = files::Files::new(opened, snapshot_dir.clone(), &doc);
     files.use_diagnostics(diagnostics.clone());
+    let schematic_note = if opened_schematic {
+        None
+    } else {
+        electronics.use_scene_schematic(&mut doc, files.path.as_deref())
+    };
     let mut recovery = files::RecoveryQueue::open(&files);
     let mut recovery_error = None;
     let mut display_mode = DisplayMode::default();
@@ -352,6 +357,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dock = panel_dock::Layout::load(&recovery::application_data());
     let mut seen_shown = [true, true];
     let mut modeling = modeling::Modeling::default();
+    modeling.status = schematic_note;
     #[cfg(target_os = "macos")]
     if let Some(error) = finder_setup_error {
         eprintln!("{error}");
@@ -406,6 +412,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !smoke {
                 if !checked_close {
                     let board = electronics.pcb_recovery_contents();
+                    electronics.sync_schematic(&mut doc);
+                    let schematic = (!doc.schematic().is_empty()).then(|| doc.schematic().join("\n") + "\n");
                     let projected = electronics.sync_board(&mut doc, &kernel);
                     if projected.is_err() {
                         diagnostics.record(Diagnostic::new(Operation::ElectronicsSync, Outcome::Error));
@@ -416,7 +424,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         None
                     };
-                    electronics.preserve_on_exit(&files, separate_board);
+                    let separate_schematic = if saved.is_err() { schematic } else { None };
+                    electronics.preserve_on_exit(&files, separate_board, separate_schematic);
                     if saved.is_err() {
                         diagnostics.record(Diagnostic::new(Operation::Recovery, Outcome::Error));
                     }
@@ -481,9 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 MenuRoute::Roadmap => show_roadmap = true,
                 MenuRoute::WhatsNew => whats_new.open = true,
                 MenuRoute::ElectronicsFile => {
-                    if electronics.tab == Some(board_editor::Tab::Board)
-                        && matches!(command, Menu::Save | Menu::SaveAs)
-                    {
+                    if matches!(command, Menu::Save | Menu::SaveAs) {
+                        // ⌘S saves the scene, with the board and schematic inside.
+                        electronics.sync_schematic(&mut doc);
                         match electronics.sync_board(&mut doc, &kernel) {
                             Ok(_) => {
                                 if let Some(status) = files.save(&doc, command == Menu::SaveAs) {
@@ -1339,6 +1348,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 let frame_start = std::time::Instant::now();
+                // Schematic edits live in the scene, so the unsaved dot, ⌘S,
+                // autosave and save on quit all include them.
+                electronics.sync_schematic(&mut doc);
                 if frame_start >= memory_log_at {
                     memory_log_at = frame_start + std::time::Duration::from_secs(15);
                     diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
@@ -1366,7 +1378,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         menu.show_drill_template(false);
                     }
                     params::publish(&doc);
-                    let new_title = electronics.title();
+                    let new_title = files.title(files.unsaved(&doc));
                     if new_title != title {
                         title = new_title;
                         window.set_title(&title);
@@ -1884,6 +1896,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if recovered_or_opened {
                     advance_scene(&mut scene_generation, &mut pinned_view);
                     electronics.reset_scene_board(&doc);
+                                if let Some(note) = electronics.use_scene_schematic(&mut doc, files.path.as_deref()) {
+                                    modeling.status = Some(note);
+                                }
                     reload_study = true;
                     new_scene = true;
                     scans = scan::Scans::default();
@@ -1996,6 +2011,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if opened {
                                 advance_scene(&mut scene_generation, &mut pinned_view);
                                 electronics.reset_scene_board(&doc);
+                                if let Some(note) = electronics.use_scene_schematic(&mut doc, files.path.as_deref()) {
+                                    modeling.status = Some(note);
+                                }
                                 reload_study = true;
                                 new_scene = true;
                                 scans = scan::Scans::default();
@@ -2541,6 +2559,7 @@ fn confirm_window_close(
     electronics: &mut board_editor::Workspace,
     kernel: &engine_setting::Kernel,
 ) -> bool {
+    electronics.sync_schematic(doc);
     if let Err(error) = electronics.sync_board(doc, kernel) {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

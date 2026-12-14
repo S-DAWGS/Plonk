@@ -161,6 +161,7 @@ struct SceneState {
     params: Vec<String>,
     animation: cad_model::Animation,
     pcb: Vec<String>,
+    schematic: Vec<String>,
 }
 
 impl SceneState {
@@ -177,6 +178,7 @@ impl SceneState {
             params: doc.params().to_vec(),
             animation: doc.animation().clone(),
             pcb: doc.pcb().to_vec(),
+            schematic: doc.schematic().to_vec(),
         }
     }
 
@@ -194,6 +196,7 @@ impl SceneState {
             && self.active_workplane == doc.active_workplane_index()
             && &self.animation == doc.animation()
             && self.pcb == doc.pcb()
+            && self.schematic == doc.schematic()
             && self
                 .body_info
                 .iter()
@@ -1810,6 +1813,28 @@ mod dxf_import_tests {
         assert_eq!(document_save::lock(&path).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         drop(writer);
         assert!(document_save::lock(&path).is_ok());
+    }
+
+    #[test]
+    fn a_schematic_alone_is_saved_inside_the_scene_on_close() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Circuit box.cadscene");
+        let mut doc = Document::default();
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let mut files = Files::new(None, scratch.path().to_owned(), &doc);
+        files.root = scratch.path().join("app-data");
+        files.path = Some(fs::canonicalize(&path).unwrap());
+        files.revision = SceneRevision::at(&path).unwrap();
+        assert!(!files.unsaved(&doc));
+
+        doc.set_schematic(vec!["cassch 1".into(), "symbol R_0805 R1 0 0 10k".into()]);
+        assert!(files.unsaved(&doc), "a schematic edit shows as an unsaved scene change");
+        assert!(files.save_on_quit(&doc).unwrap().is_some());
+        let reopened = cad_io::decode(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reopened.schematic(), doc.schematic());
+        assert!(!scratch.path().join("Circuit box.cassch").exists(), "no second file");
     }
 
     #[test]

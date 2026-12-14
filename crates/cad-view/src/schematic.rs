@@ -1,4 +1,5 @@
-//! The schematic canvas and .cassch file controls.
+//! The schematic canvas. The schematic is saved inside the scene file; .cassch
+//! files are for import and export.
 mod keys;
 
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
@@ -402,23 +403,47 @@ impl Editor {
         match result {
             Ok((path, design, notice, revision)) => {
                 self.revision = Some(revision);
-                self.saved = design.clone();
-                self.references_repaired = notice.is_some();
-                self.design = design;
-                self.multimeter = Multimeter::default();
                 self.path = Some(path);
-                self.undo.clear();
-                self.redo.clear();
-                self.clear_selection();
-                self.tool = Tool::Inspect;
-                self.fit_view();
-                self.status = match notice {
-                    Some(notice) => format!("Schematic opened. {notice}"),
-                    None => "Schematic opened.".into(),
-                };
+                // Imported into the scene: the scene picks it up on the next frame.
+                self.load(design, Schematic::default(), notice, "Schematic imported. Save the scene to keep it.");
             }
             Err(error) => self.status = format!("Could not open schematic. {error}"),
         }
+    }
+
+    /// Show the schematic stored in the scene, with a fresh undo history.
+    pub(crate) fn use_scene(&mut self, design: Schematic, status: &str) {
+        self.path = None;
+        self.revision = None;
+        self.load(design.clone(), design, None, status);
+    }
+
+    fn load(&mut self, design: Schematic, saved: Schematic, notice: Option<String>, status: &str) {
+        self.saved = saved;
+        self.references_repaired = notice.is_some();
+        self.design = design;
+        self.multimeter = Multimeter::default();
+        self.undo.clear();
+        self.redo.clear();
+        self.clear_selection();
+        self.tool = Tool::Inspect;
+        self.fit_view();
+        self.status = match notice {
+            Some(notice) => format!("{status} {notice}"),
+            None => status.into(),
+        };
+    }
+
+    /// Changes since the scene last took a copy, as the scene's `.cassch`
+    /// lines (empty for an empty schematic); none when nothing changed.
+    pub(crate) fn scene_lines(&self) -> Option<Vec<String>> {
+        self.dirty().then(|| scene_lines(&self.design))
+    }
+
+    /// The scene now holds the current schematic.
+    pub(crate) fn mark_in_scene(&mut self) {
+        self.saved = self.design.clone();
+        self.references_repaired = false;
     }
 
     fn fit_view(&mut self) {
@@ -1210,18 +1235,6 @@ impl Editor {
         self.references_repaired || self.design != self.saved
     }
 
-    /// The window title while the schematic shows: its file name, with a
-    /// dot while there are unsaved changes.
-    pub(crate) fn title(&self) -> String {
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map_or("Untitled schematic".into(), |n| n.to_string_lossy().into_owned());
-        let dot = if self.dirty() { " •" } else { "" };
-        format!("{name}{dot} — Plonk")
-    }
-
     pub(crate) fn confirm_close(&mut self, scene: Option<&Path>) -> bool {
         use rfd::{MessageButtons, MessageDialogResult};
         if !self.dirty() {
@@ -1229,7 +1242,7 @@ impl Editor {
         }
         let choice = rfd::MessageDialog::new()
             .set_title("Save changes to the schematic?")
-            .set_description("The schematic is saved separately from your CAD scene.")
+            .set_description("The schematic could not be copied into the scene.")
             .set_buttons(MessageButtons::YesNoCancelCustom(
                 "Save".into(),
                 "Discard".into(),
@@ -1259,10 +1272,10 @@ impl Editor {
     }
 
     fn can_open(&self) -> bool {
-        !self.dirty()
+        self.design == Schematic::default()
             || rfd::MessageDialog::new()
-                .set_title("Replace the current schematic?")
-                .set_description("The schematic has unsaved edits.")
+                .set_title("Replace the schematic in this scene?")
+                .set_description("The imported file takes the place of the schematic you have now.")
                 .set_buttons(rfd::MessageButtons::OkCancel)
                 .show()
                 == rfd::MessageDialogResult::Ok
@@ -1285,21 +1298,10 @@ impl Editor {
         let mut request = Request::Nothing;
         egui::TopBottomPanel::top("schematic-tools").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open…").clicked() {
+                if ui.button("Import…").on_hover_text("Bring in a .cassch schematic file").clicked() {
                     self.open(scene);
                 }
-                if let Some(path) = scene
-                    .map(|path| path.with_extension("cassch"))
-                    .filter(|p| p.is_file() && Some(p) != self.path.as_ref())
-                {
-                    if ui.button("Open scene schematic").clicked() && self.can_open() {
-                        self.use_file(path);
-                    }
-                }
-                if ui.button("Save").clicked() {
-                    self.save(scene, false);
-                }
-                if ui.button("Save as…").clicked() {
+                if ui.button("Export…").on_hover_text("Save the schematic on its own as a .cassch file. ⌘S saves it inside the scene.").clicked() {
                     self.save(scene, true);
                 }
                 if ui.button("Export netlist CSV…").clicked() {
@@ -2540,6 +2542,14 @@ fn led_cathode_marker(symbol: &Symbol) -> Option<[i32; 2]> {
         .then(|| symbol.orient([-3, 0]))
 }
 
+/// A schematic as the scene stores it: its `.cassch` lines, or none when empty.
+pub(crate) fn scene_lines(design: &Schematic) -> Vec<String> {
+    if *design == Schematic::default() {
+        return Vec::new();
+    }
+    cad_sch::encode(design).lines().map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2566,7 +2576,7 @@ mod tests {
         fs::write(&path, text).unwrap();
         let mut editor = Editor::default();
         editor.use_file(path.clone());
-        assert_eq!(editor.status, "Schematic opened. Renamed references: R? → R1.");
+        assert_eq!(editor.status, "Schematic imported. Save the scene to keep it. Renamed references: R? → R1.");
         assert_eq!(editor.design.symbols[0].reference, "R1");
         assert!(editor.dirty());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
@@ -2574,7 +2584,7 @@ mod tests {
         editor.save_to(path.clone()).unwrap();
         assert!(!editor.dirty());
         editor.use_file(path);
-        assert_eq!(editor.status, "Schematic opened.");
+        assert_eq!(editor.status, "Schematic imported. Save the scene to keep it.");
         assert_eq!(editor.design.symbols[0].reference, "R1");
     }
 
@@ -2588,9 +2598,9 @@ mod tests {
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
-        assert_eq!(editor.title(), "Untitled schematic — Plonk");
+        assert!(!editor.dirty());
         editor.design.labels.insert([0, 0], "SIGNAL".into());
-        assert_eq!(editor.title(), "Untitled schematic • — Plonk");
+        assert!(editor.dirty());
         assert!(editor.save_to(path.clone()).is_err());
         assert!(editor.dirty());
         assert!(editor.recovery_contents().is_some());
@@ -2599,7 +2609,7 @@ mod tests {
         let new_path = scratch.path().join("New circuit.cassch");
         editor.save_to(new_path.clone()).unwrap();
         assert!(!editor.dirty());
-        assert_eq!(editor.title(), "New circuit.cassch — Plonk", "the title shows the saved name");
+        assert!(editor.path.as_ref().is_some_and(|p| p.ends_with("New circuit.cassch")), "an export remembers its file");
         assert_eq!(
             cad_sch::decode(&fs::read_to_string(new_path).unwrap()).unwrap(),
             editor.design

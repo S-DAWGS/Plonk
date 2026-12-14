@@ -134,6 +134,8 @@ const PCB: &str = "cadscene 17 mm";
 /// drive, and sketch constraints.
 const V18: &str = "cadscene 18 mm";
 const V19: &str = "cadscene 19 mm";
+/// Version 20 adds `sch |…` lines: the schematic's `.cassch` file, verbatim.
+const V20: &str = "cadscene 20 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -185,9 +187,10 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         Some(PCB) => 17,
         Some(V18) => 18,
         Some(V19) => 19,
+        Some(V20) => 20,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18} or {V19}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18}, {V19} or {V20}"
             ));
         }
     };
@@ -205,6 +208,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     let mut importing: Option<([f64; 18], usize, String)> = None;
     let mut study: Vec<String> = Vec::new();
     let mut pcb: Vec<String> = Vec::new();
+    let mut schematic: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
     let mut keyframes = Vec::new();
     let mut lines = lines.enumerate();
@@ -219,6 +223,17 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
                     rest
                 };
                 pcb.push(rest.to_string());
+                continue;
+            }
+        }
+        if version >= 20 && importing.is_none() {
+            if let Some(rest) = line.trim_start().strip_prefix("sch |") {
+                let rest = if crlf {
+                    rest.strip_suffix('\r').unwrap_or(rest)
+                } else {
+                    rest
+                };
+                schematic.push(rest.to_string());
                 continue;
             }
         }
@@ -722,6 +737,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         .collect();
     doc.set_params(params);
     doc.set_pcb(pcb);
+    doc.set_schematic(schematic);
     for (line, record) in keyframes {
         let error = || format!("line {line}: expected keyframe BODY TIME_MS X Y Z RX RY RZ");
         let mut fields = record.split_whitespace();
@@ -1079,7 +1095,9 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if doc.bodies().iter().any(Body::is_mesh) {
+    let header = if !doc.schematic().is_empty() {
+        V20
+    } else if doc.bodies().iter().any(Body::is_mesh) {
         V19
     } else if !doc.params().is_empty() || rest.lines().any(|line| line.starts_with("thread ")) {
         V18
@@ -1198,6 +1216,9 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
     // Bodies by position in the file; lines about deleted bodies are left out.
     for line in doc.pcb() {
         writeln!(out, "pcb |{line}")?;
+    }
+    for line in doc.schematic() {
+        writeln!(out, "sch |{line}")?;
     }
     for line in doc.params() {
         let by_position = map_bodies(line, |n| {
@@ -1335,7 +1356,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 20 mm").is_err());
+        assert!(decode("cadscene 21 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -1474,6 +1495,33 @@ mod tests {
         // Tabs, trailing spaces and CRLF survive inside an LF scene.
         assert_eq!(back.pcb(), board);
         assert_eq!(back.bodies().len(), 1);
+    }
+
+    #[test]
+    fn a_schematic_rides_along_in_version_20() {
+        let mut doc = decode("cadscene 17 mm\nbox 0 0 0 10 10 10\n").unwrap();
+        doc.set_pcb(vec!["(kicad_pcb".to_string(), ")".to_string()]);
+        let schematic = vec![
+            "cassch 1".to_string(),
+            "symbol R_0805 R1 0 0  10k ".to_string(),
+            "wire 0 0 10 0".to_string(),
+        ];
+        doc.set_schematic(schematic.clone());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with("cadscene 20 mm\n"), "{text}");
+        assert!(text.contains("\nsch |symbol R_0805 R1 0 0  10k \n"), "{text}");
+        let back = decode(&text).unwrap();
+        // Spacing survives, and the board and body are still there.
+        assert_eq!(back.schematic(), schematic);
+        assert_eq!(back.pcb(), doc.pcb());
+        assert_eq!(back.bodies().len(), 1);
+        // Without a schematic the scene keeps its older header.
+        doc.set_schematic(Vec::new());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        assert!(String::from_utf8(text).unwrap().starts_with("cadscene 17 mm\n"));
     }
 
     #[test]
