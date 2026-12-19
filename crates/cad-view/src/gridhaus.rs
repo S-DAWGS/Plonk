@@ -355,6 +355,7 @@ pub fn rebuild(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn template() -> Document {
     let p = parts(Sizes {
         w: 120.,

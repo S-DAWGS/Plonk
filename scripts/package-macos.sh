@@ -24,7 +24,9 @@ for size in 16 32 128 256 512; do
     sips -z "$double" "$double" "$icon" --out "$retina" >/dev/null
   fi
 done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+if ! iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"; then
+  python3 scripts/make-icns.py "$iconset" "$app/Contents/Resources/AppIcon.icns"
+fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
