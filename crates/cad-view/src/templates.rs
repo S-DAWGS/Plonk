@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::mpsc::{self, Receiver, TryRecvError}};
 
 /// A template scene and the details shown in the gallery.
 pub struct Entry {
@@ -47,20 +47,50 @@ pub fn folder() -> Option<PathBuf> {
 pub struct Gallery {
     open: bool,
     entries: Vec<Entry>,
+    scan: Option<Receiver<Vec<Entry>>>,
 }
 
 impl Gallery {
-    /// Refresh the available templates and open the picker.
+    /// Refresh the available templates without decoding scenes on the window thread.
     pub fn open(&mut self) {
-        self.entries = folder().map(|dir| list(&dir)).unwrap_or_default();
+        self.open_in(folder());
+    }
+
+    fn open_in(&mut self, dir: Option<PathBuf>) {
         self.open = true;
+        self.entries.clear();
+        self.scan = dir.map(|dir| {
+            let (send, receive) = mpsc::channel();
+            std::thread::spawn(move || { let _ = send.send(list(&dir)); });
+            receive
+        });
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        match scan.try_recv() {
+            Ok(entries) => {
+                self.entries = entries;
+                self.scan = None;
+            }
+            Err(TryRecvError::Disconnected) => self.scan = None,
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
     /// Draw the picker and return the selected scene path.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<PathBuf> {
+        if !self.open { return None; }
+        self.poll_scan();
+        if self.scan.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         let mut selected = None;
         egui::Window::new("New from Template").open(&mut self.open).show(ctx, |ui| {
-            if self.entries.is_empty() {
+            if self.scan.is_some() {
+                ui.spinner();
+                ui.label("Looking for templates…");
+            } else if self.entries.is_empty() {
                 ui.label("No templates found in templates/");
             }
             for entry in &self.entries {
@@ -114,6 +144,26 @@ mod tests {
         let entries = list(&dir);
         assert_eq!(entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Zed"]);
         assert_eq!(entries[0].description, "Description Alpha");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gallery_scans_in_background_and_handles_missing_folder() {
+        let dir = temp();
+        std::fs::create_dir(&dir).unwrap();
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        doc.set_params(vec!["template | Sample | A sample".into()]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        std::fs::write(dir.join("sample.cadscene"), bytes).unwrap();
+        let mut gallery = Gallery::default();
+        gallery.open_in(Some(dir.clone()));
+        let entries = gallery.scan.take().unwrap().recv().unwrap();
+        assert_eq!(entries[0].title, "Sample");
+        gallery.open_in(Some(dir.join("missing")));
+        let entries = gallery.scan.take().unwrap().recv().unwrap();
+        assert!(entries.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
