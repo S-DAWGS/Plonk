@@ -95,6 +95,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn measure_dimension_change() {
+        let mut sync_times = Vec::new();
+        let mut dispatch_times = Vec::new();
+        let mut ready_times = Vec::new();
+        for _ in 0..3 {
+            let mut doc = gridhaus::template();
+            let mut params = Params::read(&doc);
+            params.set_ui("width", 240.);
+            let kernel = cad_occt::OcctKernel::default();
+            let start = Instant::now();
+            params.commit(&mut doc, &kernel, "Width").unwrap();
+            sync_times.push(start.elapsed().as_secs_f64() * 1000.);
+
+            let mut doc = gridhaus::template();
+            let start = Instant::now();
+            let job = Job::start(&doc, params, "Width".into(), Engine::default()).unwrap();
+            dispatch_times.push(start.elapsed().as_secs_f64() * 1000.);
+            let (parts, _) = finish(&job).unwrap();
+            job.apply(&mut doc, parts).unwrap();
+            ready_times.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        for (label, mut times) in [("sync", sync_times), ("dispatch", dispatch_times), ("ready", ready_times)] {
+            times.sort_by(f64::total_cmp);
+            eprintln!("{label}_median_ms={:.2}", times[1]);
+        }
+    }
+
+    #[test]
     fn background_change_is_one_undo_step() {
         let mut doc = gridhaus::template();
         let old = doc.bodies().to_vec();
