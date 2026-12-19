@@ -66,6 +66,9 @@ fn shade(normal: vec3<f32>, curved: bool) -> vec3<f32> {
     let xy = (q.xy - camera.pan_scale.xy) * shrink * camera.pan_scale.zw;
 
     var color = shade((camera.model * vec4<f32>(normal, 0.0)).xyz, curved == 1u);
+    if camera.depth.w > 0.5 && camera.style.y < 0.5 && position.y < camera.depth.z {
+        color = vec3<f32>(0.72, 0.45, 0.16) * (0.65 + 0.25 * abs(normal.z));
+    }
     let which = f32(face);
     if which == camera.style.z {
         color = color * 1.12 + vec3<f32>(0.035);

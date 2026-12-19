@@ -687,6 +687,7 @@ enum Edit {
         before: Vec<String>,
         after: Vec<String>,
     },
+    Animation { before: Animation, after: Animation },
     /// The circuit board's file changed (see `Document::replace_board`).
     Pcb {
         before: Vec<String>,
@@ -830,6 +831,71 @@ impl Document {
             0 => {}
             1 => self.commit(edits.pop().unwrap()),
             _ => self.commit(Edit::Group(edits)),
+        }
+        Ok(())
+    }
+
+    /// Replace a template's bodies and animation tracks together as one undo step.
+    /// Existing IDs are retained where possible. Other bodies are left alone.
+    pub fn change_template_assembly(
+        &mut self,
+        lines: Vec<String>,
+        existing: &[BodyId],
+        parts: Vec<(String, Body, Vec<AnimationKey>)>,
+    ) -> Result<(), &'static str> {
+        let mut unique = std::collections::HashSet::new();
+        for &id in existing {
+            if self.index_of(id).is_none() || !unique.insert(id) {
+                return Err("A template body is missing or duplicated");
+            }
+        }
+        let mut edits = Vec::new();
+        if lines != self.params {
+            edits.push(Edit::Params { before: self.params.clone(), after: lines });
+        }
+        let mut animation = self.animation.clone();
+        for &id in existing {
+            for key in self.animation.keys(id) {
+                animation.remove(id, key.time_ms);
+            }
+        }
+        let mut names = Vec::new();
+        for (i, (name, body, keys)) in parts.into_iter().enumerate() {
+            let id = if let Some(&id) = existing.get(i) {
+                let index = self.index_of(id).unwrap();
+                if self.bodies[index] != body {
+                    edits.push(Edit::Resize(id, self.bodies[index].clone(), body));
+                }
+                id
+            } else {
+                let id = BodyId(self.next_id);
+                self.next_id += 1;
+                edits.push(Edit::Add(id, body));
+                id
+            };
+            for key in keys {
+                animation.set(id, key)?;
+            }
+            names.push((id, name));
+        }
+        for &id in existing.iter().skip(names.len()) {
+            let index = self.index_of(id).unwrap();
+            edits.push(Edit::Delete {
+                id,
+                body: self.bodies[index].clone(),
+                next: self.id_at(index + 1),
+            });
+        }
+        if animation != self.animation {
+            edits.push(Edit::Animation { before: self.animation.clone(), after: animation });
+        }
+        if !edits.is_empty() {
+            self.commit(Edit::Group(edits));
+            for (id, name) in names {
+                let mut info = self.body_info(id);
+                info.name = name;
+                self.set_body_info(id, info);
+            }
         }
         Ok(())
     }
@@ -1393,6 +1459,7 @@ impl Document {
             Edit::RemoveCurves(removed) if removed.len() == 1 => "Delete sketch curve".into(),
             Edit::RemoveCurves(removed) => format!("Delete {} sketch curves", removed.len()),
             Edit::ReplaceCurve { .. } => "Edit sketch".into(),
+            Edit::Animation { .. } => "Animation".into(),
             Edit::Study { .. } => "Motion and fit setup".into(),
             Edit::Params { .. } => "Parameters".into(),
             Edit::Pcb { .. } => "Circuit board".into(),
@@ -1461,6 +1528,7 @@ impl Document {
                     self.curve_sketch.remove(index);
                 }
             }
+            Edit::Animation { after, .. } => self.animation = after.clone(),
             Edit::Study { after, .. } => self.study = after.clone(),
             Edit::Params { after, .. } => self.params = after.clone(),
             Edit::Pcb { after, .. } => self.pcb = after.clone(),
@@ -1511,6 +1579,7 @@ impl Document {
                 self.bodies.insert(index, body.clone());
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
+            Edit::Animation { before, .. } => self.animation = before.clone(),
             Edit::Study { before, .. } => self.study = before.clone(),
             Edit::Params { before, .. } => self.params = before.clone(),
             Edit::Pcb { before, .. } => self.pcb = before.clone(),

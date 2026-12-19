@@ -191,6 +191,13 @@ impl Editor {
 
     pub fn ui(&mut self, ui: &mut Ui, doc: &mut Document, selected: Option<BodyId>) {
         ui.heading("Animate");
+        if crate::gridhaus::is_gridhaus(doc) {
+            ui.label("GRIDHAUS open cycle · 1 s out, 1 s back");
+            if ui.button("Play open cycle").clicked() {
+                self.seek(0);
+                self.toggle_play(doc, ui.input(|i| i.time));
+            }
+        }
         let Some(id) = selected else {
             ui.label("Pick a body to animate.");
             return;

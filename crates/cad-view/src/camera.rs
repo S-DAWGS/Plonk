@@ -54,6 +54,8 @@ pub struct ShownBody {
     pub hovered: Option<FaceId>,
     /// Selected face, tinted amber.
     pub selected_face: Option<FaceId>,
+    /// Local Y limit for the brass pull on a GRIDHAUS drawer.
+    pub brass_before_y: Option<f32>,
 }
 
 /// Everything the viewport draws in one frame.
@@ -176,8 +178,9 @@ impl Projection {
                 view,
                 hovered,
                 selected_face,
+                brass_before_y,
             } = body;
-            for (face, triangle) in mesh.cpu_triangles(view, hovered, self.clay) {
+            for (face, triangle) in mesh.cpu_triangles(view, hovered, self.clay, brass_before_y) {
                 self.owners.push((id, face));
                 self.vertices.extend(triangle);
             }
@@ -658,6 +661,7 @@ pub fn project_scene_styled<'a>(
                 .filter(|(body, _)| *body == id)
                 .map(|(_, face)| face),
             selected_face: None,
+            brass_before_y: None,
         });
     }
     projection

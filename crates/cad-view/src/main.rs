@@ -15,6 +15,7 @@ mod exploded;
 mod engine_setting;
 mod files;
 mod templates;
+mod gridhaus;
 mod fit_check;
 mod flow;
 mod history;
@@ -2117,6 +2118,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     display_mode == DisplayMode::Clay,
                 );
+                if gridhaus::is_gridhaus(&doc) {
+                    for body in &mut points.bodies {
+                        body.brass_before_y = gridhaus::brass_limit(&doc, body.id);
+                    }
+                }
                 if modeling.grid {
                     let active = doc
                         .active_workplane()

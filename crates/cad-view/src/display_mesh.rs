@@ -203,6 +203,7 @@ impl DisplayMesh {
         view: View,
         hovered: Option<FaceId>,
         clay: bool,
+        brass_before_y: Option<f32>,
     ) -> impl Iterator<Item = (FaceId, [[f32; 6]; 3])> + '_ {
         let palette = [2, 3, 4, 5].map(|i| Vec3::from(crate::theme::colours::active().linear(i)));
         let corners = self.corners.chunks_exact(3).zip(&self.triangles);
@@ -223,6 +224,9 @@ impl DisplayMesh {
                         clay,
                         &palette,
                     );
+                    if !clay && brass_before_y.is_some_and(|y| corner.position[1] < y) {
+                        color = Vec3::new(0.72, 0.45, 0.16) * (0.65 + 0.25 * corner.normal[2].abs());
+                    }
                     if hovered == Some(face) {
                         color = color * 1.12 + Vec3::splat(0.035);
                     }

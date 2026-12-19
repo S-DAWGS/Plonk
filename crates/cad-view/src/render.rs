@@ -309,6 +309,10 @@ impl BodyPass {
                 let mut camera = body.view.uniform();
                 let face = |f: Option<cad_model::FaceId>| f.map_or(-1., |f| f.0 as f32);
                 camera.style[1] = f32::from(u8::from(scene.clay));
+                if let Some(y) = body.brass_before_y {
+                    camera.depth[2] = y;
+                    camera.depth[3] = 1.;
+                }
                 if let Some([r, g, b]) = colour {
                     camera.colours[..4].fill([r, g, b, 1.]);
                     camera.style[1] = 0.;

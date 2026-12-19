@@ -367,6 +367,9 @@ impl Params {
 
     /// Save these parameters, rebuilding every body they drive, as one undo step.
     pub fn commit(&self, doc: &mut Document, kernel: &OcctKernel, step_name: &str) -> Result<(), String> {
+        if crate::gridhaus::is_gridhaus(doc) {
+            return crate::gridhaus::rebuild(self, doc, kernel, step_name);
+        }
         let bodies = self.rebuilt(doc, kernel)?;
         let before = doc.history_depth();
         doc.change_params(self.lines(), bodies)?;
@@ -652,6 +655,23 @@ impl Panel {
         ui.add_space(8.);
         let mut changed = None;
         for item in params.ui.clone() {
+            if crate::gridhaus::is_gridhaus(doc) && item.name == "pull" {
+                let mut selected = params.ui_value("pull").unwrap_or(0.) as usize;
+                ui.label(&item.label);
+                egui::ComboBox::from_id_source("gridhaus-pull")
+                    .selected_text(["Scoop", "Bar", "None"][selected.min(2)])
+                    .show_ui(ui, |ui| {
+                        for (i, label) in ["Scoop", "Bar", "None"].into_iter().enumerate() {
+                            ui.selectable_value(&mut selected, i, label);
+                        }
+                    });
+                if selected as f64 != params.ui_value("pull").unwrap_or(0.) {
+                    let mut updated = params.clone();
+                    updated.set_ui("pull", selected as f64);
+                    changed = Some((updated, "Change drawer pull".into()));
+                }
+                continue;
+            }
             ui.label(&item.label).on_hover_text(&item.help);
             ui.horizontal(|ui| {
                 let mut value = match &self.editing {

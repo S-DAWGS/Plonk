@@ -5,6 +5,8 @@ target_dir=${CARGO_TARGET_DIR:-target}
 app="$target_dir/release/Plonk.app"
 "${CARGO:-$HOME/.cargo/bin/cargo}" build --release --locked --target-dir "$target_dir" -p cad-view
 mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/Resources/templates"
+cp templates/*.cadscene "$app/Contents/Resources/templates/"
 cp "$target_dir/release/cad-view" "$app/Contents/MacOS/cad-view"
 # Package the reviewed Dock icon. See docs/macos-icon.md.
 icon=assets/plonk-app-icon.png
