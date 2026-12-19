@@ -255,17 +255,16 @@ fn starter_template_parts_export_nonempty_stl_with_triangles() {
 }
 
 #[test]
-fn starter_template_tests_do_not_modify_the_files_and_gallery_lists_both() {
+fn starter_template_tests_do_not_modify_the_files_and_gallery_lists_templates() {
     let before = sources()
         .into_iter()
         .map(|(n, b, _)| (n, b))
         .collect::<Vec<_>>();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates");
     let entries = templates::list(&root);
-    assert_eq!(entries.len(), 2);
     assert_eq!(
         entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
-        ["Mounting plate", "Open box"]
+        ["GRIDHAUS drawer cell", "Mounting plate", "Open box"]
     );
     for (name, bytes) in before {
         assert_eq!(
