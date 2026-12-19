@@ -932,7 +932,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !response.consumed {
                         if let Some((x, y)) = cursor {
                             let pos = clip((x, y));
-                            if !animator.open && !simulation.open && !print_panel.workspace
+                            if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace
                                 && matches!(mode, Mode::Body | Mode::Face) {
                                 if let Some((id, _)) = camera::pick(&displayed, pos) {
                                     if template_motion.toggle(&doc, id, std::time::Instant::now()) {
