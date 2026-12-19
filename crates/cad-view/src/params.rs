@@ -550,6 +550,24 @@ impl Panel {
         self.grid_job.is_some() || self.linked_job.is_some()
     }
 
+    fn start_change(&mut self, doc: &Document, params: Params, name: String, kernel: &OcctKernel) {
+        if self.template_busy() {
+            self.error = Some("A size update is already running.".into());
+            return;
+        }
+        if crate::gridhaus::is_gridhaus(doc) {
+            match crate::template_jobs::Job::start(doc, params, name, kernel.engine()) {
+                Ok(job) => { self.grid_job = Some(job); self.error = None; }
+                Err(error) => self.error = Some(error),
+            }
+        } else {
+            match crate::template_jobs::LinkedJob::start(doc, params, name, kernel.engine()) {
+                Ok(job) => { self.linked_job = Some(job); self.error = None; }
+                Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
     pub fn poll_template(&mut self, doc: &mut Document) -> (Option<crate::template_meshes::Prepared>, Option<String>) {
         if let Some(result) = self.linked_job.as_ref().and_then(|job| job.poll()) {
             let job = self.linked_job.take().unwrap();
@@ -628,10 +646,11 @@ impl Panel {
         pending.filter(|(pending_name, _)| pending_name == name).map_or(current, |(_, params)| params)
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
-        let mut params = Params::read(doc);
+        let params = Params::read(doc);
         if let Some(template) = params.template.clone() {
             self.template_ui(ui, doc, kernel, &params, template);
         }
+        if self.template_busy() { return; }
         ui.label(
             RichText::new("Named sizes. Type a name or a sum (wall*2) in any number box, or link a History step to one so it follows.")
                 .weak(),
@@ -706,15 +725,8 @@ impl Panel {
             }
         });
         if let Some((p, step)) = change {
-            match p.commit(doc, kernel, &step) {
-                Ok(()) => {
-                    self.error = None;
-                    params = p;
-                }
-                Err(e) => self.error = Some(e),
-            }
+            self.start_change(doc, p, step, kernel);
         }
-        let _ = params;
         if let Some(e) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
@@ -794,10 +806,7 @@ impl Panel {
         }
         if let Some((updated, name)) = changed {
             self.pending = None;
-            match crate::template_jobs::LinkedJob::start(doc, updated, name, kernel.engine()) {
-                Ok(job) => { self.linked_job = Some(job); self.error = None; }
-                Err(error) => self.error = Some(error),
-            }
+            self.start_change(doc, updated, name, kernel);
         }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::RED, error);
