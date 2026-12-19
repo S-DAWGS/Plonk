@@ -2,10 +2,7 @@
 use crate::{animation, camera::View};
 use cad_model::{AnimationKey, AnimationPose, Body, BodyId, Document, Point};
 use glam::{DMat3, DQuat, DVec3, EulerRot};
-use std::{
-    collections::HashMap,
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Motion {
@@ -113,20 +110,27 @@ fn track(doc: &Document, id: BodyId, body: &Body) -> Option<(Vec<AnimationKey>, 
             .copied()
             .take_while(|key| key.time_ms <= 1000)
             .collect();
-        let open = crate::params::Params::read(doc).value("open").unwrap_or(0.);
-        // Invert smoothstep to start at the saved position without a jump.
-        let (mut lo, mut hi) = (0., 1.);
-        for _ in 0..24 {
-            let t = (lo + hi) * 0.5;
-            if t * t * (3. - 2. * t) < open {
-                lo = t;
-            } else {
-                hi = t;
-            }
-        }
-        return Some((keys, (lo + hi) * 0.5));
+        // The saved solid is already at its selected opening. Find the point
+        // on the sampled track whose translation relative to that solid is zero.
+        let initial = zero_translation_time(&keys).unwrap_or(0.);
+        return Some((keys, initial));
     }
     None
+}
+
+fn zero_translation_time(keys: &[AnimationKey]) -> Option<f64> {
+    if let Some(key) = keys.iter().find(|key| key.pose.offset[1].abs() < 1e-9) {
+        return Some(f64::from(key.time_ms) / 1000.);
+    }
+    keys.windows(2).find_map(|pair| {
+        let [a, b] = pair else { return None };
+        let (y0, y1) = (a.pose.offset[1], b.pose.offset[1]);
+        if y0 * y1 >= 0. {
+            return None;
+        }
+        let fraction = -y0 / (y1 - y0);
+        Some((f64::from(a.time_ms) + fraction * f64::from(b.time_ms - a.time_ms)) / 1000.)
+    })
 }
 
 struct Transition {
@@ -281,6 +285,25 @@ mod tests {
         let c = DVec3::new(10., 0., 0.);
         let transformed_hinge = c + DVec3::from_array(pose.offset) + r * -c;
         assert!(transformed_hinge.length() < 1e-9);
+    }
+
+    #[test]
+    fn saved_drawer_position_starts_without_a_jump() {
+        let doc = crate::gridhaus::template();
+        let id = doc.id_at(1).unwrap();
+        let mut keys: Vec<_> = doc
+            .animation()
+            .keys(id)
+            .iter()
+            .copied()
+            .take_while(|key| key.time_ms <= 1000)
+            .collect();
+        for key in &mut keys {
+            key.pose.offset[1] += 0.37 * 134.;
+        }
+        let time = zero_translation_time(&keys).unwrap();
+        let pose = animation::pose_at(&keys, (time * 1000.).round() as u32);
+        assert!(pose.offset[1].abs() < 0.15, "offset {}", pose.offset[1]);
     }
 
     #[test]
