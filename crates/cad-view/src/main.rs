@@ -15,6 +15,7 @@ mod exploded;
 mod engine_setting;
 mod files;
 mod templates;
+mod template_meshes;
 mod gridhaus;
 mod fit_check;
 mod flow;
@@ -99,6 +100,7 @@ enum AppEvent {
     #[cfg(target_os = "macos")]
     FinderOpen(PathBuf),
     StlLoaded(u64, mesh_import::LoadedBatch),
+    TemplateReady(u64, u64, PathBuf, Result<template_meshes::Prepared, String>),
 }
 
 #[cfg(target_os = "macos")]
@@ -246,6 +248,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut recent_to_open = None;
     let mut gallery = templates::Gallery::default();
     let mut template_to_open: Option<std::path::PathBuf> = None;
+    let mut template_ticket = 0u64;
+    let mut template_meshes = template_meshes::TemplateMeshes::default();
     let mut show_template_sizes = false;
     // Where each File → Open Autosave item points, in menu order.
     #[cfg(target_os = "macos")]
@@ -573,6 +577,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             modeling.cancel();
             modeling.status = Some(scans.import_paths(&paths, &mut doc, &mut camera));
             show_inspector = true;
+            window.request_redraw();
+            return;
+        }
+        if let Event::UserEvent(AppEvent::TemplateReady(ticket, scene, path, result)) = event {
+            if ticket == template_ticket && scene == scene_generation {
+                match result {
+                    Ok(meshes) => {
+                        template_meshes.install(meshes);
+                        template_to_open = Some(path);
+                    }
+                    Err(error) => modeling.status = Some(format!("Couldn't prepare template: {error}")),
+                }
+            }
             window.request_redraw();
             return;
         }
@@ -1518,7 +1535,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         inspector.select_body(&doc, id);
                     }
                     if let Some(path) = gallery.show(ctx) {
-                        template_to_open = Some(path);
+                        template_ticket = template_ticket.wrapping_add(1);
+                        let ticket = template_ticket;
+                        let scene = scene_generation;
+                        let engine = kernel.engine();
+                        let proxy = native_events.clone();
+                        modeling.status = Some("Preparing template…".into());
+                        std::thread::spawn(move || {
+                            let result = template_meshes::prepare(&path, engine);
+                            let _ = proxy.send_event(AppEvent::TemplateReady(ticket, scene, path, result));
+                        });
                     }
                     if let Some(message) = outliner.status.take() {
                         modeling.status = Some(message);
@@ -1690,6 +1716,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         modeling.status = status;
                     }
                     show_template_sizes = opened;
+                    if !opened { template_meshes.clear(); }
                     opened
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
@@ -1720,6 +1747,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
+                    if !show_template_sizes {
+                        template_meshes.clear();
+                    }
                     scene_generation = scene_generation.wrapping_add(1);
                     electronics.reset_scene_board(&doc);
                     reload_study = true;
@@ -2095,7 +2125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The viewport asks Plop's engine interface for meshes.
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),
-                    &cad_plop::Shown(&kernel),
+                    &cad_plop::Shown(&template_meshes.with_kernel(&kernel)),
                     &mut display_meshes,
                     |id| {
                         if exploded.open {
