@@ -420,6 +420,46 @@ mod tests {
     use cad_model::Body;
 
     #[test]
+    #[ignore]
+    fn measure_gridhaus_times() {
+        use std::time::Instant;
+        let mut opens = Vec::new();
+        let mut changes = Vec::new();
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let kernel = cad_occt::OcctKernel::default();
+            let start = Instant::now();
+            let mut doc = cad_io::decode(include_str!("../../../templates/gridhaus-drawer.cadscene")).unwrap();
+            for body in doc.bodies() {
+                kernel.evaluate(body).as_ref().as_ref().unwrap();
+            }
+            opens.push(start.elapsed().as_secs_f64() * 1000.);
+            let mut params = crate::params::Params::read(&doc);
+            params.set_ui("open", 0.5);
+            let start = Instant::now();
+            params.commit(&mut doc, &kernel, "Measure open amount").unwrap();
+            changes.push(start.elapsed().as_secs_f64() * 1000.);
+            let mut editor = Editor { open: true, ..Default::default() };
+            let view = View::new(doc.bodies(), &Default::default(), 1.);
+            for frame in 0..60 {
+                let start = Instant::now();
+                editor.seek(frame * 33);
+                for (id, body) in doc.ids().zip(doc.bodies()) {
+                    std::hint::black_box(editor.model_view(view, &doc, id));
+                    std::hint::black_box(kernel.evaluate(body));
+                }
+                frames.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len()/2]
+        };
+        eprintln!("open_ms={:.3} open_slider_ms={:.3} animation_cpu_frame_ms={:.3}",
+            median(opens), median(changes), median(frames));
+    }
+
+    #[test]
     fn halfway_pose_uses_shortest_rotation_and_holds_endpoints() {
         let keys = [
             AnimationKey {

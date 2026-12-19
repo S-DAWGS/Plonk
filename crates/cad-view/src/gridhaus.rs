@@ -370,6 +370,32 @@ pub fn rebuild(
     {
         return Err("A GRIDHAUS part is missing or renamed. Restore its original name to resize the template.".into());
     }
+    // Opening is a rigid translation. Keep the carcass and its cached mesh intact.
+    let current = crate::params::Params::read(doc);
+    let mut same = current.clone();
+    same.set_ui("open", s.open);
+    if same.lines() == params.lines() {
+        let old_open = current.value("open").unwrap_or(0.);
+        let delta = -0.67 * s.d * (s.open - old_open);
+        let mut assembly = Vec::new();
+        for &id in &ids {
+            let body = &doc.bodies()[doc.index_of(id).unwrap()];
+            let label = doc.body_info(id).name;
+            let mut keys = doc.animation().keys(id).to_vec();
+            let body = if label.starts_with("GRIDHAUS drawer ") {
+                for key in &mut keys {
+                    key.pose.offset[1] -= delta;
+                }
+                kernel.translated(body, [0., delta, 0.])?
+            } else {
+                body.clone()
+            };
+            assembly.push((label, body, keys));
+        }
+        doc.change_template_assembly(params.lines(), &ids, assembly).map_err(str::to_owned)?;
+        doc.name_last_step(name);
+        return Ok(());
+    }
     let parts = parts(s);
     for (name, body, _) in &parts {
         kernel
@@ -475,6 +501,27 @@ mod tests {
         assert_eq!(doc.bodies().len(), 2);
         assert!(doc.undo());
         assert_eq!(doc.bodies().len(), 4);
+    }
+
+    #[test]
+    fn opening_reuses_solids_and_preserves_export_bounds() {
+        let kernel = cad_occt::OcctKernel::default();
+        let mut doc = template();
+        let drawer = &doc.bodies()[1];
+        let before = kernel.evaluate(drawer);
+        let before = before.as_ref().as_ref().unwrap().facts.clone();
+        let cuts = kernel.booleans();
+        let mut params = crate::params::Params::read(&doc);
+        params.set_ui("open", 0.5);
+        params.commit(&mut doc, &kernel, "Open drawer").unwrap();
+        let after = kernel.evaluate(&doc.bodies()[1]);
+        let after = &after.as_ref().as_ref().unwrap().facts;
+        assert_eq!(kernel.booleans(), cuts);
+        assert!((after.volume - before.volume).abs() < 1e-6);
+        assert!((after.lower[1] - before.lower[1] + 67.).abs() < 1e-6);
+        assert!((after.upper[1] - before.upper[1] + 67.).abs() < 1e-6);
+        assert!(doc.undo());
+        assert!(doc.redo());
     }
 
     #[test]
