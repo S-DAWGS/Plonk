@@ -288,6 +288,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn measure_motion_preview_cpu() {
+        use crate::camera::Camera;
+        use std::hint::black_box;
+        let doc = crate::gridhaus::template();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.6);
+        let id = doc.id_at(1).unwrap();
+        let mut player = Player::default();
+        let start = Instant::now();
+        assert!(player.toggle(&doc, id, start));
+        let timer = Instant::now();
+        for _ in 0..1000 {
+            for frame in 0..60 {
+                let now = start + Duration::from_millis(frame * 1000 / 60);
+                for body in doc.ids() {
+                    black_box(player.view(view, &doc, body, now));
+                }
+            }
+        }
+        let per_frame = timer.elapsed().as_secs_f64() * 1000. / 60_000.;
+        eprintln!("CPU pose transforms for {} bodies: {per_frame:.4} ms/frame", doc.ids().count());
+    }
+
+    #[test]
     fn saved_drawer_position_starts_without_a_jump() {
         let doc = crate::gridhaus::template();
         let id = doc.id_at(1).unwrap();
