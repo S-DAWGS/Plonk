@@ -30,6 +30,11 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     }).collect()
 }
 
+fn matches_query(entry: &Entry, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    entry.title.to_lowercase().contains(&query) || entry.description.to_lowercase().contains(&query)
+}
+
 /// Find the bundled templates folder or a development folder.
 pub fn folder() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
@@ -48,6 +53,7 @@ pub struct Gallery {
     open: bool,
     entries: Vec<Entry>,
     scan: Option<Receiver<Vec<Entry>>>,
+    query: String,
 }
 
 impl Gallery {
@@ -59,6 +65,7 @@ impl Gallery {
     fn open_in(&mut self, dir: Option<PathBuf>) {
         self.open = true;
         self.entries.clear();
+        self.query.clear();
         self.scan = dir.map(|dir| {
             let (send, receive) = mpsc::channel();
             std::thread::spawn(move || { let _ = send.send(list(&dir)); });
@@ -93,14 +100,25 @@ impl Gallery {
             } else if self.entries.is_empty() {
                 ui.label("No templates found in templates/");
             }
-            for entry in &self.entries {
-                ui.group(|ui| {
-                    ui.heading(&entry.title);
-                    ui.label(&entry.description);
-                    if ui.button("Open").clicked() {
-                        selected = Some(entry.path.clone());
+            if !self.entries.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search templates"));
+                    if ui.small_button("Clear").clicked() { self.query.clear(); }
+                });
+                let mut matches = 0;
+                egui::ScrollArea::vertical().max_height(400.).show(ui, |ui| {
+                    for entry in self.entries.iter().filter(|entry| matches_query(entry, &self.query)) {
+                        matches += 1;
+                        ui.group(|ui| {
+                            ui.heading(&entry.title);
+                            ui.label(&entry.description);
+                            if ui.button("Open").clicked() {
+                                selected = Some(entry.path.clone());
+                            }
+                        });
                     }
                 });
+                if matches == 0 { ui.label("No templates match your search."); }
             }
         });
         if selected.is_some() { self.open = false; }
@@ -145,6 +163,16 @@ mod tests {
         assert_eq!(entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Zed"]);
         assert_eq!(entries[0].description, "Description Alpha");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_matches_title_and_description_without_case_sensitivity() {
+        let entry = Entry { path: "door.cadscene".into(), title: "Hinged door".into(),
+            description: "A swinging panel".into() };
+        assert!(matches_query(&entry, " DOOR "));
+        assert!(matches_query(&entry, "SWING"));
+        assert!(matches_query(&entry, ""));
+        assert!(!matches_query(&entry, "drawer"));
     }
 
     #[test]
