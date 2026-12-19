@@ -156,6 +156,35 @@ pub fn parts(s: Sizes) -> Vec<Part> {
         BooleanOp::Subtract,
         xz([6., -1., 6.], w - 12., h - 12., 3., d - 5.),
     );
+    // Round the back-to-wall seam inside the cell, then soften the exposed rims.
+    let contour = |x: f64, y: f64, z: f64, width: f64, height: f64| {
+        let shape = xz([x, y, z], width, height, 3., 1.);
+        shape
+            .profile()
+            .unwrap()
+            .0
+            .curves
+            .iter()
+            .map(|c| [c.at(0.), c.at(1.), c.at(0.5)])
+            .collect::<Vec<_>>()
+    };
+    carcass = carcass
+        .with_feature(Feature::Round {
+            edges: contour(6., d - 6., 6., w - 12., h - 12.),
+            size: 3.,
+            bevel: false,
+        })
+        .unwrap();
+    let mut rims = contour(0., 0., 0., w, h);
+    rims.extend(contour(0., d, 0., w, h));
+    rims.extend(contour(6., 0., 6., w - 12., h - 12.));
+    carcass = carcass
+        .with_feature(Feature::Round {
+            edges: rims,
+            size: 0.6,
+            bevel: false,
+        })
+        .unwrap();
     // Blind magnet ports, 4.2 mm deep from each outside face.
     for row in 0..(h / 80.).round() as usize {
         let z = row as f64 * 80. + 40.;
