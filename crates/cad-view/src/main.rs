@@ -102,7 +102,7 @@ enum AppEvent {
     #[cfg(target_os = "macos")]
     FinderOpen(PathBuf),
     StlLoaded(u64, mesh_import::LoadedBatch),
-    TemplateReady(u64, u64, PathBuf, Result<template_meshes::Prepared, String>),
+    TemplateReady(u64, u64, PathBuf, Result<template_meshes::PreparedScene, String>),
 }
 
 #[cfg(target_os = "macos")]
@@ -249,7 +249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_menu = None;
     let mut recent_to_open = None;
     let mut gallery = templates::Gallery::default();
-    let mut template_to_open: Option<std::path::PathBuf> = None;
+    let mut template_to_open: Option<(PathBuf, Document, template_meshes::Prepared)> = None;
     let mut template_ticket = 0u64;
     let mut template_meshes = template_meshes::TemplateMeshes::default();
     let mut template_motion = template_motion::Player::default();
@@ -586,9 +586,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Event::UserEvent(AppEvent::TemplateReady(ticket, scene, path, result)) = event {
             if ticket == template_ticket && scene == scene_generation {
                 match result {
-                    Ok(meshes) => {
-                        template_meshes.install(meshes);
-                        template_to_open = Some(path);
+                    Ok((doc, meshes)) => {
+                        template_to_open = Some((path, doc, meshes));
                     }
                     Err(error) => modeling.status = Some(format!("Couldn't prepare template: {error}")),
                 }
@@ -1565,7 +1564,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let proxy = native_events.clone();
                         modeling.status = Some("Preparing template…".into());
                         std::thread::spawn(move || {
-                            let result = template_meshes::prepare(&path, engine);
+                            let result = template_meshes::prepare_scene(&path, engine);
                             let _ = proxy.send_event(AppEvent::TemplateReady(ticket, scene, path, result));
                         });
                     }
@@ -1733,8 +1732,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                     false
-                } else if let Some(path) = template_to_open.take() {
-                    let (opened, status) = files.open_copy(&mut doc, &path);
+                } else if let Some((path, prepared, meshes)) = template_to_open.take() {
+                    let (opened, status) = files.open_prepared_copy(&mut doc, &path, prepared);
+                    if opened { template_meshes.install(meshes); }
                     if status.is_some() {
                         modeling.status = status;
                     }

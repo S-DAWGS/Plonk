@@ -478,7 +478,16 @@ impl Files {
         }
     }
 
+    #[cfg(test)]
     pub fn open_copy(&mut self, doc: &mut Document, path: &Path) -> (bool, Option<String>) {
+        match document_save::open_scene(path) {
+            Ok((opened, _)) => self.open_prepared_copy(doc, path, opened),
+            Err(error) => (false, Some(format!("Couldn't open {}: {error}", path.display()))),
+        }
+    }
+
+    /// Open the same scene that was used to prepare the preview meshes.
+    pub fn open_prepared_copy(&mut self, doc: &mut Document, path: &Path, opened: Document) -> (bool, Option<String>) {
         if self.unsaved(doc) {
             let discard = rfd::MessageDialog::new()
                 .set_title("Discard unsaved changes?")
@@ -489,26 +498,19 @@ impl Files {
                 return (false, None);
             }
         }
-        let loaded = document_save::open_scene(path);
-        match loaded {
-            Ok((opened, _revision)) => {
-                let title = crate::params::Params::read(&opened)
-                    .template
-                    .map(|info| info.title)
-                    .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|| path.display().to_string());
-                *doc = opened;
-                self.path = None;
-                self.revision = None;
-                self.saved = SceneState::capture(&Document::default());
-                self.recovered = false;
-                self.autosave_at = None;
-                self.autosave_status = AutosaveStatus::Clean;
-                self.discard_backup();
-                (true, Some(format!("New from template: {title}")))
-            }
-            Err(error) => (false, Some(format!("Couldn't open {}: {error}", path.display()))),
-        }
+        let title = crate::params::Params::read(&opened)
+            .template.map(|info| info.title)
+            .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| path.display().to_string());
+        *doc = opened;
+        self.path = None;
+        self.revision = None;
+        self.saved = SceneState::capture(&Document::default());
+        self.recovered = false;
+        self.autosave_at = None;
+        self.autosave_status = AutosaveStatus::Clean;
+        self.discard_backup();
+        (true, Some(format!("New from template: {title}")))
     }
 
     /// Save to the current file, or ask where when there is none (or `ask` is set).

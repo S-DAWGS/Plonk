@@ -1,20 +1,27 @@
 //! Prepare template meshes away from the window thread. Exact solids remain in
 //! the normal kernel and are evaluated on demand for editing and export.
-use cad_model::{Body, Mesh};
+use cad_model::{Body, Document, Mesh};
 use cad_plop::{Engine, Plop};
 use std::rc::Rc;
 
 pub type Prepared = Vec<(Body, Mesh)>;
 
-pub fn prepare(path: &std::path::Path, engine: Engine) -> Result<Prepared, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let doc = cad_io::decode(&text)?;
+pub type PreparedScene = (Document, Prepared);
+
+pub fn prepare_scene(path: &std::path::Path, engine: Engine) -> Result<PreparedScene, String> {
+    let (doc, _) = crate::document_save::open_scene(path)?;
     let kernel = cad_occt::OcctKernel::with_engine(engine);
-    doc.bodies().iter().map(|body| {
+    let meshes = doc.bodies().iter().map(|body| {
         let shape = kernel.evaluate(body);
         let shape = shape.as_ref().as_ref().map_err(Clone::clone)?;
         Ok((body.clone(), (*shape.mesh.mesh).clone()))
-    }).collect()
+    }).collect::<Result<Prepared, String>>()?;
+    Ok((doc, meshes))
+}
+
+#[cfg(test)]
+fn prepare(path: &std::path::Path, engine: Engine) -> Result<Prepared, String> {
+    prepare_scene(path, engine).map(|(_, meshes)| meshes)
 }
 
 #[derive(Default)]
@@ -86,6 +93,21 @@ mod tests {
         eprintln!("dispatch_ms={:.3} ready_ms={:.3} cached_lookup_ms={:.4}",
             dispatch.as_secs_f64()*1000., complete.as_secs_f64()*1000.,
             start.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn prepared_scene_and_meshes_share_one_file_snapshot() {
+        let path = std::env::temp_dir().join(format!("plonk-prepared-{}.cadscene", std::process::id()));
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let (prepared, meshes) = prepare_scene(&path, Engine::default()).unwrap();
+        std::fs::write(&path, "changed after preparation").unwrap();
+        assert_eq!(prepared.bodies(), doc.bodies());
+        assert_eq!(meshes[0].0, prepared.bodies()[0]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
