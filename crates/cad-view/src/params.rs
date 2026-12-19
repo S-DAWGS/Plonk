@@ -25,6 +25,7 @@ use cad_model::{Body, BodyId, Document};
 use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -44,8 +45,6 @@ pub enum Unit {
     Count,
 }
 
-// The Template panel calls these; drop this once it does.
-#[allow(dead_code)]
 impl Unit {
     fn parse(word: &str) -> Option<Self> {
         Some(match word {
@@ -101,8 +100,6 @@ pub struct UiParam {
     pub help: String,
 }
 
-// The Template panel calls these; drop this once it does.
-#[allow(dead_code)]
 impl UiParam {
     /// `shown` kept between `min` and `max`, snapped to the nearest step.
     pub fn clamp(&self, shown: f64) -> f64 {
@@ -540,17 +537,26 @@ pub struct Panel {
     /// A value being typed, applied on Enter or leaving the box.
     editing: Option<(String, f64)>,
     error: Option<String>,
+    live: Option<LiveEdit>,
+    last_update: Option<Instant>,
+    pending: Option<(String, Params)>,
 }
 
 impl Panel {
+    fn slider_finish_params<'a>(name: &str, current: &'a Params, pending: Option<&'a (String, Params)>) -> &'a Params {
+        pending.filter(|(pending_name, _)| pending_name == name).map_or(current, |(_, params)| params)
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
         let mut params = Params::read(doc);
+        if let Some(template) = params.template.clone() {
+            self.template_ui(ui, doc, kernel, &params, template);
+        }
         ui.label(
             RichText::new("Named sizes. Type a name or a sum (wall*2) in any number box, or link a History step to one so it follows.")
                 .weak(),
         );
         let mut change: Option<(Params, String)> = None;
-        egui::Grid::new("params").num_columns(3).spacing([6., 4.]).show(ui, |ui| {
+        let mut show_parameters = |ui: &mut egui::Ui| egui::Grid::new("params").num_columns(3).spacing([6., 4.]).show(ui, |ui| {
             for (name, value) in params.values.clone() {
                 ui.label(RichText::new(&name).monospace());
                 let mut shown = match &self.editing {
@@ -595,6 +601,12 @@ impl Panel {
                 ui.end_row();
             }
         });
+        if params.template.is_some() {
+            egui::CollapsingHeader::new("Advanced: all sizes")
+                .show(ui, show_parameters);
+        } else {
+            show_parameters(ui);
+        }
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("name").desired_width(70.));
             ui.add(egui::DragValue::new(&mut self.new_value).speed(0.05).custom_parser(parse));
@@ -626,11 +638,174 @@ impl Panel {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
     }
+
+    fn template_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        kernel: &OcctKernel,
+        params: &Params,
+        template: TemplateInfo,
+    ) {
+        ui.heading(template.title);
+        ui.label(template.description);
+        ui.add_space(8.);
+        let mut changed = None;
+        for item in params.ui.clone() {
+            ui.label(&item.label).on_hover_text(&item.help);
+            ui.horizontal(|ui| {
+                let mut value = match &self.editing {
+                    Some((name, value)) if *name == item.name => *value,
+                    _ => Self::slider_finish_params(&item.name, params, self.pending.as_ref())
+                        .ui_value(&item.name).unwrap_or(item.default),
+                };
+                let slider = ui
+                    .add_sized(
+                        [ui.available_width() - 100., ui.spacing().interact_size.y],
+                        egui::Slider::new(&mut value, item.min..=item.max)
+                            .step_by(item.step.max(0.001))
+                            .show_value(false),
+                    )
+                    .on_hover_text(&item.help);
+                let number = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .clamp_range(item.min..=item.max)
+                        .speed(item.step.max(0.01))
+                        .suffix(if item.unit == Unit::Count {
+                            String::new()
+                        } else {
+                            format!(" {}", item.unit.suffix())
+                        }),
+                );
+                if slider.drag_started() {
+                    self.live = Some(LiveEdit::begin(doc));
+                    self.last_update = None;
+                    self.pending = None;
+                }
+                if slider.changed() {
+                    let mut updated = params.clone();
+                    value = updated.set_ui(&item.name, value).unwrap_or(value);
+                    if slider.dragged() {
+                        self.pending = Some((item.name.clone(), updated.clone()));
+                        let now = Instant::now();
+                        if due(self.last_update, now) || slider.drag_stopped() {
+                            if let Some(live) = &mut self.live {
+                                match live.update(&updated, doc, kernel) {
+                                    Ok(()) => {
+                                        self.error = None;
+                                        publish(doc);
+                                    }
+                                    Err(error) => self.error = Some(error),
+                                }
+                            }
+                            if !slider.drag_stopped() {
+                                self.pending = None;
+                            }
+                            self.last_update = Some(now);
+                        } else if let Some(last) = self.last_update {
+                            ui.ctx().request_repaint_after(
+                                Duration::from_millis(150).saturating_sub(now.duration_since(last)),
+                            );
+                        }
+                    } else if self.live.is_none() {
+                        changed = Some((updated, template_step_name(&item.label, value, item.unit)));
+                    }
+                }
+                if slider.drag_stopped() {
+                    if let Some(live) = self.live.take() {
+                        let mut updated = Self::slider_finish_params(&item.name, params, self.pending.as_ref()).clone();
+                        updated.set_ui(&item.name, value);
+                        let name = template_step_name(&item.label, value, item.unit);
+                        match live.finish(&updated, doc, kernel, &name) {
+                            Ok(()) => {
+                                self.error = None;
+                                publish(doc);
+                            }
+                            Err(error) => self.error = Some(error),
+                        }
+                        self.pending = None;
+                    }
+                }
+                if number.changed() {
+                    let mut updated = params.clone();
+                    value = updated.set_ui(&item.name, value).unwrap_or(value);
+                    self.editing = Some((item.name.clone(), value));
+                }
+                if number.lost_focus() || number.drag_stopped() {
+                    if let Some((name, value)) = self
+                        .editing
+                        .take()
+                        .filter(|(name, _)| *name == item.name)
+                    {
+                        let mut updated = params.clone();
+                        updated.set_ui(&name, value);
+                        changed = Some((
+                            updated,
+                            template_step_name(&item.label, value, item.unit),
+                        ));
+                    }
+                }
+            });
+            if self.live.is_some() {
+                if let Some((name, pending)) = &self.pending {
+                    if *name == item.name {
+                        let now = Instant::now();
+                        if due(self.last_update, now) {
+                            if let Some(live) = &mut self.live {
+                                match live.update(pending, doc, kernel) {
+                                    Ok(()) => {
+                                        self.error = None;
+                                        publish(doc);
+                                    }
+                                    Err(error) => self.error = Some(error),
+                                }
+                            }
+                            self.pending = None;
+                            self.last_update = Some(now);
+                        } else if let Some(last) = self.last_update {
+                            ui.ctx().request_repaint_after(
+                                Duration::from_millis(150).saturating_sub(now.duration_since(last)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if ui.button("Reset").clicked() {
+            let mut reset = params.clone();
+            reset.reset();
+            changed = Some((reset, "Reset template sizes".into()));
+        }
+        if let Some((updated, name)) = changed {
+            match updated.commit(doc, kernel, &name) {
+                Ok(()) => {
+                    self.error = None;
+                    publish(doc);
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(Color32::RED, error);
+        }
+    }
+}
+
+fn due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
 }
 
 fn trimmed(v: f64) -> String {
     let t = format!("{v:.6}");
     t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn template_step_name(label: &str, value: f64, unit: Unit) -> String {
+    if unit == Unit::Count {
+        format!("{label} = {}", trimmed(value))
+    } else {
+        format!("{label} = {} {}", trimmed(value), unit.suffix())
+    }
 }
 
 /// The History panel's link menu for one step: link it to a parameter (its
@@ -832,6 +1007,57 @@ mod tests {
             Feature::Fillet { radius, .. } => radius,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn update_throttle_is_due_only_after_150_milliseconds() {
+        let now = Instant::now();
+        assert!(due(None, now));
+        assert!(!due(Some(now), now + Duration::from_millis(149)));
+        assert!(due(Some(now), now + Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn pending_slider_value_is_used_when_drag_finishes() {
+        let (doc, _) = rounded_block();
+        let current = Params::read(&doc);
+        let mut pending = current.clone();
+        pending.set_ui("round", 4.);
+        let entry = ("round".to_owned(), pending);
+        assert_eq!(Panel::slider_finish_params("round", &current, Some(&entry)).ui_value("round"), Some(4.));
+        assert_eq!(Panel::slider_finish_params("other", &current, Some(&entry)).ui_value("round"), Some(2.));
+    }
+
+    #[test]
+    fn a_drag_with_pending_updates_finishes_at_the_final_value_in_one_step() {
+        let (mut doc, kernel) = rounded_block();
+        let depth = doc.history_depth();
+        let mut drag = LiveEdit::begin(&doc);
+        let mut pending = Params::read(&doc);
+        pending.set_ui("round", 2.5);
+        drag.update(&pending, &mut doc, &kernel).unwrap();
+        for value in [3., 3.5, 4.] {
+            pending.set_ui("round", value);
+        }
+        drag.update(&pending, &mut doc, &kernel).unwrap();
+        drag.finish(&pending, &mut doc, &kernel, "Corner = 4 mm").unwrap();
+        assert_eq!(radius(&doc), 4.);
+        assert_eq!(doc.history_depth(), depth + 1);
+        assert!(doc.undo());
+        assert_eq!(radius(&doc), 2.);
+    }
+
+    #[test]
+    fn a_number_box_style_commit_is_one_undo_step() {
+        let (mut doc, kernel) = rounded_block();
+        let depth = doc.history_depth();
+        let mut params = Params::read(&doc);
+        params.set_ui("round", 3.5);
+        params.commit(&mut doc, &kernel, "Corner = 3.5 mm").unwrap();
+        assert_eq!(radius(&doc), 3.5);
+        assert_eq!(doc.history_depth(), depth + 1);
+        assert!(doc.undo());
+        assert_eq!(radius(&doc), 2.);
     }
 
     #[test]

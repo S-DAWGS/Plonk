@@ -544,6 +544,8 @@ pub enum Request {
     /// Keep the scene as a named version (⌥⌘S).
     SaveVersion,
     Open,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    NewFromTemplate,
     Save,
     SaveAs,
     ExportStl,
