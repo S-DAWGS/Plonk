@@ -165,6 +165,7 @@ impl Modeling {
                         #[cfg(not(target_os = "macos"))]
                         ui.menu_button("File", |ui| {
                             for (label, action) in [
+                                ("New from Template…", Request::NewFromTemplate),
                                 ("Open…", Request::Open),
                                 ("Save", Request::Save),
                                 ("Save As…", Request::SaveAs),

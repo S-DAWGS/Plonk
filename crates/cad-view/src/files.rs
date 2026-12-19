@@ -478,6 +478,39 @@ impl Files {
         }
     }
 
+    pub fn open_copy(&mut self, doc: &mut Document, path: &Path) -> (bool, Option<String>) {
+        if self.unsaved(doc) {
+            let discard = rfd::MessageDialog::new()
+                .set_title("Discard unsaved changes?")
+                .set_description("This model has changes that aren't saved. Open another file anyway?")
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show();
+            if discard != rfd::MessageDialogResult::Ok {
+                return (false, None);
+            }
+        }
+        let loaded = document_save::open_scene(path);
+        match loaded {
+            Ok((opened, _revision)) => {
+                let title = crate::params::Params::read(&opened)
+                    .template
+                    .map(|info| info.title)
+                    .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| path.display().to_string());
+                *doc = opened;
+                self.path = None;
+                self.revision = None;
+                self.saved = SceneState::capture(&Document::default());
+                self.recovered = false;
+                self.autosave_at = None;
+                self.autosave_status = AutosaveStatus::Clean;
+                self.discard_backup();
+                (true, Some(format!("New from template: {title}")))
+            }
+            Err(error) => (false, Some(format!("Couldn't open {}: {error}", path.display()))),
+        }
+    }
+
     /// Save to the current file, or ask where when there is none (or `ask` is set).
     pub fn save(&mut self, doc: &Document, ask: bool) -> Option<String> {
         let path = match (&self.path, ask) {
@@ -894,7 +927,7 @@ fn visible_export_volume(doc: &Document, kernel: &OcctKernel) -> Result<f64, Str
     }
 }
 
-fn prepare_visible_stl(
+pub(crate) fn prepare_visible_stl(
     doc: &Document,
     kernel: &OcctKernel,
 ) -> Result<(Vec<u8>, cad_io::StlCheck, f64), String> {
@@ -986,6 +1019,37 @@ fn import_dxf_text(
 #[cfg(test)]
 mod dxf_import_tests {
     use super::*;
+
+    #[test]
+    fn opening_a_template_makes_an_untitled_copy_without_changing_the_file() {
+        let dir = std::env::temp_dir().join(format!("template-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("template.cadscene");
+        let mut template = Document::default();
+        template.add(Body::new([0.; 3], [5.; 3]).unwrap());
+        template.set_params(vec![
+            "template | Test plate | A test template".into(),
+            "value width 50".into(),
+            "ui width 2 10 1 mm 5 | Width".into(),
+        ]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&template, &mut bytes).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let original_bytes = fs::read(&path).unwrap();
+        let mut doc = Document::default();
+        let mut files = Files::new(None, dir.clone(), &doc);
+        files.root = dir.join("app-data");
+        let (opened, status) = files.open_copy(&mut doc, &path);
+
+        assert!(opened, "{status:?}");
+        assert_eq!(files.path, None);
+        assert!(files.unsaved(&doc));
+        assert_eq!(crate::params::Params::read(&doc).values, [("width".into(), 50.)]);
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn file_mesh_exports_exclude_hidden_and_hidden_layer_bodies() {

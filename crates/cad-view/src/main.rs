@@ -14,6 +14,7 @@ mod enclosure;
 mod exploded;
 mod engine_setting;
 mod files;
+mod templates;
 mod fit_check;
 mod flow;
 mod history;
@@ -30,6 +31,8 @@ mod sketch_solid;
 mod toolbox;
 mod constraints;
 mod params;
+#[cfg(test)]
+mod starter_templates;
 mod calibration;
 mod orient;
 mod text;
@@ -240,6 +243,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
+    let mut gallery = templates::Gallery::default();
+    let mut template_to_open: Option<std::path::PathBuf> = None;
+    let mut show_template_sizes = false;
     // Where each File → Open Autosave item points, in menu order.
     #[cfg(target_os = "macos")]
     let mut autosave_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -611,6 +617,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let request = match action {
+                FileCommand::NewFromTemplate => {
+                    gallery.open();
+                    window.request_redraw();
+                    None
+                }
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
@@ -1505,6 +1516,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         modeling.cancel();
                         inspector.select_body(&doc, id);
                     }
+                    if let Some(path) = gallery.show(ctx) {
+                        template_to_open = Some(path);
+                    }
                     if let Some(message) = outliner.status.take() {
                         modeling.status = Some(message);
                     }
@@ -1669,6 +1683,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                     false
+                } else if let Some(path) = template_to_open.take() {
+                    let (opened, status) = files.open_copy(&mut doc, &path);
+                    if status.is_some() {
+                        modeling.status = status;
+                    }
+                    show_template_sizes = opened;
+                    opened
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
                     if status.is_some() {
@@ -1709,6 +1730,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     outliner = outliner::Outliner::default();
                     simulation = simulation::Panel::default();
                     window.request_redraw();
+                }
+                if std::mem::take(&mut show_template_sizes) {
+                    outliner.tab = outliner::Tab::Params;
+                    show_layers = true;
                 }
                 if let Some(action) = selected_command {
                     if let Action::Display(mode) = action {
@@ -1806,6 +1831,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 simulation.stress = stress::Panel::default();
                             }
                             message
+                        }
+                        Request::NewFromTemplate => {
+                            gallery.open();
+                            None
                         }
                         Request::ExplodedView => {
                             modeling.cancel();

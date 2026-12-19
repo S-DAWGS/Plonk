@@ -1,0 +1,15 @@
+cadscene 18 mm
+extrude-rect 0 0 0 60 40 30
+round fillet 6 0 0 0 0 0 30 0 0 15 60 0 0 60 0 30 60 0 15 0 40 0 0 40 30 0 40 15 60 40 0 60 40 30 60 40 15
+push 30 20 0 0 0 -1 10
+shell 30 20 30 0 0 1 2
+param template | Open box | A 60 x 40 mm open-top box. Pick the height, wall thickness and corner rounding.
+param value corner 6
+param value wall 2
+param value extra 10
+param link corner #0 step 0
+param link extra #0 step 1
+param link wall #0 step 2
+param ui corner 5 15 0.5 mm 6 | Corner rounding | Rounder corners are kinder to hands and print more cleanly
+param ui wall 1.2 4 0.2 mm 2 | Wall thickness | Thicker walls are stronger; 2 mm prints well
+param ui extra 1 40 1 mm 10 | Extra height | Added to the 30 mm box
