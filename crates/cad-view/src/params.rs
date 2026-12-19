@@ -25,7 +25,6 @@ use cad_model::{Body, BodyId, Document};
 use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -332,7 +331,7 @@ impl Params {
     }
 
     /// The bodies whose linked steps don't match their parameters, rebuilt.
-    fn rebuilt(&self, doc: &Document, kernel: &OcctKernel) -> Result<Vec<(BodyId, Body)>, String> {
+    pub(crate) fn rebuilt(&self, doc: &Document, kernel: &OcctKernel) -> Result<Vec<(BodyId, Body)>, String> {
         let mut out = Vec::new();
         for id in doc.ids() {
             let links: Vec<&Link> = self.links.iter().filter(|l| l.body == id.number()).collect();
@@ -540,19 +539,29 @@ pub struct Panel {
     /// A value being typed, applied on Enter or leaving the box.
     editing: Option<(String, f64)>,
     error: Option<String>,
-    live: Option<LiveEdit>,
-    last_update: Option<Instant>,
     pending: Option<(String, Params)>,
     grid_draft: Option<Params>,
     grid_job: Option<crate::template_jobs::Job>,
+    linked_job: Option<crate::template_jobs::LinkedJob>,
 }
 
 impl Panel {
     pub fn template_busy(&self) -> bool {
-        self.grid_job.is_some()
+        self.grid_job.is_some() || self.linked_job.is_some()
     }
 
     pub fn poll_template(&mut self, doc: &mut Document) -> (Option<crate::template_meshes::Prepared>, Option<String>) {
+        if let Some(result) = self.linked_job.as_ref().and_then(|job| job.poll()) {
+            let job = self.linked_job.take().unwrap();
+            self.pending = None;
+            return match result.and_then(|(bodies, meshes)| {
+                job.apply(doc, bodies)?;
+                Ok(meshes)
+            }) {
+                Ok(meshes) => { publish(doc); (Some(meshes), None) }
+                Err(error) => (None, Some(error)),
+            };
+        }
         let Some(result) = self.grid_job.as_ref().and_then(|job| job.poll()) else {
             return (None, None);
         };
@@ -729,25 +738,12 @@ impl Panel {
             }
             return;
         }
+        if self.template_busy() {
+            ui.label("Building updated parts…");
+            return;
+        }
         let mut changed = None;
-        for item in params.ui.clone() {
-            if crate::gridhaus::is_gridhaus(doc) && item.name == "pull" {
-                let mut selected = params.ui_value("pull").unwrap_or(0.) as usize;
-                ui.label(&item.label);
-                egui::ComboBox::from_id_source("gridhaus-pull")
-                    .selected_text(["Scoop", "Bar", "None"][selected.min(2)])
-                    .show_ui(ui, |ui| {
-                        for (i, label) in ["Scoop", "Bar", "None"].into_iter().enumerate() {
-                            ui.selectable_value(&mut selected, i, label);
-                        }
-                    });
-                if selected as f64 != params.ui_value("pull").unwrap_or(0.) {
-                    let mut updated = params.clone();
-                    updated.set_ui("pull", selected as f64);
-                    changed = Some((updated, "Change drawer pull".into()));
-                }
-                continue;
-            }
+        for item in &params.ui {
             ui.label(&item.label).on_hover_text(&item.help);
             ui.horizontal(|ui| {
                 let mut value = match &self.editing {
@@ -755,117 +751,41 @@ impl Panel {
                     _ => Self::slider_finish_params(&item.name, params, self.pending.as_ref())
                         .ui_value(&item.name).unwrap_or(item.default),
                 };
-                let slider = ui
-                    .add_sized(
-                        [ui.available_width() - 100., ui.spacing().interact_size.y],
-                        egui::Slider::new(&mut value, item.min..=item.max)
-                            .step_by(item.step.max(0.001))
-                            .show_value(false),
-                    )
-                    .on_hover_text(&item.help);
-                let number = ui.add(
-                    egui::DragValue::new(&mut value)
-                        .clamp_range(item.min..=item.max)
-                        .speed(item.step.max(0.01))
-                        .suffix(if item.unit == Unit::Count {
-                            String::new()
-                        } else {
-                            format!(" {}", item.unit.suffix())
-                        }),
-                );
-                if slider.drag_started() {
-                    self.live = Some(LiveEdit::begin(doc));
-                    self.last_update = None;
-                    self.pending = None;
-                }
+                let slider = ui.add_sized(
+                    [ui.available_width() - 100., ui.spacing().interact_size.y],
+                    egui::Slider::new(&mut value, item.min..=item.max)
+                        .step_by(item.step.max(0.001)).show_value(false),
+                ).on_hover_text(&item.help);
+                let number = ui.add(egui::DragValue::new(&mut value)
+                    .clamp_range(item.min..=item.max).speed(item.step.max(0.01))
+                    .suffix(if item.unit == Unit::Count { String::new() } else {
+                        format!(" {}", item.unit.suffix())
+                    }));
                 if slider.changed() {
                     let mut updated = params.clone();
                     value = updated.set_ui(&item.name, value).unwrap_or(value);
-                    if slider.dragged() {
-                        self.pending = Some((item.name.clone(), updated.clone()));
-                        let now = Instant::now();
-                        if due(self.last_update, now) || slider.drag_stopped() {
-                            if let Some(live) = &mut self.live {
-                                match live.update(&updated, doc, kernel) {
-                                    Ok(()) => {
-                                        self.error = None;
-                                        publish(doc);
-                                    }
-                                    Err(error) => self.error = Some(error),
-                                }
-                            }
-                            if !slider.drag_stopped() {
-                                self.pending = None;
-                            }
-                            self.last_update = Some(now);
-                        } else if let Some(last) = self.last_update {
-                            ui.ctx().request_repaint_after(
-                                Duration::from_millis(150).saturating_sub(now.duration_since(last)),
-                            );
-                        }
-                    } else if self.live.is_none() {
+                    self.pending = Some((item.name.clone(), updated.clone()));
+                    if !slider.is_pointer_button_down_on() && !slider.dragged() {
                         changed = Some((updated, template_step_name(&item.label, value, item.unit)));
                     }
                 }
                 if slider.drag_stopped() {
-                    if let Some(live) = self.live.take() {
-                        let mut updated = Self::slider_finish_params(&item.name, params, self.pending.as_ref()).clone();
-                        updated.set_ui(&item.name, value);
-                        let name = template_step_name(&item.label, value, item.unit);
-                        match live.finish(&updated, doc, kernel, &name) {
-                            Ok(()) => {
-                                self.error = None;
-                                publish(doc);
-                            }
-                            Err(error) => self.error = Some(error),
-                        }
-                        self.pending = None;
+                    if let Some((_, updated)) = self.pending.take().filter(|(name, _)| *name == item.name) {
+                        changed = Some((updated, template_step_name(&item.label, value, item.unit)));
                     }
                 }
                 if number.changed() {
-                    let mut updated = params.clone();
-                    value = updated.set_ui(&item.name, value).unwrap_or(value);
+                    value = item.clamp(value);
                     self.editing = Some((item.name.clone(), value));
                 }
                 if number.lost_focus() || number.drag_stopped() {
-                    if let Some((name, value)) = self
-                        .editing
-                        .take()
-                        .filter(|(name, _)| *name == item.name)
-                    {
+                    if let Some((name, value)) = self.editing.take().filter(|(name, _)| *name == item.name) {
                         let mut updated = params.clone();
                         updated.set_ui(&name, value);
-                        changed = Some((
-                            updated,
-                            template_step_name(&item.label, value, item.unit),
-                        ));
+                        changed = Some((updated, template_step_name(&item.label, value, item.unit)));
                     }
                 }
             });
-            if self.live.is_some() {
-                if let Some((name, pending)) = &self.pending {
-                    if *name == item.name {
-                        let now = Instant::now();
-                        if due(self.last_update, now) {
-                            if let Some(live) = &mut self.live {
-                                match live.update(pending, doc, kernel) {
-                                    Ok(()) => {
-                                        self.error = None;
-                                        publish(doc);
-                                    }
-                                    Err(error) => self.error = Some(error),
-                                }
-                            }
-                            self.pending = None;
-                            self.last_update = Some(now);
-                        } else if let Some(last) = self.last_update {
-                            ui.ctx().request_repaint_after(
-                                Duration::from_millis(150).saturating_sub(now.duration_since(last)),
-                            );
-                        }
-                    }
-                }
-            }
         }
         if ui.button("Reset").clicked() {
             let mut reset = params.clone();
@@ -873,11 +793,9 @@ impl Panel {
             changed = Some((reset, "Reset template sizes".into()));
         }
         if let Some((updated, name)) = changed {
-            match updated.commit(doc, kernel, &name) {
-                Ok(()) => {
-                    self.error = None;
-                    publish(doc);
-                }
+            self.pending = None;
+            match crate::template_jobs::LinkedJob::start(doc, updated, name, kernel.engine()) {
+                Ok(job) => { self.linked_job = Some(job); self.error = None; }
                 Err(error) => self.error = Some(error),
             }
         }
@@ -885,10 +803,6 @@ impl Panel {
             ui.colored_label(Color32::RED, error);
         }
     }
-}
-
-fn due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
 }
 
 fn trimmed(v: f64) -> String {
@@ -1103,14 +1017,6 @@ mod tests {
             Feature::Fillet { radius, .. } => radius,
             _ => unreachable!(),
         }
-    }
-
-    #[test]
-    fn update_throttle_is_due_only_after_150_milliseconds() {
-        let now = Instant::now();
-        assert!(due(None, now));
-        assert!(!due(Some(now), now + Duration::from_millis(149)));
-        assert!(due(Some(now), now + Duration::from_millis(150)));
     }
 
     #[test]

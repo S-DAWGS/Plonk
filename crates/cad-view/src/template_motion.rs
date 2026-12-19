@@ -4,7 +4,7 @@ use cad_model::{AnimationKey, AnimationPose, Body, BodyId, Document, Point};
 use glam::{DMat3, DQuat, DVec3, EulerRot};
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,6 +264,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn slide_and_hinge_keep_their_axes() {

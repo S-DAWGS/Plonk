@@ -123,3 +123,136 @@ mod tests {
         assert!(job.apply(&mut doc, parts).is_err());
     }
 }
+
+/// Rebuild linked template steps in a worker and apply them as one undo step.
+pub struct LinkedJob {
+    before_bodies: Vec<Body>,
+    before_ids: Vec<BodyId>,
+    before_params: Vec<String>,
+    lines: Vec<String>,
+    name: String,
+    receive: Receiver<Result<(Vec<(BodyId, Body)>, Prepared), String>>,
+}
+
+impl LinkedJob {
+    pub fn start(doc: &Document, mut params: Params, name: String, engine: Engine) -> Result<Self, String> {
+        let ids: Vec<_> = doc.ids().collect();
+        let snapshot = Document::from_bodies(doc.bodies().to_vec());
+        let snapshot_ids: Vec<_> = snapshot.ids().collect();
+        // Snapshot IDs may differ after earlier bodies were deleted.
+        for link in &mut params.links {
+            let index = ids.iter().position(|id| id.number() == link.body)
+                .ok_or("A linked body no longer exists")?;
+            link.body = snapshot_ids[index].number();
+        }
+        let mut original = params.clone();
+        for link in &mut original.links {
+            let index = snapshot_ids.iter().position(|id| id.number() == link.body).unwrap();
+            link.body = ids[index].number();
+        }
+        let (send, receive) = mpsc::channel();
+        let worker_ids = ids.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let kernel = cad_occt::OcctKernel::with_engine(engine);
+                let rebuilt = params.rebuilt(&snapshot, &kernel)?;
+                let mut bodies = Vec::new();
+                let mut meshes = Vec::new();
+                for (id, body) in rebuilt {
+                    let index = snapshot.index_of(id).ok_or("A linked body no longer exists")?;
+                    let shape = kernel.evaluate(&body);
+                    let shape = shape.as_ref().as_ref().map_err(Clone::clone)?;
+                    meshes.push((body.clone(), (*shape.mesh.mesh).clone()));
+                    bodies.push((worker_ids[index], body));
+                }
+                Ok((bodies, meshes))
+            })();
+            let _ = send.send(result);
+        });
+        Ok(Self {
+            before_bodies: doc.bodies().to_vec(), before_ids: ids,
+            before_params: doc.params().to_vec(), lines: original.lines(), name, receive,
+        })
+    }
+
+    pub fn poll(&self) -> Option<Result<(Vec<(BodyId, Body)>, Prepared), String>> {
+        match self.receive.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Template build stopped.".into())),
+        }
+    }
+
+    pub fn apply(self, doc: &mut Document, bodies: Vec<(BodyId, Body)>) -> Result<(), String> {
+        if doc.bodies() != self.before_bodies || doc.params() != self.before_params
+            || !doc.ids().eq(self.before_ids.iter().copied()) {
+            return Err("The scene changed while the template was building. Try the change again.".into());
+        }
+        let before = doc.history_depth();
+        doc.change_params(self.lines, bodies).map_err(str::to_owned)?;
+        if doc.history_depth() > before { doc.name_last_step(&self.name); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+    use cad_model::Feature;
+    use std::time::{Duration, Instant};
+
+    fn scene() -> Document {
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        let dummy = doc.id_at(0).unwrap();
+        let body = Body::extrude_rectangle([0.; 3], 20., 20., 8.).unwrap()
+            .with_feature(Feature::Fillet {
+                start: [20., 0., 0.], end: [20., 0., 8.], radius: 2.,
+            }).unwrap();
+        doc.add(body);
+        assert!(doc.delete(dummy));
+        let id = doc.id_at(0).unwrap();
+        doc.set_params(vec![
+            "value round 2".into(),
+            format!("link round #{} step 0", id.number()),
+        ]);
+        doc
+    }
+
+    fn finish(job: &LinkedJob) -> (Vec<(BodyId, Body)>, Prepared) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(result) = job.poll() { return result.unwrap(); }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn linked_job_preserves_ids_and_undo() {
+        let mut doc = scene();
+        let old = doc.bodies().to_vec();
+        let id = doc.id_at(0).unwrap();
+        let mut params = Params::read(&doc);
+        params.values[0].1 = 3.;
+        let job = LinkedJob::start(&doc, params, "Round".into(), Engine::default()).unwrap();
+        let (bodies, meshes) = finish(&job);
+        assert_eq!(bodies[0].0, id);
+        assert_eq!(meshes.len(), 1);
+        job.apply(&mut doc, bodies).unwrap();
+        assert_eq!(Params::read(&doc).value("round"), Some(3.));
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), old);
+    }
+
+    #[test]
+    fn linked_job_rejects_stale_scene() {
+        let mut doc = scene();
+        let mut params = Params::read(&doc);
+        params.values[0].1 = 3.;
+        let job = LinkedJob::start(&doc, params, "Round".into(), Engine::default()).unwrap();
+        let (bodies, _) = finish(&job);
+        doc.set_params(vec!["value changed 1".into()]);
+        assert!(job.apply(&mut doc, bodies).is_err());
+    }
+}
