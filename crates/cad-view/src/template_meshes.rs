@@ -25,6 +25,18 @@ impl TemplateMeshes {
         self.0 = prepared.into_iter().map(|(body, mesh)| (body, Rc::new(mesh))).collect();
     }
 
+    pub fn extend(&mut self, prepared: Prepared) {
+        for (body, mesh) in prepared {
+            if !self.0.iter().any(|(old, _)| old == &body) {
+                self.0.push((body, Rc::new(mesh)));
+            }
+        }
+        // Bound retained meshes when experimenting with many sizes.
+        if self.0.len() > 32 {
+            self.0.drain(..self.0.len() - 32);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }

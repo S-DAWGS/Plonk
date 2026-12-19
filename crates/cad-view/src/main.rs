@@ -16,6 +16,7 @@ mod engine_setting;
 mod files;
 mod templates;
 mod template_meshes;
+mod template_jobs;
 mod gridhaus;
 mod fit_check;
 mod flow;
@@ -1266,6 +1267,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 let frame_start = std::time::Instant::now();
+                if let Some(meshes) = outliner.poll_template(&mut doc) {
+                    template_meshes.extend(meshes);
+                }
+                if outliner.template_busy() {
+                    window.request_redraw();
+                }
                 if frame_start >= memory_log_at {
                     memory_log_at = frame_start + std::time::Duration::from_secs(15);
                     diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));

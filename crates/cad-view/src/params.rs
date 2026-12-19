@@ -543,9 +543,78 @@ pub struct Panel {
     live: Option<LiveEdit>,
     last_update: Option<Instant>,
     pending: Option<(String, Params)>,
+    grid_draft: Option<Params>,
+    grid_job: Option<crate::template_jobs::Job>,
 }
 
 impl Panel {
+    pub fn template_busy(&self) -> bool {
+        self.grid_job.is_some()
+    }
+
+    pub fn poll_template(&mut self, doc: &mut Document) -> (Option<crate::template_meshes::Prepared>, Option<String>) {
+        let Some(result) = self.grid_job.as_ref().and_then(|job| job.poll()) else {
+            return (None, None);
+        };
+        let job = self.grid_job.take().unwrap();
+        self.grid_draft = None;
+        match result.and_then(|(parts, meshes)| {
+            job.apply(doc, parts)?;
+            Ok(meshes)
+        }) {
+            Ok(meshes) => { publish(doc); (Some(meshes), None) }
+            Err(error) => (None, Some(error)),
+        }
+    }
+
+    fn gridhaus_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, params: &Params) {
+        let mut draft = self.grid_draft.clone().unwrap_or_else(|| params.clone());
+        let mut submit = false;
+        ui.add_enabled_ui(!self.template_busy(), |ui| {
+            for item in &params.ui {
+                ui.label(&item.label).on_hover_text(&item.help);
+                if item.name == "pull" {
+                    let mut value = draft.ui_value("pull").unwrap_or(0.) as usize;
+                    egui::ComboBox::from_id_source("gridhaus-pull")
+                        .selected_text(["Scoop", "Bar", "None"][value.min(2)])
+                        .show_ui(ui, |ui| {
+                            for (i, label) in ["Scoop", "Bar", "None"].into_iter().enumerate() {
+                                submit |= ui.selectable_value(&mut value, i, label).clicked();
+                            }
+                        });
+                    draft.set_ui("pull", value as f64);
+                    continue;
+                }
+                let mut value = draft.ui_value(&item.name).unwrap_or(item.default);
+                ui.horizontal(|ui| {
+                    let slider = ui.add(egui::Slider::new(&mut value, item.min..=item.max)
+                        .step_by(item.step.max(0.001)).show_value(false));
+                    let number = ui.add(egui::DragValue::new(&mut value)
+                        .clamp_range(item.min..=item.max).speed(item.step.max(0.01)));
+                    if slider.changed() || number.changed() {
+                        draft.set_ui(&item.name, value);
+                    }
+                    submit |= slider.drag_stopped() || (slider.changed() && !slider.is_pointer_button_down_on())
+                        || number.drag_stopped() || (number.lost_focus() && self.grid_draft.is_some());
+                });
+            }
+            if ui.button("Reset").clicked() {
+                draft.reset();
+                submit = true;
+            }
+        });
+        if submit && draft.lines() != params.lines() {
+            match crate::template_jobs::Job::start(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine()) {
+                Ok(job) => { self.grid_job = Some(job); self.error = None; }
+                Err(error) => self.error = Some(error),
+            }
+        }
+        self.grid_draft = (draft.lines() != params.lines()).then_some(draft);
+        if self.template_busy() {
+            ui.label("Building updated parts…");
+        }
+    }
+
     fn slider_finish_params<'a>(name: &str, current: &'a Params, pending: Option<&'a (String, Params)>) -> &'a Params {
         pending.filter(|(pending_name, _)| pending_name == name).map_or(current, |(_, params)| params)
     }
@@ -653,6 +722,13 @@ impl Panel {
         ui.heading(template.title);
         ui.label(template.description);
         ui.add_space(8.);
+        if crate::gridhaus::is_gridhaus(doc) {
+            self.gridhaus_ui(ui, doc, kernel, params);
+            if let Some(error) = &self.error {
+                ui.colored_label(Color32::RED, error);
+            }
+            return;
+        }
         let mut changed = None;
         for item in params.ui.clone() {
             if crate::gridhaus::is_gridhaus(doc) && item.name == "pull" {
