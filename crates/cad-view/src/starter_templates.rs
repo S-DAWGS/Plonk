@@ -264,7 +264,7 @@ fn starter_template_tests_do_not_modify_the_files_and_gallery_lists_templates() 
     let entries = templates::list(&root);
     assert_eq!(
         entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
-        ["GRIDHAUS drawer cell", "Mounting plate", "Open box"]
+        ["GRIDHAUS drawer cell", "Hinged door", "Mounting plate", "Open box"]
     );
     for (name, bytes) in before {
         assert_eq!(

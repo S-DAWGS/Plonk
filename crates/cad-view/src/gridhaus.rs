@@ -431,7 +431,7 @@ pub fn template() -> Document {
         }
     }
     doc.set_params(vec![
-        "template | GRIDHAUS drawer cell | Modular PETG cell with sliding drawers. Use Animate to play the open cycle.".into(),
+        "template | GRIDHAUS drawer cell | Modular PETG cell with sliding drawers. Click a drawer or use Open all to preview its slide.".into(),
         "value width 120".into(), "value height 80".into(), "value depth 200".into(),
         "value drawers 1".into(), "value pull 0".into(), "value open 0".into(),
         "ui width 120 480 120 mm 120 | Width | Cell width in 120 mm units".into(),

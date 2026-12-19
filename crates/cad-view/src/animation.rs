@@ -414,6 +414,11 @@ fn sample(keys: &[AnimationKey], time_ms: u32) -> Sample {
     }
 }
 
+/// Sample the same eased pose track used by the timeline.
+pub fn pose_at(keys: &[AnimationKey], time_ms: u32) -> AnimationPose {
+    sample(keys, time_ms).into_pose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

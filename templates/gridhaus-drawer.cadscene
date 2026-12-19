@@ -105,7 +105,7 @@ prism 0 1 0 5.1
 seg circle 60 -12.1 80 0 1 0 14
 end
 meta 0 1 GRIDHAUS drawer 1
-param template | GRIDHAUS drawer cell | Modular PETG cell with sliding drawers. Use Animate to play the open cycle.
+param template | GRIDHAUS drawer cell | Modular PETG cell with sliding drawers. Click a drawer or use Open all to preview its slide.
 param value width 120
 param value height 80
 param value depth 200

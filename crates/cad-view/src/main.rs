@@ -17,6 +17,7 @@ mod files;
 mod templates;
 mod template_meshes;
 mod template_jobs;
+mod template_motion;
 mod gridhaus;
 mod fit_check;
 mod flow;
@@ -251,6 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut template_to_open: Option<std::path::PathBuf> = None;
     let mut template_ticket = 0u64;
     let mut template_meshes = template_meshes::TemplateMeshes::default();
+    let mut template_motion = template_motion::Player::default();
     let mut show_template_sizes = false;
     // Where each File → Open Autosave item points, in menu order.
     #[cfg(target_os = "macos")]
@@ -930,6 +932,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !response.consumed {
                         if let Some((x, y)) = cursor {
                             let pos = clip((x, y));
+                            if !animator.open && !simulation.open && !print_panel.workspace
+                                && matches!(mode, Mode::Body | Mode::Face) {
+                                if let Some((id, _)) = camera::pick(&displayed, pos) {
+                                    if template_motion.toggle(&doc, id, std::time::Instant::now()) {
+                                        inspector.select_body(&doc, id);
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                }
+                            }
                             if simulation.showing_stress() && simulation.stress.picking() {
                                 if let Some((last_view, last_workspace)) = displayed_view {
                                     if last_workspace == workspace {
@@ -1268,6 +1280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let frame_start = std::time::Instant::now();
                 if let Some(meshes) = outliner.poll_template(&mut doc) {
+                    template_motion.reset();
                     template_meshes.extend(meshes);
                 }
                 if outliner.template_busy() {
@@ -1541,6 +1554,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         modeling.cancel();
                         inspector.select_body(&doc, id);
                     }
+                    if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace {
+                        template_motion.ui(ctx, &doc, workspace.right_top() + egui::vec2(-155., 12.), std::time::Instant::now());
+                    }
                     if let Some(path) = gallery.show(ctx) {
                         template_ticket = template_ticket.wrapping_add(1);
                         let ticket = template_ticket;
@@ -1754,6 +1770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
+                    template_motion.reset();
                     if !show_template_sizes {
                         template_meshes.clear();
                     }
@@ -2142,11 +2159,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             let view = simulation.model_view(render_view, id);
                             let view = modeling.placement_view(id, view);
-                            motion.model_view(
+                            let view = motion.model_view(
                                 modeling::Modeling::move_mesh_view(id, view, move_mesh),
                                 id,
                                 &study,
-                            )
+                            );
+                            if modeling.active() || simulation.open || print_panel.workspace { view }
+                            else { template_motion.view(view, &doc, id, std::time::Instant::now()) }
                         }
                     },
                     &chosen,
@@ -2281,8 +2300,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (None, None)
                 };
                 let animation_at =
-                    (simulation.wants_redraw() || motion.animating() || animator.animating())
-                        .then(|| now + std::time::Duration::from_millis(33));
+                    (simulation.wants_redraw() || motion.animating() || animator.animating() || template_motion.animating(now))
+                        .then(|| now + std::time::Duration::from_millis(16));
                 let print_at = print_panel
                     .busy()
                     .then(|| now + std::time::Duration::from_millis(100));
