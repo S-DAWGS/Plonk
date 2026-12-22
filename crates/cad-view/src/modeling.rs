@@ -1591,7 +1591,27 @@ impl Modeling {
     /// substituted. Nothing here touches history.
     pub fn preview(&self, doc: &Document, kernel: &OcctKernel) -> Vec<(BodyId, Body)> {
         let mut bodies: Vec<(BodyId, Body)> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        if let Some((id, Ok(body))) = self.candidate(doc) {
+        // Assembly, section, and motion views still need an exact moved recipe,
+        // but rigid translation need not rebuild its cuts/fillets/tessellation.
+        // Use the existing evaluated B-rep placement for a valid CAD source.
+        // Mesh-only imports, boards and unsuccessful placement use the usual
+        // candidate/evaluate path and its error behavior instead.
+        let placed_move = match self.tool {
+            Tool::Move { id, offset } if offset != [0.; 3]
+                && offset.iter().all(|v| v.is_finite()) && !crate::board::is_board_piece(doc, id) => {
+                doc.index_of(id).and_then(|i| {
+                    let source = &doc.bodies()[i];
+                    if source.is_mesh() { return None; }
+                    let evaluated = kernel.evaluate(source);
+                    if !evaluated.as_ref().as_ref().is_ok_and(|solid| solid.facts.valid && solid.facts.solids > 0) {
+                        return None;
+                    }
+                    kernel.translated(source, offset).ok().map(|body| (id, Ok(body)))
+                })
+            }
+            _ => None,
+        };
+        if let Some((id, Ok(body))) = placed_move.or_else(|| self.candidate(doc)) {
             if kernel.evaluate(&body).is_ok() {
                 bodies[doc.index_of(id).unwrap()].1 = body;
                 // The second body of a combine becomes part of the first.

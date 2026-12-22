@@ -2542,6 +2542,131 @@ fn move_drag_reuses_committed_mesh_until_commit_under_both_engines() {
 }
 
 #[test]
+fn exact_move_preview_places_the_validated_brep_and_reuses_source_mesh_identity() {
+    let source = Body::new([0.; 3], [30., 20., 8.]).unwrap().drawn()
+        .with_feature(Feature::Hole { centre: [10., 10., 8.], direction: [0., 0., -1.], diameter: 4. }).unwrap()
+        .with_feature(Feature::Hole { centre: [20., 10., 8.], direction: [0., 0., -1.], diameter: 5. }).unwrap();
+    let mesh = Body::imported_mesh(vec![[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]]).unwrap();
+    let stationary = Body::new([60., 20., 10.], [5.; 3]).unwrap();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::from_bodies(vec![source.clone(), stationary.clone(), mesh.clone()]);
+        let id = doc.id_at(0).unwrap();
+        let offset = [2.25, -3.5, 1.75];
+        let original = kernel.evaluate(&source);
+        let original_shape = original.as_ref().as_ref().unwrap();
+        assert!(original_shape.facts.valid);
+        let mut model = Modeling::default();
+        model.tool = Tool::Move { id, offset };
+        let (shown, translation) = model.viewport_preview(&doc, &kernel, false);
+        assert!(translation.is_none());
+        let recipe = source.moved(&Motion::translation(offset)).unwrap();
+        assert_eq!(shown[0].1, recipe);
+        assert_eq!(shown[1].1, stationary);
+        assert_eq!(doc.history_depth(), 0);
+        assert_eq!(doc.bodies()[0], source);
+        let cached = kernel.evaluate(&shown[0].1);
+        let shape = cached.as_ref().as_ref().unwrap();
+        assert!(shape.facts.valid);
+        let actual = shape.solid().unwrap().facts().unwrap();
+        let cold_kernel = OcctKernel::with_engine(engine);
+        let cold = cold_kernel.evaluate(&recipe);
+        let independently_built = cold.as_ref().as_ref().unwrap();
+        assert!(independently_built.facts.valid);
+        assert!((actual.volume - independently_built.facts.volume).abs() < 1e-6);
+        assert_eq!(actual.faces, independently_built.facts.faces);
+        assert_eq!(actual.solids, independently_built.facts.solids);
+        for i in 0..3 {
+            assert!((actual.lower[i] - independently_built.facts.lower[i]).abs() < 1e-6);
+            assert!((actual.upper[i] - independently_built.facts.upper[i]).abs() < 1e-6);
+        }
+        // A rebuilt equivalent need not keep vertex ordering; the rigid placed
+        // mesh must preserve the exact source topology and face indices.
+        assert_eq!(shape.mesh.mesh.triangles, original_shape.mesh.mesh.triangles);
+        assert_eq!(shape.mesh.mesh.faces, original_shape.mesh.mesh.faces);
+        assert_eq!(shape.mesh.mesh.vertices.len(), original_shape.mesh.mesh.vertices.len());
+        for (a, b) in original_shape.mesh.mesh.vertices.iter().zip(&shape.mesh.mesh.vertices) {
+            assert_eq!(*b, std::array::from_fn(|i| a[i] + offset[i]));
+        }
+        assert!(std::rc::Rc::ptr_eq(&cached, &kernel.evaluate(&recipe)));
+        model.commit(&mut doc, &kernel);
+        assert_eq!(doc.bodies()[0], recipe);
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[0], source);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies()[0], recipe);
+        assert!(doc.undo());
+        // Same ID and offset, but a changed source recipe must not use the old
+        // cached moved geometry or its volume.
+        let changed = source.clone().with_feature(Feature::Hole {
+            centre: [6., 5., 8.], direction: [0., 0., -1.], diameter: 2.,
+        }).unwrap();
+        doc.modify(id, changed.clone()).unwrap();
+        let depth = doc.history_depth();
+        model.tool = Tool::Move { id, offset };
+        let (shown, _) = model.viewport_preview(&doc, &kernel, false);
+        assert_eq!(shown[0].1, changed.moved(&Motion::translation(offset)).unwrap());
+        let changed_result = kernel.evaluate(&shown[0].1);
+        assert!(!std::rc::Rc::ptr_eq(&cached, &changed_result));
+        assert!(changed_result.as_ref().as_ref().unwrap().facts.volume < shape.facts.volume);
+        assert_eq!(doc.history_depth(), depth);
+        // Mesh-only input still follows the existing move path, not B-rep placement.
+        let mesh_id = doc.id_at(2).unwrap();
+        model.tool = Tool::Move { id: mesh_id, offset };
+        let (shown, translation) = model.viewport_preview(&doc, &kernel, false);
+        assert!(translation.is_none());
+        assert_eq!(shown[2].1, mesh.moved(&Motion::translation(offset)).unwrap());
+        assert!(kernel.evaluate(&shown[2].1).as_ref().as_ref().unwrap().solid().is_err());
+        assert_eq!(doc.history_depth(), depth);
+    }
+}
+
+fn move_fixture_with_holes() -> Body {
+    let mut body = Body::new([0.; 3], [100., 80., 8.]).unwrap().drawn();
+    for i in 0..5 {
+        for j in 0..4 {
+            body = body.with_feature(Feature::Hole {
+                centre: [10. + i as f64 * 20., 10. + j as f64 * 20., 8.],
+                direction: [0., 0., -1.], diameter: 4.,
+            }).unwrap();
+        }
+    }
+    body
+}
+
+#[test]
+#[ignore = "manual timing of exact move preview; CPU geometry only, not GUI frames"]
+fn benchmark_exact_move_preview_with_twenty_holes() {
+    let body = move_fixture_with_holes();
+    let doc = Document::from_bodies(vec![body.clone(), Body::new([120., 0., 0.], [20.; 3]).unwrap()]);
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let evaluated = kernel.evaluate(&body);
+        let source = evaluated.as_ref().as_ref().unwrap();
+        assert!(source.facts.valid);
+        let n = source.mesh.mesh.triangles.len();
+        let mut samples = Vec::new();
+        let mut model = Modeling::default();
+        for x in [1.5, 2.5, 3.5, 4.5, 5.5] {
+            model.tool = Tool::Move { id: doc.id_at(0).unwrap(), offset: [x, 0., 0.] };
+            let start = std::time::Instant::now();
+            let (shown, translation) = model.viewport_preview(&doc, &kernel, false);
+            samples.push(start.elapsed().as_secs_f64() * 1000.);
+            assert!(translation.is_none());
+            assert_eq!(shown[0].1, body.moved(&Motion::translation([x, 0., 0.])).unwrap());
+            let moved = kernel.evaluate(&shown[0].1);
+            let facts = &moved.as_ref().as_ref().unwrap().facts;
+            assert!(facts.valid && (facts.volume - source.facts.volume).abs() < 1e-5);
+            assert!((facts.lower[0] - source.facts.lower[0] - x).abs() < 1e-6);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{engine:?}: {n} triangles, exact preview times ms {samples:?}; median {:.4} ms", samples[samples.len()/2]);
+        assert_eq!(doc.history_depth(), 0);
+    }
+}
+
+#[test]
 fn long_move_previews_share_depth_without_shifting_the_camera() {
     let kernel = OcctKernel::default();
     let doc = Document::from_bodies(vec![
