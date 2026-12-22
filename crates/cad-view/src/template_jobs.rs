@@ -187,6 +187,34 @@ mod tests {
     }
 
     #[test]
+    fn configured_gridhaus_magnet_pockets_worker_matches_sync_and_undo() {
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = cad_occt::OcctKernel::with_engine(engine);
+            let mut doc = gridhaus::template();
+            let mut initial = Params::read(&doc); initial.set_ui("stack_ports", 1.);
+            initial.commit(&mut doc, &kernel, "Stack ports").unwrap();
+            let old = doc.bodies().to_vec(); let old_params = doc.params().to_vec(); let history = doc.history_depth();
+            let ids: Vec<_> = doc.ids().collect(); let animation = doc.animation().clone();
+            let cache = prepared_cache(&doc, &kernel);
+            let mut requested = Params::read(&doc);
+            requested.set_ui("magnet_diameter", 6.1); requested.set_ui("magnet_depth", 3.2);
+            let mut bytes = Vec::new(); cad_io::encode(&doc, &mut bytes).unwrap();
+            let mut sync = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            requested.commit(&mut sync, &kernel, "Pocket sizes").unwrap();
+            let job = Job::start_with_cached(&doc, requested.clone(), "Pocket sizes".into(), engine, &cache).unwrap();
+            let (parts, prepared) = finish(&job).unwrap(); assert_eq!(prepared.len(),1);
+            job.apply(&mut doc, parts).unwrap();
+            assert_eq!(doc.bodies(),sync.bodies()); assert_eq!(doc.params(),sync.params());
+            assert_eq!(doc.bodies()[1],old[1]); assert_eq!(doc.animation(), &animation); assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+            assert_eq!(doc.history_depth(), history+1);
+            let mut invalid=requested.clone(); invalid.values.iter_mut().find(|(name,_)| name=="magnet_depth").unwrap().1=5.1;
+            assert!(invalid.commit(&mut doc,&kernel,"Invalid depth").is_err()); assert_eq!(doc.history_depth(),history+1);
+            assert!(doc.undo()); assert_eq!(doc.bodies(),old); assert_eq!(doc.params(),old_params);
+            assert!(doc.redo()); assert_eq!(doc.bodies(),sync.bodies()); assert_eq!(Params::read(&doc).value("magnet_depth"),Some(3.2));
+        }
+    }
+
+    #[test]
     fn cached_rigid_open_moves_exact_mesh_and_recipe_in_one_undo_step() {
         let mut doc = gridhaus::template();
         let kernel = cad_occt::OcctKernel::default();

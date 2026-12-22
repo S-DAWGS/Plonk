@@ -126,6 +126,8 @@ pub struct Sizes {
     pub open: f64,
     /// Matching blind ports on the top and bottom for stacked cells.
     pub stack_ports: bool,
+    pub magnet_diameter: f64,
+    pub magnet_depth: f64,
 }
 
 pub fn is_gridhaus(doc: &Document) -> bool {
@@ -151,6 +153,7 @@ pub fn parts(s: Sizes) -> Vec<Part> {
         pull,
         open,
         stack_ports,
+        magnet_diameter, magnet_depth,
     } = s;
     let slot = (h - 12.) / count as f64;
     let mut carcass = xz([0., 0., 0.], w, h, 3., d);
@@ -188,7 +191,8 @@ pub fn parts(s: Sizes) -> Vec<Part> {
             bevel: false,
         })
         .unwrap();
-    // Blind magnet ports, 4.2 mm deep from each outside face.
+    // Blind magnet ports. Bounded dimensions retain at least 1 mm of the
+    // nominal 6 mm wall, even at the deepest supported pocket.
     for row in 0..(h / 80.).round() as usize {
         let z = row as f64 * 80. + 40.;
         for y in [24., d - 24.] {
@@ -196,20 +200,20 @@ pub fn parts(s: Sizes) -> Vec<Part> {
                 carcass = combine(
                     carcass,
                     BooleanOp::Subtract,
-                    circle([x, y, z], normal, 3.15, 4.3),
+                    circle([x, y, z], normal, magnet_diameter / 2., magnet_depth + 0.1),
                 );
             }
         }
     }
     // Optional top/bottom ports share the existing diameter, depth and
     // front/back pitch. One column per 120 mm cell, centered away from
-    // side walls and rails; 4.2 mm blind cuts leave 1.8 mm of the 6 mm wall.
+    // side walls and rails; the supported depths stay within the wall.
     if stack_ports {
         for column in 0..(w / 120.).round() as usize {
             let x = column as f64 * 120. + 60.;
             for y in [24., d - 24.] {
                 for (z, normal) in [(-0.1, [0., 0., 1.]), (h + 0.1, [0., 0., -1.])] {
-                    carcass = combine(carcass, BooleanOp::Subtract, circle([x, y, z], normal, 3.15, 4.3));
+                    carcass = combine(carcass, BooleanOp::Subtract, circle([x, y, z], normal, magnet_diameter / 2., magnet_depth + 0.1));
                 }
             }
         }
@@ -347,6 +351,8 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
         pull: value("pull")? as usize,
         open: value("open")?,
         stack_ports: stack_ports == 1.,
+        magnet_diameter: params.value("magnet_diameter").unwrap_or(6.3),
+        magnet_depth: params.value("magnet_depth").unwrap_or(4.2),
     };
     if ![120., 240., 360., 480.].contains(&s.w)
         || ![80., 160., 240.].contains(&s.h)
@@ -357,6 +363,8 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
         || s.pull > 2
         || !(0. ..=1.).contains(&s.open)
         || ![0., 1.].contains(&stack_ports)
+        || !(5.8..=7.0).contains(&s.magnet_diameter)
+        || !(3.0..=5.0).contains(&s.magnet_depth)
     {
         return Err("GRIDHAUS sizes are outside the supported range".into());
     }
@@ -507,6 +515,7 @@ pub fn template() -> Document {
         pull: 0,
         open: 0.,
         stack_ports: false,
+        magnet_diameter: 6.3, magnet_depth: 4.2,
     });
     let mut doc = Document::from_bodies(p.iter().map(|(_, body, _)| body.clone()).collect());
     let ids: Vec<_> = doc.ids().collect();
@@ -523,13 +532,16 @@ pub fn template() -> Document {
         "value width 120".into(), "value height 80".into(), "value depth 200".into(),
         "value drawers 1".into(), "value pull 0".into(), "value open 0".into(),
         "value stack_ports 0".into(),
+        "value magnet_diameter 6.3".into(), "value magnet_depth 4.2".into(),
         "ui width 120 480 120 mm 120 | Width | Cell width in 120 mm units".into(),
         "ui height 80 240 80 mm 80 | Height | Cell height in 80 mm units".into(),
         "ui depth 100 400 1 mm 200 | Depth | Overall carcass depth".into(),
         "ui drawers 1 3 1 x 1 | Drawer count | Number of stacked drawers".into(),
         "ui pull 0 2 1 x 0 | Pull type | 0 scoop, 1 bar, 2 none".into(),
         "ui open 0 1 0.01 x 0 | Open amount | Fraction of the 67 percent travel".into(),
-        "ui stack_ports 0 1 1 x 0 | Stack magnet ports | Blind top and bottom sockets, 6.3 mm diameter and 4.2 mm deep".into(),
+        "ui stack_ports 0 1 1 x 0 | Stack magnet ports | Add matching blind top and bottom sockets".into(),
+        "ui magnet_diameter 5.8 7 0.1 mm 6.3 | Magnet pocket diameter | Shared side and stack pocket diameter; test your printed fit".into(),
+        "ui magnet_depth 3 5 0.1 mm 4.2 | Magnet pocket depth | Shared blind depth; retains at least 1 mm of nominal wall".into(),
         MARKER.into(),
     ]);
     doc
@@ -599,7 +611,7 @@ mod tests {
         for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
             let kernel = cad_occt::OcctKernel::with_engine(engine);
             for width in [120., 240.] {
-                let off = Sizes { w: width, h: 80., d: 200., count: 1, pull: 0, open: 0., stack_ports: false };
+                let off = Sizes { w: width, h: 80., d: 200., count: 1, pull: 0, open: 0., stack_ports: false, magnet_diameter: 6.3, magnet_depth: 4.2 };
                 let without = parts(off);
                 let with = parts(Sizes { stack_ports: true, ..off });
                 assert_eq!(without[1], with[1], "drawer and animation must not change");
@@ -656,6 +668,45 @@ mod tests {
     }
 
     #[test]
+    fn adjustable_magnet_pockets_preserve_wall_and_full_actual_blind_geometry() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = cad_occt::OcctKernel::with_engine(engine);
+            let sizes = Sizes { w: 120., h: 80., d: 200., count: 1, pull: 0, open: 0., stack_ports: true, magnet_diameter: 6.3, magnet_depth: 4.2 };
+            let default = parts(sizes);
+            let base = kernel.evaluate(&default[0].1);
+            let before = &base.as_ref().as_ref().unwrap().facts;
+            for (diameter, depth) in [(6.1_f64,3.2_f64), (7.0,5.0)] {
+                let configured = parts(Sizes { magnet_diameter: diameter, magnet_depth: depth, ..sizes });
+                assert_eq!(configured[1], default[1], "drawer and animation unaffected");
+                let evaluated = kernel.evaluate(&configured[0].1);
+                let result = evaluated.as_ref().as_ref().unwrap();
+                assert!(result.facts.valid && result.mesh.checked_print_triangles().is_some());
+                assert_eq!((result.facts.lower, result.facts.upper), (before.lower, before.upper));
+                let expected = 8. * std::f64::consts::PI * (3.15_f64.powi(2)*4.2 - (diameter/2.).powi(2)*depth);
+                assert!((result.facts.volume - before.volume - expected).abs() < 1e-5, "{engine:?} {diameter}×{depth}");
+                // Eight cylindrical walls at the requested radius: each blind
+                // pocket terminates at its actual depth, with material behind.
+                let mesh = &result.mesh.mesh;
+                let mut side = 0; let mut stack = 0;
+                for (face, surface) in mesh.faces.iter().enumerate() {
+                    if !matches!(surface, cad_model::Surface::Cylinder { radius } if (radius-diameter/2.).abs()<1e-6) { continue; }
+                    let (mut low,mut high) = ([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
+                    for point in mesh.triangles.iter().zip(&mesh.triangle_faces).filter(|(_,f)| f.0==face).flat_map(|(t,_)| t.iter().map(|&i| mesh.vertices[i])) {
+                        for axis in 0..3 { low[axis]=low[axis].min(point[axis]); high[axis]=high[axis].max(point[axis]); }
+                    }
+                    let blind = |axis:usize,end:f64| (low[axis].abs()<1e-6 && (high[axis]-depth).abs()<1e-6)
+                        || ((low[axis]-(end-depth)).abs()<1e-6 && (high[axis]-end).abs()<1e-6);
+                    if blind(0,120.) { side+=1; }
+                    if blind(2,80.) { stack+=1; }
+                }
+                assert_eq!((side,stack),(4,4), "{engine:?} {diameter}×{depth}");
+                let doc = Document::from_bodies(vec![configured[0].1.clone()]);
+                assert!(cad_io::prepare_stl(&doc, &kernel).is_ok() && cad_io::write_3mf(&doc, &kernel).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn opening_reuses_solids_and_preserves_export_bounds() {
         let kernel = cad_occt::OcctKernel::default();
         let mut doc = template();
@@ -688,6 +739,7 @@ mod tests {
                 pull: 0,
                 open: 1.,
                 stack_ports: false,
+                magnet_diameter: 6.3, magnet_depth: 4.2,
             },
             Sizes {
                 w: 120.,
@@ -697,6 +749,7 @@ mod tests {
                 pull: 1,
                 open: 0.,
                 stack_ports: false,
+                magnet_diameter: 6.3, magnet_depth: 4.2,
             },
             Sizes {
                 w: 480.,
@@ -706,6 +759,7 @@ mod tests {
                 pull: 2,
                 open: 1.,
                 stack_ports: false,
+                magnet_diameter: 6.3, magnet_depth: 4.2,
             },
         ] {
             let assembly = parts(sizes);

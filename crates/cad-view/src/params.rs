@@ -279,15 +279,16 @@ impl Params {
         // default control in the in-memory parameter view only; opening or
         // reading the scene neither edits its geometry nor creates history.
         if crate::gridhaus::is_gridhaus(doc) {
-            if p.value("stack_ports").is_none() {
-                p.values.push(("stack_ports".into(), 0.));
-            }
-            if p.ui_param("stack_ports").is_none() {
-                p.ui.push(UiParam {
-                    name: "stack_ports".into(), min: 0., max: 1., step: 1., unit: Unit::Count, default: 0.,
-                    label: "Stack magnet ports".into(),
-                    help: "Blind top and bottom sockets, 6.3 mm diameter and 4.2 mm deep".into(),
-                });
+            for control in [
+                UiParam { name: "stack_ports".into(), min: 0., max: 1., step: 1., unit: Unit::Count, default: 0.,
+                    label: "Stack magnet ports".into(), help: "Add matching blind top and bottom sockets".into() },
+                UiParam { name: "magnet_diameter".into(), min: 5.8, max: 7., step: 0.1, unit: Unit::Mm, default: 6.3,
+                    label: "Magnet pocket diameter".into(), help: "Shared side and stack pocket diameter; test your printed fit".into() },
+                UiParam { name: "magnet_depth".into(), min: 3., max: 5., step: 0.1, unit: Unit::Mm, default: 4.2,
+                    label: "Magnet pocket depth".into(), help: "Shared blind depth; retains at least 1 mm of nominal wall".into() },
+            ] {
+                if p.value(&control.name).is_none() { p.values.push((control.name.clone(), control.default)); }
+                if p.ui_param(&control.name).is_none() { p.ui.push(control); }
             }
         }
         p
@@ -968,7 +969,7 @@ mod tests {
         for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
             let kernel = OcctKernel::with_engine(engine);
             let mut doc = crate::gridhaus::template();
-            let raw_params: Vec<_> = doc.params().iter().filter(|line| !line.contains("stack_ports")).cloned().collect();
+            let raw_params: Vec<_> = doc.params().iter().filter(|line| !["stack_ports", "magnet_diameter", "magnet_depth"].iter().any(|name| line.contains(name))).cloned().collect();
             doc.set_params(raw_params.clone());
             let extra = doc.add_all(vec![Body::new([150., 0., 0.], [2.; 3]).unwrap()])[0];
             let mut info = doc.body_info(extra);
@@ -981,6 +982,8 @@ mod tests {
             let history = doc.history_depth();
             let current = Params::read(&doc);
             assert_eq!(current.ui_value("stack_ports"), Some(0.));
+            assert_eq!(current.ui_value("magnet_diameter"), Some(6.3));
+            assert_eq!(current.ui_value("magnet_depth"), Some(4.2));
             assert_eq!(doc.params(), raw_params);
             assert_eq!(doc.history_depth(), history);
             assert_eq!(doc.bodies(), old);
