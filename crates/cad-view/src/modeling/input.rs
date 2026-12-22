@@ -117,7 +117,15 @@ impl Modeling {
             return;
         }
         if let Some(tool) = &mut self.shape_tool {
-            if tool.kind() == ShapeKind::Pipe {
+            if tool.direct_pipe_active() {
+                let (viewport, reach) = self.reach;
+                self.measure_hover = pipe_point(pos, view, display, doc, kernel, viewport, reach);
+                self.error = match self.measure_hover {
+                    Some((point, _)) => tool.select_direct_pipe_point(point).err(),
+                    None if pipe_pose_active(view, display) => Some("Return to the normal model view before picking pipe points.".into()),
+                    None => Some("Pick a visible unlocked snap point, flat face or the ground.".into()),
+                };
+            } else if tool.kind() == ShapeKind::Pipe {
                 if let Some((index, _)) = curve_near(pos, view, doc, self.reach.0) {
                     self.error = tool.select_pipe_path(doc, index).err();
                 }
@@ -982,7 +990,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some(candidate) = self.new_body(doc) {
+        if let Some(candidate) = self.new_body(doc, kernel) {
             let result = candidate.and_then(|body| {
                 kernel
                     .evaluate(&body)

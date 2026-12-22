@@ -1639,7 +1639,7 @@ impl Modeling {
                 }
             }
         }
-        if let Some(Ok(body)) = self.new_body(doc) {
+        if let Some(Ok(body)) = self.new_body(doc, kernel) {
             if kernel.evaluate(&body).is_ok() {
                 bodies.push((doc.next_body_id(), body));
             }
@@ -1695,9 +1695,9 @@ impl Modeling {
     }
 
     /// A new body from extruding a sketch that is not on any body's face.
-    fn new_body(&self, doc: &Document) -> Option<Result<Body, String>> {
+    fn new_body(&self, doc: &Document, kernel: &OcctKernel) -> Option<Result<Body, String>> {
         if let Some(tool) = &self.shape_tool {
-            return tool.candidate(doc);
+            return tool.checked_candidate(doc, kernel);
         }
         let Tool::SketchExtrude { .. } = self.tool else {
             return None;
@@ -1806,6 +1806,10 @@ impl Modeling {
         self.grip_hover = None;
         self.measure_hover = None;
         self.reach = (viewport, threshold_px);
+        if self.shape_tool.as_ref().is_some_and(ShapeTool::direct_pipe_active) {
+            self.measure_hover = pipe_point(pos, view, display, doc, kernel, viewport, threshold_px);
+            return;
+        }
         if let Tool::PlaceOnFace { id, .. } = self.tool {
             let target = self.placement_target(id, pos, view, display, doc, kernel);
             if let Some((area, point, offset)) = target {
@@ -2614,18 +2618,52 @@ fn measure_point(
     viewport: [f32; 2],
     threshold_px: f32,
 ) -> Option<(Point, Option<SnapKind>)> {
+    resolve_point(pos, view, display, doc, kernel, viewport, threshold_px, false)
+}
+
+/// Direct pipe construction picks are stricter than measurement: locked
+/// or unavailable displayed geometry cannot supply a point or reveal an
+/// inferred ground point behind it.
+#[allow(clippy::too_many_arguments)]
+fn pipe_point(
+    pos: [f32; 2], view: View, display: &Projection, doc: &Document, kernel: &OcctKernel,
+    viewport: [f32; 2], threshold_px: f32,
+) -> Option<(Point, Option<SnapKind>)> {
+    if pipe_pose_active(view, display) { return None; }
+    resolve_point(pos, view, display, doc, kernel, viewport, threshold_px, true)
+}
+
+fn pipe_pose_active(view: View, display: &Projection) -> bool {
+    view.has_nonidentity_pose() || display.bodies.iter().any(|body| body.view.has_nonidentity_pose())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_point(
+    pos: [f32; 2], view: View, display: &Projection, doc: &Document, kernel: &OcctKernel,
+    viewport: [f32; 2], threshold_px: f32, editable_only: bool,
+) -> Option<(Point, Option<SnapKind>)> {
+    let front = if editable_only { camera::frontmost_face(display, pos) } else { None };
+    if editable_only && front.is_some_and(|((id, _), _)| doc.index_of(id).is_none() || !doc.is_body_shown(id) || doc.is_body_locked(id)) {
+        return None;
+    }
     let px = |c: [f32; 2]| [c[0] * viewport[0] * 0.5, c[1] * viewport[1] * 0.5];
     let cursor = px(pos);
     let mut best: Option<(f32, Target)> = None;
-    for target in snapping::targets(doc, kernel) {
+    let targets = if editable_only { snapping::editable_targets(doc, kernel) } else { snapping::targets(doc, kernel) };
+    for target in targets {
+        if editable_only && !target.point.iter().all(|v| v.is_finite()) { continue; }
         let [x, y, z] = view.project(target.point);
+        if editable_only && (!x.is_finite() || !y.is_finite() || !(0. ..=1.).contains(&z) || x.abs() > 1. || y.abs() > 1.) {
+            continue;
+        }
         let p = px([x, y]);
         let d = (p[0] - cursor[0]).hypot(p[1] - cursor[1]);
         if d > threshold_px.max(8.) || best.is_some_and(|(b, _)| b <= d) {
             continue;
         }
         // Points hidden behind a face don't count.
-        if camera::pick_with_depth(display, [x, y]).is_some_and(|(_, depth)| z > depth + 1e-3) {
+        let blocker = if editable_only { camera::frontmost_face(display, [x, y]) } else { camera::pick_with_depth(display, [x, y]) };
+        if blocker.is_some_and(|(_, depth)| z > depth + 1e-3) {
             continue;
         }
         best = Some((d, target));
@@ -2633,18 +2671,14 @@ fn measure_point(
     if let Some((_, target)) = best {
         return Some((target.point, Some(target.kind)));
     }
-    if let Some((id, face)) = camera::pick(display, pos) {
+    if editable_only && curve_edits::locked_curve_near(pos, view, doc, viewport) { return None; }
+    let picked = if editable_only { front.map(|(hit, _)| hit) } else { camera::pick(display, pos) };
+    if let Some((id, face)) = picked {
         let body = &doc.bodies()[doc.index_of(id)?];
         let evaluated = kernel.evaluate(body);
-        let plane = evaluated
-            .as_ref()
-            .as_ref()
-            .ok()?
-            .mesh
-            .planes
-            .get(face.0)
-            .copied()
-            .flatten()?;
+        let actual = evaluated.as_ref().as_ref().ok()?;
+        if editable_only && !actual.facts.valid { return None; }
+        let plane = actual.mesh.planes.get(face.0).copied().flatten()?;
         return view
             .on_plane(pos, plane.origin, plane.normal)
             .map(|p| (p, None));

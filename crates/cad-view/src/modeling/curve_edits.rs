@@ -88,6 +88,18 @@ pub(super) fn curve_near(
     doc: &Document,
     viewport: [f32; 2],
 ) -> Option<(usize, f64)> {
+    curve_near_access(pos, view, doc, viewport, false)
+}
+
+/// Know that a visible locked sketch is under the cursor, without making
+/// it selectable or treating the ground behind it as an intended point.
+pub(super) fn locked_curve_near(pos: [f32; 2], view: View, doc: &Document, viewport: [f32; 2]) -> bool {
+    curve_near_access(pos, view, doc, viewport, true).is_some()
+}
+
+fn curve_near_access(
+    pos: [f32; 2], view: View, doc: &Document, viewport: [f32; 2], locked: bool,
+) -> Option<(usize, f64)> {
     let px = |p: Point| {
         let [x, y, _] = view.project(p);
         glam::Vec2::new(x * viewport[0] * 0.5, y * viewport[1] * 0.5)
@@ -98,7 +110,7 @@ pub(super) fn curve_near(
         let Some(sketch) = doc.curve_sketch(index) else {
             continue;
         };
-        if !doc.is_sketch_shown(sketch) || doc.is_sketch_locked(sketch) {
+        if !doc.is_sketch_shown(sketch) || doc.is_sketch_locked(sketch) != locked {
             continue;
         }
         // Match the polyline the viewport actually draws, rather than isolated

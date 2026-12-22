@@ -112,7 +112,7 @@ impl Modeling {
         self.edit_overlay(&painter, &screen, doc, kernel, bounds);
         super::dimensions::paint(&painter, &screen, &self.dimensions(doc));
         if let Some(tool) = &self.shape_tool {
-            tool.overlay(doc, &painter, &screen);
+            tool.overlay(doc, &painter, &screen, self.measure_hover);
         }
         let placing = self.placing();
         self.sketch_preview(&painter, &screen);

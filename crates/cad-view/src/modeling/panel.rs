@@ -882,7 +882,7 @@ impl Modeling {
                 numeric(ui, "Distance", distance, false);
                 self.extrude_op_ui(ui, doc);
                 {
-                    match self.new_body(doc) {
+                    match self.new_body(doc, kernel) {
                         Some(Ok(body)) => match kernel.evaluate(&body).as_ref() {
                             Ok(e) => {
                                 ui.label(format!("Preview {:.3} mm³", e.facts.volume));

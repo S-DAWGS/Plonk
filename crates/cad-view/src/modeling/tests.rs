@@ -169,6 +169,215 @@ fn pipe_custom_centreline_radius_fits_tight_corner_without_changing_sketch() {
 }
 
 #[test]
+fn direct_pipe_two_picked_points_create_separate_hollow_solid_with_one_undo() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [10.; 3]).unwrap(),
+            Body::new([30., 0., 5.], [10.; 3]).unwrap(),
+            Body::new([60., 0., 0.], [10.; 3]).unwrap(),
+            Body::new([90., 0., 15.], [10.; 3]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let locked_layer = doc.add_layer("Locked endpoints");
+        doc.layer_mut(locked_layer).unwrap().locked = true;
+        let mut info = doc.body_info(ids[2]);
+        info.layer = locked_layer;
+        doc.set_body_info(ids[2], info);
+        let mut info = doc.body_info(ids[3]);
+        info.visible = false;
+        doc.set_body_info(ids[3], info);
+        let locked_sketch = doc.load_sketch(vec![Curve::Line { a: [110., 0., 15.], b: [120., 0., 15.] }], None);
+        let mut info = doc.sketch_info(locked_sketch);
+        info.layer = locked_layer;
+        doc.set_sketch_info(locked_sketch, info);
+        let original_bodies = doc.bodies().to_vec();
+        let original_curves = doc.curves().to_vec();
+        let original_history = doc.history_depth();
+        let kernel = OcctKernel::with_engine(engine);
+        let camera = Camera { yaw: 0., pitch: std::f32::consts::FRAC_PI_2, focus: Some(([65., 5., 0.], 80.)), ..Camera::default() };
+        let view = View::new(doc.bodies(), &camera, 1.25);
+        let mut display = project_bodies(doc.ids().zip(doc.bodies()).filter(|(id, _)| doc.is_body_shown(*id)), &kernel, view, None);
+        display.locked = doc.ids().filter(|id| doc.is_body_locked(*id)).collect();
+        let mut model = Modeling::default();
+        model.profile_solid(ShapeKind::Pipe);
+        let ctx = egui::Context::default();
+        let frame = |model: &mut Modeling, doc: &mut Document, events: Vec<egui::Event>| {
+            let mut error = None;
+            let out = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default() },
+                |ctx| { egui::CentralPanel::default().show(ctx, |ui| { error = model.controls(ui, doc, &kernel); }); },
+            );
+            (out, error)
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let click = |model: &mut Modeling, doc: &mut Document, label: &str| {
+            let (out, _) = frame(model, doc, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing UI control: {label}"));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(model, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(model, doc, vec![press(false)])
+        };
+        let pick = |model: &mut Modeling, doc: &mut Document, at| {
+            let pos = cursor(view, at);
+            model.hover(pos, view, &display, doc, &kernel, [1000., 800.], 9.);
+            model.press(pos, view, &display, doc, &kernel);
+        };
+        let (out, _) = frame(&mut model, &mut doc, vec![]);
+        assert!(out.shapes.iter().any(|s| find(&s.shape, "Direct straight pipe (two points)").is_some()), "Pipe still requires an existing sketch");
+        click(&mut model, &mut doc, "Direct straight pipe (two points)");
+        // A locked visible body or sketch can't supply a point; no
+        // substitution of the ground behind either one.
+        for p in [[65., 5., 10.], [115., 0., 15.]] {
+            pick(&mut model, &mut doc, p);
+            assert!(model.error.is_some(), "{engine:?}: accepted locked point {p:?}");
+            assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).is_none());
+        }
+        // A hidden body supplies no snap target; blank ground remains an
+        // explicit available plane at Z=0, not the hidden face's Z=25.
+        let pos = cursor(view, [95., 5., 25.]);
+        model.hover(pos, view, &display, &doc, &kernel, [1000., 800.], 9.);
+        assert_eq!(model.measure_hover.unwrap().0[2], 0.);
+        pick(&mut model, &mut doc, [5., 5., 10.]);
+        assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).is_none());
+        pick(&mut model, &mut doc, [5., 5., 10.]);
+        assert!(model.error.is_some());
+        assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).is_none());
+        // Enter after one valid point must not create any geometry.
+        frame(&mut model, &mut doc, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(doc.bodies(), original_bodies);
+        pick(&mut model, &mut doc, [35., 5., 15.]);
+        let candidate = model.shape_tool.as_ref().unwrap().candidate(&doc).unwrap().unwrap();
+        let cad_model::ProfileSolid::Sweep { path, .. } = candidate.profile_solid().unwrap() else { panic!("expected round sweep"); };
+        assert_eq!(path, &[Curve::Line { a: [5., 5., 10.], b: [35., 5., 15.] }]);
+        let evaluated = kernel.evaluate(&candidate);
+        let actual = evaluated.as_ref().as_ref().unwrap();
+        assert!(actual.facts.valid && actual.facts.solids == 1 && actual.mesh.manifold);
+        assert!((actual.facts.volume - (925_f64).sqrt() * 7. * std::f64::consts::PI).abs() < 1e-5, "{engine:?}: {}", actual.facts.volume);
+        let preview = model.preview(&doc, &kernel);
+        assert_eq!(preview.last().unwrap().1, candidate);
+        assert_eq!(doc.bodies(), original_bodies);
+        assert_eq!(doc.curves(), original_curves);
+        assert_eq!(doc.history_depth(), original_history);
+        click(&mut model, &mut doc, "Apply");
+        assert_eq!(doc.bodies().last().unwrap(), &candidate);
+        assert_eq!(&doc.bodies()[..original_bodies.len()], original_bodies.as_slice());
+        assert_eq!(doc.history_depth(), original_history + 1);
+        assert_eq!(doc.curves(), original_curves);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(reopened.bodies(), doc.bodies());
+        assert_eq!(reopened.curves(), doc.curves());
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), original_bodies);
+        assert_eq!(doc.curves(), original_curves);
+        // Direct mode can be cancelled with a complete route without edits.
+        model.profile_solid(ShapeKind::Pipe);
+        click(&mut model, &mut doc, "Direct straight pipe (two points)");
+        pick(&mut model, &mut doc, [5., 5., 10.]);
+        pick(&mut model, &mut doc, [35., 5., 15.]);
+        assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).unwrap().is_ok());
+        click(&mut model, &mut doc, "Clear pipe points");
+        assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).is_none());
+        // Actual blank ground picks do not need a sketch or inferred height.
+        pick(&mut model, &mut doc, [20., 20., 0.]);
+        pick(&mut model, &mut doc, [40., 20., 0.]);
+        let ground = model.shape_tool.as_ref().unwrap().candidate(&doc).unwrap().unwrap();
+        let cad_model::ProfileSolid::Sweep { path, .. } = ground.profile_solid().unwrap() else { panic!("expected straight sweep"); };
+        let Curve::Line { a, b } = path[0] else { panic!("expected line"); };
+        assert_eq!((a[2], b[2]), (0., 0.));
+        assert!(distance(a, [20., 20., 0.]) < 1e-4 && distance(b, [40., 20., 0.]) < 1e-4, "{a:?} {b:?}");
+        pick(&mut model, &mut doc, [50., 20., 0.]);
+        assert!(model.error.is_some(), "complete route must not silently restart");
+        assert_eq!(model.shape_tool.as_ref().unwrap().candidate(&doc).unwrap().unwrap(), ground);
+        click(&mut model, &mut doc, "Cancel   Esc");
+        assert!(model.shape_tool.is_none());
+        assert_eq!(doc.bodies(), original_bodies);
+        assert_eq!(doc.curves(), original_curves);
+
+        // A visible imported mesh has no evaluated flat-face plane or snap
+        // targets. Do not create an invented ground point behind its face.
+        let stock = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let (bytes, _) = cad_io::prepare_stl(&stock, &kernel).unwrap();
+        let imported = Document::from_bodies(vec![Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap()]);
+        let mesh_view = View::new(imported.bodies(), &camera, 1.25);
+        let mesh_display = project_bodies(imported.ids().zip(imported.bodies()), &kernel, mesh_view, None);
+        let pos = cursor(mesh_view, [5., 5., 10.]);
+        assert!(camera::frontmost_face(&mesh_display, pos).is_some());
+        assert!(pipe_point(pos, mesh_view, &mesh_display, &imported, &kernel, [1000., 800.], 9.).is_none());
+    }
+}
+
+#[test]
+fn direct_pipe_does_not_pick_visual_only_assembly_pose_as_model_point() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+    let camera = Camera { yaw: 0., pitch: std::f32::consts::FRAC_PI_2, focus: Some(([15., 5., 0.], 40.)), ..Camera::default() };
+    let view = View::new(doc.bodies(), &camera, 1.25);
+    let posed = view.posed(glam::DMat3::IDENTITY, glam::DVec3::new(20., 0., 0.));
+    let display = project_bodies(doc.ids().zip(doc.bodies()), &kernel, posed, None);
+    let posed_cursor = cursor(posed, [5., 5., 10.]);
+    assert!(camera::frontmost_face(&display, posed_cursor).is_some());
+    let picked = pipe_point(posed_cursor, view, &display, &doc, &kernel, [1000., 800.], 9.);
+    println!("Visual assembly face moved +20mm; actual direct pipe resolver returned {picked:?}");
+    assert!(picked.is_none(), "a display-only pose is not a CAD location");
+    let mut model = Modeling::default();
+    model.profile_solid(ShapeKind::Pipe);
+    let ctx = egui::Context::default();
+    let frame = |model: &mut Modeling, doc: &mut Document, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default() },
+            |ctx| { egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, doc, &kernel); }); },
+        )
+    };
+    fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Direct straight pipe (two points)" => Some(t.pos + t.galley.size() / 2.),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let out = frame(&mut model, &mut doc, vec![]);
+    let pos = out.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+    let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+    frame(&mut model, &mut doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+    frame(&mut model, &mut doc, vec![press(false)]);
+    model.hover(posed_cursor, view, &display, &doc, &kernel, [1000., 800.], 9.);
+    model.press(posed_cursor, view, &display, &mut doc, &kernel);
+    assert!(model.error.as_ref().unwrap().contains("normal model view"));
+    assert!(model.shape_tool.as_ref().unwrap().candidate(&doc).is_none());
+    assert!(model.measure_hover.is_none());
+
+    // An identity pose represents the same actual model, so it doesn't
+    // disable picking. Returning to ordinary view resumes actual picks.
+    let identity = view.posed(glam::DMat3::IDENTITY, glam::DVec3::ZERO);
+    let identity_display = project_bodies(doc.ids().zip(doc.bodies()), &kernel, identity, None);
+    let start = cursor(view, [5., 5., 10.]);
+    assert_eq!(pipe_point(start, view, &identity_display, &doc, &kernel, [1000., 800.], 9.).unwrap().0, [5., 5., 10.]);
+    let normal_display = project_bodies(doc.ids().zip(doc.bodies()), &kernel, view, None);
+    assert_eq!(measure_point(start, view, &normal_display, &doc, &kernel, [1000., 800.], 9.).unwrap().0, [5., 5., 10.]);
+    model.hover(start, view, &normal_display, &doc, &kernel, [1000., 800.], 9.);
+    model.press(start, view, &normal_display, &mut doc, &kernel);
+    assert!(model.error.is_none());
+    let end = cursor(view, [25., 5., 0.]);
+    model.hover(end, view, &normal_display, &doc, &kernel, [1000., 800.], 9.);
+    model.press(end, view, &normal_display, &mut doc, &kernel);
+    let candidate = model.shape_tool.as_ref().unwrap().checked_candidate(&doc, &kernel).unwrap().unwrap();
+    let cad_model::ProfileSolid::Sweep { path, .. } = candidate.profile_solid().unwrap() else { panic!("expected straight pipe"); };
+    let Curve::Line { a, b } = path[0] else { panic!("expected line"); };
+    assert_eq!(a, [5., 5., 10.]);
+    assert!(distance(b, [25., 5., 0.]) < 1e-4);
+    assert_eq!(doc.bodies().len(), 1);
+    assert_eq!(doc.history_depth(), 0);
+}
+
+#[test]
 fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_pin() {
     let original = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn();
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
@@ -1400,7 +1609,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
         },
         ..Modeling::default()
     };
-    let plate = model.new_body(&doc).unwrap().unwrap();
+    let plate = model.new_body(&doc, &kernel).unwrap().unwrap();
     let volume = kernel
         .evaluate(&plate)
         .as_ref()

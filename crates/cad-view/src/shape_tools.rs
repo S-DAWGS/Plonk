@@ -37,6 +37,8 @@ pub struct ShapeTool {
     /// Optional radius of bends added to sharp polyline corners. None
     /// preserves the automatic radius of one outside diameter.
     bend_radius: Option<f64>,
+    direct_pipe: bool,
+    direct_points: [Option<Point>; 2],
 }
 
 impl ShapeTool {
@@ -52,6 +54,8 @@ impl ShapeTool {
             diameter: 8.,
             wall: 1.,
             bend_radius: None,
+            direct_pipe: false,
+            direct_points: [None; 2],
         }
     }
 
@@ -67,8 +71,38 @@ impl ShapeTool {
             ShapeKind::Revolve => "Revolve · Set the angle and apply",
             ShapeKind::Loft => "Loft · Pick closed sketches in order, then apply",
             ShapeKind::Sweep => "Sweep · Pick a closed profile and an open sketch path",
+            ShapeKind::Pipe if self.direct_pipe && self.direct_points[0].is_none() => "Pipe · Pick the start point",
+            ShapeKind::Pipe if self.direct_pipe && self.direct_points[1].is_none() => "Pipe · Pick the end point",
+            ShapeKind::Pipe if self.direct_pipe => "Pipe · Set the diameter and apply",
             ShapeKind::Pipe => "Pipe · Click an open sketch path and set the outside diameter",
         }
+    }
+
+    pub(crate) fn direct_pipe_active(&self) -> bool {
+        self.kind == ShapeKind::Pipe && self.direct_pipe
+    }
+
+    /// Direct points are fixed world coordinates picked by the actual
+    /// visible-point resolver; no sketch or source body is created/edited.
+    pub(crate) fn select_direct_pipe_point(&mut self, point: Point) -> Result<(), String> {
+        if !self.direct_pipe_active() || !point.iter().all(|v| v.is_finite()) {
+            return Err("Pick a usable point for the direct pipe.".into());
+        }
+        match self.direct_points {
+            [None, _] => self.direct_points = [Some(point), None],
+            [Some(first), None] => {
+                if DVec3::from_array(first).distance_squared(DVec3::from_array(point)) < 1e-18 {
+                    return Err("Choose a different end point.".into());
+                }
+                self.direct_points[1] = Some(point);
+            }
+            [Some(_), Some(_)] => return Err("Both pipe points are set. Apply or clear points.".into()),
+        }
+        Ok(())
+    }
+
+    fn active_bend_radius(&self) -> Option<f64> {
+        if self.direct_pipe_active() { None } else { self.bend_radius }
     }
 
     fn take_section(&mut self, profile: Profile) {
@@ -140,6 +174,10 @@ impl ShapeTool {
     }
 
     fn path(&self, doc: &Document) -> Option<Vec<Curve>> {
+        if self.direct_pipe_active() {
+            let [Some(a), Some(b)] = self.direct_points else { return None; };
+            return Some(vec![Curve::Line { a, b }]);
+        }
         let mut path = self.sketch_path(doc, self.path?)?;
         if self.kind == ShapeKind::Pipe && !open_pipe_path(&path) {
             return None;
@@ -167,12 +205,27 @@ impl ShapeTool {
                 path: self.path(doc)?,
             },
             ShapeKind::Pipe => {
-                return Some(pipe_path(self.path(doc)?, self.diameter, self.bend_radius).and_then(|path| {
+                return Some(pipe_path(self.path(doc)?, self.diameter, self.active_bend_radius()).and_then(|path| {
                     Body::round_sweep(path, self.diameter, self.wall).map_err(str::to_owned)
                 }))
             }
         };
         Some(Body::from_profile_solid(recipe).map_err(str::to_owned))
+    }
+
+    /// Direct preview and Apply both require the actual closed mesh;
+    /// ordinary sketch tools retain their existing kernel checks.
+    pub(crate) fn checked_candidate(&self, doc: &Document, kernel: &OcctKernel) -> Option<Result<Body, String>> {
+        self.candidate(doc).map(|result| result.and_then(|body| {
+            if self.direct_pipe_active() {
+                let evaluated = kernel.evaluate(&body);
+                let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+                if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+                    return Err("Direct pipe could not form a valid closed solid.".into());
+                }
+            }
+            Ok(body)
+        }))
     }
 
     /// Show the section picker and exact controls. The caller commits the returned body.
@@ -245,44 +298,66 @@ impl ShapeTool {
                 });
             }
             ShapeKind::Sweep | ShapeKind::Pipe => {
-                let paths: Vec<_> = doc
-                    .sketches()
-                    .into_iter()
-                    .filter(|(id, _)| doc.is_sketch_shown(*id) && !doc.is_sketch_locked(*id))
-                    .filter(|(_, members)| {
-                        let path: Vec<_> = members.iter().map(|&i| doc.curves()[i]).collect();
-                        if self.kind == ShapeKind::Pipe {
-                            open_pipe_path(&path)
-                        } else {
-                            sweep_start(&path).is_ok()
-                        }
-                    })
-                    .map(|(id, _)| (id, doc.sketch_info(id).name))
-                    .collect();
                 if self.kind == ShapeKind::Pipe
-                    && paths.len() == 1
-                    && !paths.iter().any(|(id, _)| Some(*id) == self.path)
+                    && ui.checkbox(&mut self.direct_pipe, "Direct straight pipe (two points)").changed()
                 {
-                    self.path = Some(paths[0].0);
+                    self.direct_points = [None; 2];
                 }
-                if paths.is_empty() {
-                    ui.label("Finish one continuous open sketch line or arc to use as a path.");
+                if self.direct_pipe_active() {
+                    ui.weak("Pick visible snap points, flat faces or the Z=0 ground. Creates a separate straight solid without a sketch.");
+                    for (label, point) in ["Start", "End"].into_iter().zip(self.direct_points) {
+                        if let Some([x, y, z]) = point {
+                            ui.label(format!("{label}: {x:.3}, {y:.3}, {z:.3} mm"));
+                        }
+                    }
+                    if let [Some(a), Some(b)] = self.direct_points {
+                        ui.label(format!("Length: {:.3} mm", DVec3::from_array(a).distance(DVec3::from_array(b))));
+                    }
+                    if self.direct_points[0].is_some() && ui.small_button("Clear pipe points").clicked() {
+                        self.direct_points = [None; 2];
+                    }
                 } else {
-                    let label = paths
-                        .iter()
-                        .find(|(id, _)| Some(*id) == self.path)
-                        .map_or("Choose a path", |(_, name)| name.as_str());
-                    egui::ComboBox::from_id_source("profile-solid-path")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for (id, name) in &paths {
-                                ui.selectable_value(&mut self.path, Some(*id), name);
+                    let paths: Vec<_> = doc
+                        .sketches()
+                        .into_iter()
+                        .filter(|(id, _)| doc.is_sketch_shown(*id) && !doc.is_sketch_locked(*id))
+                        .filter(|(_, members)| {
+                            let path: Vec<_> = members.iter().map(|&i| doc.curves()[i]).collect();
+                            if self.kind == ShapeKind::Pipe {
+                                open_pipe_path(&path)
+                            } else {
+                                sweep_start(&path).is_ok()
                             }
-                        });
-                    ui.checkbox(&mut self.reverse, "Reverse path");
+                        })
+                        .map(|(id, _)| (id, doc.sketch_info(id).name))
+                        .collect();
+                    if self.kind == ShapeKind::Pipe
+                        && paths.len() == 1
+                        && !paths.iter().any(|(id, _)| Some(*id) == self.path)
+                    {
+                        self.path = Some(paths[0].0);
+                    }
+                    if paths.is_empty() {
+                        ui.label("Finish one continuous open sketch line or arc to use as a path.");
+                    } else {
+                        let label = paths
+                            .iter()
+                            .find(|(id, _)| Some(*id) == self.path)
+                            .map_or("Choose a path", |(_, name)| name.as_str());
+                        egui::ComboBox::from_id_source("profile-solid-path")
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &paths {
+                                    ui.selectable_value(&mut self.path, Some(*id), name);
+                                }
+                            });
+                        ui.checkbox(&mut self.reverse, "Reverse path");
+                    }
                 }
                 if self.kind == ShapeKind::Pipe {
-                    ui.weak("Straight sketch segments become rounded elbows where they fit.");
+                    if !self.direct_pipe_active() {
+                        ui.weak("Straight sketch segments become rounded elbows where they fit.");
+                    }
                     for (name, value) in [
                         ("Outside diameter", &mut self.diameter),
                         ("Wall (0 = solid)", &mut self.wall),
@@ -290,16 +365,18 @@ impl ShapeTool {
                         ui.label(name);
                         ui.add(egui::DragValue::new(value).speed(0.1).suffix(" mm"));
                     }
-                    let mut custom = self.bend_radius.is_some();
-                    if ui.checkbox(&mut custom, "Custom elbow radius").changed() {
-                        self.bend_radius = custom.then_some(self.diameter);
-                    }
-                    if let Some(radius) = &mut self.bend_radius {
-                        ui.label("Centreline bend radius");
-                        ui.add(egui::DragValue::new(radius).speed(0.1).fixed_decimals(2).suffix(" mm"));
-                        ui.weak("Must be larger than half the outside diameter. Existing smooth sketch arcs are kept.");
-                    } else {
-                        ui.weak(format!("Automatic centreline bend radius: {:.2} mm (one outside diameter).", self.diameter));
+                    if !self.direct_pipe_active() {
+                        let mut custom = self.bend_radius.is_some();
+                        if ui.checkbox(&mut custom, "Custom elbow radius").changed() {
+                            self.bend_radius = custom.then_some(self.diameter);
+                        }
+                        if let Some(radius) = &mut self.bend_radius {
+                            ui.label("Centreline bend radius");
+                            ui.add(egui::DragValue::new(radius).speed(0.1).fixed_decimals(2).suffix(" mm"));
+                            ui.weak("Must be larger than half the outside diameter. Existing smooth sketch arcs are kept.");
+                        } else {
+                            ui.weak(format!("Automatic centreline bend radius: {:.2} mm (one outside diameter).", self.diameter));
+                        }
                     }
                 }
             }
@@ -310,7 +387,7 @@ impl ShapeTool {
                 }
             }
         }
-        let Some(result) = self.candidate(doc) else {
+        let Some(result) = self.checked_candidate(doc, kernel) else {
             return (None, None);
         };
         match result.and_then(|body| {
@@ -336,8 +413,25 @@ impl ShapeTool {
         doc: &Document,
         painter: &egui::Painter,
         screen: &impl Fn(Point) -> egui::Pos2,
+        direct_hover: Option<(Point, Option<crate::snapping::SnapKind>)>,
     ) {
         let stroke = egui::Stroke::new(2., egui::Color32::from_rgb(255, 203, 100));
+        if self.direct_pipe_active() {
+            for point in self.direct_points.into_iter().flatten() {
+                painter.circle_filled(screen(point), 4., stroke.color);
+            }
+            if let Some((point, kind)) = direct_hover {
+                let at = screen(point);
+                painter.circle_stroke(at, 6., stroke);
+                if let Some(kind) = kind {
+                    painter.text(at + egui::vec2(9., -9.), egui::Align2::LEFT_BOTTOM,
+                        kind.label(), egui::FontId::proportional(11.), stroke.color);
+                }
+                if let [Some(start), None] = self.direct_points {
+                    painter.line_segment([screen(start), at], stroke);
+                }
+            }
+        }
         for section in &self.sections {
             let mut points: Vec<_> = section.outline().into_iter().map(screen).collect();
             points.push(points[0]);
@@ -345,7 +439,7 @@ impl ShapeTool {
         }
         if let Some(mut path) = self.path(doc) {
             if self.kind == ShapeKind::Pipe {
-                if let Ok(rounded) = pipe_path(path.clone(), self.diameter, self.bend_radius) {
+                if let Ok(rounded) = pipe_path(path.clone(), self.diameter, self.active_bend_radius()) {
                     path = rounded;
                 }
             }
@@ -489,6 +583,29 @@ mod pipe_tests {
             .windows(2)
             .map(|p| Curve::Line { a: p[0], b: p[1] })
             .collect()
+    }
+
+    #[test]
+    fn direct_pipe_draws_picked_start_and_pending_line_without_a_body() {
+        let doc = Document::default();
+        let mut tool = ShapeTool::new(ShapeKind::Pipe);
+        tool.direct_pipe = true;
+        tool.select_direct_pipe_point([10., 20., 0.]).unwrap();
+        assert!(tool.candidate(&doc).is_none());
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            tool.overlay(&doc, &painter, &|p| egui::pos2(p[0] as f32, p[1] as f32),
+                Some(([50., 20., 0.], Some(crate::snapping::SnapKind::Endpoint))));
+        });
+        let a = egui::pos2(10., 20.);
+        let b = egui::pos2(50., 20.);
+        fn contains(shape: &egui::Shape, predicate: &impl Fn(&egui::Shape) -> bool) -> bool {
+            predicate(shape) || matches!(shape, egui::Shape::Vec(shapes) if shapes.iter().any(|s| contains(s, predicate)))
+        }
+        assert!(out.shapes.iter().any(|s| contains(&s.shape, &|shape| matches!(shape, egui::Shape::Circle(c) if c.center == a && c.radius == 4.))));
+        assert!(out.shapes.iter().any(|s| contains(&s.shape, &|shape| matches!(shape, egui::Shape::LineSegment { points, .. } if *points == [a, b]))));
+        assert!(doc.bodies().is_empty() && doc.curves().is_empty());
     }
 
     #[test]

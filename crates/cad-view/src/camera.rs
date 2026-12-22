@@ -296,6 +296,11 @@ impl View {
         self
     }
 
+    /// Visual assembly/motion transforms are not committed CAD locations.
+    pub(crate) fn has_nonidentity_pose(self) -> bool {
+        self.pose.is_some_and(|(rotation, shift)| rotation != DMat3::IDENTITY || shift != DVec3::ZERO)
+    }
+
     /// View units moved by a cursor move of `delta` in clip space, for panning.
     pub fn pan_delta(self, delta: [f32; 2]) -> [f32; 2] {
         [delta[0] / self.horizontal, delta[1] / self.vertical]
