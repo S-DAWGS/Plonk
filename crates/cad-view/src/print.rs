@@ -1018,7 +1018,10 @@ impl Panel {
         let Some((_, choices)) = &self.orient else { return };
         let density = self.profile.material().density_kg_m3;
         if self.profile.supports == crate::print_profile::Supports::Off {
-            ui.weak("Supports are off in every orientation.");
+            ui.weak("Supports are off. Ranked by estimated steep overhang area, then height and bed contact.");
+            if let Some(best) = choices.first() {
+                ui.label(format!("Best geometry estimate: {}. Check bridge and overhang layers in your slicer.", best.name));
+            }
         } else if let Some(best) = choices.first() {
             ui.label(format!(
                 "Least estimated support ({}): {}",
@@ -1071,7 +1074,7 @@ impl Panel {
         if self.preview.supports {
             let g = crate::orient::support_grams(self.preview.support_mm3, self.profile.material().density_kg_m3);
             if g < 0.05 {
-                ui.weak("No supports needed this way up.");
+                ui.weak("Little estimated support volume. Check the sliced layers; this is not a printability guarantee.");
             } else {
                 ui.weak(format!(
                     "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
