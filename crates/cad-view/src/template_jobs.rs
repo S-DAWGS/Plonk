@@ -515,17 +515,17 @@ impl LinkedJob {
         let ids: Vec<_> = doc.ids().collect();
         let snapshot = Document::from_bodies(doc.bodies().to_vec());
         let snapshot_ids: Vec<_> = snapshot.ids().collect();
-        // Snapshot IDs may differ after earlier bodies were deleted.
-        for link in &mut params.links {
-            let index = ids.iter().position(|id| id.number() == link.body)
-                .ok_or("A linked body no longer exists")?;
+        // Keep original document IDs (including links that may return with
+        // Undo), but only rebuild live links in the compact worker snapshot.
+        // A deleted ID can equal a different live body's new snapshot ID.
+        let lines = params.lines();
+        params.links.retain_mut(|link| {
+            let Some(index) = ids.iter().position(|id| id.number() == link.body) else {
+                return false;
+            };
             link.body = snapshot_ids[index].number();
-        }
-        let mut original = params.clone();
-        for link in &mut original.links {
-            let index = snapshot_ids.iter().position(|id| id.number() == link.body).unwrap();
-            link.body = ids[index].number();
-        }
+            true
+        });
         let (send, receive) = mpsc::channel();
         let worker_ids = ids.clone();
         let _worker = std::thread::spawn(move || {
@@ -547,7 +547,7 @@ impl LinkedJob {
         });
         Ok(Self {
             before_bodies: doc.bodies().to_vec(), before_ids: ids,
-            before_params: doc.params().to_vec(), lines: original.lines(), name, receive,
+            before_params: doc.params().to_vec(), lines, name, receive,
             #[cfg(test)]
             worker: Some(_worker),
         })
@@ -632,6 +632,73 @@ mod linked_tests {
         assert_eq!(Params::read(&doc).value("round"), Some(3.));
         assert!(doc.undo());
         assert_eq!(doc.bodies(), old);
+    }
+
+    #[test]
+    fn linked_job_ignores_deleted_part_without_losing_or_aliasing_its_link() {
+        let scene = || {
+            let base = |x| Body::extrude_rectangle([x, 0., 0.], 20., 20., 8.).unwrap()
+                .with_feature(Feature::Fillet {
+                    start: [x + 20., 0., 0.], end: [x + 20., 0., 8.], radius: 2.,
+                }).unwrap();
+            let mut doc = Document::from_bodies(vec![base(0.), base(30.)]);
+            let gone = doc.id_at(0).unwrap();
+            let live = doc.id_at(1).unwrap();
+            doc.set_params(vec![
+                "value removed_round 2".into(),
+                "value live_round 2".into(),
+                format!("link removed_round #{} step 0", gone.number()),
+                format!("link live_round #{} step 0", live.number()),
+            ]);
+            assert!(doc.delete(gone));
+            (doc, gone, live)
+        };
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = cad_occt::OcctKernel::with_engine(engine);
+            let (mut doc, gone, live) = scene();
+            let (mut sync, _, _) = scene();
+            let original_params = doc.params().to_vec();
+            let original_body = doc.bodies()[0].clone();
+            let mut params = Params::read(&doc);
+            params.values.iter_mut().find(|(name, _)| name == "live_round").unwrap().1 = 3.;
+            params.commit(&mut sync, &kernel, "Round surviving part").unwrap();
+            let job = LinkedJob::start(&doc, params.clone(), "Round surviving part".into(), engine).unwrap();
+            let (bodies, meshes) = finish(&job);
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0].0, live);
+            assert_eq!(meshes.len(), 1);
+            let evaluated = kernel.evaluate(&bodies[0].1);
+            let facts = &evaluated.as_ref().as_ref().unwrap().facts;
+            assert!(facts.valid);
+            assert_ne!(bodies[0].1, original_body);
+            job.apply(&mut doc, bodies).unwrap();
+            assert_eq!(doc.bodies(), sync.bodies());
+            assert_eq!(doc.params(), sync.params());
+            assert_eq!(doc.params(), params.lines());
+            assert_eq!(doc.id_at(0), Some(live));
+            assert_eq!(doc.history_depth(), 2, "delete then one parameter edit");
+
+            let mut bytes = Vec::new();
+            cad_io::encode(&doc, &mut bytes).unwrap();
+            let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            let reopened_params = Params::read(&reopened);
+            assert_eq!(reopened_params.links.len(), 1);
+            assert_eq!(reopened_params.links[0].name, "live_round");
+            assert_eq!(reopened_params.links[0].body, reopened.id_at(0).unwrap().number());
+
+            assert!(doc.undo());
+            assert_eq!(doc.params(), original_params);
+            assert_eq!(doc.bodies(), &[original_body]);
+            assert!(doc.undo());
+            assert_eq!(doc.id_at(0), Some(gone));
+            assert_eq!(doc.id_at(1), Some(live));
+            assert_eq!(doc.params(), original_params);
+            assert_eq!(Params::read(&doc).links, Params::read(&sync).links);
+            assert!(doc.redo());
+            assert!(doc.redo());
+            assert_eq!(doc.bodies(), sync.bodies());
+            assert_eq!(doc.params(), sync.params());
+        }
     }
 
     #[test]
