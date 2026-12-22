@@ -458,6 +458,8 @@ pub struct Panel {
     last: Option<PathBuf>,
     previews: Vec<Scratch>,
     job: Option<mpsc::Receiver<Result<(PathBuf, SliceStats), String>>>,
+    /// A direct export already authorized for a now-replaced scene.
+    job_previous_scene: bool,
     message: Option<String>,
     /// Layer lines and the toolpath preview.
     pub preview: crate::print_preview::Preview,
@@ -482,6 +484,33 @@ impl Panel {
         self.diagnostics = diagnostics;
     }
 
+
+    /// Invalidate scene-owned print intents and calculations, not the user's
+    /// machine/material preferences or a direct export already writing its
+    /// original file. Dropping the preview job requests cancellation; keep
+    /// its worker handle so a second preview cannot start while it stops.
+    pub fn reset_scene(&mut self) {
+        self.turn = None;
+        self.make_kit = false;
+        self.request = None;
+        self.tilt = [0.; 3];
+        self.step = Step::Prepare;
+        self.confirmed = false;
+        self.prep = None;
+        self.orient = None;
+        self.orient_needs_refresh = false;
+        self.preview_job = None;
+        self.preview_input = None;
+        self.preview_message = None;
+        let mut preview = crate::print_preview::Preview::default();
+        preview.layer_lines = self.preview.layer_lines;
+        preview.supports = self.preview.supports;
+        preview.hidden = std::mem::take(&mut self.preview.hidden);
+        self.preview = preview;
+        self.last = None;
+        self.message = None;
+        self.job_previous_scene = self.job.is_some();
+    }
 
     /// The tilt in use: only inside the 3D Print workspace.
     fn active_tilt(&self) -> Tilt {
@@ -824,11 +853,14 @@ impl Panel {
                     } else {
                         25.
                     }) / 1000.;
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    let location = if previous { path.as_os_str() } else {
+                        path.file_name().unwrap_or_else(|| path.as_os_str())
+                    };
                     self.message = Some(format!(
-                        "Saved {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
-                        path.file_name()
-                            .unwrap_or_else(|| path.as_os_str())
-                            .to_string_lossy(),
+                        "{} {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
+                        if previous { "Previous scene: saved" } else { "Saved" },
+                        location.to_string_lossy(),
                         stats.layers,
                         stats.seconds.div_ceil(60), stats.part_g, stats.part_g * per_gram, stats.support_g, stats.support_g * per_gram
                     ));
@@ -836,11 +868,13 @@ impl Panel {
                     self.job = None;
                 }
                 Ok(Err(error)) => {
-                    self.message = Some(format!("Slicing failed: {error}"));
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    self.message = Some(format!("{}Slicing failed: {error}", if previous { "Previous scene: " } else { "" }));
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.message = Some("The slicing worker stopped before finishing.".into());
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    self.message = Some(format!("{}The slicing worker stopped before finishing.", if previous { "Previous scene: " } else { "" }));
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
@@ -1504,6 +1538,7 @@ impl Panel {
             })
             .map_err(show)?;
         self.job = Some(receive);
+        self.job_previous_scene = false;
         self.message = None;
         Ok(())
     }
@@ -2101,6 +2136,72 @@ mod tests {
         // The same setup keeps it on the next frame.
         draw_once(&mut panel, &doc, &kernel);
         assert!(panel.preview.toolpath.is_some());
+    }
+
+    #[test]
+    fn scene_replacement_resets_print_preview_and_keeps_authorized_export() {
+        let doc = block_doc();
+        let kernel = OcctKernel::default();
+        let id = doc.id_at(0).unwrap();
+        let mut panel = Panel {
+            open: true, workspace: true, step: Step::Preview,
+            bed: Bed::KobraS1, tilt: [10., 20., 30.], spool_sgd: 21.,
+            ..Panel::default()
+        };
+        panel.profile.material = 1;
+        let profile = panel.profile;
+        panel.preview.layer_lines = true;
+        panel.preview.supports = true;
+        panel.preview.hidden = vec![crate::print_preview::Kind::Support];
+        panel.last = Some(PathBuf::from("/Scratch/older-export.gcode"));
+        panel.preview.toolpath = Some(Default::default());
+        panel.preview.bodies = vec![id];
+        panel.preview.playing = true;
+        panel.preview_input = Some(panel.preview_input(&doc, &[]));
+        panel.confirmed = true;
+        assert!(panel.refresh_prep(&doc, &[]));
+        let (_preview_sender, stop) = running_preview(&mut panel, &doc, &[]);
+        let (release_worker, worker_wait) = mpsc::channel::<()>();
+        panel.preview_worker = Some(std::thread::spawn(move || {
+            let _ = worker_wait.recv_timeout(Duration::from_secs(10));
+        }));
+        // An export already authorised for the previous model's file must
+        // finish independently. No external slicer is run by this test.
+        let (export_sender, export_receiver) = mpsc::channel();
+        panel.job = Some(export_receiver);
+        let mut start_slice = true;
+
+        crate::reset_print_scene_if_replaced(false, &mut panel, &mut start_slice);
+        assert!(!stop.load(Ordering::Relaxed) && panel.preview.toolpath.is_some() && panel.busy());
+        assert!(start_slice);
+        crate::reset_print_scene_if_replaced(true, &mut panel, &mut start_slice);
+        assert!(stop.load(Ordering::Relaxed), "old preview worker was not cancelled");
+        assert!(panel.preview_job.is_none() && panel.preview_input.is_none());
+        assert!(panel.preview_worker.is_some(), "stopping worker guard must remain in place");
+        assert!(panel.preview.toolpath.is_none() && panel.preview.bodies.is_empty() && !panel.preview.playing);
+        assert!(panel.prep.is_none() && panel.orient.is_none() && !panel.confirmed);
+        assert!(!start_slice);
+        assert_eq!(panel.tilt, [0.; 3]);
+        assert_eq!(panel.step, Step::Prepare);
+        assert_eq!(panel.bed, Bed::KobraS1);
+        assert_eq!(panel.profile, profile);
+        assert_eq!(panel.spool_sgd, 21.);
+        assert!(panel.open && panel.workspace && panel.preview.layer_lines && panel.preview.supports);
+        assert_eq!(panel.preview.hidden, vec![crate::print_preview::Kind::Support]);
+        assert!(panel.last.is_none());
+        assert!(panel.busy(), "already authorized export must still finish");
+        assert!(panel.job_previous_scene);
+        release_worker.send(()).unwrap();
+        panel.preview_worker.take().unwrap().join().unwrap();
+        let old_path = PathBuf::from("/Scratch/original-scene.gcode");
+        export_sender.send(Ok((old_path.clone(), SliceStats {
+            layers: 1, seconds: 30, part_g: 1., support_g: 0.,
+        }))).unwrap();
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(!panel.busy() && !panel.job_previous_scene);
+        assert_eq!(panel.last, Some(old_path.clone()));
+        let message = panel.message.as_ref().unwrap();
+        assert!(message.contains("Previous scene") && message.contains(&*old_path.to_string_lossy()), "{message}");
     }
 
     #[test]

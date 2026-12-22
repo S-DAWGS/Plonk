@@ -1630,6 +1630,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             scene_generation = scene_generation.wrapping_add(1);
                             outliner.version_restored();
                             reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, false);
+                            reset_print_scene_if_replaced(true, &mut print_panel, &mut start_slice);
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
@@ -1836,6 +1837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if recovered_or_opened {
                     reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, show_template_sizes);
+                    reset_print_scene_if_replaced(true, &mut print_panel, &mut start_slice);
                     scene_generation = scene_generation.wrapping_add(1);
                     electronics.reset_scene_board(&doc);
                     reload_study = true;
@@ -1892,20 +1894,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     window.request_redraw();
                 }
-                if let Some((id, motion, name)) = print_panel.turn.take() {
-                    let turned = doc
-                        .index_of(id)
-                        .map(|i| doc.bodies()[i].moved(&motion))
-                        .transpose()
-                        .and_then(|body| body.ok_or("The part is gone"))
-                        .and_then(|body| doc.modify(id, body));
-                    modeling.status = Some(match turned {
-                        Ok(()) => {
-                            doc.name_last_step(name.clone());
-                            name
-                        }
-                        Err(error) => format!("Couldn't turn it: {error}"),
-                    });
+                if let Some(message) = apply_queued_print_turn(&mut doc, &mut print_panel) {
+                    modeling.status = Some(message);
                     window.request_redraw();
                 }
                 if start_slice {
@@ -1937,6 +1927,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::Open => {
                             let (opened, message) = files.open(&mut doc);
                             reset_scene_simulations_if_replaced(opened, &mut simulation, &mut template_motion, &mut template_meshes, false);
+                            reset_print_scene_if_replaced(opened, &mut print_panel, &mut start_slice);
                             if opened {
                                 scene_generation = scene_generation.wrapping_add(1);
                                 electronics.reset_scene_board(&doc);
@@ -2505,6 +2496,32 @@ fn restore_version(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
     ))
+}
+
+// Print UI is drawn before asynchronous scene replacement in a frame.
+fn reset_print_scene_if_replaced(replaced: bool, panel: &mut print::Panel, start_slice: &mut bool) {
+    if replaced {
+        panel.reset_scene();
+        // The Slice & Save intent is held separately until the UI frame
+        // completes. Do not open a save dialog for the newly replaced model.
+        *start_slice = false;
+    }
+}
+
+fn apply_queued_print_turn(doc: &mut Document, panel: &mut print::Panel) -> Option<String> {
+    let (id, motion, name) = panel.turn.take()?;
+    let turned = doc.index_of(id)
+        .map(|i| doc.bodies()[i].moved(&motion))
+        .transpose()
+        .and_then(|body| body.ok_or("The part is gone"))
+        .and_then(|body| doc.modify(id, body));
+    Some(match turned {
+        Ok(()) => {
+            doc.name_last_step(name.clone());
+            name
+        }
+        Err(error) => format!("Couldn't turn it: {error}"),
+    })
 }
 
 /// Scene-bound analysis inputs, jobs, previews and cached geometry cannot
@@ -3152,6 +3169,46 @@ mod tests {
 
         assert!(restore_version(&mut doc, None, &version(path)).is_ok());
         assert_eq!(doc.bodies(), saved.bodies());
+    }
+
+    #[test]
+    fn scene_replacement_resets_queued_print_intents_before_the_old_turn_can_edit_new_body() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [5., 10., 15.]).unwrap()]);
+        let saved = Document::from_bodies(vec![Body::new([100., 20., 30.], [8., 6., 4.]).unwrap()]);
+        let id = old.id_at(0).unwrap();
+        assert_eq!(saved.id_at(0), Some(id));
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut panel = print::Panel::default();
+        // These are precisely the intents queued by the old print panel
+        // before a pending successful scene replacement is consumed.
+        panel.turn = Some((id, Motion::rotation(0, 90., old.bodies()[0].centre()), "Turned to print".into()));
+        panel.make_kit = true;
+        panel.request = Some(Request::Export3mf);
+        let mut start_slice = true;
+
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        reset_print_scene_if_replaced(failed.is_ok(), &mut panel, &mut start_slice);
+        assert!(panel.turn.is_some() && panel.make_kit && start_slice);
+        assert!(matches!(panel.request, Some(Request::Export3mf)));
+
+        let replaced = document_save::open_scene(&path);
+        assert!(replaced.is_ok());
+        reset_print_scene_if_replaced(replaced.is_ok(), &mut panel, &mut start_slice);
+        let (mut doc, _) = replaced.unwrap();
+        assert_eq!(doc.id_at(0), Some(id));
+        // Same mutation code as the event loop. Without a reset it applies
+        // the old pivot and ID to the newly opened, unrelated CAD solid.
+        let _ = apply_queued_print_turn(&mut doc, &mut panel);
+        assert_eq!(doc.bodies(), saved.bodies(), "queued old print turn edited the new scene");
+        assert_eq!(doc.history_depth(), 0);
+        assert!(!panel.make_kit && !start_slice);
+        assert!(panel.request.is_none());
     }
 
     #[test]
