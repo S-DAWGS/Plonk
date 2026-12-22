@@ -1629,8 +1629,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // A different scene: drop any STL import still loading for the old one.
                             scene_generation = scene_generation.wrapping_add(1);
                             outliner.version_restored();
-                            template_motion.reset();
-                            template_meshes.clear();
+                            reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, false);
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
@@ -1836,10 +1835,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
-                    template_motion.reset();
-                    if !show_template_sizes {
-                        template_meshes.clear();
-                    }
+                    reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, show_template_sizes);
                     scene_generation = scene_generation.wrapping_add(1);
                     electronics.reset_scene_board(&doc);
                     reload_study = true;
@@ -1849,7 +1845,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     inspector.select(&doc, None);
                     camera = Camera::default();
                     outliner = outliner::Outliner::default();
-                    simulation = simulation::Panel::default();
+                    // This path previously closed the simulation panel;
+                    // keep that behavior without discarding independent pipe
+                    // calculator settings or the material preference.
+                    simulation.open = false;
                     window.request_redraw();
                 }
                 if std::mem::take(&mut show_template_sizes) {
@@ -1937,6 +1936,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Request::Open => {
                             let (opened, message) = files.open(&mut doc);
+                            reset_scene_simulations_if_replaced(opened, &mut simulation, &mut template_motion, &mut template_meshes, false);
                             if opened {
                                 scene_generation = scene_generation.wrapping_add(1);
                                 electronics.reset_scene_board(&doc);
@@ -1947,9 +1947,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 inspector.select(&doc, None);
                                 camera = Camera::default();
                                 outliner = outliner::Outliner::default();
-                                simulation.inlet = flow::Preview::default();
-                                simulation.wind = wind::Panel::default();
-                                simulation.stress = stress::Panel::default();
+
                             }
                             message
                         }
@@ -2507,6 +2505,26 @@ fn restore_version(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
     ))
+}
+
+/// Scene-bound analysis inputs, jobs, previews and cached geometry cannot
+/// follow their body IDs into a different document. A failed or cancelled
+/// open keeps the active scene; the gallery can retain its freshly prepared
+/// meshes, but not previews or simulations belonging to the old scene.
+fn reset_scene_simulations_if_replaced(
+    replaced: bool,
+    simulation: &mut simulation::Panel,
+    template_motion: &mut template_motion::Player,
+    template_meshes: &mut template_meshes::TemplateMeshes,
+    keep_prepared: bool,
+) {
+    if replaced {
+        simulation.reset_scene();
+        template_motion.reset();
+        if !keep_prepared {
+            template_meshes.clear();
+        }
+    }
 }
 
 /// Forget document-local preview poses, picks and results just as on File Open.
@@ -3134,6 +3152,69 @@ mod tests {
 
         assert!(restore_version(&mut doc, None, &version(path)).is_ok());
         assert_eq!(doc.bodies(), saved.bodies());
+    }
+
+    #[test]
+    fn scene_replacement_resets_reused_id_template_pose_only_after_success() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let body = Body::new([0.; 3], [10.; 3]).unwrap();
+        let mut old = Document::from_bodies(vec![body.clone()]);
+        old.set_params(vec!["motion #0 slide 1 0 0 20".into()]);
+        let mut saved = Document::from_bodies(vec![body.clone()]);
+        saved.set_params(old.params().to_vec());
+        let id = old.id_at(0).unwrap();
+        let mut info = saved.body_info(id);
+        info.name = "Different scene, same part recipe".into();
+        saved.set_body_info(id, info);
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut player = template_motion::Player::default();
+        let mut simulation = simulation::Panel::default();
+        simulation.open = true;
+        simulation.material = 1;
+        let kernel = cad_occt::OcctKernel::default();
+        let exact = kernel.evaluate(&body);
+        let mesh = (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone();
+        let mut meshes = template_meshes::TemplateMeshes::default();
+        meshes.install(vec![(body.clone(), mesh.clone())]);
+        let now = std::time::Instant::now();
+        assert!(player.toggle(&old, id, now));
+        let end = now + std::time::Duration::from_secs(2);
+        let view = camera::View::new(old.bodies(), &Camera::default(), 1.);
+        let centre = body.centre();
+        let baseline = view.project(centre);
+        let moved = player.view(view, &old, id, end).project(centre);
+        assert_ne!(baseline, moved);
+
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        reset_scene_simulations_if_replaced(failed.is_ok(), &mut simulation, &mut player, &mut meshes, false);
+        assert_eq!(player.view(view, &old, id, end).project(centre), moved);
+        assert!(meshes.cached(&body).is_some());
+        assert!(simulation.open && simulation.material == 1);
+
+        let loaded = document_save::open_scene(&path);
+        assert!(loaded.is_ok());
+        reset_scene_simulations_if_replaced(loaded.is_ok(), &mut simulation, &mut player, &mut meshes, false);
+        let (new, _) = loaded.unwrap();
+        assert_eq!(new.id_at(0), Some(id));
+        assert_eq!(new.bodies(), old.bodies());
+        assert_ne!(new.body_info(id).name, old.body_info(id).name);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| player.ui(ctx, &new, egui::Pos2::ZERO, end));
+        assert_eq!(player.view(view, &new, id, end).project(centre), baseline,
+            "a new document must not inherit the completed template pose of old identical geometry");
+        assert!(meshes.cached(&body).is_none());
+        assert!(simulation.open && simulation.material == 1);
+
+        // The gallery's verified prepared mesh is installed for the new
+        // document before this reset, so preserve it only on that path.
+        meshes.install(vec![(body.clone(), mesh)]);
+        reset_scene_simulations_if_replaced(true, &mut simulation, &mut player, &mut meshes, true);
+        assert!(meshes.cached(&body).is_some());
     }
 
     #[test]

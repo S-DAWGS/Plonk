@@ -707,6 +707,37 @@ meta 0 1 Heater
 ";
 
     #[test]
+    fn scene_replacement_resets_heat_field_job_and_source_assignments() {
+        let doc = cad_io::decode(FIXTURE).unwrap();
+        let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let enclosure = scene[0].0;
+        let heater = scene[1].0;
+        let mut simulation = crate::simulation::Panel::default();
+        simulation.heat_field.scene = scene;
+        simulation.heat_field.enclosure = Some(enclosure);
+        simulation.heat_field.watts.insert(heater, 1.);
+        // Same cancellation state as a launched worker, without leaving a
+        // detached computation running when this regression panics red.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_sender, receiver) = mpsc::channel();
+        simulation.heat_field.job = Some(Job {
+            stop: stop.clone(), progress: Arc::new(AtomicU32::new(0)), receiver,
+        });
+        let mut player = crate::template_motion::Player::default();
+        let mut meshes = crate::template_meshes::TemplateMeshes::default();
+        crate::reset_scene_simulations_if_replaced(false, &mut simulation, &mut player, &mut meshes, false);
+        assert!(simulation.heat_field.job.is_some());
+        assert!(!stop.load(Relaxed));
+        assert_eq!(simulation.heat_field.watts[&heater], 1.);
+        crate::reset_scene_simulations_if_replaced(true, &mut simulation, &mut player, &mut meshes, false);
+        assert!(stop.load(Relaxed), "replacing the document did not cancel its Heat Field work");
+        assert!(simulation.heat_field.job.is_none());
+        assert!(simulation.heat_field.scene.is_empty());
+        assert!(simulation.heat_field.watts.is_empty());
+        assert!(simulation.heat_field.enclosure.is_none());
+    }
+
+    #[test]
     fn enclosure_scene_runs_in_background_and_preserves_owners() {
         let doc = cad_io::decode(FIXTURE).unwrap();
         let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();

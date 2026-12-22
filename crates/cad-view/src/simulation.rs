@@ -104,6 +104,17 @@ impl Default for Panel {
 }
 
 impl Panel {
+    /// Drop only analysis data tied to the replaced scene. In particular,
+    /// dropping a Heat Field job requests cancellation. The active tab,
+    /// material preference and independent pipe calculator are not body IDs.
+    pub fn reset_scene(&mut self) {
+        self.inlet = flow::Preview::default();
+        self.wind = wind::Panel::default();
+        self.stress = stress::Panel::default();
+        self.heat = thermal::Panel::default();
+        self.heat_field = heat_field::Panel::default();
+    }
+
     pub fn toggle(&mut self) {
         self.open = !self.open;
         if !self.open {
@@ -375,4 +386,35 @@ fn flow_results(ui: &mut egui::Ui, result: &PipeResult) {
         Stroke::new(2., Color32::LIGHT_BLUE),
     ));
     ui.weak("r = 0 centre                                      r = R wall");
+}
+
+#[cfg(test)]
+mod scene_reset_tests {
+    use super::*;
+
+    #[test]
+    fn scene_replacement_resets_only_document_bound_simulation_state() {
+        let mut simulation = Panel::default();
+        simulation.open = true;
+        simulation.analysis = Analysis::Pipe;
+        simulation.material = 1;
+        simulation.fluid_choice = FluidChoice::Air;
+        simulation.fluid = FluidChoice::Air.preset().unwrap();
+        simulation.diameter_mm = 8.;
+        simulation.length_mm = 500.;
+        simulation.drive = DriveMode::Pressure;
+        simulation.pressure_pa = 350.;
+        simulation.rings = 48;
+        simulation.reset_scene();
+        assert!(simulation.open);
+        assert_eq!(simulation.analysis, Analysis::Pipe);
+        assert_eq!(simulation.material, 1);
+        assert_eq!(simulation.fluid_choice, FluidChoice::Air);
+        assert_eq!(simulation.fluid.density_kg_m3, 1.204);
+        assert_eq!(simulation.diameter_mm, 8.);
+        assert_eq!(simulation.length_mm, 500.);
+        assert_eq!(simulation.drive, DriveMode::Pressure);
+        assert_eq!(simulation.pressure_pa, 350.);
+        assert_eq!(simulation.rings, 48);
+    }
 }

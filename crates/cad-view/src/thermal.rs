@@ -723,6 +723,45 @@ mod tests {
     }
 
     #[test]
+    fn scene_replacement_resets_heat_roles_and_watts_for_reused_body_ids() {
+        use cad_model::Body;
+        let (old, _) = cad_fit::demo::switch_enclosure();
+        let kernel = OcctKernel::default();
+        let mut simulation = crate::simulation::Panel::default();
+        simulation.heat.guess_roles(&old);
+        let old_heater = old.id_at(2).unwrap();
+        simulation.heat.watts.insert(old_heater, 0.5);
+        simulation.heat.update(&old, &kernel, &MATERIALS[0]);
+        assert!(simulation.heat.solved.as_ref().unwrap().result.is_ok());
+        assert_eq!(simulation.heat.roles[&old.id_at(1).unwrap()], Role::Box);
+        let mut player = crate::template_motion::Player::default();
+        let mut meshes = crate::template_meshes::TemplateMeshes::default();
+        crate::reset_scene_simulations_if_replaced(false, &mut simulation, &mut player, &mut meshes, false);
+        assert_eq!(simulation.heat.watts[&old_heater], 0.5);
+        assert!(simulation.heat.solved.is_some());
+
+        let new = Document::from_bodies(vec![
+            Body::new([0.; 3], [60., 40., 30.]).unwrap(),
+            Body::new([10., 10., 10.], [5.; 3]).unwrap(),
+            Body::new([20., 10., 10.], [3.; 3]).unwrap(),
+        ]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&new, &mut bytes).unwrap();
+        let new = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(new.id_at(2), Some(old_heater));
+        crate::reset_scene_simulations_if_replaced(true, &mut simulation, &mut player, &mut meshes, false);
+        simulation.heat.guess_roles(&new);
+        assert_eq!(simulation.heat.roles[&new.id_at(1).unwrap()], Role::Inside,
+            "new scene inherited the old lid's Box role by reused ID");
+        assert!(simulation.heat.watts.is_empty(), "new scene inherited old heater power");
+        assert!(simulation.heat.solved.is_none());
+        assert!(simulation.heat.labels.is_empty());
+        simulation.heat.update(&new, &kernel, &MATERIALS[0]);
+        assert_eq!(simulation.heat.solved.as_ref().unwrap().case.sources.len(), 2);
+        assert!(simulation.heat.solved.as_ref().unwrap().case.sources.iter().all(|source| source.power_w == 0.));
+    }
+
+    #[test]
     fn the_switch_box_is_measured_and_warms_its_knob() {
         let (doc, _) = cad_fit::demo::switch_enclosure();
         let kernel = OcctKernel::default();
