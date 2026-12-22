@@ -118,13 +118,19 @@ pub fn tilted(bodies: &[Body], tilt: Tilt) -> Result<Vec<Body>, String> {
     if tilt.iter().all(|t| t.abs() < 1e-9) {
         return Ok(bodies.to_vec());
     }
-    let (low, high) = span(bodies).ok_or("Nothing to print")?;
-    let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
-    let motion = cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot));
+    let motion = tilt_motion(bodies.iter(), tilt)?;
     bodies.iter().map(|b| b.moved(&motion).map_err(str::to_owned)).collect()
 }
 
-fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
+/// The same pivot is used by export and the viewport, even if some of
+/// the printed parts have been replaced by their toolpath preview.
+fn tilt_motion<'a>(bodies: impl Iterator<Item = &'a Body>, tilt: Tilt) -> Result<cad_model::Motion, String> {
+    let (low, high) = span(bodies).ok_or("Nothing to print")?;
+    let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
+    Ok(cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot)))
+}
+
+fn span<'a>(bodies: impl Iterator<Item = &'a Body>) -> Option<([f64; 3], [f64; 3])> {
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for b in bodies {
         let (l, h) = b.bounds();
@@ -329,16 +335,25 @@ impl Panel {
 
     /// What the viewport draws in the 3D Print workspace: the shown parts
     /// tilted as they'll print. Outside it, unchanged.
-    pub fn displayed(&self, shown: Vec<(BodyId, Body)>) -> Vec<(BodyId, Body)> {
+    pub fn displayed(&self, shown: Vec<(BodyId, Body)>, doc: &Document, selected: &[BodyId]) -> Vec<(BodyId, Body)> {
         let tilt = self.active_tilt();
         if tilt.iter().all(|t| t.abs() < 1e-9) {
             return shown;
         }
-        let bodies: Vec<Body> = shown.iter().map(|(_, b)| b.clone()).collect();
-        match tilted(&bodies, tilt) {
-            Ok(turned) => shown.into_iter().map(|(id, _)| id).zip(turned).collect(),
-            Err(_) => shown,
-        }
+        // Use the same selected visible parts and pivot as print_set, not
+        // whichever parts happen to remain in the rendered scene.
+        let Ok(motion) = tilt_motion(print_bodies(doc, selected), tilt) else {
+            return shown;
+        };
+        let ids: std::collections::HashSet<_> = print_parts(doc, selected).map(|(id, _)| id).collect();
+        let turned: Result<Vec<_>, _> = shown.iter().map(|(id, body)| {
+            if ids.contains(id) {
+                body.moved(&motion).map(|b| (*id, b))
+            } else {
+                Ok((*id, body.clone()))
+            }
+        }).collect();
+        turned.unwrap_or(shown)
     }
 
     fn direct_slicing_available(&self) -> bool {
@@ -1801,14 +1816,44 @@ mod tests {
         assert!(over.is_empty());
         // The viewport shows it turned in the workspace, under the same id.
         let shown: Vec<(BodyId, Body)> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        let drawn = panel.displayed(shown.clone());
+        let drawn = panel.displayed(shown.clone(), &doc, &[]);
         assert_eq!(drawn[0].0, shown[0].0);
         assert_ne!(drawn[0].1, shown[0].1);
         // Leaving the workspace: everything is as it was.
         panel.workspace = false;
-        assert_eq!(panel.displayed(shown.clone()), shown);
+        assert_eq!(panel.displayed(shown.clone(), &doc, &[]), shown);
         assert_eq!(panel.print_set(&doc, &[]).unwrap().bodies(), doc.bodies());
         assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    #[test]
+    fn selected_print_tilt_matches_export_and_keeps_other_bodies_in_place() {
+        let doc = Document::from_bodies(vec![
+            Body::new([0., 0., 0.], [5., 8., 12.]).unwrap(),
+            Body::new([30., 40., 5.], [20., 10., 8.]).unwrap(),
+            Body::new([60., 80., 20.], [6., 9., 12.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let selected = &ids[1..];
+        let set = panel.print_set(&doc, selected).unwrap();
+        let drawn = panel.displayed(shown.clone(), &doc, selected);
+        assert_eq!(drawn[0], shown[0]);
+        assert_eq!(&drawn[1].1, &set.bodies()[0]);
+        assert_eq!(&drawn[2].1, &set.bodies()[1]);
+        // The toolpath can replace a rendered part without changing pivot.
+        let remaining = vec![shown[0].clone(), shown[2].clone()];
+        let drawn = panel.displayed(remaining, &doc, selected);
+        assert_eq!(drawn[0], shown[0]);
+        assert_eq!(&drawn[1].1, &set.bodies()[1]);
+        let single = panel.print_set(&doc, &ids[1..2]).unwrap();
+        let drawn = panel.displayed(shown.clone(), &doc, &ids[1..2]);
+        assert_eq!(&drawn[1].1, &single.bodies()[0]);
+        assert_eq!(drawn[2], shown[2]);
+        let all = panel.print_set(&doc, &[]).unwrap();
+        let drawn = panel.displayed(shown, &doc, &[]);
+        assert!(drawn.iter().map(|(_, b)| b).eq(all.bodies()));
     }
 
     #[test]

@@ -2121,7 +2121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The toolpath preview stands in for the bodies it was sliced from.
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 // 3D Print: the parts as they'll print (tilted); the model isn't changed.
-                shown = print_panel.displayed(shown);
+                shown = print_panel.displayed(shown, &doc, &inspector.all(&doc));
                 if let Some(axis) = modeling
                     .section
                     .filter(|_| !animator.open && !exploded.active(shown.len()))
