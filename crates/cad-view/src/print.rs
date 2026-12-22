@@ -3084,6 +3084,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_dense_print_layer_intersections() {
+        let source = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![source]);
+        let panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        let set = panel.print_set(&doc, &[]).unwrap();
+        let kernel = OcctKernel::default();
+        let result = kernel.evaluate(&set.bodies()[0]);
+        let actual = result.as_ref().as_ref().unwrap();
+        assert!(actual.mesh.manifold && actual.facts.valid);
+        let mesh = &actual.mesh.mesh;
+        assert_eq!(mesh.triangles.len(), 120000);
+        let triangles: Vec<_> = mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+        let expected = crate::print_preview::reference_layer_lines(&triangles, 0.2, 600);
+        let mut times = Vec::new();
+        let mut output = None;
+        for _ in 0..5 {
+            let start = Instant::now();
+            let current = std::hint::black_box(crate::print_preview::layer_lines(std::hint::black_box(&triangles), 0.2, 600));
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(current, expected, "dense actual mesh output must be identical to the old scan");
+            let stats = (current.0.len(), current.1);
+            assert!(stats.0 > 0 && stats.1 > 0);
+            if let Some(previous) = output { assert_eq!(previous, stats); }
+            output = Some(stats);
+            std::hint::black_box(current);
+        }
+        times.sort_by(f64::total_cmp);
+        let (segments, stride) = output.unwrap();
+        println!("Cold layer intersection CPU, actual 120000 closed tilted mesh triangles, 0.2 mm layers cap600: median {:.3} ms, {} segments, sampling stride {}", times[2], segments, stride);
+    }
+
+    #[test]
     fn cached_print_display_matches_export_and_exact_live_candidates() {
         let source = dense_print_mesh(4);
         let mut doc = Document::from_bodies(vec![

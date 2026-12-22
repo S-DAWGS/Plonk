@@ -316,6 +316,58 @@ pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> 
     };
     let count = ((high[2] - low[2]) / layer_mm).floor().max(0.) as usize;
     let every = count.div_ceil(max_layers.max(1)).max(1);
+    // Keep the very same sampled heights as the full scan. A triangle can
+    // cross only layers strictly between its min/max Z. Add it once at the
+    // first such sample and remove it after the last. The ordered active set
+    // preserves the old per-layer input triangle order without storing the
+    // same triangle index once for every layer it spans.
+    let heights: Vec<_> = (1..=count).step_by(every).map(|k| low[2] + k as f64 * layer_mm).collect();
+    let mut starts = vec![Vec::new(); heights.len()];
+    let mut ends = vec![Vec::new(); heights.len()];
+    for (index, t) in tris.iter().enumerate() {
+        let min = t.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        let max = t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+        let first = heights.partition_point(|&z| z <= min);
+        let end = heights.partition_point(|&z| z < max);
+        if first < end {
+            starts[first].push(index);
+            if end < heights.len() { ends[end].push(index); }
+        }
+    }
+    let mut active = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (layer, z) in heights.into_iter().enumerate() {
+        for index in &ends[layer] { active.remove(index); }
+        active.extend(starts[layer].iter().copied());
+        for &index in &active {
+            let t = &tris[index];
+            let crossing: Vec<[f64; 3]> = (0..3)
+                .filter_map(|i| {
+                    let (p, q) = (t[i], t[(i + 1) % 3]);
+                    ((p[2] - z) * (q[2] - z) < 0.).then(|| {
+                        let s = (z - p[2]) / (q[2] - p[2]);
+                        [p[0] + s * (q[0] - p[0]), p[1] + s * (q[1] - p[1]), z]
+                    })
+                })
+                .collect();
+            if let [a, b] = crossing[..] {
+                let over = normal(t).0[2] < -std::f64::consts::FRAC_1_SQRT_2;
+                out.push(([a, b], over));
+            }
+        }
+    }
+    (out, every)
+}
+
+/// Reference full scan for testing that acceleration doesn't change the
+/// sampled heights, segment arithmetic, order, or overhang flags.
+#[cfg(test)]
+pub(crate) fn reference_layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> (Vec<([[f64; 3]; 2], bool)>, usize) {
+    let Some((low, high)) = bounds_of(tris) else {
+        return (Vec::new(), 1);
+    };
+    let count = ((high[2] - low[2]) / layer_mm).floor().max(0.) as usize;
+    let every = count.div_ceil(max_layers.max(1)).max(1);
     let mut out = Vec::new();
     for k in (1..=count).step_by(every) {
         let z = low[2] + k as f64 * layer_mm;
@@ -658,6 +710,27 @@ G1 X110 Y105 E5
             let error = preview.estimate().unwrap().err().unwrap().as_ptr();
             preview.refresh_estimate(&open_doc, k, &open_ids, 0.2);
             assert_eq!(error, preview.estimate().unwrap().err().unwrap().as_ptr());
+        }
+    }
+
+    #[test]
+    fn layer_active_ranges_match_full_scan_order_heights_and_flags() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let block = Body::new([0.; 3], [20., 15., 8.]).unwrap();
+            let tilted = block.moved(&cad_model::Motion::rotation(0, 33., block.centre())).unwrap();
+            let other = Body::new([30., 0., 7.], [8., 8., 3.]).unwrap();
+            let mut joined = body_triangles(&kernel, &tilted);
+            joined.extend(body_triangles(&kernel, &other));
+            for tris in [Vec::new(), body_triangles(&kernel, &block), joined] {
+                // Include exact vertex/plane coincidences, coarsely sampled
+                // layer ranges, tiny caps and the no-layer result.
+                for (layer, cap) in [(0.2, 600), (1., 600), (0.3, 5), (0.2, 1), (0.2, 0), (50., 600)] {
+                    let expected = reference_layer_lines(&tris, layer, cap);
+                    let actual = layer_lines(&tris, layer, cap);
+                    assert_eq!(actual, expected, "{engine:?} at {layer} mm, cap {cap}");
+                }
+            }
         }
     }
 
