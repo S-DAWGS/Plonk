@@ -836,12 +836,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 if exploded.open {
-                    // Orbit is still available; scene picks and editing are not.
-                    gesture = if state == ElementState::Pressed && !response.consumed {
-                        cursor.map(|point| (point, false))
+                    // Identify the actual posed part without enabling normal
+                    // scene picks or editing. A drag still only orbits.
+                    if state == ElementState::Pressed {
+                        gesture = (!response.consumed).then_some(cursor).flatten().map(|point| (point, false));
                     } else {
-                        None
-                    };
+                        let clicked = gesture.take().is_some_and(|(_, dragged)| !dragged)
+                            && !response.consumed && viewport_frame_current(displayed_generation, scene_generation);
+                        if let Some(point) = cursor.filter(|&(x, y)| workspace.contains(egui::pos2(x as f32 / pixels, y as f32 / pixels))) {
+                            exploded.inspect_pick(&displayed, clip(point), clicked);
+                            window.request_redraw();
+                        }
+                    }
                     return;
                 }
                 if state == ElementState::Pressed
@@ -1674,7 +1680,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         exploded = exploded::Preview::default();
                     }
                     let visible = doc.ids().filter(|&id| doc.is_body_shown(id)).count();
-                    exploded.show(ctx, visible);
+                    if exploded.open {
+                        let parts: Vec<_> = doc.ids().filter(|&id| doc.is_body_shown(id)).map(|id| (id, doc.body_info(id).name)).collect();
+                        exploded.show_parts(ctx, &parts);
+                    }
                     plumbing.show(ctx);
                     let timeline_visible = simulation.timeline(ctx, workspace);
 
@@ -2213,13 +2222,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 render_view = explosion.fit(render_view);
                 let chosen =
-                    if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
+                    if exploded.open {
+                        exploded.inspected().into_iter().collect()
+                    } else if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
                         inspector.all(&doc)
                     } else {
                         Vec::new()
                     };
-                let hovered = hovered.filter(|_| mode == hover_mode);
-                let hovered_edge = hovered_edge.filter(|_| mode == hover_mode);
+                let hovered = hovered.filter(|_| !exploded.open && mode == hover_mode);
+                let hovered_edge = hovered_edge.filter(|_| !exploded.open && mode == hover_mode);
                 // The viewport asks Plop's engine interface for meshes.
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),

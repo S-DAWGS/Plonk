@@ -31,12 +31,14 @@ pub struct Preview {
     amount: f64,
     direction: Direction,
     geometry_unavailable: bool,
+    inspected: Option<BodyId>,
 }
 
 impl Preview {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.amount = if self.open { 0.55 } else { 0. };
+        self.inspected = None;
     }
 
     /// True when the exploded layout is visually active: open, non-zero spread,
@@ -45,7 +47,31 @@ impl Preview {
         self.open && self.amount > 0. && shown >= 2
     }
 
+    pub fn inspected(&self) -> Option<BodyId> { self.inspected }
+
+    /// A read-only pick on the actual drawn, posed surface. The caller gates
+    /// release on a current frame and a non-drag gesture; neither selection
+    /// nor edit state outside this preview changes. Locked visible parts can
+    /// be identified, but still occlude anything behind them.
+    pub fn inspect_pick(&mut self, projection: &crate::camera::Projection, clip: [f32; 2], eligible: bool) {
+        if eligible && self.active(projection.bodies.len()) && !self.geometry_unavailable {
+            self.inspected = crate::camera::frontmost_face(projection, clip).map(|((id, _), _)| id);
+        }
+    }
+
+    #[cfg(test)]
     pub fn show(&mut self, ctx: &egui::Context, shown: usize) {
+        self.show_inner(ctx, shown, &[]);
+    }
+
+    pub fn show_parts(&mut self, ctx: &egui::Context, parts: &[(BodyId, String)]) {
+        if self.inspected.is_some_and(|id| !parts.iter().any(|(part, _)| *part == id)) {
+            self.inspected = None;
+        }
+        self.show_inner(ctx, parts.len(), parts);
+    }
+
+    fn show_inner(&mut self, ctx: &egui::Context, shown: usize, parts: &[(BodyId, String)]) {
         if !self.open {
             return;
         }
@@ -81,8 +107,28 @@ impl Preview {
                 if ui.button("Collapse").clicked() {
                     self.amount = 0.;
                 }
+                if !parts.is_empty() {
+                    ui.separator();
+                    ui.label("Assembly parts (read-only)");
+                    ui.weak("Click a part here or in the preview to identify it.");
+                    let enabled = self.active(shown) && !self.geometry_unavailable;
+                    if !enabled { self.inspected = None; }
+                    ui.add_enabled_ui(enabled, |ui| {
+                        egui::ScrollArea::vertical().max_height(170.).show(ui, |ui| {
+                            for (i, (id, name)) in parts.iter().enumerate() {
+                                if ui.selectable_label(self.inspected == Some(*id), format!("{}. {name}", i + 1)).clicked() {
+                                    self.inspected = Some(*id);
+                                }
+                            }
+                        });
+                    });
+                    if ui.add_enabled(self.inspected.is_some(), egui::Button::new("Clear identification")).clicked() {
+                        self.inspected = None;
+                    }
+                }
             });
         self.open = open;
+        if !open { self.inspected = None; }
     }
 
     pub fn geometry_unavailable(&self) -> bool {
@@ -92,6 +138,7 @@ impl Preview {
     pub fn layout(&mut self, shown: &[(BodyId, Body)], engine: &impl Plop, meshes: &mut DisplayMeshes) -> Layout<BodyId> {
         self.geometry_unavailable = false;
         if !self.active(shown.len()) {
+            self.inspected = None;
             return Layout::default();
         }
         // Use the provider and the exact cached display mesh used by the
@@ -105,6 +152,7 @@ impl Preview {
         }).collect::<Option<Vec<_>>>();
         let Some(parts) = parts else {
             self.geometry_unavailable = true;
+            self.inspected = None;
             return Layout::default();
         };
         let layout = match self.direction.axis() {
@@ -112,6 +160,7 @@ impl Preview {
             None => Layout::new(parts.into_iter(), self.amount),
         };
         self.geometry_unavailable = layout.bounds.is_none();
+        if self.geometry_unavailable { self.inspected = None; }
         layout
     }
 }
@@ -423,7 +472,9 @@ mod tests {
             assert!(kernel.mesh(&bad).is_err());
             let mut bad_shown = shown.clone();
             bad_shown[1].1 = bad.clone();
+            p.inspected = doc.id_at(0);
             let invalid = p.layout(&bad_shown, &provider, &mut display);
+            assert_eq!(p.inspected(), None);
             assert!(p.geometry_unavailable());
             assert!(invalid.offsets.is_empty() && invalid.bounds.is_none());
             let ctx = egui::Context::default();
@@ -469,9 +520,10 @@ mod tests {
             assert_eq!(p.direction, Direction::Radial);
             let radial = p.layout(&shown, &provider, &mut display);
             let ctx = egui::Context::default();
+            let parts: Vec<_> = doc.ids().map(|id| (id, doc.body_info(id).name)).collect();
             let frame = |p: &mut Preview, events| ctx.run(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default()
-            }, |ctx| p.show(ctx, 2));
+            }, |ctx| p.show_parts(ctx, &parts));
             fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
                 match shape {
                     egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
@@ -494,6 +546,27 @@ mod tests {
             let projected = camera::project_scene_styled(doc.ids().zip(doc.bodies()), &Shown(&provider), &mut display,
                 |id| axial.body_view(view, id), &[], None, false);
             assert_eq!(projected.bodies.len(), 2);
+            click(&mut p, "1. GRIDHAUS carcass");
+            assert_eq!(p.inspected(), Some(parts[0].0));
+            for ((id, body), drawn) in shown.iter().zip(&projected.bodies) {
+                let mesh = provider.mesh(body).unwrap();
+                let clip = mesh.triangles.iter().find_map(|t| {
+                    let [a,b,c] = t.map(|i| DVec3::from_array(mesh.vertices[i]));
+                    let p = drawn.view.project(((a+b+c)/3.).to_array());
+                    let clip = [p[0],p[1]];
+                    crate::camera::frontmost_face(&projected, clip).filter(|((hit,_),_)| hit == id).map(|_| clip)
+                }).expect("actual exploded body has visible surface");
+                let prior = p.inspected();
+                p.inspect_pick(&projected, clip, false); // stale or drag release
+                assert_eq!(p.inspected(), prior);
+                p.inspect_pick(&projected, clip, true);
+                assert_eq!(p.inspected(), Some(*id));
+            }
+            click(&mut p, "2. GRIDHAUS drawer 1");
+            assert_eq!(p.inspected(), Some(parts[1].0));
+            let hidden = ctx.run(egui::RawInput::default(), |ctx| p.show_parts(ctx, &parts[..1]));
+            let _ = hidden;
+            assert_eq!(p.inspected(), None);
             let spans: Vec<_> = actual.iter().map(|(id, lo, hi)| {
                 let offset = axial.offsets[id];
                 assert_eq!([offset.x, offset.z], [0., 0.]);
@@ -553,6 +626,36 @@ mod tests {
                 assert!(p.layout(&shown, &kernel, &mut display).offsets.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn exploded_read_only_pick_respects_actual_occlusion_and_ignores_drag() {
+        use cad_model::Document;
+        use cad_occt::OcctKernel;
+        use cad_plop::{Engine, Shown};
+        use crate::camera::{self, Camera};
+        let doc = Document::from_bodies(vec![Body::new([0.;3], [10.;3]).unwrap(), Body::new([0.,0.,20.], [10.;3]).unwrap()]);
+        let ids: Vec<_> = doc.ids().collect();
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let camera = Camera { yaw: 0., pitch: std::f32::consts::FRAC_PI_2, perspective: false, ..Default::default() };
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut meshes = DisplayMeshes::default();
+            let mut p = Preview { open: true, amount: 1., direction: Direction::Z, ..Default::default() };
+            let layout = p.layout(&shown, &kernel, &mut meshes);
+            let view = layout.fit(View::new(doc.bodies(), &camera, 1.5));
+            let mut projected = camera::project_scene_styled(doc.ids().zip(doc.bodies()), &Shown(&kernel), &mut meshes,
+                |id| layout.body_view(view,id), &[], None, false);
+            let point = projected.bodies[0].view.project([5.,5.,5.]);
+            projected.locked.insert(ids[1]);
+            p.inspect_pick(&projected, [point[0],point[1]], false);
+            assert_eq!(p.inspected(), None);
+            p.inspect_pick(&projected, [point[0],point[1]], true);
+            assert_eq!(p.inspected(), Some(ids[1]), "frontmost locked visible part is identified without editing");
+            p.inspect_pick(&projected, [0.99,0.99], true);
+            assert_eq!(p.inspected(), None);
+        }
+        assert_eq!(doc.history_depth(), 0);
     }
 
     #[test]
