@@ -382,6 +382,60 @@ impl PrintPrep {
     }
 }
 
+/// The current model and print setup behind a six-way estimate. Body IDs
+/// survive geometry edits, and engine/tolerance changes can change meshes.
+struct OrientationInput {
+    id: BodyId,
+    body: Body,
+    engine: cad_plop::Engine,
+    tolerance: cad_occt::Tolerance,
+    supports: crate::print_profile::Supports,
+    bed: Bed,
+    tilt: Tilt,
+    workspace: bool,
+}
+
+struct OrientationAnalysis {
+    input: OrientationInput,
+    result: Result<Vec<crate::orient::Choice>, String>,
+}
+
+impl OrientationInput {
+    fn matches(&self, id: BodyId, body: &Body, kernel: &OcctKernel, panel: &Panel) -> bool {
+        self.id == id && &self.body == body
+            && self.engine == kernel.engine() && self.tolerance == kernel.tolerance()
+            && self.supports == panel.profile.supports
+            && self.bed == panel.bed && self.tilt == panel.active_tilt()
+            && self.workspace == panel.workspace
+    }
+}
+
+/// Orientation scoring is a print estimate, not a viewport preview. Refuse
+/// build failures, open/non-manifold meshes and invalid geometry instead of
+/// evaluating the analytic stand-in that the viewport can show on errors.
+fn orientation_choices(
+    body: &Body, kernel: &OcctKernel, pivot: [f64; 3], supports: crate::print_profile::Supports,
+) -> Result<Vec<crate::orient::Choice>, String> {
+    let evaluated = kernel.evaluate(body);
+    let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+    if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+        return Err("A valid closed solid or printable closed mesh is required.".into());
+    }
+    let mesh = &actual.mesh.mesh;
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty()
+        || !mesh.vertices.iter().flatten().all(|v| v.is_finite())
+        || !pivot.iter().all(|v| v.is_finite())
+        || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+        return Err("The evaluated geometry has no usable print mesh.".into());
+    }
+    let tris: Vec<crate::orient::Tri> = mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+    let choices = crate::orient::choices(&tris, pivot, supports);
+    if choices.iter().any(|choice| ![choice.overhang_mm2, choice.support_mm3, choice.height, choice.contact_mm2, choice.score].iter().all(|v| v.is_finite())) {
+        return Err("The orientation estimate is outside the usable numeric range.".into());
+    }
+    Ok(choices)
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub open: bool,
@@ -415,7 +469,8 @@ pub struct Panel {
     /// What a 1 kg spool costs (SGD), for the cost estimate.
     spool_sgd: f64,
     /// The ways up worked out for one body, best first.
-    orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
+    orient: Option<OrientationAnalysis>,
+    orient_needs_refresh: bool,
     /// A turn the user chose, for the app to apply to the document.
     pub turn: Option<(BodyId, cad_model::Motion, String)>,
     /// "Make printer test kit" was pressed: the app adds it to the document.
@@ -908,7 +963,7 @@ impl Panel {
             }
             if self.profile.ui(ui) {
                 self.preview_message = None;
-                self.orient = None;
+                self.invalidate_orientation();
                 self.confirmed = false;
                 self.profile.save();
             }
@@ -987,7 +1042,7 @@ impl Panel {
         if self.tilt != before {
             // The old toolpath was sliced the other way up.
             self.preview.toolpath = None;
-            self.orient = None;
+            self.invalidate_orientation();
             self.confirmed = false;
         }
         ui.weak("X and Y tip the part, then Z turns it on the plate. For printing only: your model isn't changed.");
@@ -1185,35 +1240,57 @@ impl Panel {
         }
     }
 
+    fn invalidate_orientation(&mut self) {
+        if self.orient.take().is_some() {
+            self.orient_needs_refresh = true;
+        }
+    }
+
     /// "Best way up": score the six ways the part can sit on the bed.
     fn orient_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
-        use cad_model::Tessellator;
         ui.strong("Best way up");
         let shown: Vec<BodyId> = doc
             .ids()
             .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
             .collect();
         let [id] = shown[..] else {
+            self.invalidate_orientation();
             ui.weak("Select one part to find its best way up.");
             return;
         };
-        if self.orient.as_ref().is_some_and(|(o, _)| *o != id) {
-            self.orient = None;
+        let Some(index) = doc.index_of(id) else { return };
+        let body = &doc.bodies()[index];
+        if self.orient.as_ref().is_some_and(|analysis| !analysis.input.matches(id, body, kernel, self)) {
+            self.invalidate_orientation();
         }
         if ui
             .button("Find the best way up")
             .on_hover_text("Tries all six sides on the bed: supports, print height and how much touches the bed")
-            .clicked()
+            .clicked() && self.orient.is_none()
         {
-            let Some(index) = doc.index_of(id) else { return };
-            let mesh = kernel.shared_mesh(&doc.bodies()[index]);
-            let tris: Vec<crate::orient::Tri> =
-                mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
-            if let Some(pivot) = crate::orient::pivot(doc, id) {
-                self.orient = Some((id, crate::orient::choices(&tris, pivot, self.profile.supports)));
-            }
+            let result = crate::orient::pivot(doc, id).ok_or_else(|| "The selected part is missing.".to_owned())
+                .and_then(|pivot| orientation_choices(body, kernel, pivot, self.profile.supports));
+            let input = OrientationInput {
+                id, body: body.clone(), engine: kernel.engine(), tolerance: kernel.tolerance(),
+                supports: self.profile.supports, bed: self.bed, tilt: self.active_tilt(), workspace: self.workspace,
+            };
+            self.orient = Some(OrientationAnalysis { input, result });
+            self.orient_needs_refresh = false;
         }
-        let Some((_, choices)) = &self.orient else { return };
+        let Some(analysis) = &self.orient else {
+            if self.orient_needs_refresh {
+                ui.weak("Part or print setup changed. Find the best way up again.");
+            }
+            return;
+        };
+        let choices = match &analysis.result {
+            Ok(choices) => choices,
+            Err(error) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, format!("Could not estimate orientation: {error}"));
+                return;
+            }
+        };
+        ui.weak("Geometry estimate only. Check bed size and sliced layers separately.");
         let density = self.profile.material().density_kg_m3;
         if self.profile.supports == crate::print_profile::Supports::Off {
             ui.weak("Supports are off. Ranked by estimated steep overhang area, then height and bed contact.");
@@ -1252,6 +1329,7 @@ impl Panel {
             };
             self.preview.toolpath = None;
             self.orient = None;
+            self.orient_needs_refresh = false;
             self.confirmed = false;
             return;
         }
@@ -1259,6 +1337,7 @@ impl Panel {
             let motion = cad_model::Motion::rotation(c.axis, c.degrees, pivot);
             self.turn = Some((id, motion, format!("Turned to print {}", c.name.to_lowercase())));
             self.orient = None;
+            self.orient_needs_refresh = false;
         }
     }
 
@@ -2529,6 +2608,155 @@ mod tests {
         click(&mut panel, "Z 0°");
         assert_eq!(panel.tilt, [0.; 3]);
         assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    fn orientation_frame(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &OcctKernel,
+        events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+            |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.orient_ui(ui, doc, kernel, &[])); },
+        )
+    }
+
+    fn orientation_text(output: &egui::FullOutput) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => { for s in shapes { collect(s, out); } }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in &output.shapes { collect(&s.shape, &mut out); }
+        out
+    }
+
+    fn orientation_click(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &OcctKernel, label: &str) -> egui::FullOutput {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let output = orientation_frame(ctx, panel, doc, kernel, vec![]);
+        let pos = output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap();
+        let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        orientation_frame(ctx, panel, doc, kernel, vec![egui::Event::PointerMoved(pos), press(true)]);
+        orientation_frame(ctx, panel, doc, kernel, vec![press(false)])
+    }
+
+    fn find_orientation(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &OcctKernel) -> egui::FullOutput {
+        orientation_click(ctx, panel, doc, kernel, "Find the best way up")
+    }
+
+    #[test]
+    fn orientation_recommendation_does_not_survive_a_same_id_shape_change() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [80., 20., 5.]).unwrap()]);
+            let id = doc.id_at(0).unwrap();
+            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, tilt: [0., 0., 45.], ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: As it is")));
+            let choices = panel.orient.as_ref().unwrap().result.as_ref().unwrap().as_ptr();
+            let cache = kernel.cached_shapes();
+            find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert_eq!(panel.orient.as_ref().unwrap().result.as_ref().unwrap().as_ptr(), choices);
+            assert_eq!(kernel.cached_shapes(), cache);
+            doc.resize(id, [5., 20., 80.]).unwrap();
+            let before = (doc.bodies().to_vec(), doc.history_depth(), panel.tilt, panel.bed);
+            let output = orientation_frame(&ctx, &mut panel, &doc, &kernel, vec![]);
+            assert_eq!(kernel.cached_shapes(), cache, "invalidating stale choices must not rebuild during editing");
+            assert!(panel.orient.is_none());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Find the best way up again")));
+            let stale = orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: As it is"));
+            if stale { println!("{engine:?}: old flat-shape orientation remains after same-ID change to 80 mm tall"); }
+            assert!(!stale, "stale orientation must not be shown for changed geometry");
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let text = orientation_text(&output);
+            assert!(text.iter().any(|t| t.contains("Best geometry estimate: On its left side") || t.contains("Best geometry estimate: On its right side")), "{text:?}");
+            assert!((doc.bodies().to_vec(), doc.history_depth(), panel.tilt, panel.bed) == before);
+            panel.confirmed = true;
+            orientation_click(&ctx, &mut panel, &doc, &kernel, "Turn it this way");
+            assert_eq!(panel.tilt[2], 45., "a way-up tip preserves the on-plate turn");
+            assert!(panel.tilt[1].abs() == 90. && panel.tilt[0] == 0.);
+            assert!(!panel.confirmed && panel.turn.is_none(), "print orientation does not request a CAD edit");
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth(), panel.bed), (before.0, before.1, before.3));
+        }
+    }
+
+    #[test]
+    fn orientation_cache_respects_setup_and_requires_a_valid_closed_mesh() {
+        let kernel = OcctKernel::default();
+        let plop = OcctKernel::with_engine(cad_plop::Engine::Plop);
+        let tolerance = OcctKernel::with_tolerance(cad_occt::Tolerance { linear: 0.02, angular: 0.2 });
+        let ctx = egui::Context::default();
+        let doc = block_doc();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        for change in 0..5 {
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            panel.bed = Bed::Ender3;
+            panel.tilt = [0.; 3];
+            panel.workspace = true;
+            find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let changed_kernel = match change {
+                0 => { panel.profile.supports = crate::print_profile::Supports::Smart; &kernel }
+                1 => { panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. }; &kernel }
+                2 => { panel.tilt[2] = 45.; &kernel }
+                3 => &plop,
+                _ => &tolerance,
+            };
+            let output = orientation_frame(&ctx, &mut panel, &doc, changed_kernel, vec![]);
+            assert!(panel.orient.is_none(), "stale setup {change} retained");
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Find the best way up again")));
+            find_orientation(&ctx, &mut panel, &doc, changed_kernel);
+            assert!(panel.orient.as_ref().unwrap().result.is_ok());
+        }
+
+        // A printable imported STL is genuine processable geometry; an open
+        // triangulated surface is not. No fallback should stand in for it.
+        let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+        let closed = Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap();
+        let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+        for current in [&kernel, &plop] {
+            let doc = Document::from_bodies(vec![closed.clone()]);
+            let output = find_orientation(&ctx, &mut panel, &doc, current);
+            assert!(panel.orient.as_ref().unwrap().result.is_ok());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate")));
+            let doc = Document::from_bodies(vec![open.clone()]);
+            let output = find_orientation(&ctx, &mut panel, &doc, current);
+            assert!(panel.orient.as_ref().unwrap().result.is_err());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("valid closed solid")));
+            let text = orientation_text(&output);
+            assert!(!text.iter().any(|t| t.contains("Turn it this way")));
+        }
+    }
+
+    #[test]
+    fn orientation_refuses_unbuildable_geometry_instead_of_scoring_analytic_placeholder() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+            let doc = Document::from_bodies(vec![bad]);
+            let mut panel = Panel { workspace: true, ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let text = orientation_text(&output);
+            if text.iter().any(|t| t.contains("Best geometry estimate")) {
+                println!("{engine:?}: invalid solid still displays analytic placeholder recommendation {text:?}");
+            }
+            assert!(!text.iter().any(|t| t.contains("Best geometry estimate") || t.contains("Turn it this way")));
+            assert!(text.iter().any(|t| t.contains("Could not estimate orientation")), "{text:?}");
+        }
     }
 
     #[test]
