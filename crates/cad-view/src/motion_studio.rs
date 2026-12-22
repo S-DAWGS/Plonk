@@ -333,7 +333,10 @@ impl MotionStudio {
         let before = joint.clamp(self.value(id));
         let mut after = joint.clamp(before + direction * speed * dt);
         if let Some(stop) = collision.filter(|_| !self.keep_going) {
-            if (before - stop) * direction < 0. && (after - stop) * direction >= 0. {
+            // Starting exactly at the boundary (for example after Go or a
+            // previous stop) must not let Play cross it without opt-in. A
+            // playhead already beyond the boundary can still move away.
+            if (before - stop) * direction <= 0. && (after - stop) * direction >= 0. {
                 after = stop;
                 self.playing = false;
                 self.note = Some("Stopped at the first collision".into());
@@ -650,6 +653,108 @@ mod tests {
             doc.set_body_info(wall, info);
             draw_studio(&mut studio, &doc, &mut study, &kernel);
             assert!((studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value - 10.).abs() < 1e-3);
+        }
+    }
+
+    fn studio_frame(ctx: &egui::Context, studio: &mut MotionStudio, doc: &Document, study: &mut Study,
+        kernel: &OcctKernel, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 900.))),
+            time: Some(time), events, ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.ui(ui, doc, study, studio.chosen, kernel));
+        })
+    }
+
+    fn button_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("No button {label}"))
+    }
+
+    fn click_studio_button(ctx: &egui::Context, studio: &mut MotionStudio, doc: &Document,
+        study: &mut Study, kernel: &OcctKernel, time: &mut f64, label: &str) {
+        let frame = studio_frame(ctx, studio, doc, study, kernel, *time, vec![]);
+        let pos = button_position(&frame, label);
+        let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        *time += 0.01;
+        studio_frame(ctx, studio, doc, study, kernel, *time, vec![egui::Event::PointerMoved(pos), press(true)]);
+        *time += 0.01;
+        studio_frame(ctx, studio, doc, study, kernel, *time, vec![press(false)]);
+        *time += 0.01;
+    }
+
+    #[test]
+    fn playing_from_go_to_first_collision_stops_at_the_boundary_in_both_directions() {
+        let kernel = OcctKernel::default();
+        for (from, to, expected) in [(0., 20., 10.), (20., 0., 14.)] {
+            let doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [2.; 3]).unwrap(),
+                Body::new([12., -5., -5.], [2., 12., 12.]).unwrap(),
+            ]);
+            let id = doc.id_at(0).unwrap();
+            let mut study = Study::default();
+            study.joints.push((id, Joint::Slider { direction: [1., 0., 0.], from, to }));
+            let mut studio = MotionStudio { open: true, chosen: Some(id), ..MotionStudio::default() };
+            studio.positions.insert(id, from);
+            let ctx = egui::Context::default();
+            let mut time = 0.;
+            studio_frame(&ctx, &mut studio, &doc, &mut study, &kernel, time, vec![]);
+            time += 0.02;
+            let stop = studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value;
+            assert!((stop - expected).abs() < 1e-3, "first collision {stop} for {from} to {to}");
+            click_studio_button(&ctx, &mut studio, &doc, &mut study, &kernel, &mut time, "Go");
+            assert_eq!(studio.value(id), stop);
+            assert!(!studio.playing);
+            click_studio_button(&ctx, &mut studio, &doc, &mut study, &kernel, &mut time, "▶ Play");
+            assert!(studio.playing);
+            for _ in 0..2 {
+                time += 0.1;
+                studio_frame(&ctx, &mut studio, &doc, &mut study, &kernel, time, vec![]);
+            }
+            assert_eq!(studio.value(id), stop, "resuming without pass-through crossed collision, {from} to {to}");
+            assert!(!studio.playing);
+            assert_eq!(studio.note.as_deref(), Some("Stopped at the first collision"));
+            let direction = (to - from).signum();
+            // Regular playback approaching the boundary must still stop.
+            studio.positions.insert(id, stop - direction * 0.5);
+            studio.playing = true;
+            studio.last_clock = Some(time);
+            time += 0.1;
+            studio_frame(&ctx, &mut studio, &doc, &mut study, &kernel, time, vec![]);
+            assert_eq!(studio.value(id), stop);
+            assert!(!studio.playing);
+            // Explicitly opt in using the real checkbox, then Play past it.
+            time += 0.02;
+            click_studio_button(&ctx, &mut studio, &doc, &mut study, &kernel, &mut time, "Pass through collisions");
+            assert!(studio.keep_going);
+            click_studio_button(&ctx, &mut studio, &doc, &mut study, &kernel, &mut time, "▶ Play");
+            for _ in 0..2 {
+                time += 0.1;
+                studio_frame(&ctx, &mut studio, &doc, &mut study, &kernel, time, vec![]);
+            }
+            assert!((studio.value(id) - stop) * direction > 0.5);
+            assert!(studio.playing);
+            // After manual scrubbing to the clear side beyond the obstacle,
+            // playback can continue away even with pass-through disabled.
+            studio.playing = false;
+            studio.keep_going = false;
+            let clear = stop + direction * 6.;
+            studio.positions.insert(id, clear);
+            time += 0.02;
+            click_studio_button(&ctx, &mut studio, &doc, &mut study, &kernel, &mut time, "▶ Play");
+            for _ in 0..2 {
+                time += 0.1;
+                studio_frame(&ctx, &mut studio, &doc, &mut study, &kernel, time, vec![]);
+            }
+            assert!((studio.value(id) - clear) * direction > 0.5);
+            assert!(studio.playing);
         }
     }
 
