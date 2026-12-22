@@ -14,6 +14,7 @@ use cad_model::{
 use cad_occt::{EdgeKind, OcctKernel, Plane};
 use egui::{Color32, Pos2, Stroke};
 
+mod blind_hole;
 mod curve_edits;
 mod dimensions;
 mod drawing;
@@ -598,6 +599,10 @@ pub struct Modeling {
     /// The Hole tool makes a heat-set insert hole of this size (an index into
     /// `cad_fit::inserts::INSERTS`) instead of a plain through-hole.
     insert: Option<usize>,
+    /// Flat-bottom round pocket, instead of a through-hole or heat-set insert.
+    blind_hole: bool,
+    blind_depth: f64,
+    blind_allowance: f64,
     /// The insert hole's diameter, starting at the chart size and typeable.
     insert_hole: f64,
     /// The last wall check: where it was measured, and what it found.
@@ -712,6 +717,9 @@ impl Default for Modeling {
             error: None,
             diameter: 4.,
             insert: None,
+            blind_hole: false,
+            blind_depth: 4.2,
+            blind_allowance: 1.,
             insert_hole: cad_fit::inserts::INSERTS[cad_fit::inserts::DEFAULT].hole,
             insert_check: None,
             radius: 1.,
@@ -1453,6 +1461,18 @@ impl Modeling {
                 };
                 (host, Feature::Extrude { profile, distance })
             }
+            Tool::Hole(place) if self.blind_hole => {
+                let feature = blind_hole::feature(place, self.diameter, self.blind_depth);
+                match feature {
+                    Ok(feature) => {
+                        if !doc.is_body_shown(place.id) || doc.is_body_locked(place.id) {
+                            return Some((place.id, Err("Pick a visible, unlocked body.".into())));
+                        }
+                        (place.id, feature)
+                    }
+                    Err(error) => return Some((place.id, Err(error))),
+                }
+            }
             Tool::Hole(place) => match self.insert {
                 Some(i) => {
                     let insert = cad_fit::inserts::INSERTS[i];
@@ -1515,6 +1535,24 @@ impl Modeling {
             id,
             body.drawn().with_feature(feature).map_err(str::to_owned),
         ))
+    }
+
+    /// The blind pocket's preview and Apply must pass the same material
+    /// allowance check; an ordinary shallow Boolean cut alone is not proof
+    /// that the floor and sides are intact.
+    fn checked_candidate(&self, doc: &Document, kernel: &OcctKernel) -> Option<(BodyId, Result<Body, String>)> {
+        let (id, candidate) = self.candidate(doc)?;
+        if let Tool::Hole(place) = self.tool {
+            if self.blind_hole {
+                return Some((id, candidate.and_then(|body| {
+                    let source = doc.index_of(id).and_then(|i| doc.bodies().get(i))
+                        .ok_or("That body is no longer in the scene.")?;
+                    blind_hole::validate(kernel, source, &body, place, self.diameter, self.blind_depth, self.blind_allowance)?;
+                    Ok(body)
+                })));
+            }
+        }
+        Some((id, candidate))
     }
 
     /// A rigid drag can draw the original mesh at a translated position.
@@ -1616,7 +1654,7 @@ impl Modeling {
             }
             _ => None,
         };
-        if let Some((id, Ok(body))) = placed_move.or_else(|| self.candidate(doc)) {
+        if let Some((id, Ok(body))) = placed_move.or_else(|| self.checked_candidate(doc, kernel)) {
             if kernel.evaluate(&body).is_ok() {
                 bodies[doc.index_of(id).unwrap()].1 = body;
                 // The second body of a combine becomes part of the first.

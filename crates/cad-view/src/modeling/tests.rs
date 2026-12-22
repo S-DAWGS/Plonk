@@ -2147,6 +2147,221 @@ fn a_draft_typed_as_a_distance_moves_the_far_end_that_far() {
 }
 
 #[test]
+fn blind_round_hole_tool_exposes_flat_bottom_pocket_option() {
+    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+            _ => None,
+        }
+    }
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let mut doc = Document::default();
+        let kernel = OcctKernel::with_engine(engine);
+        let original = Body::extrude_rectangle([0.; 3], 30., 20., 6.).unwrap();
+        doc.add(original.clone());
+        let id = doc.ids().next().unwrap();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.hole();
+        model.press(cursor(view, [15., 10., 6.]), view, &shown, &mut doc, &kernel);
+        assert!(matches!(model.tool, Tool::Hole(_)));
+        let ctx = egui::Context::default();
+        let frame = |model: &mut Modeling, doc: &mut Document, events: Vec<egui::Event>| {
+            let mut error = None;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { error = model.controls(ui, doc, &kernel); });
+            });
+            (output, error)
+        };
+        let click = |model: &mut Modeling, doc: &mut Document, label: &str| {
+            let out = frame(model, doc, vec![]).0;
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing control: {label}"));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(model, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(model, doc, vec![press(false)])
+        };
+        // Existing default through-hole remains intact.
+        assert!(!model.blind_hole && model.insert.is_none());
+        click(&mut model, &mut doc, "Blind round hole");
+        assert!(model.blind_hole && model.insert.is_none());
+        model.diameter = 6.3;
+        model.blind_depth = 4.2;
+        model.blind_allowance = 1.;
+        let (out, error) = frame(&mut model, &mut doc, vec![]);
+        assert!(error.is_none(), "{engine:?} {error:?}");
+        assert!(out.shapes.iter().any(|s| find(&s.shape, "Pocket depth").is_some()));
+        assert!(out.shapes.iter().any(|s| find(&s.shape, "Material allowance (sides/back)").is_some()));
+        let expected = 30. * 20. * 6. - std::f64::consts::PI * 3.15_f64.powi(2) * 4.2;
+        let preview = model.preview(&doc, &kernel);
+        assert_eq!(preview.len(), 1);
+        let cut = &preview[0].1;
+        let evaluated = kernel.evaluate(cut);
+        let actual = evaluated.as_ref().as_ref().unwrap();
+        println!("{engine:?} Ø6.3×4.2 pocket: {:.6} mm³; expected {expected:.6}", actual.facts.volume);
+        assert!(actual.facts.valid && actual.mesh.manifold && actual.facts.solids == 1);
+        assert!((actual.facts.volume - expected).abs() < 1e-5);
+        assert_eq!(&doc.bodies()[0], &original);
+        let depth = doc.history_depth();
+        let booleans = kernel.booleans();
+        assert_eq!(model.preview(&doc, &kernel), preview);
+        assert_eq!(kernel.booleans(), booleans, "same pocket/guard reuses the exact kernel cache");
+        // Too deep for the 1mm floor allowance: fail preview and Apply.
+        model.blind_depth = 5.1;
+        let (out, error) = frame(&mut model, &mut doc, vec![]);
+        assert!(error.unwrap().contains("Not enough material"));
+        assert!(out.shapes.iter().all(|s| find(&s.shape, "Apply").is_none()));
+        assert_eq!(model.preview(&doc, &kernel)[0].1, original);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("Not enough material"));
+        assert_eq!(doc.history_depth(), depth);
+        model.blind_depth = 6.1; // actual back breakthrough.
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("Not enough material"));
+        assert_eq!(doc.history_depth(), depth);
+        model.blind_depth = 4.2;
+        let Tool::Hole(place) = &mut model.tool else { panic!("hole placement"); };
+        let uv = place.uv;
+        place.uv[0] = 3.4; // hole itself fits, but side allowance does not.
+        assert_eq!(model.preview(&doc, &kernel)[0].1, original);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("Not enough material"));
+        assert_eq!(doc.history_depth(), depth);
+        let Tool::Hole(place) = &mut model.tool else { panic!("hole placement"); };
+        place.uv[0] = 2.; // actual side breakthrough.
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("Not enough material"));
+        assert_eq!(doc.history_depth(), depth);
+        let Tool::Hole(place) = &mut model.tool else { panic!("hole placement"); };
+        place.uv = uv;
+        // Invalid dimensions/allowance never produce a preview or Apply.
+        model.blind_allowance = f64::NAN;
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("positive material allowance"));
+        assert_eq!(doc.history_depth(), depth);
+        model.blind_allowance = 1.;
+        click(&mut model, &mut doc, "Apply");
+        assert_eq!(doc.bodies()[0], *cut);
+        assert_eq!(doc.ids().next(), Some(id));
+        assert_eq!(doc.history_depth(), depth + 1);
+        assert!(model.status.as_deref().unwrap().starts_with("Blind round hole"));
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[0], original);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies()[0], *cut);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(reopened.bodies(), doc.bodies());
+        assert!((kernel.evaluate(&reopened.bodies()[0]).as_ref().as_ref().unwrap().facts.volume - expected).abs() < 1e-5);
+        // Through and insert modes still selected explicitly and exclusively.
+        model.hole();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        model.press(cursor(view, [22., 10., 6.]), view, &shown, &mut doc, &kernel);
+        click(&mut model, &mut doc, "Heat-set insert");
+        assert!(model.insert.is_some() && !model.blind_hole);
+        click(&mut model, &mut doc, "Through-hole");
+        assert!(model.insert.is_none() && !model.blind_hole);
+        model.cancel();
+        assert_eq!(doc.history_depth(), depth + 1);
+    }
+}
+
+#[test]
+fn blind_round_hole_side_face_and_internal_void_are_checked() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let block = Body::extrude_rectangle([0.; 3], 6., 20., 30.).unwrap();
+        let void = Body::extrude_rectangle([1.8, 8., 12.], 2., 4., 6.).unwrap();
+        let hollow = block.drawn().with_feature(Feature::Boolean {
+            op: BooleanOp::Subtract, body: Box::new(void),
+        }).unwrap();
+        for (source, fits) in [(block.clone(), true), (hollow, false)] {
+            let mut doc = Document::default();
+            doc.add(source.clone());
+            let camera = Camera {
+                yaw: -std::f32::consts::FRAC_PI_2, pitch: 0.2, zoom: 1., ..Camera::default()
+            };
+            let view = View::new(doc.bodies(), &camera, 1.5);
+            let shown = display(&doc, &kernel, view);
+            let mut model = Modeling::default();
+            model.hole();
+            model.press(cursor(view, [6., 10., 15.]), view, &shown, &mut doc, &kernel);
+            let Tool::Hole(place) = model.tool else { panic!("side hole expected"); };
+            assert_eq!(place.plane.normal, [1., 0., 0.]);
+            model.blind_hole = true;
+            model.diameter = 6.3;
+            model.blind_depth = 4.2;
+            model.blind_allowance = 1.;
+            let before = doc.history_depth();
+            let preview = model.preview(&doc, &kernel);
+            if fits {
+                let expected = 6. * 20. * 30. - std::f64::consts::PI * 3.15_f64.powi(2) * 4.2;
+                assert!((kernel.evaluate(&preview[0].1).as_ref().as_ref().unwrap().facts.volume - expected).abs() < 1e-5);
+                model.commit(&mut doc, &kernel);
+                assert!(model.error.is_none(), "{engine:?} {:?}", model.error);
+                assert_eq!(doc.bodies()[0], preview[0].1);
+                assert_eq!(doc.history_depth(), before + 1);
+            } else {
+                assert_eq!(preview[0].1, source);
+                model.commit(&mut doc, &kernel);
+                assert!(model.error.as_deref().unwrap().contains("Not enough material"), "{engine:?} {:?}", model.error);
+                assert_eq!(doc.bodies()[0], source);
+                assert_eq!(doc.history_depth(), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn blind_round_hole_refuses_stale_face_and_hidden_source() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::default();
+        let source = Body::extrude_rectangle([0.; 3], 30., 20., 6.).unwrap();
+        doc.add(source.clone());
+        let id = doc.ids().next().unwrap();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.hole();
+        model.press(cursor(view, [15., 10., 6.]), view, &shown, &mut doc, &kernel);
+        model.blind_hole = true;
+        model.diameter = 6.3;
+        model.blind_depth = 4.2;
+        let Tool::Hole(place) = model.tool else { panic!("hole placement"); };
+        assert_eq!(place.centre()[2], 6.);
+        let grown = Body::extrude_rectangle([0.; 3], 30., 20., 8.).unwrap();
+        doc.modify(id, grown.clone()).unwrap();
+        let before = doc.history_depth();
+        // The obsolete plane is now inside the solid. A full cylinder cut
+        // would create an internal void, not a hole on the current face.
+        let raw = model.candidate(&doc).unwrap().1.unwrap();
+        assert!(kernel.evaluate(&raw).as_ref().as_ref().is_ok());
+        assert_eq!(model.preview(&doc, &kernel)[0].1, grown);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("picked planar face"));
+        assert_eq!(doc.history_depth(), before);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies()[0], source);
+        assert_ne!(model.preview(&doc, &kernel)[0].1, source, "restored face makes pocket available");
+        let mut info = doc.body_info(id);
+        info.visible = false;
+        doc.set_body_info(id, info);
+        let before = doc.history_depth();
+        assert_eq!(model.preview(&doc, &kernel)[0].1, source);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.as_deref().unwrap().contains("visible, unlocked"));
+        assert_eq!(doc.history_depth(), before);
+    }
+}
+
+#[test]
 fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
     let mut doc = Document::default();
     let kernel = OcctKernel::default();

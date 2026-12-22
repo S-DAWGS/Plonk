@@ -82,7 +82,7 @@ impl Modeling {
             Tool::Extrude { .. } => "Move vertically and click to extrude  ·  Tab to type dimensions",
             Tool::PickFace => "Drag any flat face to push or pull it",
             Tool::DragFace { .. } => "Release to apply  ·  Tab to type the distance  ·  Esc to cancel",
-            Tool::HolePick => "Click a planar face to place a through-hole",
+            Tool::HolePick => "Click a planar face to place a round hole",
             Tool::Hole(_) => "Click to reposition, or enter the centre  ·  Enter to drill",
             Tool::FilletPick { .. } if self.chamfer => "Click a highlighted straight edge to bevel",
             Tool::FilletPick { .. } => "Click a highlighted straight edge",
@@ -1054,7 +1054,7 @@ impl Modeling {
         let mut error = None;
         // Move is validated when the drag is committed, not at every cursor position.
         let moving = matches!(self.tool, Tool::Move { .. }) && self.dragging();
-        if let Some((id, candidate)) = (!moving).then(|| self.candidate(doc)).flatten() {
+        if let Some((id, candidate)) = (!moving).then(|| self.checked_candidate(doc, kernel)).flatten() {
             match candidate.and_then(|body| {
                 kernel
                     .evaluate(&body)

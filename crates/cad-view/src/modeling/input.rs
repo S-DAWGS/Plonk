@@ -1011,7 +1011,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some((id, candidate)) = self.candidate(doc) {
+        if let Some((id, candidate)) = self.checked_candidate(doc, kernel) {
             let result = candidate.and_then(|body| {
                 kernel
                     .evaluate(&body)

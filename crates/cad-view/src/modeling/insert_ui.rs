@@ -1,6 +1,6 @@
-//! The Hole tool's choice between a plain through-hole and a hole for a
-//! heat-set insert, with the insert sizes and a live check of the plastic
-//! around it.
+//! Round Hole controls: through-holes, checked flat-bottom pockets and
+//! heat-set inserts, with the insert sizes and a live check of the plastic
+//! around them.
 use super::*;
 use cad_fit::inserts::{self, Check, INSERTS};
 use cad_model::Tessellator;
@@ -17,9 +17,14 @@ impl Modeling {
         kernel: &OcctKernel,
         place: HolePlacement,
     ) {
-        ui.horizontal(|ui| {
-            if ui.selectable_label(self.insert.is_none(), "Through-hole").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.insert.is_none() && !self.blind_hole, "Through-hole").clicked() {
                 self.insert = None;
+                self.blind_hole = false;
+            }
+            if ui.selectable_label(self.blind_hole, "Blind round hole").clicked() {
+                self.insert = None;
+                self.blind_hole = true;
             }
             if ui
                 .selectable_label(self.insert.is_some(), "Heat-set insert")
@@ -27,10 +32,30 @@ impl Modeling {
                 .clicked()
                 && self.insert.is_none()
             {
+                self.blind_hole = false;
                 self.insert = Some(inserts::DEFAULT);
                 self.insert_hole = INSERTS[inserts::DEFAULT].hole + crate::calibration::current().insert_adjust;
             }
         });
+        if self.blind_hole {
+            round_fields(ui, &mut self.diameter);
+            for (label, value) in [
+                ("Pocket depth", &mut self.blind_depth),
+                ("Material allowance (sides/back)", &mut self.blind_allowance),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(value)
+                        .custom_parser(crate::params::parse)
+                        .custom_formatter(|v, _| exact_mm(v))
+                        .speed(0.05)
+                        .suffix(" mm")
+                        .clamp_range(0.001..=f64::MAX));
+                });
+            }
+            ui.weak("Flat-bottom pocket. The model must have the requested material around and behind it. Verify physical fit separately.");
+            return;
+        }
         let Some(chosen) = self.insert else {
             round_fields(ui, &mut self.diameter);
             return;
@@ -131,8 +156,11 @@ impl Modeling {
 
     /// What the undo step and status line call a finished hole.
     pub(super) fn hole_status(&self) -> Option<String> {
-        self.insert
-            .map(|i| format!("Heat-set insert hole for {}", INSERTS[i].name))
+        if self.blind_hole {
+            Some(format!("Blind round hole Ø{} × {} mm", exact_mm(self.diameter), exact_mm(self.blind_depth)))
+        } else {
+            self.insert.map(|i| format!("Heat-set insert hole for {}", INSERTS[i].name))
+        }
     }
 }
 
