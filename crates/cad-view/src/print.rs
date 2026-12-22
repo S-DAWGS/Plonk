@@ -21,6 +21,52 @@ const PROFILE: &str = "Creality Ender-3 / Ender-3 v2";
 const END_CODE: &str =
     "G91\nG1 E-2 F2700\nG1 Z5 F600\nG90\nG1 X0 Y200 F3000\nM106 S0\nM104 S0\nM140 S0\nM84";
 
+/// External slicers receive geometry only; the user's own printer and
+/// filament presets remain in that slicer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalSlicer {
+    Anycubic,
+    Orca,
+}
+
+impl ExternalSlicer {
+    const ALL: [Self; 2] = [Self::Anycubic, Self::Orca];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Anycubic => "Anycubic Slicer Next",
+            Self::Orca => "OrcaSlicer",
+        }
+    }
+
+    fn bundle(self) -> &'static str {
+        match self {
+            Self::Anycubic => "AnycubicSlicerNext.app",
+            Self::Orca => "OrcaSlicer.app",
+        }
+    }
+
+    fn find_in(self, roots: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
+        roots.into_iter().map(|root| root.join(self.bundle()))
+            .find(|app| app.join("Contents/Info.plist").is_file())
+            .ok_or_else(|| format!("Install {} in Applications and try again.", self.label()))
+    }
+
+    fn app(self) -> Result<PathBuf, String> {
+        if !cfg!(target_os = "macos") {
+            return Err("Opening an external slicer is supported on macOS.".into());
+        }
+        let user = std::env::var_os("HOME").map(PathBuf::from).map(|home| home.join("Applications"));
+        self.find_in(std::iter::once(PathBuf::from("/Applications")).chain(user))
+    }
+}
+
+fn external_open_command(app: &Path, file: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-a").arg(app).arg(file);
+    cmd
+}
+
 /// The 3D Print workspace's steps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -383,6 +429,45 @@ impl Panel {
         open_in_cura(&app, &path)?;
         self.previews.push(dir);
         Ok("Opened the model in Cura. Choose your printer and preset there.".into())
+    }
+
+    /// Hand off named geometry, not G-code or a printer profile, and keep
+    /// the temporary file alive for asynchronous opening by the slicer.
+    fn external_handoff(
+        &mut self,
+        doc: &Document,
+        selected: &[BodyId],
+        kernel: &OcctKernel,
+        temp: &Path,
+        launch: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let set = self.print_set(doc, selected)?;
+        for (id, body) in set.ids().zip(set.bodies()) {
+            kernel.evaluate(body).as_ref().as_ref()
+                .map_err(|error| format!("{}: {error}", set.body_info(id).name))?;
+        }
+        let file = cad_io::write_3mf(&set, kernel)?;
+        let scratch = Scratch::new(temp).map_err(show)?;
+        let path = scratch.path().join("Plonk model.3mf");
+        fs::write(&path, file.bytes).map_err(show)?;
+        launch(&path)?;
+        self.previews.push(scratch);
+        Ok(())
+    }
+
+    fn open_in_external_slicer(
+        &mut self, slicer: ExternalSlicer, doc: &Document, selected: &[BodyId], kernel: &OcctKernel,
+    ) -> Result<String, String> {
+        let app = slicer.app()?;
+        self.external_handoff(doc, selected, kernel, &std::env::temp_dir(), |file| {
+            let output = external_open_command(&app, file).output().map_err(show)?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!("Could not open {}: {}", slicer.label(), String::from_utf8_lossy(&output.stderr).trim()))
+            }
+        })?;
+        Ok(format!("Opened named 3MF geometry in {}. Choose your printer and preset there.", slicer.label()))
     }
 
     /// Slice in the background just to look at the toolpaths.
@@ -886,6 +971,17 @@ impl Panel {
                 }
                 if ui.add_enabled(count > 0, egui::Button::new("Open in Cura")).on_hover_text("Choose any printer and preset there").clicked() {
                     self.request = Some(crate::modeling::Request::OpenCura);
+                }
+                for slicer in ExternalSlicer::ALL {
+                    if ui.add_enabled(count > 0, egui::Button::new(format!("Open in {}", slicer.label())))
+                        .on_hover_text("Open named 3MF geometry. Choose the printer and filament settings in the slicer.")
+                        .clicked()
+                    {
+                        self.message = Some(match self.open_in_external_slicer(slicer, doc, selected, kernel) {
+                            Ok(message) => message,
+                            Err(error) => format!("Slicer handoff failed: {error}"),
+                        });
+                    }
                 }
             });
         }
@@ -1782,6 +1878,68 @@ mod tests {
             }
             panel.check_preview(&doc, selection);
             assert!(panel.preview.toolpath.is_none(), "stale input {change} was accepted");
+        }
+    }
+
+    #[test]
+    fn external_slicer_handoff_uses_the_selected_tilted_named_geometry() {
+        let doc = Document::from_bodies(vec![
+            Body::new([0., 0., 0.], [5., 8., 12.]).unwrap(),
+            Body::new([30., 40., 5.], [20., 10., 8.]).unwrap(),
+        ]);
+        let kernel = OcctKernel::default();
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let expected = cad_io::write_3mf(&panel.print_set(&doc, &ids[1..]).unwrap(), &kernel).unwrap();
+        let mut handed = None;
+        panel.external_handoff(&doc, &ids[1..], &kernel, folder.path(), |path| {
+            assert_eq!(path.extension().unwrap(), "3mf");
+            assert_eq!(fs::read(path).unwrap(), expected.bytes);
+            handed = Some(path.to_owned());
+            Ok(())
+        }).unwrap();
+        let handed = handed.unwrap();
+        assert!(handed.is_file(), "slicer may open its input asynchronously");
+        let text = String::from_utf8_lossy(&expected.bytes);
+        assert!(text.contains("name=\"Body 2\"") && !text.contains("name=\"Body 1\""));
+        let mut failed_path = None;
+        let err = panel.external_handoff(&doc, &ids[1..], &kernel, folder.path(), |path| {
+            failed_path = Some(path.to_owned());
+            Err("launch failed".into())
+        }).unwrap_err();
+        assert_eq!(err, "launch failed");
+        assert!(!failed_path.unwrap().exists());
+        drop(panel);
+        assert!(!handed.exists());
+    }
+
+    #[test]
+    fn external_slicer_does_not_prepare_or_launch_invalid_models() {
+        let open = Body::imported_mesh([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]]).unwrap();
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [5.; 3]).unwrap(), open]);
+        let kernel = OcctKernel::default();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let result = panel.external_handoff(&doc, &[], &kernel, folder.path(), |_| panic!("invalid mesh must not launch slicer"));
+        assert!(result.unwrap_err().contains("Body 2"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn external_slicer_bundles_are_discovered_and_opened_explicitly() {
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let apps = folder.path().to_owned();
+        for slicer in ExternalSlicer::ALL {
+            assert!(slicer.find_in([apps.clone()]).is_err());
+            let bundle = apps.join(slicer.bundle());
+            fs::create_dir_all(bundle.join("Contents")).unwrap();
+            fs::write(bundle.join("Contents/Info.plist"), b"test").unwrap();
+            assert_eq!(slicer.find_in([apps.clone()]).unwrap(), bundle);
+            let file = folder.path().join("A file.3mf");
+            let cmd = external_open_command(&bundle, &file);
+            assert_eq!(cmd.get_program(), "/usr/bin/open");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![std::ffi::OsStr::new("-a"), bundle.as_os_str(), file.as_os_str()]);
         }
     }
 
