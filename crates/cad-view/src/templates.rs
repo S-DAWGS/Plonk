@@ -19,8 +19,7 @@ pub fn list(dir: &Path) -> Vec<Entry> {
         .collect();
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     paths.into_iter().filter_map(|path| {
-        let text = std::fs::read_to_string(&path).ok()?;
-        let doc = cad_io::decode(&text).ok()?;
+        let doc = cad_io::read_scene(&path).ok()?;
         let info = crate::params::Params::read(&doc).template?;
         Some(Entry {
             path,
@@ -130,11 +129,17 @@ impl Gallery {
 mod tests {
     use super::*;
     use cad_model::{Body, Document};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         std::env::temp_dir().join(format!(
-            "plonk-templates-{}",
+            "plonk-templates-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -192,6 +197,33 @@ mod tests {
         gallery.open_in(Some(dir.join("missing")));
         let entries = gallery.scan.take().unwrap().recv().unwrap();
         assert!(entries.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gallery_skips_special_and_oversized_scene_files() {
+        let dir = temp();
+        std::fs::create_dir(&dir).unwrap();
+        let oversized = dir.join("a-too-large.cadscene");
+        std::fs::File::create(&oversized).unwrap()
+            .set_len(cad_io::MAX_SCENE_BYTES + 1).unwrap();
+        let fifo = dir.join("b-pipe.cadscene");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo)
+            .status().unwrap().success());
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
+        doc.set_params(vec!["template | Sample | A sample".into()]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        std::fs::write(dir.join("z-sample.cadscene"), bytes).unwrap();
+        let mut gallery = Gallery::default();
+        gallery.open_in(Some(dir.clone()));
+        // A named pipe must not hold up the background scan indefinitely.
+        let entries = gallery.scan.take().unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Sample");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
