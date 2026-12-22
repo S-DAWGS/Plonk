@@ -52,6 +52,12 @@ pub struct DisplayMesh {
 }
 
 impl DisplayMesh {
+    /// Extrema of the exact vertices retained for viewport drawing and picking.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        (self.low.is_finite() && self.high.is_finite() && self.low.cmple(self.high).all())
+            .then_some((self.low, self.high))
+    }
+
     pub fn new(mesh: &Mesh) -> Self {
         let points: Vec<DVec3> = mesh
             .vertices

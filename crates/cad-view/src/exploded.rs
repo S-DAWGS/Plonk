@@ -1,5 +1,6 @@
 //! Non-destructive exploded assembly preview. All offsets belong to the view.
-use crate::camera::View;
+use crate::{camera::View, display_mesh::DisplayMeshes};
+use cad_plop::Plop;
 use cad_model::{Body, BodyId};
 use glam::{DMat3, DVec3};
 use std::collections::HashMap;
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 pub struct Preview {
     pub open: bool,
     amount: f64,
+    geometry_unavailable: bool,
 }
 
 impl Preview {
@@ -34,6 +36,9 @@ impl Preview {
             .show(ctx, |ui| {
                 ui.label("Preview only. The model stays assembled.");
                 ui.weak("Spacing is approximate; collisions are not checked.");
+                if self.geometry_unavailable && self.active(shown) {
+                    ui.label("Could not evaluate one or more shown bodies; preview remains assembled.");
+                }
                 if shown < 2 {
                     ui.label("Show at least two separate bodies.");
                 }
@@ -50,17 +55,29 @@ impl Preview {
         self.open = open;
     }
 
-    pub fn layout(&self, shown: &[(BodyId, Body)]) -> Layout<BodyId> {
+    pub fn geometry_unavailable(&self) -> bool {
+        self.geometry_unavailable
+    }
+
+    pub fn layout(&mut self, shown: &[(BodyId, Body)], engine: &impl Plop, meshes: &mut DisplayMeshes) -> Layout<BodyId> {
+        self.geometry_unavailable = false;
         if !self.active(shown.len()) {
             return Layout::default();
         }
-        Layout::new(
-            shown.iter().map(|(id, body)| {
-                let (low, high) = body.bounds();
-                (*id, DVec3::from_array(low), DVec3::from_array(high))
-            }),
-            self.amount,
-        )
+        // Use the provider and the exact cached display mesh used by the
+        // viewport. A prepared template mesh needs no new solid evaluation;
+        // changing spread does not walk its vertices again. Unlike Shown's
+        // analytic fallback, a failed evaluation cannot define a true layout.
+        let parts = shown.iter().map(|(id, body)| {
+            let mesh = engine.mesh(body).ok()?;
+            let (low, high) = meshes.get(mesh).bounds()?;
+            Some((*id, low, high))
+        }).collect::<Option<Vec<_>>>();
+        let Some(parts) = parts else {
+            self.geometry_unavailable = true;
+            return Layout::default();
+        };
+        Layout::new(parts.into_iter(), self.amount)
     }
 }
 
@@ -198,26 +215,26 @@ mod tests {
         let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
         let ids: Vec<_> = doc.ids().collect();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
-        let mut p = Preview { open: true, amount: 1. };
-        let apart = p.layout(&shown);
-        let [a, b] = [apart.offsets[&ids[0]], apart.offsets[&ids[1]]];
-        assert_eq!([a.x, a.y], [b.x, b.y]);
-        assert!(a.z < b.z, "off-centre nested pieces must separate");
-        assert!(a.x < 0. && b.x < 0.);
-        assert!(apart.offsets[&ids[2]].x > 0.);
-        assert!((a.z + b.z).abs() < 1e-10);
-        p.amount = 0.5;
-        let half = p.layout(&shown);
-        assert_eq!(half.offsets[&ids[0]] * 2., a);
-        assert_eq!(half.offsets[&ids[1]] * 2., b);
-        p.amount = 0.;
-        let collapsed = p.layout(&shown);
         let centre = [10., 0., 0.];
         let before = view.project(centre);
         for engine in [Engine::Occt, Engine::Plop] {
             let kernel = OcctKernel::with_engine(engine);
             assert!(doc.bodies().iter().all(|body| cad_plop::Plop::mesh(&kernel, body).is_ok()));
             let mut meshes = DisplayMeshes::default();
+            let mut p = Preview { open: true, amount: 1., ..Default::default() };
+            let apart = p.layout(&shown, &kernel, &mut meshes);
+            let [a, b] = [apart.offsets[&ids[0]], apart.offsets[&ids[1]]];
+            assert!((a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6);
+            assert!(a.z < b.z, "off-centre nested pieces must separate");
+            assert!(a.x < 0. && b.x < 0.);
+            assert!(apart.offsets[&ids[2]].x > 0.);
+            assert!((a.z + b.z).abs() < 1e-10);
+            p.amount = 0.5;
+            let half = p.layout(&shown, &kernel, &mut meshes);
+            assert_eq!(half.offsets[&ids[0]] * 2., a);
+            assert_eq!(half.offsets[&ids[1]] * 2., b);
+            p.amount = 0.;
+            let collapsed = p.layout(&shown, &kernel, &mut meshes);
             let normal = camera::project_scene_styled(
                 doc.ids().zip(doc.bodies()), &Shown(&kernel), &mut meshes,
                 |id| collapsed.body_view(view, id), &[], None, false,
@@ -238,6 +255,114 @@ mod tests {
             }
         }
         assert_eq!(doc.bodies(), shown.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>());
+        assert_eq!(doc.history_depth(), 0);
+    }
+
+    #[test]
+    fn layout_uses_actual_additive_mesh_extrema_for_centres_and_fit() {
+        use cad_model::{Curve, Document, Feature, Profile};
+        use cad_occt::OcctKernel;
+        use cad_plop::{Engine, Plop};
+        let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+        let extended = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+            .with_feature(Feature::Extrude {
+                profile: Profile {
+                    normal: [1., 0., 0.],
+                    curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i + 1) % 4] }).collect(),
+                }, distance: 100.,
+            }).unwrap();
+        let other = Body::new([100., 50., 0.], [10., 10., 20.]).unwrap();
+        let hidden = Body::new([500., 0., 0.], [10.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![extended, other, hidden]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut info = doc.body_info(ids[2]);
+        info.visible = false;
+        doc.set_body_info(ids[2], info);
+        let before = (doc.bodies().to_vec(), doc.history_depth());
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).filter(|(id, _)| doc.is_body_shown(*id)).collect();
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let actual = kernel.mesh(&shown[0].1).unwrap();
+            assert_eq!(actual.vertices.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max), 140.);
+            assert_eq!(shown[0].1.bounds().1[0], 40.);
+            let mut preview = Preview { open: true, amount: 1., ..Default::default() };
+            let mut display = DisplayMeshes::default();
+            let layout = preview.layout(&shown, &kernel, &mut display);
+            assert!(layout.offsets[&ids[0]].x.abs() < 1e-6, "{engine:?}: extended shape was incorrectly centred at proxy bounds: {:?}", layout.offsets);
+            assert!((layout.offsets[&ids[1]].x - 19.25).abs() < 1e-6);
+            assert!(!layout.offsets.contains_key(&ids[2]));
+            let (low, high) = layout.bounds.unwrap();
+            assert!((high.x - 140.).abs() < 1e-6);
+            let bounds_view = layout.fit(View::new(&shown.iter().map(|(_, body)| body.clone()).collect::<Vec<_>>(), &crate::camera::Camera::default(), 1.5));
+            for (id, body) in &shown {
+                for &point in &kernel.mesh(body).unwrap().vertices {
+                    let p = DVec3::from_array(point) + layout.offsets[id];
+                    assert!(p.cmpge(low - DVec3::splat(1e-8)).all() && p.cmple(high + DVec3::splat(1e-8)).all());
+                    let clip = layout.body_view(bounds_view, *id).project(point);
+                    assert!(clip[0].abs() <= 1. && clip[1].abs() <= 1. && (0.0..=1.0).contains(&clip[2]), "{engine:?} clipped {p:?}: {clip:?}");
+                }
+            }
+        }
+        assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    #[test]
+    fn prepared_meshes_stay_warm_and_invalid_visible_bodies_pause_explosion() {
+        use cad_model::{Curve, Feature, Profile, Document};
+        use cad_occt::OcctKernel;
+        use cad_plop::{Engine, Shown};
+        use crate::{camera::{self, Camera}, template_meshes::TemplateMeshes};
+        use std::rc::Rc;
+        let left = Body::new([0.; 3], [10.; 3]).unwrap();
+        let right = Body::imported_mesh([[[20., 0., 0.], [30., 0., 0.], [30., 10., 0.]]]).unwrap();
+        let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(Feature::Extrude {
+            profile: Profile { normal: [0., 0., 1.], curves: vec![Curve::Circle { centre: [100., 100., 8.], normal: [0., 0., 1.], radius: 2. }] }, distance: 5.,
+        }).unwrap();
+        let doc = Document::from_bodies(vec![left, right]);
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        for engine in [Engine::Occt, Engine::Plop] {
+            let worker = OcctKernel::with_engine(engine);
+            let mut prepared = TemplateMeshes::default();
+            prepared.install(doc.bodies().iter().map(|body| (body.clone(), (*worker.mesh(body).unwrap()).clone())).collect());
+            let kernel = OcctKernel::with_engine(engine);
+            let provider = prepared.with_kernel(&kernel);
+            let mut display = DisplayMeshes::default();
+            let mut p = Preview { open: true, amount: 1., ..Default::default() };
+            let first = p.layout(&shown, &provider, &mut display);
+            assert!(!p.geometry_unavailable());
+            assert!(first.offsets[&doc.id_at(1).unwrap()].x > 0.);
+            let mesh = display.get(provider.mesh(&shown[0].1).unwrap());
+            p.amount = 0.5;
+            let half = p.layout(&shown, &provider, &mut display);
+            let rendered = camera::project_scene_styled(
+                doc.ids().zip(doc.bodies()), &Shown(&provider), &mut display,
+                |id| half.body_view(half.fit(view), id), &[], None, false,
+            );
+            assert!(Rc::ptr_eq(&mesh, &rendered.bodies[0].mesh));
+            assert_eq!(kernel.cached_shapes(), 0, "{engine:?} rebuilt prepared solid");
+            assert_eq!(half.offsets[&doc.id_at(1).unwrap()] * 2., first.offsets[&doc.id_at(1).unwrap()]);
+            assert!(kernel.mesh(&bad).is_err());
+            let mut bad_shown = shown.clone();
+            bad_shown[1].1 = bad.clone();
+            let invalid = p.layout(&bad_shown, &provider, &mut display);
+            assert!(p.geometry_unavailable());
+            assert!(invalid.offsets.is_empty() && invalid.bounds.is_none());
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))), ..Default::default() }, |ctx| p.show(ctx, 2));
+            fn notice(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text.contains("preview remains assembled"),
+                    egui::Shape::Vec(shapes) => shapes.iter().any(notice),
+                    _ => false,
+                }
+            }
+            // A newly shown egui Window may delay its content until next frame.
+            let second = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))), ..Default::default() }, |ctx| p.show(ctx, 2));
+            assert!(output.shapes.iter().chain(second.shapes.iter()).any(|shape| notice(&shape.shape)));
+            assert_eq!(p.layout(&shown, &provider, &mut display).offsets, half.offsets);
+            assert!(!p.geometry_unavailable());
+        }
         assert_eq!(doc.history_depth(), 0);
     }
 

@@ -2206,7 +2206,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 render_view = modeling.extrusion_view(render_view, &shown, &kernel);
                 render_view = modeling.move_depth_view(render_view, &doc, &shown, move_mesh, &kernel);
-                let explosion = exploded.layout(&shown);
+                let was_unavailable = exploded.geometry_unavailable();
+                let explosion = exploded.layout(&shown, &template_meshes.with_kernel(&kernel), &mut display_meshes);
+                if was_unavailable != exploded.geometry_unavailable() {
+                    window.request_redraw();
+                }
                 render_view = explosion.fit(render_view);
                 let chosen =
                     if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
