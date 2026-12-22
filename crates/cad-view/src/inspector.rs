@@ -329,6 +329,11 @@ impl Inspector {
                         ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
                     }
                     self.metrics(ui, &solid.facts, doc, kernel);
+                    if let Some(lines) = crate::shape_tools::committed_pipe_sizing(body, solid) {
+                        ui.collapsing("Pipe route sizing", |ui| {
+                            crate::shape_tools::draw_pipe_sizing(ui, &lines);
+                        });
+                    }
                 }
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
@@ -577,6 +582,124 @@ mod tests {
             labels(&clipped.shape, &mut result);
         }
         result
+    }
+
+    #[test]
+    fn saved_round_pipe_has_route_sizing_in_inspector() {
+        use cad_model::{Curve, Motion};
+        let path = vec![
+            Curve::Line { a: [0.,0.,0.], b: [2.,0.,0.] },
+            Curve::Arc { centre: [2.,5.,0.], normal: [0.,0.,1.], start: [2.,0.,0.], end: [7.,5.,0.] },
+            Curve::Line { a: [7.,5.,0.], b: [7.,7.,0.] },
+        ];
+        let pipe = Body::round_sweep(path, 8., 1.).unwrap();
+        let moved = pipe.moved(&Motion::rotation(2, 90., [0.; 3])).unwrap()
+            .moved(&Motion::translation([20., 30., 5.])).unwrap();
+        let direct = Body::round_sweep(vec![Curve::Line { a: [5.,5.,10.], b: [35.,5.,15.] }], 8., 1.).unwrap();
+        let solid = Body::round_sweep(vec![Curve::Line { a: [5.,5.,10.], b: [35.,5.,15.] }], 8., 0.).unwrap();
+        let spline = Body::round_sweep(vec![Curve::Bezier {
+            a: [0.,0.,0.], c1: [10.,0.,0.], c2: [20.,5.,0.], b: [30.,5.,0.],
+        }], 2., 0.25).unwrap();
+        let doc = Document::from_bodies(vec![pipe, moved, direct, solid, spline]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let mut reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(reopened.bodies(), doc.bodies());
+        let before = reopened.bodies().to_vec();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut editor = Inspector::default();
+            for (index, expected_length, inside) in [
+                (0, "Centreline length: 11.854 mm", "Inside diameter: 6.000 mm"),
+                (1, "Centreline length: 11.854 mm", "Inside diameter: 6.000 mm"),
+                (2, "Centreline length: 30.414 mm", "Inside diameter: 6.000 mm"),
+                (3, "Centreline length: 30.414 mm", "Inside diameter: none (solid)"),
+                (4, "Centreline length: exact length unavailable for this path", "Inside diameter: 1.500 mm"),
+            ] {
+                let evaluated = kernel.evaluate(&reopened.bodies()[index]);
+                let actual = evaluated.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && actual.mesh.manifold);
+                let report = crate::shape_tools::committed_pipe_sizing(&reopened.bodies()[index], actual).unwrap();
+                assert_eq!(report[0], expected_length);
+                assert_eq!(report[2], inside);
+                assert!(report.contains(&format!("Solid volume: {:.3} mm³", actual.facts.volume)));
+                editor.select_body(&reopened, reopened.id_at(index).unwrap());
+                let labels = drawn_labels(&mut editor, &mut reopened, &kernel);
+                assert!(labels.iter().any(|s| s == "Pipe route sizing"), "{engine:?} {index}: {labels:?}");
+            }
+            // Show and explicitly copy the rounded, rigidly moved, reopened
+            // pipe using actual egui controls, without editing its recipe.
+            editor.select_body(&reopened, reopened.id_at(1).unwrap());
+            let ctx = egui::Context::default();
+            let frame = |editor: &mut Inspector, doc: &mut Document, events: Vec<egui::Event>| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 1000.))),
+                    events, ..Default::default()
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, &kernel)); })
+            };
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            let click = |editor: &mut Inspector, doc: &mut Document, label: &str| {
+                let out = frame(editor, doc, vec![]);
+                assert!(out.platform_output.copied_text.is_empty());
+                let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing {label}"));
+                let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(editor, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+                frame(editor, doc, vec![press(false)])
+            };
+            frame(&mut editor, &mut reopened, vec![]);
+            click(&mut editor, &mut reopened, "Pipe route sizing");
+            // Let the collapsing header settle before the button click.
+            let mut out = frame(&mut editor, &mut reopened, vec![]);
+            for _ in 0..20 { out = frame(&mut editor, &mut reopened, vec![]); }
+            assert!(out.shapes.iter().any(|s| find(&s.shape, "Centreline length: 11.854 mm").is_some()));
+            let copied = click(&mut editor, &mut reopened, "Copy pipe sizing").platform_output.copied_text;
+            assert!(copied.contains("Centreline length: 11.854 mm"));
+            assert!(copied.contains("Inside diameter: 6.000 mm"));
+            assert!(copied.contains("cut allowance"));
+            assert_eq!(reopened.bodies(), before);
+            assert_eq!(reopened.history_depth(), 0);
+        }
+    }
+
+    #[test]
+    fn inspector_does_not_label_modified_or_ambiguous_sweeps_as_round_pipes() {
+        use cad_model::{BooleanOp, Curve, Profile, ProfileSolid};
+        let line = vec![Curve::Line { a: [0.,0.,0.], b: [30.,0.,0.] }];
+        let rod = Body::round_sweep(line.clone(), 8., 0.).unwrap();
+        let modified = rod.clone().with_feature(Feature::Boolean {
+            op: BooleanOp::Union,
+            body: Box::new(Body::extrude_rectangle([10.,-2.,2.], 5.,4.,5.).unwrap()),
+        }).unwrap();
+        let off_centre = Body::round_sweep(vec![Curve::Line { a: [0.,1.,0.], b: [30.,1.,0.] }], 2., 0.).unwrap();
+        let ambiguous = rod.with_feature(Feature::Boolean { op: BooleanOp::Subtract, body: Box::new(off_centre) }).unwrap();
+        let corners = [[0.,-2.,-2.], [0.,2.,-2.], [0.,2.,2.], [0.,-2.,2.]];
+        let unrelated = Body::from_profile_solid(ProfileSolid::Sweep {
+            profile: Profile {
+                normal: [1.,0.,0.],
+                curves: (0..4).map(|i| Curve::Line { a: corners[i], b: corners[(i+1)%4] }).collect(),
+            },
+            path: line,
+        }).unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![modified.clone(), ambiguous.clone(), unrelated.clone()]);
+            let mut editor = Inspector::default();
+            for index in 0..3 {
+                let actual = kernel.evaluate(&doc.bodies()[index]);
+                let actual = actual.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && actual.mesh.manifold, "{engine:?} {index}");
+                assert!(crate::shape_tools::committed_pipe_sizing(&doc.bodies()[index], actual).is_none());
+                editor.select_body(&doc, doc.id_at(index).unwrap());
+                assert!(drawn_labels(&mut editor, &mut doc, &kernel).iter().all(|s| s != "Pipe route sizing"));
+            }
+            assert_eq!(doc.history_depth(), 0);
+        }
     }
 
     #[test]

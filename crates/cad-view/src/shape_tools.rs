@@ -1,6 +1,6 @@
 use crate::{camera::View, modeling::Snap};
 use cad_model::{
-    closed_loops, sweep_start, Body, Curve, Document, Point, Profile, ProfileSolid, SketchId,
+    closed_loops, sweep_start, Body, BooleanOp, Curve, Document, Feature, Point, Profile, ProfileSolid, SketchId,
 };
 use cad_occt::OcctKernel;
 use glam::DVec3;
@@ -402,13 +402,7 @@ impl ShapeTool {
                     if let Some(lines) = closed.then(|| pipe_sizing(&body, self.diameter, self.wall, volume)).flatten() {
                         ui.separator();
                         ui.strong("Pipe sizing");
-                        for line in &lines[..lines.len() - 1] {
-                            ui.label(line);
-                        }
-                        ui.weak(lines.last().unwrap());
-                        if ui.small_button("Copy pipe sizing").clicked() {
-                            ui.output_mut(|out| out.copied_text = lines.join("\n"));
-                        }
+                        draw_pipe_sizing(ui, &lines);
                     } else {
                         ui.weak("Sizing unavailable without a valid closed solid.");
                     }
@@ -510,6 +504,61 @@ fn pipe_sizing(body: &Body, diameter: f64, wall: f64, volume: f64) -> Option<Vec
         format!("Solid volume: {volume:.3} mm³"),
         "Modelled route only; add connector and cut allowance separately.".into(),
     ])
+}
+
+/// Recognize the actual round sweep section, not its bounding box. A round
+/// section must be centred exactly at the route start and perpendicular to
+/// its tangent. Allow only numerical angular roundoff after rigid motion.
+fn round_route(body: &Body) -> Option<(&[Curve], f64)> {
+    let ProfileSolid::Sweep { profile, path } = body.profile_solid()? else { return None; };
+    let [Curve::Circle { centre, normal, radius }] = profile.curves.as_slice() else { return None; };
+    let (start, tangent) = sweep_start(path).ok()?;
+    let tangent = DVec3::from_array(tangent);
+    let normal = DVec3::from_array(*normal);
+    let profile_normal = DVec3::from_array(profile.normal);
+    if *centre != start || !radius.is_finite() || *radius <= 0.
+        || !normal.is_finite() || !profile_normal.is_finite() || !tangent.is_finite()
+        || (normal.length() - 1.).abs() > 1e-9 || (profile_normal.length() - 1.).abs() > 1e-9
+        || normal.dot(tangent).abs() < 1. - 1e-9
+        || profile_normal.dot(tangent).abs() < 1. - 1e-9
+    {
+        return None;
+    }
+    Some((path, *radius))
+}
+
+/// Only report a committed, identifiable round route: a plain sweep or the
+/// exact smaller concentric sweep subtracted by the Pipe tool. Later features
+/// or ambiguous Boolean recipes are deliberately not interpreted as pipes.
+pub(crate) fn committed_pipe_sizing(body: &Body, solid: &cad_occt::Evaluated) -> Option<Vec<String>> {
+    if !solid.facts.valid || solid.facts.solids != 1 || !solid.mesh.manifold
+        || !solid.facts.volume.is_finite() || solid.facts.volume <= 0.
+    {
+        return None;
+    }
+    let (path, radius) = round_route(body)?;
+    let wall = match body.features() {
+        [] => 0.,
+        [Feature::Boolean { op: BooleanOp::Subtract, body: inner }] if inner.features().is_empty() => {
+            let (inner_path, inner_radius) = round_route(inner)?;
+            if inner_path != path || inner_radius >= radius { return None; }
+            radius - inner_radius
+        }
+        _ => return None,
+    };
+    let diameter = radius * 2.;
+    if !diameter.is_finite() || !wall.is_finite() { return None; }
+    pipe_sizing(body, diameter, wall, solid.facts.volume)
+}
+
+pub(crate) fn draw_pipe_sizing(ui: &mut egui::Ui, lines: &[String]) {
+    if let Some((note, fields)) = lines.split_last() {
+        for line in fields { ui.label(line); }
+        ui.weak(note);
+        if ui.small_button("Copy pipe sizing").clicked() {
+            ui.output_mut(|out| out.copied_text = lines.join("\n"));
+        }
+    }
 }
 
 /// One continuous open chain (sharp corners are allowed; Pipe rounds them).
