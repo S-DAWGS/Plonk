@@ -2467,6 +2467,40 @@ fn heat_set_insert_warning_tracks_same_id_geometry_and_rejects_invalid_source() 
 }
 
 #[test]
+fn heat_set_insert_warning_measures_actual_gridhaus_seam_safe_wall() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let source = crate::gridhaus::template().bodies()[0].clone();
+        let mut doc = Document::from_bodies(vec![source]);
+        let actual = kernel.evaluate(&doc.bodies()[0]);
+        let actual = actual.as_ref().as_ref().unwrap();
+        assert!(actual.facts.valid && !actual.mesh.manifold && actual.mesh.checked_print_triangles().is_some());
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default(); model.hole();
+        model.press(cursor(view, [60.,100.,80.]), view, &shown, &mut doc, &kernel);
+        let Tool::Hole(place) = model.tool else { panic!("expected actual top face"); };
+        assert_eq!(place.plane.normal, [0.,0.,1.]);
+        model.insert = Some(cad_fit::inserts::DEFAULT); model.insert_hole = 4.;
+        let history = doc.history_depth();
+        let check = model.insert_wall(&doc, &kernel, place).expect("valid export-equivalent GRIDHAUS must provide wall advice");
+        assert!((check.room - 6.).abs() < 1e-6);
+        assert_eq!(model.insert_wall(&doc, &kernel, place), Some(check));
+        assert!(model.insert_too_thin(&doc, &kernel));
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.,700.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); });
+        });
+        fn has(shape: &egui::Shape) -> bool { match shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("The part is only 6.0 mm thick here"),
+            egui::Shape::Vec(s) => s.iter().any(has), _ => false,
+        } }
+        assert!(output.shapes.iter().any(|s| has(&s.shape)));
+        assert_eq!(doc.history_depth(), history);
+    }
+}
+
+#[test]
 fn heat_set_insert_warning_tracks_drill_direction_at_same_point() {
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
         let kernel = OcctKernel::with_engine(engine);

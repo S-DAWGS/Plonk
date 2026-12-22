@@ -152,13 +152,17 @@ impl Modeling {
             self.insert_check = None;
             return None;
         };
-        if !actual.facts.valid || actual.facts.solids == 0 || !actual.mesh.manifold
+        if !actual.facts.valid || actual.facts.solids == 0
             || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
         {
             self.insert_check = None;
             return None;
         }
         let mesh = &actual.mesh.mesh;
+        let Some(triangles) = actual.mesh.checked_print_triangles() else {
+            self.insert_check = None;
+            return None;
+        };
         if let Some(cached) = &self.insert_check {
             if cached.id == place.id && cached.key == key
                 && Weak::ptr_eq(&cached.mesh, &Rc::downgrade(mesh))
@@ -166,7 +170,12 @@ impl Modeling {
                 return Some(cached.check);
             }
         }
-        let check = inserts::check(mesh, c, into, self.insert_hole, insert.depth());
+        if triangles.is_empty() || !mesh.vertices.iter().flatten().all(|p| p.is_finite())
+            || triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+            self.insert_check = None;
+            return None;
+        }
+        let check = inserts::check_surface(&mesh.vertices, triangles, c, into, self.insert_hole, insert.depth());
         self.insert_check = Some(WallCheck { id: place.id, key, mesh: Rc::downgrade(mesh), check });
         Some(check)
     }
