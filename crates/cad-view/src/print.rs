@@ -3091,6 +3091,35 @@ mod tests {
         assert_eq!(panel.external_spool_sgd, Some(3.75));
         panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. };
         assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(900., 3.75)));
+
+        // The named Kobra S1 bed is also external slicing only. Its PP and
+        // price estimates must not expose a direct G-code preset or modify
+        // the verified Ender-3 profile / Fit Check allowances / model data.
+        panel.bed = Bed::KobraS1;
+        assert!(!panel.direct_slicing_available());
+        let text = orientation_text(&frame(&mut panel, vec![]));
+        assert!(text.iter().any(|label| label.contains("PP 0.90")));
+        assert!(text.contains(&expected(900., 3.75)));
+        assert_eq!(panel.external_density_g_cm3, Some(0.9));
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+        assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes, before_3mf);
+        panel.step = Step::Export;
+        panel.open = true;
+        let export_ctx = egui::Context::default();
+        let out = export_ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))),
+            ..Default::default()
+        }, |ctx| assert!(!panel.draw(ctx, &doc, &kernel, &[])));
+        let text = orientation_text(&out);
+        assert!(text.iter().any(|t| t.contains("Kobra S1") && t.contains("export to your slicer")), "{text:?}");
+        assert!(!text.iter().any(|t| t.contains("Slice & Save G-code")), "{text:?}");
+        panel.reset_scene();
+        assert_eq!(panel.bed, Bed::KobraS1);
+        assert_eq!(panel.geometry_density_kg_m3(), 900.);
+        assert_eq!(panel.geometry_spool_sgd(), 3.75);
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+
         // Invalid external metadata must not produce a false cost/mass.
         for bad in [0., f64::NAN, f64::INFINITY, -1., 501.] {
             panel.external_density_g_cm3 = Some(bad);
