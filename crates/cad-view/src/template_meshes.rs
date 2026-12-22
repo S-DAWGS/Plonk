@@ -27,6 +27,13 @@ pub fn check_open(ticket: u64, scene: u64, latest_ticket: u64, current_scene: u6
     }
 }
 
+/// A new opening intent or a workspace transition cancels even a worker
+/// whose result has not arrived. Returning later must not revive it.
+pub fn invalidate_open(latest_ticket: &mut u64, queued: &mut Option<ReadyScene>) {
+    *latest_ticket = latest_ticket.wrapping_add(1);
+    *queued = None;
+}
+
 pub struct ReadyScene {
     pub ticket: u64,
     pub scene: u64,
@@ -127,6 +134,49 @@ mod tests {
         eprintln!("dispatch_ms={:.3} ready_ms={:.3} cached_lookup_ms={:.4}",
             dispatch.as_secs_f64()*1000., complete.as_secs_f64()*1000.,
             start.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn transient_workspace_or_new_open_intent_cancels_ready_and_pending_templates() {
+        let mut ticket = 9;
+        let generation = 4;
+        let mut queued = Some(ReadyScene { ticket, scene: generation,
+            path: "template.cadscene".into(), prepared: (Document::default(), Vec::new()) });
+        // Ready → enter electronics (or accept another open/recovery intent)
+        // → return to Design: the old ready value cannot be consumed.
+        invalidate_open(&mut ticket, &mut queued);
+        assert!(queued.is_none());
+        assert_eq!(check_open(9, generation, ticket, generation, false),
+            Err(OpenRejected::Superseded));
+        // The worker can still be running, with no result queued yet.
+        let running_ticket = ticket;
+        invalidate_open(&mut ticket, &mut queued);
+        assert_eq!(check_open(running_ticket, generation, ticket, generation, false),
+            Err(OpenRejected::Superseded));
+        assert_eq!(check_open(ticket, generation, ticket, generation, false), Ok(()));
+    }
+
+    #[test]
+    fn newer_toolbar_file_open_supersedes_prepared_template_without_consuming_request() {
+        use crate::modeling::{Modeling, Request};
+        let mut modeling = Modeling::default();
+        let mut ticket = 12;
+        let mut queued = Some(ReadyScene { ticket, scene: 5,
+            path: "template.cadscene".into(), prepared: (Document::default(), Vec::new()) });
+        for request in [Request::Open, Request::NewFromTemplate] {
+            let old_ticket = ticket;
+            modeling.ask(request);
+            if modeling.has_scene_open_request() {
+                invalidate_open(&mut ticket, &mut queued);
+            }
+            assert!(queued.is_none());
+            assert_eq!(check_open(old_ticket, 5, ticket, 5, false),
+                Err(OpenRejected::Superseded));
+            assert_eq!(modeling.take_request(), Some(request));
+        }
+        modeling.ask(Request::Save);
+        assert!(!modeling.has_scene_open_request());
+        assert_eq!(modeling.take_request(), Some(Request::Save));
     }
 
     #[test]

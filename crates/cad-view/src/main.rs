@@ -452,8 +452,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 MenuRoute::Theme => theme::colours::menu(&ctx, command.tag()),
-                MenuRoute::OpenSchematic => electronics.tab = Some(board_editor::Tab::Schematic),
-                MenuRoute::OpenBoard => electronics.tab = Some(board_editor::Tab::Board),
+                MenuRoute::OpenSchematic => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                    electronics.tab = Some(board_editor::Tab::Schematic);
+                }
+                MenuRoute::OpenBoard => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                    electronics.tab = Some(board_editor::Tab::Board);
+                }
                 MenuRoute::OpenDesign => electronics.tab = None,
                 MenuRoute::Roadmap => show_roadmap = true,
                 MenuRoute::ElectronicsFile => {
@@ -516,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             };
             if let Some(request) = request {
+                if request == Request::Open { template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open); }
                 modeling.ask(request);
             }
             match command {
@@ -568,6 +575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "macos")]
         if let Event::UserEvent(AppEvent::FinderOpen(path)) = event {
             if finder_opens.enqueue(path, files.path.as_deref()) {
+                template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                 if electronics.tab.is_some() {
                     electronics.set_status("A Finder scene is waiting. Return to 3D Design to open it.".into());
                 }
@@ -646,6 +654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let request = match action {
                 FileCommand::NewFromTemplate => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                     gallery.open();
                     window.request_redraw();
                     None
@@ -655,11 +664,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
-                    recent_to_open = files.recent().get(index).cloned();
+                    if let Some(path) = files.recent().get(index).cloned() {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                        recent_to_open = Some(path);
+                    }
                     None
                 }
                 FileCommand::Autosave(index) => {
                     if let Some(path) = autosave_paths.get(index) {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         recovery = files::RecoveryQueue::open_at(&files, path);
                         recovery_error = None;
                         if recovery.is_empty() {
@@ -722,7 +735,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(&event, WindowEvent::KeyboardInput { event, .. }
             if event.state == ElementState::Pressed && !event.repeat && event.logical_key == Key::Named(NamedKey::F8))
         {
-            electronics.tab = if electronics.tab.is_some() { None } else { Some(board_editor::Tab::Schematic) };
+            electronics.tab = if electronics.tab.is_some() { None } else {
+                template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                Some(board_editor::Tab::Schematic)
+            };
             window.request_redraw();
             return;
         }
@@ -1301,6 +1317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // keep the edited board open instead of losing it on the next visit.
                 if electronics.tab.is_some() != was_electronics {
                     if electronics.tab.is_some() {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         electronics.use_scene_board(&doc);
                     } else {
                         match electronics.sync_board(&mut doc, &kernel) {
@@ -1565,7 +1582,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         template_motion.ui(ctx, &doc, workspace.right_top() + egui::vec2(-155., 12.), std::time::Instant::now());
                     }
                     if let Some(path) = gallery.show(ctx) {
-                        template_ticket = template_ticket.wrapping_add(1);
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         let ticket = template_ticket;
                         let scene = scene_generation;
                         let engine = kernel.engine();
@@ -1586,6 +1603,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         reload_study = true;
                     }
                     if let Some(version) = outliner.restore.take() {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         let restored = restore_version(&mut doc, files.path.as_deref(), &version);
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
@@ -1706,6 +1724,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(choice) = plane_choice {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
                     modeling.status = Some(status.into());
+                }
+                // A toolbar opening action is consumed below; discard any older
+                // prepared template before it gets a chance to replace the scene.
+                if modeling.has_scene_open_request() || reopen_recovery {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                 }
                 let recovered_or_opened = if let Some(choice) = recovery_choice {
                     // Recovery swaps the scene board, but leaves the separately saved schematic alone.

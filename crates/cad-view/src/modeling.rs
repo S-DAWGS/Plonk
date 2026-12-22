@@ -1234,6 +1234,11 @@ impl Modeling {
     pub fn ask(&mut self, request: Request) {
         self.request = Some(request);
     }
+    /// A newer explicit opening request must take priority over a prepared template.
+    pub fn has_scene_open_request(&self) -> bool {
+        matches!(self.request, Some(Request::Open | Request::NewFromTemplate))
+    }
+
     /// The toolbar's file or history request, once.
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
