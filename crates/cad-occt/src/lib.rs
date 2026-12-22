@@ -287,6 +287,41 @@ impl Solid {
     }
 }
 
+/// Export already omits repeated-index triangles. Certify the same indexed
+/// surface for print analysis only when every omitted triangle had an exactly
+/// repeated source corner (not one collapsed by quantization). Keep all raw
+/// positions, faces and topology diagnostics unchanged.
+fn export_equivalent_seams(corners: &[f64], welded: &Welded) -> Option<Rc<Vec<[usize; 3]>>> {
+    if welded.manifold || welded.collapsed_edges == 0 || welded.unmatched_edges != 0
+        || welded.dropped_triangles != 0 || welded.triangles.len() != welded.source.len()
+        || welded.vertices.iter().flatten().any(|v| !v.is_finite()) { return None; }
+    let mut used = vec![false; welded.vertices.len()];
+    let mut kept = Vec::with_capacity(welded.triangles.len());
+    let mut edges = HashMap::<(usize, usize), (u8, i8, usize)>::new();
+    let mut parents = Vec::new();
+    for (&[a,b,c], &source) in welded.triangles.iter().zip(&welded.source) {
+        if [a,b,c].iter().any(|&i| i >= used.len()) { return None; }
+        if a == b || b == c || c == a {
+            let start = source.checked_mul(9)?;
+            let raw = corners.get(start..start.checked_add(9)?)?;
+            if !raw.iter().all(|p| p.is_finite()) || !(raw[..3] == raw[3..6] || raw[3..6] == raw[6..] || raw[6..] == raw[..3]) { return None; }
+            continue;
+        }
+        for i in [a,b,c] { used[i] = true; }
+        let id = kept.len();
+        kept.push([a,b,c]); parents.push(id);
+        for (u,v) in [(a,b),(b,c),(c,a)] {
+            let edge = edges.entry((u.min(v), u.max(v))).or_insert((0,0,id));
+            if edge.0 == 2 { return None; }
+            if edge.0 == 1 { cad_model::mesh_shell::join(&mut parents, edge.2, id); }
+            edge.0 += 1; edge.1 += if u < v {1} else {-1};
+        }
+    }
+    if kept.is_empty() || used.iter().any(|&u| !u) || edges.values().any(|&(n,d,_)| n != 2 || d != 0) { return None; }
+    let summary = cad_model::mesh_shell::summarize(&mut parents, kept.iter().map(|t| t.map(|i| welded.vertices[i])));
+    (summary.issue.is_none() && summary.volume.is_finite() && summary.volume > 0.).then(|| Rc::new(kept))
+}
+
 /// Loose triangles from the bridge, welded by the chosen engine.
 fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> {
     let triangles = data.corners.len() / 9;
@@ -308,6 +343,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
         ));
     }
     let welded = weld_with(&data.corners, engine)?;
+    let seam_surface = export_equivalent_seams(&data.corners, &welded);
     let planes = data
         .faces
         .iter()
@@ -344,6 +380,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
         unmatched_edges: welded.unmatched_edges,
         overused_edges: welded.overused_edges,
         collapsed_edges: welded.collapsed_edges,
+        seam_surface,
     })
 }
 
@@ -486,6 +523,16 @@ pub struct TriMesh {
     pub unmatched_edges: usize,
     pub overused_edges: usize,
     pub collapsed_edges: usize,
+    seam_surface: Option<Rc<Vec<[usize; 3]>>>,
+}
+
+impl TriMesh {
+    /// The exact export-equivalent analysis surface; callers still require
+    /// valid source solid facts. Raw display mesh and diagnostics are unchanged.
+    pub fn checked_print_triangles(&self) -> Option<&[[usize; 3]]> {
+        if self.manifold { Some(&self.mesh.triangles) }
+        else { self.seam_surface.as_ref().map(|t| t.as_slice()) }
+    }
 }
 
 /// A planar face: a point on it and its outward unit normal.
@@ -1258,7 +1305,7 @@ impl OcctKernel {
                 mesh: TriMesh {
                     mesh: Rc::new(Mesh { faces: vec![Surface::Other], triangle_faces: vec![FaceId(0); count], vertices, triangles }),
                     planes: vec![None], manifold: closed && facets.oriented,
-                    unmatched_edges: facets.unmatched_edges, overused_edges: facets.overused_edges, collapsed_edges: 0,
+                    unmatched_edges: facets.unmatched_edges, overused_edges: facets.overused_edges, collapsed_edges: 0, seam_surface: None,
                 },
                 edges: Vec::new(),
             });
@@ -1584,6 +1631,30 @@ impl cad_plop::Plop for OcctKernel {
 mod tests {
     use super::*;
     use cad_model::Cylinder;
+
+    #[test]
+    fn exact_seam_analysis_does_not_accept_weld_loss_open_or_inward_surfaces() {
+        let (o,x,y,z) = ([0.;3],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]);
+        let tetra = [[o,y,x],[o,x,z],[o,z,y],[x,y,z]];
+        for engine in [Engine::Occt, Engine::Plop] {
+            let check = |triangles: Vec<[Point;3]>| {
+                let raw: Vec<_> = triangles.into_iter().flatten().flatten().collect();
+                let welded = weld_with(&raw, engine).unwrap();
+                let result = export_equivalent_seams(&raw, &welded);
+                (welded, result)
+            };
+            let (raw, verified) = check(tetra.into_iter().chain([[o,x,o]]).collect());
+            assert!(!raw.manifold && raw.collapsed_edges > 0);
+            assert_eq!(verified.unwrap().as_slice(), &raw.triangles[..4]);
+            for extra in [[o,x,[0.,1e-10,0.]], [o,o,[2.,2.,2.]]] {
+                assert!(check(tetra.into_iter().chain([extra]).collect()).1.is_none());
+            }
+            assert!(check(tetra[..3].iter().copied().chain([[o,x,o]]).collect()).1.is_none());
+            assert!(check(tetra.into_iter().map(|t| [t[0],t[2],t[1]]).chain([[o,x,o]]).collect()).1.is_none());
+            let inward = tetra.into_iter().map(|t| [t[0],t[2],t[1]].map(|p| p.map(|v| 3. + v*0.5)));
+            assert!(check(tetra.into_iter().chain(inward).chain([[o,x,o]]).collect()).1.is_none());
+        }
+    }
     use std::f64::consts::PI;
 
     const EXPECTED: f64 = 1600.0 - 32.0 * PI;

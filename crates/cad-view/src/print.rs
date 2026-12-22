@@ -223,9 +223,9 @@ fn print_part_facts(body: &Body, kernel: &OcctKernel) -> (Option<PrintBounds>, O
             high[k] = high[k].max(p[k]);
         }
     }
-    let volume = (actual.facts.valid && actual.mesh.manifold
+    let volume = (actual.facts.valid
         && actual.facts.volume.is_finite() && actual.facts.volume > 0.
-        && mesh.triangles.iter().flatten().all(|&i| i < mesh.vertices.len()))
+        && actual.mesh.checked_print_triangles().is_some_and(|t| !t.is_empty() && t.iter().flatten().all(|&i| i < mesh.vertices.len())))
         .then_some(actual.facts.volume);
     (Some((low, high)), volume)
 }
@@ -469,17 +469,18 @@ fn orientation_choices(
 ) -> Result<Vec<crate::orient::Choice>, String> {
     let evaluated = kernel.evaluate(body);
     let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
-    if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+    if !actual.facts.valid || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
         return Err("A valid closed solid or printable closed mesh is required.".into());
     }
+    let triangles = actual.mesh.checked_print_triangles().ok_or("A valid closed solid or printable closed mesh is required.")?;
     let mesh = &actual.mesh.mesh;
-    if mesh.triangles.is_empty() || mesh.vertices.is_empty()
+    if triangles.is_empty() || mesh.vertices.is_empty()
         || !mesh.vertices.iter().flatten().all(|v| v.is_finite())
         || !pivot.iter().all(|v| v.is_finite())
-        || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+        || triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
         return Err("The evaluated geometry has no usable print mesh.".into());
     }
-    let tris: Vec<crate::orient::Tri> = mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+    let tris: Vec<crate::orient::Tri> = triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
     let choices = crate::orient::choices(&tris, pivot, supports);
     if choices.iter().any(|choice| ![choice.overhang_mm2, choice.support_mm3, choice.height, choice.contact_mm2, choice.score].iter().all(|v| v.is_finite())) {
         return Err("The orientation estimate is outside the usable numeric range.".into());
@@ -614,9 +615,9 @@ impl Panel {
             let evaluated = kernel.evaluate(body);
             let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
             let mesh = &actual.mesh.mesh;
-            if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
-                || mesh.triangles.is_empty() || mesh.vertices.is_empty()
-                || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+            if !actual.facts.valid || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
+                || mesh.vertices.is_empty()
+                || !actual.mesh.checked_print_triangles().is_some_and(|t| !t.is_empty() && t.iter().flatten().all(|&i| i < mesh.vertices.len())) {
                 return Err("Every selected body must be a valid closed solid or printable closed mesh.".into());
             }
             if points.len().saturating_add(mesh.vertices.len()) > MAX_POINTS {
@@ -2645,6 +2646,93 @@ mod tests {
         let plop = OcctKernel::with_engine(cad_plop::Engine::Plop);
         let _ = panel.part_layout(&doc, &[], &plop);
         assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().engine, cad_plop::Engine::Plop);
+    }
+
+    #[test]
+    fn existing_gridhaus_export_surface_supports_print_estimates_without_masking_raw_seams() {
+        let mut failures = Vec::new();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut template = crate::gridhaus::template();
+            for stack_ports in [false, true] {
+                if stack_ports {
+                    let mut params = crate::params::Params::read(&template);
+                    params.set_ui("stack_ports", 1.);
+                    params.commit(&mut template, &kernel, "Stack ports").unwrap();
+                }
+                let body = &template.bodies()[0];
+                let shape = kernel.evaluate(body);
+                let actual = shape.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && !actual.mesh.manifold);
+                let corners = actual.solid().unwrap().corners(kernel.tolerance()).unwrap();
+                let raw = cad_occt::weld_with(&corners, engine).unwrap();
+                assert_eq!(raw.triangles, actual.mesh.mesh.triangles);
+                let mut exact_repeat = 0;
+                let mut zero_area = 0;
+                let mut repeated = 0;
+                let mut used = vec![false; raw.vertices.len()];
+                for (tri, &source) in raw.triangles.iter().zip(&raw.source) {
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        for &index in tri { used[index] = true; }
+                        continue;
+                    }
+                    repeated += 1;
+                    let points = &corners[source * 9..source * 9 + 9];
+                    let a = glam::DVec3::from_array([points[0], points[1], points[2]]);
+                    let b = glam::DVec3::from_array([points[3], points[4], points[5]]);
+                    let c = glam::DVec3::from_array([points[6], points[7], points[8]]);
+                    if a == b || b == c || c == a { exact_repeat += 1; }
+                    if (b - a).cross(c - a) == glam::DVec3::ZERO { zero_area += 1; }
+                    eprintln!("{engine:?} stack={stack_ports} collapsed source {source}: {points:?}, area={:.16e}", (b-a).cross(c-a).length()/2.);
+                }
+                let isolated = used.iter().filter(|&&used| !used).count();
+                let doc = Document::from_bodies(vec![body.clone()]);
+                let (stl, check) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+                let mf = cad_io::write_3mf(&doc, &kernel).unwrap();
+                assert_eq!(check.triangles, raw.triangles.len() - repeated);
+                assert_eq!(mf.triangles, check.triangles);
+                assert_eq!((repeated, exact_repeat, zero_area, isolated), (4,4,4,0));
+                let retained: Vec<_> = raw.triangles.iter().copied().filter(|&[a,b,c]| a != b && b != c && c != a).collect();
+                let checked = actual.mesh.checked_print_triangles().unwrap();
+                assert_eq!(checked, retained.as_slice());
+                let again = kernel.evaluate(body);
+                assert!(std::rc::Rc::ptr_eq(&shape, &again));
+                assert_eq!(again.as_ref().as_ref().unwrap().mesh.checked_print_triangles().unwrap().as_ptr(), checked.as_ptr());
+                let moved = kernel.translated(body, [7., -3., 5.]).unwrap();
+                let placed = kernel.evaluate(&moved);
+                let placed = placed.as_ref().as_ref().unwrap();
+                assert_eq!(placed.mesh.checked_print_triangles().unwrap().as_ptr(), checked.as_ptr());
+                let cold = OcctKernel::with_engine(engine);
+                let rebuilt = cold.evaluate(&moved);
+                let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+                assert_eq!(rebuilt.mesh.checked_print_triangles().unwrap().len(), checked.len());
+                assert!((rebuilt.facts.volume - placed.facts.volume).abs() < 1e-6);
+                let moved_doc = Document::from_bodies(vec![moved]);
+                assert_eq!(cad_io::prepare_stl(&moved_doc, &kernel).unwrap().1.triangles, cad_io::prepare_stl(&moved_doc, &cold).unwrap().1.triangles);
+                let (size, volume) = print_part_facts(body, &kernel);
+                assert!(size.is_some());
+                eprintln!("{engine:?} stack={stack_ports}: raw repeated={repeated}, exact source repeat={exact_repeat}, exact zero area={zero_area}, isolated vertices={isolated}, checked export tris={}, print volume={volume:?}", check.triangles);
+                let mut panel = Panel { workspace: true, bed: Bed::KobraS1, ..Default::default() };
+                let fit = panel.find_z_fit(&doc, &[], &kernel);
+                let orientations = orientation_choices(body, &kernel, [60., 100., 40.], panel.profile.supports);
+                panel.preview.supports = true;
+                panel.preview.layer_lines = true;
+                let ids = doc.ids().collect::<Vec<_>>();
+                panel.preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+                let preview = panel.preview.estimate().unwrap();
+                if volume != Some(actual.facts.volume) || fit != Ok(None) || orientations.is_err() || preview.is_err() {
+                    failures.push(format!("{engine:?} stack={stack_ports}: volume={volume:?}, fit={fit:?}, orient_ok={}, preview_ok={}", orientations.is_ok(), preview.is_ok()));
+                } else {
+                    assert!(preview.unwrap().overhang_mm2.is_finite());
+                    let view = crate::camera::View::new(doc.bodies(), &crate::camera::Camera::default(), 1.5);
+                    assert!(!panel.preview.lines(&doc, &kernel, &ids, 0.2, view).is_empty());
+                }
+                // The analysis must not change an actual exported model.
+                assert_eq!(cad_io::prepare_stl(&doc, &kernel).unwrap().0, stl);
+                assert_eq!(cad_io::write_3mf(&doc, &kernel).unwrap().bytes, mf.bytes);
+            }
+        }
+        assert!(failures.is_empty(), "export-compatible geometry unavailable to print analysis: {failures:?}");
     }
 
     #[test]

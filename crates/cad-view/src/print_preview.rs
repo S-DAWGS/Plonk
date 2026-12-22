@@ -257,16 +257,17 @@ fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Result<Vec<
         let index = doc.index_of(id).ok_or("A selected body is unavailable.")?;
         let result = kernel.evaluate(&doc.bodies()[index]);
         let actual = result.as_ref().as_ref().map_err(Clone::clone)?;
-        if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+        if !actual.facts.valid || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
             return Err("Every selected body must be a valid closed solid or printable closed mesh.".into());
         }
+        let triangles = actual.mesh.checked_print_triangles().ok_or("Every selected body must be a valid closed solid or printable closed mesh.")?;
         let mesh = &actual.mesh.mesh;
-        if mesh.vertices.is_empty() || mesh.triangles.is_empty()
+        if mesh.vertices.is_empty() || triangles.is_empty()
             || !mesh.vertices.iter().flatten().all(|v| v.is_finite())
-            || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+            || triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
             return Err("A selected body has no usable print mesh.".into());
         }
-        out.extend(mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])));
+        out.extend(triangles.iter().map(|t| t.map(|i| mesh.vertices[i])));
     }
     if out.is_empty() { return Err("Show or select a solid body first.".into()); }
     Ok(out)
