@@ -29,8 +29,14 @@ pub struct FitCheckPanel {
     measured_test: MeasuredTest,
 }
 
+type MeasuredPick = (BodyId, FaceId, SampleShape, f64);
+
 struct MeasuredTest {
-    picked: Option<(BodyId, FaceId, SampleShape, f64)>,
+    manual: Option<SampleShape>,
+    picked: Option<MeasuredPick>,
+    // OCCT returns the identical Rc while geometry is unchanged. A Weak
+    // keeps its allocation identity unique without retaining the full mesh.
+    checked: Option<(MeasuredPick, std::rc::Weak<cad_model::Mesh>)>,
     measured: String,
     clearance: f64,
     step: f64,
@@ -41,7 +47,9 @@ struct MeasuredTest {
 impl Default for MeasuredTest {
     fn default() -> Self {
         Self {
+            manual: None,
             picked: None,
+            checked: None,
             measured: String::new(),
             clearance: 0.2,
             step: 0.1,
@@ -52,6 +60,63 @@ impl Default for MeasuredTest {
 }
 
 impl MeasuredTest {
+    fn pick(doc: &Document, kernel: &OcctKernel, id: BodyId, face: FaceId) -> Option<MeasuredPick> {
+        let body = doc.bodies().get(doc.index_of(id)?)?;
+        let mesh = kernel.shared_mesh(body);
+        Self::pick_mesh(id, face, &mesh)
+    }
+
+    fn pick_mesh(id: BodyId, face: FaceId, mesh: &cad_model::Mesh) -> Option<MeasuredPick> {
+        let Surface::Cylinder { radius } = *mesh.faces.get(face.0)? else { return None };
+        let shape = SampleShape::from_feature(Part::new(id, mesh).feature_kind(face))?;
+        Some((id, face, shape, radius * 2.))
+    }
+
+    fn select_manual(&mut self, shape: SampleShape) {
+        if self.manual != Some(shape) {
+            self.measured.clear();
+            self.status = None;
+        }
+        self.picked = None;
+        self.checked = None;
+        self.manual = Some(shape);
+    }
+
+    fn shape(&mut self, doc: &Document, kernel: &OcctKernel) -> Option<SampleShape> {
+        if let Some(shape) = self.manual {
+            return Some(shape);
+        }
+        let picked = self.picked?;
+        let (id, face, shape, diameter) = picked;
+        // A face ID can be reused when the geometry changes. Recheck its
+        // cylinder role and diameter on a new mesh, not on every UI frame.
+        if let Some(idx) = doc.index_of(id) {
+            let mesh = kernel.shared_mesh(&doc.bodies()[idx]);
+            let identity = Rc::downgrade(&mesh);
+            if self.checked.as_ref().is_some_and(|(last, cached)| {
+                *last == picked && cached.ptr_eq(&identity)
+            }) {
+                return Some(shape);
+            }
+            if matches!(Self::pick_mesh(id, face, &mesh),
+                Some((_, _, actual, d)) if actual == shape && (d - diameter).abs() < 1e-8) {
+                self.checked = Some((picked, identity));
+                return Some(shape);
+            }
+        }
+        self.picked = None;
+        self.checked = None;
+        self.measured.clear();
+        self.status = Some("That face changed. Select it again.".into());
+        None
+    }
+
+    fn samples(&self, shape: SampleShape) -> Result<[measured_fit::Sample; 3], String> {
+        self.measured.trim().parse::<f64>()
+            .map_err(|_| "Enter a measured diameter in millimetres.".to_string())
+            .and_then(|d| measured_fit::samples(shape, d, self.clearance, self.step, self.depth))
+    }
+
     fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -60,69 +125,67 @@ impl MeasuredTest {
         kernel: &OcctKernel,
     ) {
         ui.collapsing("Fit Test: Match a real part", |ui| {
-            ui.label("Select the curved face of a round socket or peg (press 3 for faces).");
-            if ui.add_enabled(selected_face.is_some(), egui::Button::new("Use selected face")).clicked() {
-                self.picked = selected_face.and_then(|(id, face)| {
-                    let body = doc.bodies().get(doc.index_of(id)?)?;
-                    let mesh = kernel.shared_mesh(body);
-                    let Surface::Cylinder { radius } = *mesh.faces.get(face.0)? else { return None };
-                    let shape = SampleShape::from_feature(Part::new(id, &mesh).feature_kind(face))?;
-                    Some((id, face, shape, radius * 2.))
-                });
+            ui.label("Choose a sample type, or use a curved face in your design.");
+            ui.horizontal_wrapped(|ui| {
+                for (label, shape) in [("Make sockets", SampleShape::Socket), ("Make pegs", SampleShape::Peg)] {
+                    if ui.selectable_label(self.manual == Some(shape), label).clicked() {
+                        self.select_manual(shape);
+                    }
+                }
+            });
+            ui.weak("No CAD model needed when choosing sockets or pegs manually.");
+            if ui.add_enabled(selected_face.is_some(), egui::Button::new("Use selected face"))
+                .on_hover_text("Select the curved face of a round socket or peg (press 3 for faces).").clicked() {
+                self.manual = None;
+                self.checked = None;
+                self.picked = selected_face.and_then(|(id, face)| Self::pick(doc, kernel, id, face));
                 self.status = self.picked.is_none().then(|| "Pick a straight cylindrical surface, not a flat end or rounded lip.".into());
                 self.measured.clear();
             }
-            if let Some((id, face, shape, diameter)) = self.picked {
-                let current = doc.index_of(id).and_then(|idx| {
-                    kernel.shared_mesh(&doc.bodies()[idx]).faces.get(face.0).copied()
-                });
-                if !matches!(current, Some(Surface::Cylinder { radius }) if (2. * radius - diameter).abs() < 1e-8) {
-                    self.picked = None;
-                    self.status = Some("That face changed. Select it again.".into());
-                } else {
-                    let part = if shape == SampleShape::Socket { "socket" } else { "peg" };
-                    let mate = if shape == SampleShape::Socket { "Real part outside Ø" } else { "Real part inside Ø" };
+            if let Some(shape) = self.shape(doc, kernel) {
+                let part = if shape == SampleShape::Socket { "socket" } else { "peg" };
+                let mate = if shape == SampleShape::Socket { "Real part outside Ø" } else { "Real part inside Ø" };
+                if let Some((id, _, _, diameter)) = self.picked {
                     ui.label(format!("{} · {part} Ø{diameter:.2} mm", doc.body_info(id).name));
-                    if ui.horizontal(|ui| {
-                        ui.label(mate);
-                        let changed = ui.add(egui::TextEdit::singleline(&mut self.measured)
-                            .desired_width(65.).hint_text("Measured")).changed();
-                        ui.label("mm");
-                        changed
-                    }).inner {
-                        self.status = None;
-                    }
-                    number(ui, "Middle sample clearance (diameter difference)", &mut self.clearance, -2.0..=5.);
-                    number(ui, "Clearance step", &mut self.step, 0.01..=2.);
-                    number(ui, "Contact depth", &mut self.depth, 1.0..=50.);
-                    ui.weak("Plain cylinders only; no lip or taper is copied. In your slicer, match the final part’s orientation, material and settings.");
-                    let measurement = self.measured.trim();
-                    if measurement.is_empty() {
-                        ui.weak("Measure the real mating part first.");
-                    } else {
-                        let samples = measurement.parse::<f64>()
-                            .map_err(|_| "Enter a measured diameter in millimetres.".to_string())
-                            .and_then(|d| measured_fit::samples(shape, d, self.clearance, self.step, self.depth));
-                        match samples {
-                            Ok(samples) => {
-                                for p in &samples {
-                                    ui.label(format!("{} notch{} · Ø{:.2} mm · {:+.2} mm clearance", p.marks, if p.marks == 1 { "" } else { "es" }, p.diameter_mm, p.clearance_mm));
-                                }
-                                let mut format = None;
-                                ui.horizontal(|ui| {
-                                    if ui.button("Export 3MF…").on_hover_text("Three separately named parts").clicked() {
-                                        format = Some("3mf");
-                                    }
-                                    if ui.button("Export STL…").clicked() {
-                                        format = Some("stl");
-                                    }
-                                });
-                                if let Some(format) = format {
-                                    self.status = export_measured_samples(samples, kernel, format);
-                                }
+                } else {
+                    ui.label(format!("Manual {part} samples"));
+                }
+                if ui.horizontal(|ui| {
+                    ui.label(mate);
+                    let changed = ui.add(egui::TextEdit::singleline(&mut self.measured)
+                        .desired_width(65.).hint_text("Measured")).changed();
+                    ui.label("mm");
+                    changed
+                }).inner {
+                    self.status = None;
+                }
+                number(ui, "Middle sample clearance (diameter difference)", &mut self.clearance, -2.0..=5.);
+                number(ui, "Clearance step", &mut self.step, 0.01..=2.);
+                number(ui, "Contact depth", &mut self.depth, 1.0..=50.);
+                ui.weak("Plain cylinders only; no lip or taper is copied. In your slicer, match the final part’s orientation, material and settings.");
+                let measurement = self.measured.trim();
+                if measurement.is_empty() {
+                    ui.weak("Measure the real mating part first.");
+                } else {
+                    match self.samples(shape) {
+                        Ok(samples) => {
+                            for p in &samples {
+                                ui.label(format!("{} notch{} · Ø{:.2} mm · {:+.2} mm clearance", p.marks, if p.marks == 1 { "" } else { "es" }, p.diameter_mm, p.clearance_mm));
                             }
-                            Err(e) => { ui.label(e); }
+                            let mut format = None;
+                            ui.horizontal(|ui| {
+                                if ui.button("Export 3MF…").on_hover_text("Three separately named parts").clicked() {
+                                    format = Some("3mf");
+                                }
+                                if ui.button("Export STL…").clicked() {
+                                    format = Some("stl");
+                                }
+                            });
+                            if let Some(format) = format {
+                                self.status = export_measured_samples(samples, kernel, format);
+                            }
                         }
+                        Err(e) => { ui.label(e); }
                     }
                 }
             }
@@ -552,8 +615,23 @@ mod measured_tests {
     #[test]
     fn measured_part_samples_export_as_closed_stl_and_three_named_3mf_objects() {
         let kernel = OcctKernel::default();
-        for shape in [SampleShape::Socket, SampleShape::Peg] {
-            let doc = samples_document(measured_fit::samples(shape, 20., 0.2, 0.1, 6.).unwrap());
+        let model = Document::default();
+        let mut test = MeasuredTest::default();
+        for (shape, diameters) in [
+            (SampleShape::Socket, [20.1, 20.2, 20.3]),
+            (SampleShape::Peg, [19.9, 19.8, 19.7]),
+        ] {
+            test.select_manual(shape);
+            assert!(test.measured.is_empty());
+            test.measured = "20".into();
+            test.depth = 6.;
+            let use_shape = test.shape(&model, &kernel).unwrap();
+            let samples = test.samples(use_shape).unwrap();
+            for (sample, diameter) in samples.iter().zip(diameters) {
+                assert!((sample.diameter_mm - diameter).abs() < 1e-8);
+            }
+            let doc = samples_document(samples);
+            assert!(model.bodies().is_empty());
             let bytes = sample_bytes(&doc, &kernel, "stl").unwrap();
             let check = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
             assert!(check.closed && check.oriented && check.volume > 0.);
@@ -564,6 +642,37 @@ mod measured_tests {
             let packaged = cad_io::write_3mf(&doc, &kernel).unwrap();
             assert_eq!(packaged.objects, 3);
             assert_eq!(sample_bytes(&doc, &kernel, "3mf").unwrap(), packaged.bytes);
+            test.measured = "NaN".into();
+            assert!(test.samples(use_shape).is_err());
         }
+    }
+
+    #[test]
+    fn a_stale_picked_face_role_cannot_be_used_even_with_matching_diameter() {
+        let kernel = OcctKernel::default();
+        let sample = measured_fit::samples(SampleShape::Socket, 10., 0., 0.1, 5.).unwrap();
+        let mut doc = Document::from_bodies(vec![sample[1].body.clone()]);
+        let id = doc.ids().next().unwrap();
+        let mesh = kernel.shared_mesh(&doc.bodies()[0]);
+        let picked = mesh.faces.iter().enumerate().find_map(|(i, _)| {
+            MeasuredTest::pick(&doc, &kernel, id, FaceId(i))
+                .filter(|(_, _, shape, _)| *shape == SampleShape::Socket)
+        }).unwrap();
+        let mut test = MeasuredTest::default();
+        test.picked = Some(picked);
+        assert_eq!(test.shape(&doc, &kernel), Some(SampleShape::Socket));
+        test.picked = Some((picked.0, picked.1, SampleShape::Peg, picked.3));
+        test.measured = "10".into();
+        assert_eq!(test.shape(&doc, &kernel), None);
+        assert!(test.picked.is_none() && test.measured.is_empty());
+        assert!(test.status.as_deref().unwrap().contains("face changed"));
+
+        test.picked = Some(picked);
+        assert_eq!(test.shape(&doc, &kernel), Some(SampleShape::Socket));
+        assert!(test.checked.is_some());
+        assert_eq!(test.shape(&doc, &kernel), Some(SampleShape::Socket));
+        doc.modify(id, cad_model::Body::new([0.; 3], [10.; 3]).unwrap()).unwrap();
+        assert_eq!(test.shape(&doc, &kernel), None);
+        assert!(test.checked.is_none());
     }
 }
