@@ -1218,6 +1218,82 @@ fn shift_click_adds_edges_to_one_fillet() {
 }
 
 #[test]
+fn curve_pick_hits_the_drawn_long_line_between_old_samples_at_zoom() {
+    let mut doc = Document::default();
+    let curve = Curve::Line { a: [0.; 3], b: [1000., 0., 0.] };
+    doc.sketch(vec![curve]).unwrap();
+    let camera = Camera {
+        yaw: 0.,
+        pitch: std::f32::consts::FRAC_PI_2,
+        focus: Some(([502.5, 0., 0.], 20.)),
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.);
+    let viewport = [1000., 1000.];
+    let t = 0.5025; // Exactly between old picker samples at .5 and .505.
+    let [x, y] = cursor(view, curve.at(t));
+    let pos = [x, y + 8. * 2. / viewport[1]];
+    let old_distance = (0..=200).map(|k| {
+        let [a, b] = cursor(view, curve.at(f64::from(k) / 200.));
+        ((a - pos[0]) * viewport[0] * 0.5).hypot((b - pos[1]) * viewport[1] * 0.5)
+    }).fold(f32::INFINITY, f32::min);
+    assert!(old_distance > 9., "old sampler missed by {old_distance} pixels");
+    let (index, picked) = curve_near(pos, view, &doc, viewport).unwrap();
+    assert_eq!(index, 0);
+    assert!((picked - t).abs() < 1e-6, "{picked}");
+    assert!(curve_near([x, y + 9.1 * 2. / viewport[1]], view, &doc, viewport).is_none());
+
+    // Ordinary view remains selectable, and hidden/locked layers stay unpickable.
+    let ordinary = View::new(doc.bodies(), &Camera {
+        focus: Some(([500., 0., 0.], 500.)),
+        ..camera
+    }, 1.);
+    let pos = cursor(ordinary, curve.at(0.4));
+    assert!((curve_near(pos, ordinary, &doc, viewport).unwrap().1 - 0.4).abs() < 1e-6);
+    doc.layer_mut(cad_model::SKETCH_LAYER).unwrap().locked = true;
+    assert!(curve_near(pos, ordinary, &doc, viewport).is_none());
+    doc.layer_mut(cad_model::SKETCH_LAYER).unwrap().locked = false;
+    doc.layer_mut(cad_model::SKETCH_LAYER).unwrap().visible = false;
+    assert!(curve_near(pos, ordinary, &doc, viewport).is_none());
+}
+
+#[test]
+fn curve_pick_follows_the_visible_circle_chord() {
+    let mut doc = Document::default();
+    let curve = Curve::Circle { centre: [0.; 3], normal: [0., 0., 1.], radius: 1000. };
+    doc.sketch(vec![curve]).unwrap();
+    let samples = curve.samples();
+    let point = [0, 1, 2].map(|i| (samples[0][i] + samples[1][i]) * 0.5);
+    let camera = Camera {
+        yaw: 0., pitch: std::f32::consts::FRAC_PI_2,
+        focus: Some((point, 5.)), ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.);
+    let (index, t) = curve_near(cursor(view, point), view, &doc, [1000., 1000.]).unwrap();
+    assert_eq!(index, 0);
+    assert!((t - 0.5 / (samples.len() - 1) as f64).abs() < 1e-6);
+}
+
+#[test]
+fn curve_pick_returns_world_parameter_under_perspective() {
+    let mut doc = Document::default();
+    let curve = Curve::Line { a: [-50., 0., 0.], b: [50., 0., 80.] };
+    doc.sketch(vec![curve]).unwrap();
+    let camera = Camera {
+        yaw: 0.,
+        pitch: std::f32::consts::FRAC_PI_2,
+        perspective: true,
+        focus: Some(([0., 0., 40.], 100.)),
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.);
+    let t = 0.37;
+    let (index, picked) = curve_near(cursor(view, curve.at(t)), view, &doc, [1000., 1000.]).unwrap();
+    assert_eq!(index, 0);
+    assert!((picked - t).abs() < 1e-6, "{picked}");
+}
+
+#[test]
 fn trim_round_corners_and_drag_handles() {
     let mut doc = Document::default();
     // A plus sign: one horizontal line crossed by a vertical one.

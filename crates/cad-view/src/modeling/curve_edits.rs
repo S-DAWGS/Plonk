@@ -90,9 +90,9 @@ pub(super) fn curve_near(
 ) -> Option<(usize, f64)> {
     let px = |p: Point| {
         let [x, y, _] = view.project(p);
-        [x * viewport[0] * 0.5, y * viewport[1] * 0.5]
+        glam::Vec2::new(x * viewport[0] * 0.5, y * viewport[1] * 0.5)
     };
-    let cursor = [pos[0] * viewport[0] * 0.5, pos[1] * viewport[1] * 0.5];
+    let cursor = glam::Vec2::from_array(pos) * glam::Vec2::from_array(viewport) * 0.5;
     let mut best: Option<(f32, usize, f64)> = None;
     for (index, curve) in doc.curves().iter().enumerate() {
         let Some(sketch) = doc.curve_sketch(index) else {
@@ -101,12 +101,37 @@ pub(super) fn curve_near(
         if !doc.is_sketch_shown(sketch) || doc.is_sketch_locked(sketch) {
             continue;
         }
-        for k in 0..=200 {
-            let t = f64::from(k) / 200.;
-            let q = px(curve.at(t));
-            let d = (q[0] - cursor[0]).hypot(q[1] - cursor[1]);
+        // Match the polyline the viewport actually draws, rather than isolated
+        // sample points. A long line can be thousands of pixels across at zoom.
+        let samples = curve.samples();
+        let count = samples.len() - 1;
+        for (k, pair) in samples.windows(2).enumerate() {
+            let start = px(pair[0]);
+            let step = px(pair[1]) - start;
+            let length2 = step.length_squared();
+            let screen_t = if length2 > 0. {
+                ((cursor - start).dot(step) / length2).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let d = (start + step * screen_t - cursor).length();
             if d <= 9. && best.is_none_or(|(bd, ..)| d < bd) {
-                best = Some((d, index, t));
+                // A fraction along a projected segment equals its world fraction
+                // only in orthographic view. Recover the chord fraction under
+                // perspective, so Trim still chooses the correct side of a crossing.
+                let world_t = if view.is_perspective() && screen_t > 0. && screen_t < 1. {
+                    let (mut lo, mut hi) = (0., 1.);
+                    for _ in 0..24 {
+                        let mid = (lo + hi) * 0.5;
+                        let point = [0, 1, 2].map(|i| pair[0][i] + (pair[1][i] - pair[0][i]) * mid);
+                        let projected_t = (px(point) - start).dot(step) / length2;
+                        if projected_t < screen_t { lo = mid; } else { hi = mid; }
+                    }
+                    (lo + hi) * 0.5
+                } else {
+                    f64::from(screen_t)
+                };
+                best = Some((d, index, (k as f64 + world_t) / count as f64));
             }
         }
     }
