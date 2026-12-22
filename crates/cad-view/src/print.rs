@@ -344,6 +344,24 @@ struct PartLayout {
     raised: Option<f64>,
 }
 
+/// CSV names can contain punctuation and user-supplied spreadsheet expressions.
+fn csv_part_name(name: &str) -> String {
+    let formula = name.trim_start().starts_with(['=', '+', '-', '@'])
+        || name.starts_with(['\t', '\r', '\n']);
+    let prefix = if formula { "'" } else { "" };
+    format!("\"{prefix}{}\"", name.replace('"', "\"\""))
+}
+
+fn size_fit_status(size_known: bool, axes: &[&str]) -> String {
+    if !size_known {
+        "unknown".into()
+    } else if axes.is_empty() {
+        "fits by size".into()
+    } else {
+        format!("too big in {}", axes.join(" and "))
+    }
+}
+
 impl PrintPrep {
     fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
         self.tilt == tilt
@@ -681,6 +699,26 @@ impl Panel {
         }).collect()
     }
 
+    /// Snapshot of actual selected visible print geometry, not a model BOM.
+    /// All numeric dimensions are in mm, with unknown measurements left blank.
+    fn part_list_csv(&mut self, doc: &Document, selected: &[BodyId], kernel: &OcctKernel) -> String {
+        let rows = self.part_layout(doc, selected, kernel);
+        let combined = self.print_bounds(doc, selected, kernel);
+        let (_, over) = fit_bounds(combined, self.bed);
+        let group_status = size_fit_status(combined.is_some(), &over);
+        let [w, d, h] = self.bed.envelope();
+        let [tx, ty] = self.active_tilt();
+        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg\r\n");
+        for row in rows {
+            let name = csv_part_name(&doc.body_info(row.id).name);
+            let sizes = row.size.map(|[x,y,z]| format!("{x:.6},{y:.6},{z:.6}")).unwrap_or_else(|| ",,".into());
+            let raised = row.raised.map(|z| format!("{z:.6}")).unwrap_or_default();
+            let fit = size_fit_status(row.size.is_some(), &row.over);
+            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6}\r\n", row.id.number()));
+        }
+        csv
+    }
+
     pub fn draw(
         &mut self,
         ctx: &egui::Context,
@@ -994,6 +1032,15 @@ impl Panel {
                     }
                 });
             });
+        }
+        if body_count(doc, selected) > 0 {
+            if ui.small_button("Copy print part list (CSV)")
+                .on_hover_text("Selected visible parts at the current tilt: mesh sizes, raised Z, individual and combined size fit, and bed dimensions. Not a printability check.")
+                .clicked()
+            {
+                let csv = self.part_list_csv(doc, selected, kernel);
+                ui.output_mut(|output| output.copied_text = csv);
+            }
         }
     }
 
@@ -2097,6 +2144,56 @@ mod tests {
         let plop = OcctKernel::with_engine(cad_plop::Engine::Plop);
         let _ = panel.part_layout(&doc, &[], &plop);
         assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().engine, cad_plop::Engine::Plop);
+    }
+
+    #[test]
+    fn csv_part_list_reports_live_names_and_current_transformed_print_set() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [150., 80., 10.]).unwrap(),
+            Body::new([180., 0., 15.], [140., 70., 10.]).unwrap(),
+            Body::new([0., 200., 0.], [260., 10., 20.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        for (id, name) in ids.iter().zip(["Drawer, \"front\"", "=formula()", "Hidden or unselected"]) {
+            let mut info = doc.body_info(*id);
+            info.name = name.into();
+            doc.set_body_info(*id, info);
+        }
+        let csv = panel.part_list_csv(&doc, &ids[..2], &kernel);
+        assert_eq!(csv.lines().count(), 3);
+        assert!(csv.contains("\"Drawer, \"\"front\"\"\",150.000000,80.000000,10.000000,0.000000,fits by size,too big in width"));
+        assert!(csv.contains("\"'=formula()\",140.000000,70.000000,10.000000,15.000000,fits by size,too big in width"));
+        assert!(!csv.contains("Hidden or unselected"));
+        let mut info = doc.body_info(ids[0]);
+        info.name = "Renamed".into();
+        doc.set_body_info(ids[0], info);
+        assert!(panel.part_list_csv(&doc, &ids[..2], &kernel).contains("\"Renamed\""));
+        panel.tilt = [0., 90.];
+        let csv = panel.part_list_csv(&doc, &ids[2..], &kernel);
+        assert!(csv.contains("20.000000,10.000000,260.000000,0.000000,too big in height,too big in height,250.000000,250.000000,250.000000,0.000000,90.000000"));
+        let mut info = doc.body_info(ids[2]);
+        info.visible = false;
+        doc.set_body_info(ids[2], info);
+        assert_eq!(panel.part_list_csv(&doc, &ids[2..], &kernel).lines().count(), 1);
+        let z = [0., 0., 1.];
+        let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+            profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+            distance: 5.,
+        }).unwrap();
+        let id = doc.next_body_id();
+        doc.add(bad);
+        let mut info = doc.body_info(id);
+        info.name = "Invalid".into();
+        doc.set_body_info(id, info);
+        panel.tilt = [0.; 2];
+        let csv = panel.part_list_csv(&doc, &[], &kernel);
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.contains("\"Invalid\",,,,,unknown,unknown"));
+        assert!(csv.contains("150.000000,80.000000,10.000000,,fits by size,unknown"));
+        assert_eq!(csv_part_name(" +1"), "\"' +1\"");
+        assert_eq!(csv_part_name("Line\nBreak"), "\"Line\nBreak\"");
     }
 
     #[test]
