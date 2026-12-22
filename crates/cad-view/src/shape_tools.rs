@@ -311,7 +311,7 @@ impl ShapeTool {
                         }
                     }
                     if let [Some(a), Some(b)] = self.direct_points {
-                        ui.label(format!("Length: {:.3} mm", DVec3::from_array(a).distance(DVec3::from_array(b))));
+                        ui.label(format!("Point spacing: {:.3} mm", DVec3::from_array(a).distance(DVec3::from_array(b))));
                     }
                     if self.direct_points[0].is_some() && ui.small_button("Clear pipe points").clicked() {
                         self.direct_points = [None; 2];
@@ -393,10 +393,28 @@ impl ShapeTool {
         match result.and_then(|body| {
             let result = kernel.evaluate(&body);
             let solid = result.as_ref().as_ref().map_err(Clone::clone)?;
-            Ok((body, solid.facts.volume))
+            let closed = solid.facts.valid && solid.mesh.manifold
+                && solid.facts.volume.is_finite() && solid.facts.volume > 0.;
+            Ok((body, solid.facts.volume, closed))
         }) {
-            Ok((body, volume)) => {
-                ui.label(format!("Preview {volume:.3} mm³"));
+            Ok((body, volume, closed)) => {
+                if self.kind == ShapeKind::Pipe {
+                    if let Some(lines) = closed.then(|| pipe_sizing(&body, self.diameter, self.wall, volume)).flatten() {
+                        ui.separator();
+                        ui.strong("Pipe sizing");
+                        for line in &lines[..lines.len() - 1] {
+                            ui.label(line);
+                        }
+                        ui.weak(lines.last().unwrap());
+                        if ui.small_button("Copy pipe sizing").clicked() {
+                            ui.output_mut(|out| out.copied_text = lines.join("\n"));
+                        }
+                    } else {
+                        ui.weak("Sizing unavailable without a valid closed solid.");
+                    }
+                } else {
+                    ui.label(format!("Preview {volume:.3} mm³"));
+                }
                 let button = ui.button("Apply");
                 let apply = button.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
                 (apply.then_some(body), None)
@@ -457,6 +475,41 @@ impl ShapeTool {
             painter.line_segment([screen(a), screen(b)], stroke);
         }
     }
+}
+
+/// Use the actual rounded sweep recipe, not its original sharp sketch or the
+/// tessellation. Exact spline length is deliberately not inferred from drawing samples.
+fn exact_pipe_length(path: &[Curve]) -> Option<f64> {
+    path.iter().try_fold(0., |sum, curve| {
+        let length = match curve {
+            Curve::Line { a, b } => DVec3::from_array(*a).distance(DVec3::from_array(*b)),
+            Curve::Arc { .. } => curve.radius()? * curve.sweep()?,
+            Curve::Circle { .. } | Curve::Bezier { .. } => return None,
+        };
+        let total = sum + length;
+        (length.is_finite() && length > 0. && total.is_finite()).then_some(total)
+    }).filter(|length| *length > 0.)
+}
+
+/// Called only for a checked round sweep candidate, before any later edits.
+fn pipe_sizing(body: &Body, diameter: f64, wall: f64, volume: f64) -> Option<Vec<String>> {
+    let ProfileSolid::Sweep { path, .. } = body.profile_solid()? else { return None; };
+    let length = exact_pipe_length(path).map_or_else(
+        || "Centreline length: exact length unavailable for this path".to_owned(),
+        |length| format!("Centreline length: {length:.3} mm"),
+    );
+    Some(vec![
+        length,
+        format!("Outside diameter: {diameter:.3} mm"),
+        if wall > 0. {
+            format!("Inside diameter: {:.3} mm", diameter - 2. * wall)
+        } else {
+            "Inside diameter: none (solid)".into()
+        },
+        if wall > 0. { format!("Wall: {wall:.3} mm") } else { "Wall: solid mode".into() },
+        format!("Solid volume: {volume:.3} mm³"),
+        "Modelled route only; add connector and cut allowance separately.".into(),
+    ])
 }
 
 /// One continuous open chain (sharp corners are allowed; Pipe rounds them).
@@ -583,6 +636,118 @@ mod pipe_tests {
             .windows(2)
             .map(|p| Curve::Line { a: p[0], b: p[1] })
             .collect()
+    }
+
+    #[test]
+    fn pipe_sizing_report_is_checked_and_copies_actual_rounded_path() {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let ctx = egui::Context::default();
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::default();
+            let original = path(&[[0., 0., 0.], [7., 0., 0.], [7., 7., 0.]]);
+            doc.sketch(original.clone()).unwrap();
+            let mut tool = ShapeTool::new(ShapeKind::Pipe);
+            tool.path = Some(doc.sketches()[0].0);
+            tool.diameter = 8.;
+            tool.wall = 1.;
+            let frame = |tool: &mut ShapeTool, events: Vec<egui::Event>| {
+                let mut result = (None, None);
+                let output = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 900.))),
+                    events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| { result = tool.controls(ui, &doc, &kernel); });
+                });
+                assert!(result.0.is_none(), "copy must not apply pipe");
+                (output, result.1)
+            };
+            let label = "Copy pipe sizing";
+            let (invalid, error) = frame(&mut tool, vec![]);
+            assert!(error.is_some());
+            assert!(invalid.shapes.iter().all(|s| find(&s.shape, label).is_none()));
+            assert!(invalid.platform_output.copied_text.is_empty());
+            tool.bend_radius = Some(5.);
+            let (valid, error) = frame(&mut tool, vec![]);
+            assert!(error.is_none());
+            assert!(valid.platform_output.copied_text.is_empty());
+            assert!(valid.shapes.iter().any(|s| find(&s.shape, "Centreline length: 11.854 mm").is_some()),
+                "{engine:?}: missing exact length of rounded path");
+            let pos = valid.shapes.iter().find_map(|s| find(&s.shape, label)).expect("copy sizing");
+            let press = |pressed| egui::Event::PointerButton {pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE};
+            frame(&mut tool, vec![egui::Event::PointerMoved(pos), press(true)]);
+            let copied = frame(&mut tool, vec![press(false)]).0.platform_output.copied_text;
+            let body = tool.candidate(&doc).unwrap().unwrap();
+            let actual = kernel.evaluate(&body);
+            let volume = actual.as_ref().as_ref().unwrap().facts.volume;
+            assert!(copied.contains("Centreline length: 11.854 mm"));
+            assert!(copied.contains("Outside diameter: 8.000 mm"));
+            assert!(copied.contains("Inside diameter: 6.000 mm"));
+            assert!(copied.contains("Wall: 1.000 mm"));
+            assert!(copied.contains(&format!("Solid volume: {volume:.3} mm³")));
+            assert!(copied.contains("cut allowance"));
+            assert!(doc.bodies().is_empty());
+            assert_eq!(doc.curves(), original);
+        }
+    }
+
+    #[test]
+    fn pipe_sizing_handles_direction_splines_and_direct_points() {
+        let quarter = Curve::Arc {
+            centre: [0., 0., 0.], normal: [0., 0., -1.],
+            start: [10., 0., 0.], end: [0., -10., 0.],
+        };
+        let major = Curve::Arc {
+            centre: [0., 0., 0.], normal: [0., 0., 1.],
+            start: [10., 0., 0.], end: [0., -10., 0.],
+        };
+        let spline = Curve::Bezier {
+            a: [0., 0., 0.], c1: [10., 0., 0.], c2: [20., 5., 0.], b: [30., 5., 0.],
+        };
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            for (route, expected) in [
+                (vec![quarter], Some(5. * std::f64::consts::PI)),
+                (vec![quarter.reversed()], Some(5. * std::f64::consts::PI)),
+                (vec![major], Some(15. * std::f64::consts::PI)),
+                (vec![major.reversed()], Some(15. * std::f64::consts::PI)),
+                (vec![spline], None),
+            ] {
+                let body = Body::round_sweep(route, 2., 0.25).unwrap();
+                let evaluated = kernel.evaluate(&body);
+                let evaluated = evaluated.as_ref().as_ref().unwrap();
+                assert!(evaluated.facts.valid && evaluated.mesh.manifold);
+                let report = pipe_sizing(&body, 2., 0.25, evaluated.facts.volume).unwrap();
+                if let Some(length) = expected {
+                    assert_eq!(report[0], format!("Centreline length: {length:.3} mm"));
+                    let area = std::f64::consts::PI * (1. - 0.75_f64.powi(2));
+                    assert!((evaluated.facts.volume - area * length).abs() < 0.02);
+                } else {
+                    assert_eq!(report[0], "Centreline length: exact length unavailable for this path");
+                }
+            }
+            let doc = Document::default();
+            let mut direct = ShapeTool::new(ShapeKind::Pipe);
+            direct.direct_pipe = true;
+            direct.diameter = 8.;
+            direct.wall = 0.;
+            direct.select_direct_pipe_point([5., 5., 10.]).unwrap();
+            assert!(direct.select_direct_pipe_point([5., 5., 10.]).is_err());
+            assert!(direct.checked_candidate(&doc, &kernel).is_none());
+            direct.select_direct_pipe_point([35., 5., 15.]).unwrap();
+            let body = direct.checked_candidate(&doc, &kernel).unwrap().unwrap();
+            let evaluated = kernel.evaluate(&body);
+            let report = pipe_sizing(&body, 8., 0., evaluated.as_ref().as_ref().unwrap().facts.volume).unwrap();
+            assert_eq!(report[0], "Centreline length: 30.414 mm");
+            assert_eq!(report[2], "Inside diameter: none (solid)");
+            assert_eq!(report[3], "Wall: solid mode");
+        }
     }
 
     #[test]
