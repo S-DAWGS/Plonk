@@ -666,11 +666,7 @@ impl Editor {
             if let Some(info) = info.filter(|i| i.ratings != Default::default()) {
                 ui.label(ratings_text(info));
             }
-            if sim::simulated(&symbol.part) {
-                ui.colored_label(MINT, "⚡ Test circuit checks this part");
-            } else {
-                ui.weak("Test circuit leaves this part out for now");
-            }
+            ui.weak(sim::model_scope(&symbol.part));
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Turn  R").clicked() {
@@ -1501,6 +1497,7 @@ impl Editor {
             .collect();
         self.pressed.retain(|r| buttons.contains(r));
         ui.strong("Circuit test");
+        ui.weak("Simplified DC estimates only. No timing or firmware validation.");
         for b in buttons {
             let mut held = self.pressed.contains(&b);
             if ui.checkbox(&mut held, format!("Hold {b} down")).changed() {
@@ -1531,7 +1528,10 @@ impl Editor {
                         AMBER,
                         format!("⚠ {warn} thing{} to look at", if warn == 1 { "" } else { "s" }),
                     ),
-                    _ => (MINT, "✓ Every part is within its ratings".into()),
+                    _ if report.parts.is_empty() => (INK, "No modeled component results".into()),
+                    _ if !report.has_supply => (AMBER, "No modeled supply".into()),
+                    Level::Note => (INK, "No ratings warnings in modeled results · see notes".into()),
+                    Level::Good => (MINT, "No ratings warnings in modeled results".into()),
                 };
                 ui.colored_label(colour, egui::RichText::new(headline).strong());
                 egui::ScrollArea::vertical()
@@ -2451,6 +2451,68 @@ mod tests {
         let renamed = frame(&mut editor, vec![]);
         assert!(editor.focused_net_pin.is_none() && ring(&renamed).is_none());
         assert_eq!(editor.pan, pan);
+    }
+
+    #[test]
+    fn circuit_test_does_not_claim_unsupported_devices_or_unpowered_parts_passed() {
+        fn text_present(output: &egui::FullOutput, text: &str) -> bool {
+            fn present(shape: &egui::Shape, text: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.job.text.contains(text),
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| present(s, text)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|s| present(&s.shape, text))
+        }
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 1400.))), ..Default::default() },
+                |ctx| { editor.show(ctx, None); },
+            )
+        };
+        let mut editor = Editor { testing: true, shelf: Shelf::Parts, selected: Some(0), ..Editor::default() };
+        for (part, x) in [("ESP32_DevKitC", 0), ("Pump_R385", 40), ("PinHeader_1x04", 80), ("Fuse_Inline", 120)] {
+            editor.design.place(part, [x, 0]).unwrap();
+        }
+        for (number, label) in [("19", "5V"), ("20", "GND"), ("1", "3V3_BUS")] {
+            editor.design.labels.insert(pin_of(&editor, 0, number), label.into());
+        }
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        let report = editor.test.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(report.worst(), Level::Note);
+        assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6);
+        assert!(report.part("M1").is_none() && report.part("F1").is_none());
+        if text_present(&output, "Every part is within its ratings") {
+            println!("Circuit panel declares every part within ratings while Pump and Fuse have no PartResult: {:?}", report.parts);
+        }
+        assert!(!text_present(&output, "Every part is within its ratings"), "partial simulation cannot claim an entire circuit passed");
+        assert!(text_present(&output, "No ratings warnings in modeled results"));
+        assert!(text_present(&output, "Simplified DC estimates"));
+        assert!(text_present(&output, "GPIO and firmware"));
+        assert!(report.part("U1").unwrap().summary.starts_with("power model"));
+        assert!(report.findings.iter().any(|f| f.reference == "M1" && f.text.contains("isn't simulated")));
+        assert!(report.findings.iter().any(|f| f.reference == "F1" && f.text.contains("tripping")));
+        assert!(report.findings.iter().any(|f| f.reference == "J1" && f.text.contains("isn't simulated")));
+
+        // A resistor with no supply must not claim a safe operating point.
+        editor = Editor { testing: true, shelf: Shelf::Parts, ..Editor::default() };
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.symbols[0].value = "1k".into();
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        assert!(text_present(&output, "No modeled supply"));
+        assert!(!text_present(&output, "Every part is within its ratings"));
+        assert!(text_present(&output, "Nothing powers this circuit"));
+
+        editor = Editor { testing: true, shelf: Shelf::Parts, ..Editor::default() };
+        editor.design.place("Pump_R385", [0, 0]).unwrap();
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        assert!(text_present(&output, "No modeled component results"));
+        assert!(!text_present(&output, "Every part is within its ratings"));
     }
 
     #[test]

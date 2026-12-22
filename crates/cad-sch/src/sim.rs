@@ -40,6 +40,8 @@ pub struct PartResult {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// At least one modeled source exists; this doesn't mean every part is powered.
+    pub has_supply: bool,
     /// Volts on each net, from GND.
     pub volts: BTreeMap<String, f64>,
     pub parts: Vec<PartResult>,
@@ -222,7 +224,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
         let r = sym.reference.as_str();
         let value = sym.value.as_str();
         let me = Some(i);
-        match sym.part.as_str() {
+        // Explicit coverage notes, without inventing any additional device
+        // behavior or repeating a warning per pin.
+        let part = sym.part.as_str();
+        if matches!(part, "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" | "Fuse_Inline" | "XL4015_Buck") {
+            c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
+        } else if !simulated(part) && !sym.pins().is_empty() {
+            c.note(r, Level::Note, format!("{r} ({value}) isn't simulated yet, so the test leaves it out."));
+        }
+        match part {
             "R_0805" | "R_0603" | "R_Axial" => match parse_si(value) {
                 Some(ohms) if ohms > 0. => {
                     let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
@@ -411,12 +421,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                 c.add(None, Kind::Resistor { a, b, ohms: STRAP });
             }
-            "PCA9685_Servo" | "TB6612_Pololu" | "MOSFET_30A" | "MOSFET_D4184" | "DS18B20_Probe"
-            | "A3144" | "Servo_MG90S" | "Motor_JGA25-370" | "Pump_R385" | "Heater_12V" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             "USB_C_Power" => {
                 let (p, m) = (pin(&mut c, r, "A9"), pin(&mut c, r, "A12"));
                 c.add(me, Kind::Source { p, m, volts: 5. });
@@ -444,6 +448,8 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 if let Some(volts) = parse_volts(value) {
                     let (p, m) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                     c.add(me, Kind::Source { p, m, volts });
+                } else {
+                    c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
                 }
             }
             "Button_6mm" => {
@@ -459,11 +465,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                     },
                 );
             }
-            "SOT-23" | "SOIC-8" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             _ => {}
         }
     }
@@ -981,7 +982,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
                     "unpowered".into()
                 } else if chip {
                     let pin = if sym.part == "RPi_Pico" { "VSYS" } else { "5V" };
-                    format!("running · {} on {pin}", volts_text(vin))
+                    format!("power model · {} on {pin}", volts_text(vin))
                 } else {
                     format!("{} → {} · {}", volts_text(vin), volts_text(vout), amps_text(amps))
                 }
@@ -1100,6 +1101,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
         .map(|(n, name)| (name.clone(), v(n)))
         .collect();
     Report {
+        has_supply: powered,
         volts,
         parts,
         findings,
@@ -1243,6 +1245,26 @@ pub fn simulated(part: &str) -> bool {
             | "XL4015_Buck"
             | "Fuse_Inline"
     )
+}
+
+/// Plain-language coverage of the existing circuit test, not a new model
+/// or a guarantee of electrical correctness.
+pub fn model_scope(part: &str) -> &'static str {
+    match part {
+        "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" =>
+            "Power model only: estimated load; GPIO and firmware aren't modeled.",
+        "Fuse_Inline" =>
+            "Continuity only: a closed link; fuse rating and tripping aren't checked.",
+        "XL4015_Buck" =>
+            "Approximate DC regulator; efficiency, ripple and startup aren't modeled.",
+        "JST_PH_2" | "TerminalBlock_2" =>
+            "Supply model only when the value specifies voltage; otherwise the connector is left out.",
+        "C_0805" | "C_0603" =>
+            "DC voltage rating only; capacitance and transients aren't modeled.",
+        "MountingHole_M3" => "Mechanical part; no electrical model needed.",
+        _ if simulated(part) => "Simplified DC model, not a complete device test.",
+        _ => "This part isn't simulated.",
+    }
 }
 
 pub fn setup_for(part: &str) -> Setup {
@@ -1855,7 +1877,8 @@ mod tests {
         let report = test(&s, &BTreeSet::new()).unwrap();
         assert!((report.volts["PICO_3V3"] - 3.3).abs() < 1e-6);
         assert!(report.part("D1").unwrap().amps > 0.002);
-        assert!(report.part("U1").unwrap().summary.starts_with("running"));
+        assert!(report.part("U1").unwrap().summary.starts_with("power model"));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("GPIO and firmware")));
     }
 
     #[test]
@@ -1885,6 +1908,32 @@ mod tests {
             let out = bench(info.id, &value, Bench::default());
             assert_eq!(out.is_err(), setup_for(info.id) == Setup::None, "{}: {out:?}", info.id);
         }
+    }
+
+    #[test]
+    fn model_coverage_notes_explain_omitted_electrical_parts_without_mechanical_noise() {
+        let mut s = Schematic::default();
+        for (part, x) in [
+            ("JST_PH_2", 0), ("TerminalBlock_2", 30), ("PinHeader_1x06", 60), ("MountingHole_M3", 90),
+        ] {
+            s.place(part, [x, 0]).unwrap();
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(!report.has_supply && report.parts.is_empty());
+        for reference in ["J1", "J2"] {
+            assert!(report.findings.iter().any(|f| f.reference == reference && f.text.contains("Supply model only")));
+        }
+        assert!(report.findings.iter().any(|f| f.reference == "J3" && f.text.contains("isn't simulated")));
+        assert!(!report.findings.iter().any(|f| f.reference == "H1"));
+        assert_eq!(report.worst(), Level::Note);
+        s.symbols[0].value = "3.7V".into();
+        label(&mut s, "J1", "1", "BAT");
+        label(&mut s, "J1", "2", "GND");
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(report.has_supply);
+        assert!((report.volts["BAT"] - 3.7).abs() < 1e-6);
+        assert!(report.part("J1").is_some());
+        assert!(!report.findings.iter().any(|f| f.reference == "J1" && f.text.contains("Supply model only")));
     }
 
     #[test]
@@ -1928,6 +1977,10 @@ mod tests {
         assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6, "{report:?}");
         assert_eq!(report.part("U2").unwrap().level, Level::Good, "{report:?}");
         assert!(report.findings.iter().any(|f| f.text.contains("M1") && f.text.contains("isn't simulated")));
+        assert!(report.has_supply);
+        assert!(report.findings.iter().any(|f| f.reference == "F1" && f.text.contains("tripping")));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("efficiency, ripple")));
+        assert!(report.findings.iter().any(|f| f.reference == "U2" && f.text.contains("GPIO and firmware")));
         // A buck set to 5 V on the bench.
         let buck = bench("XL4015_Buck", "5V", Bench { supply: 12., load_amps: 1., ..Bench::default() }).unwrap();
         assert!(buck.findings.iter().all(|f| f.level != Level::Bad), "{:?}", buck.findings);
