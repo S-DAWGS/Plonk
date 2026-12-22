@@ -329,14 +329,14 @@ impl Schematic {
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 line.references.len(),
-                if line.title.is_empty() {
+                super::wiring::spreadsheet_cell(if line.title.is_empty() {
                     &line.part
                 } else {
                     line.title
-                },
-                line.value,
-                line.references.join(", "),
-                line.uses.join("; ")
+                }),
+                super::wiring::spreadsheet_cell(&line.value),
+                super::wiring::spreadsheet_cell(&line.references.join(", ")),
+                super::wiring::spreadsheet_cell(&line.uses.join("; "))
             ));
         }
         text
@@ -683,6 +683,23 @@ mod tests {
             .bom_text()
             .contains("9\tTowerPro MG90S servo\tMG90S\tM1, M2"));
         assert!(!s.bom_text().contains("GND"));
+    }
+
+    #[test]
+    fn parts_list_text_keeps_one_safe_spreadsheet_row_per_part() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0,0]).unwrap();
+        s.symbols[0].value = "=1+2".into();
+        s.symbols[0].purpose = "filter\tline\n\"quoted\"".into();
+        let before = s.clone();
+        let text = s.bom_text();
+        println!("Actual BOM TSV:\n{text}");
+        assert_eq!(text.lines().count(), 2, "purpose introduced an extra spreadsheet row");
+        let fields: Vec<_> = text.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(fields.len(), 5, "purpose introduced an extra spreadsheet column");
+        assert_eq!(fields[2], "'=1+2", "spreadsheet formula must be stored as text");
+        assert_eq!(fields[4], "\"R1: filter line \"\"quoted\"\"\"");
+        assert_eq!(s, before);
     }
 
     #[test]
