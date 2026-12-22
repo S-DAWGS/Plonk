@@ -389,13 +389,36 @@ fn same_print_recipe(a: &Body, b: &Body) -> bool {
     }
 }
 
+fn same_print_parts(parts: &[(BodyId, Body)], doc: &Document, selected: &[BodyId]) -> bool {
+    let mut current = print_parts(doc, selected);
+    parts.iter().all(|(id, body)| {
+        current.next().is_some_and(|(now_id, now)| *id == now_id && same_print_recipe(body, now))
+    }) && current.next().is_none()
+}
+
+/// A plate-angle search message belongs only to the exact print setup
+/// which was checked. Geometry/selection/bed/angle/engine edits expire it.
+struct ZFitNotice {
+    parts: Vec<(BodyId, Body)>,
+    tilt: Tilt,
+    bed: Bed,
+    engine: cad_plop::Engine,
+    tolerance: cad_occt::Tolerance,
+    message: String,
+    error: bool,
+}
+
+impl ZFitNotice {
+    fn matches(&self, panel: &Panel, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) -> bool {
+        self.tilt == panel.active_tilt() && self.bed == panel.bed
+            && self.engine == kernel.engine() && self.tolerance == kernel.tolerance()
+            && same_print_parts(&self.parts, doc, selected)
+    }
+}
+
 impl PrintPrep {
     fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
-        if self.tilt != tilt { return false; }
-        let mut current = print_parts(doc, selected);
-        self.parts.iter().all(|(id, body)| {
-            current.next().is_some_and(|(now_id, now)| *id == now_id && same_print_recipe(body, now))
-        }) && current.next().is_none()
+        self.tilt == tilt && same_print_parts(&self.parts, doc, selected)
     }
 
     fn layout_bounds(&mut self, kernel: &OcctKernel) -> &LayoutBounds {
@@ -477,6 +500,7 @@ pub struct Panel {
     /// itself never changes.
     pub bed: Bed,
     pub tilt: Tilt,
+    z_fit_notice: Option<ZFitNotice>,
     /// What the layer lines and bed were worked out for, to redo them when
     /// the tilt or the parts change.
     prep: Option<PrintPrep>,
@@ -554,7 +578,11 @@ impl Panel {
     /// The parts as they'll print (shown or selected ones, tilted in the
     /// workspace), as their own document so nothing touches the real one.
     pub fn print_set(&self, doc: &Document, selected: &[BodyId]) -> Result<Document, String> {
-        let mut set = Document::from_bodies(tilted(&bodies(doc, selected)?, self.active_tilt())?);
+        self.print_set_at(doc, selected, self.active_tilt())
+    }
+
+    fn print_set_at(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> Result<Document, String> {
+        let mut set = Document::from_bodies(tilted(&bodies(doc, selected)?, tilt)?);
         let export_ids: Vec<_> = set.ids().collect();
         for (export_id, (source_id, _)) in export_ids.into_iter().zip(print_parts(doc, selected)) {
             let mut info = set.body_info(export_id);
@@ -562,6 +590,88 @@ impl Panel {
             set.set_body_info(export_id, info);
         }
         Ok(set)
+    }
+
+    /// Search a bounded set of Z angles only on explicit request. Sample
+    /// exact current mesh points (not bounding-box corners or CAD stand-ins),
+    /// then verify a prospective fit by rebuilding the actual print set.
+    /// Fit here is by size only; there is no packing or support check.
+    fn find_z_fit(&self, doc: &Document, selected: &[BodyId], kernel: &OcctKernel) -> Result<Option<f64>, String> {
+        const MAX_POINTS: usize = 500_000;
+        const MAX_VERIFY: usize = 3;
+        let tilt = self.active_tilt();
+        if !self.workspace || !tilt.iter().all(|v| v.is_finite()) || !self.bed.envelope().iter().all(|v| v.is_finite() && *v > 0.) {
+            return Err("Choose a valid print bed and orientation first.".into());
+        }
+        let (low, high) = span(print_bodies(doc, selected)).ok_or("Show or select a solid body first.")?;
+        let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
+        if !pivot.iter().all(|v| v.is_finite()) { return Err("Could not calculate the print group pivot.".into()); }
+        let set = self.print_set(doc, selected)?;
+        let mut points = Vec::new();
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for body in set.bodies() {
+            let evaluated = kernel.evaluate(body);
+            let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+            let mesh = &actual.mesh.mesh;
+            if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
+                || mesh.triangles.is_empty() || mesh.vertices.is_empty()
+                || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+                return Err("Every selected body must be a valid closed solid or printable closed mesh.".into());
+            }
+            if points.len().saturating_add(mesh.vertices.len()) > MAX_POINTS {
+                return Err("Too many mesh points for the angle search (limit 500,000). Adjust Z manually.".into());
+            }
+            for p in &mesh.vertices {
+                if !p.iter().all(|v| v.is_finite()) { return Err("The print mesh has unusable coordinates.".into()); }
+                for i in 0..3 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); }
+                let xy = [p[0] - pivot[0], p[1] - pivot[1]];
+                if !xy.iter().all(|v| v.is_finite()) { return Err("The print mesh is outside the usable coordinate range.".into()); }
+                points.push(xy);
+            }
+        }
+        if points.is_empty() { return Err("Show or select a solid body first.".into()); }
+        let (_, over) = fit_bounds(Some((low, high)), self.bed);
+        if over.is_empty() { return Ok(None); }
+        if over.contains(&"height") {
+            return Err("Too tall at this X/Y tilt. Turning on the plate cannot reduce height.".into());
+        }
+        // Footprints are symmetric after a half-turn. Sort the absolute
+        // 5° grid (including 0°) by change from the present angle and test
+        // each unique footprint once, at most 36 candidates.
+        let mut candidates: Vec<i32> = (-36..=36).collect();
+        candidates.sort_by(|a, b| ((*a as f64 * 5. - tilt[2]).abs()).total_cmp(&((*b as f64 * 5. - tilt[2]).abs())));
+        let mut seen = [false; 36];
+        let mut verified = 0;
+        for step in candidates {
+            let key = step.rem_euclid(36) as usize;
+            if seen[key] { continue; }
+            seen[key] = true;
+            let angle = step as f64 * 5.;
+            let (sin, cos) = (angle - tilt[2]).to_radians().sin_cos();
+            let (mut lo, mut hi) = ([f64::INFINITY, f64::INFINITY, low[2]], [f64::NEG_INFINITY, f64::NEG_INFINITY, high[2]]);
+            for &[x, y] in &points {
+                let p = [cos * x - sin * y, sin * x + cos * y];
+                for i in 0..2 { lo[i] = lo[i].min(p[i]); hi[i] = hi[i].max(p[i]); }
+            }
+            if !fit_bounds(Some((lo, hi)), self.bed).1.is_empty() { continue; }
+            if verified == MAX_VERIFY {
+                return Err("Could not verify the first three candidate angles. Adjust Z manually.".into());
+            }
+            verified += 1;
+            // Re-evaluation catches any discrepancy from mesh sampling or
+            // a transformed recipe that the engine cannot actually build.
+            let Ok(candidate) = self.print_set_at(doc, selected, [tilt[0], tilt[1], angle]) else { continue; };
+            let (bounds, volumes): (Vec<_>, Vec<_>) = candidate.bodies().iter().map(|body| print_part_facts(body, kernel)).unzip();
+            if volumes.iter().any(Option::is_none) { continue; }
+            if let Some(bounds) = combined_bounds(&bounds) {
+                if fit_bounds(Some(bounds), self.bed).1.is_empty() { return Ok(Some(angle)); }
+            }
+        }
+        if verified > 0 {
+            Err("Could not verify a sampled Z fit with the rebuilt geometry. Adjust Z manually.".into())
+        } else {
+            Err("No sampled 5° Z angle fits by size. Try a different X/Y tilt or rearrange parts in the slicer.".into())
+        }
     }
 
     /// The print set for slicing. Slicing hands bare bodies to CuraEngine,
@@ -1216,6 +1326,35 @@ impl Panel {
             self.preview.toolpath = None;
             self.invalidate_orientation();
             self.confirmed = false;
+        }
+        if self.z_fit_notice.as_ref().is_some_and(|notice| !notice.matches(self, doc, kernel, selected)) {
+            self.z_fit_notice = None;
+        }
+        if ui.add_enabled(body_count(doc, selected) > 0, egui::Button::new("Find a Z fit"))
+            .on_hover_text("Sample on-plate angles every 5° and verify actual geometry. Keeps X/Y and relative part placement.")
+            .clicked()
+        {
+            let (message, error) = match self.find_z_fit(doc, selected, kernel) {
+                Ok(Some(angle)) => {
+                    self.tilt[2] = angle;
+                    self.preview.toolpath = None;
+                    self.preview_message = None;
+                    self.invalidate_orientation();
+                    self.confirmed = false;
+                    (format!("Z {angle:.0}° fits by size. Check supports and actual sliced placement separately."), false)
+                }
+                Ok(None) => ("Current Z angle already fits by size.".into(), false),
+                Err(error) => (error, true),
+            };
+            self.z_fit_notice = Some(ZFitNotice {
+                parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
+                tilt: self.active_tilt(), bed: self.bed, engine: kernel.engine(), tolerance: kernel.tolerance(),
+                message, error,
+            });
+        }
+        if let Some(notice) = &self.z_fit_notice {
+            if notice.error { ui.colored_label(egui::Color32::LIGHT_RED, &notice.message); }
+            else { ui.weak(&notice.message); }
         }
         ui.weak("X and Y tip the part, then Z turns it on the plate. For printing only: your model isn't changed.");
         let mut group_too_large = false;
@@ -2937,6 +3076,116 @@ mod tests {
     }
 
     #[test]
+    fn find_z_fit_click_verifies_selected_geometry_and_preserves_xy_and_cad() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [300., 30., 10.]).unwrap(),
+                Body::new([400., 0., 0.], [300., 50., 260.]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut info = doc.body_info(ids[0]);
+            info.name = "Long beam".into();
+            doc.set_body_info(ids[0], info);
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+                tilt: [90., 0., 0.], ..Panel::default() };
+            let selected = &ids[..1];
+            assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed).1, ["width"]);
+            let ctx = egui::Context::default();
+            let frame = |panel: &mut Panel, doc: &Document, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                    |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.setup_ui(ui, doc, &kernel, selected)).inner,
+                )
+            };
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Find a Z fit" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let click = |panel: &mut Panel, doc: &Document| {
+                let out = frame(panel, doc, vec![]);
+                let pos = out.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+                let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(panel, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+                frame(panel, doc, vec![press(false)])
+            };
+            panel.confirmed = true;
+            panel.preview.toolpath = Some(Default::default());
+            let out = click(&mut panel, &doc);
+            assert_eq!(panel.tilt[..2], [90., 0.]);
+            assert_eq!(panel.tilt[2].abs(), 40.);
+            assert!(!panel.confirmed && panel.preview.toolpath.is_none());
+            assert!(orientation_text(&out).iter().any(|t| t.contains("fits by size. Check supports")), "{:?}", orientation_text(&out));
+            let (size, over) = fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed);
+            assert!(over.is_empty() && (size[2] - 30.).abs() < 1e-6, "{size:?}");
+            let set = panel.print_set(&doc, selected).unwrap();
+            assert_eq!(set.body_info(set.id_at(0).unwrap()).name, "Long beam");
+            let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+            let drawn = panel.displayed(shown.clone(), &doc, selected);
+            assert_eq!(drawn[0].1, set.bodies()[0]);
+            assert_eq!(drawn[1], shown[1]);
+            assert!(cad_io::write_3mf(&set, &kernel).is_ok());
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+            // A confirmed current fit needs no new orientation or toolpath reset.
+            panel.confirmed = true;
+            panel.preview.toolpath = Some(Default::default());
+            let angle = panel.tilt;
+            let out = click(&mut panel, &doc);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            assert_eq!(panel.tilt, angle);
+            assert!(panel.confirmed && panel.preview.toolpath.is_some());
+            // Same-ID resize expires the old fit notice.
+            doc.resize(ids[0], [400., 30., 10.]).unwrap();
+            let out = frame(&mut panel, &doc, vec![]);
+            assert!(panel.z_fit_notice.is_none());
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            let out = click(&mut panel, &doc);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("No sampled 5° Z angle fits")), "{:?}", orientation_text(&out));
+            assert_eq!(panel.tilt, angle);
+        }
+    }
+
+    #[test]
+    fn find_z_fit_handles_rectangular_bed_neutral_and_refuses_invalid_or_tall_mesh() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 200., depth: 180., height: 250. }, ..Panel::default() };
+            let doc = Document::from_bodies(vec![Body::new([0.; 3], [230., 30., 10.]).unwrap()]);
+            let angle = panel.find_z_fit(&doc, &[], &kernel).unwrap().unwrap();
+            assert_eq!(angle.abs(), 40.);
+            let actual = panel.print_set_at(&doc, &[], [0., 0., angle]).unwrap();
+            assert!(fit(actual.bodies(), &kernel, panel.bed).1.is_empty());
+            assert_eq!(panel.tilt, [0.; 3], "search alone does not apply changes");
+            // The exact neutral sample matters when the old angle isn't on
+            // the 5° grid: only 0° fits this narrow bed.
+            panel.bed = Bed::Custom { width: 250., depth: 20., height: 250. };
+            panel.tilt = [0., 0., 2.5];
+            let narrow = Document::from_bodies(vec![Body::new([0.; 3], [250., 20., 10.]).unwrap()]);
+            assert_eq!(panel.find_z_fit(&narrow, &[], &kernel).unwrap(), Some(0.));
+            assert_eq!(panel.tilt[2], 2.5);
+            panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+            panel.tilt = [0.; 3];
+            let tall = Document::from_bodies(vec![Body::new([0.; 3], [10., 20., 260.]).unwrap()]);
+            assert!(panel.find_z_fit(&tall, &[], &kernel).unwrap_err().contains("Too tall"));
+            let open = Document::from_bodies(vec![Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap()]);
+            assert!(panel.find_z_fit(&open, &[], &kernel).unwrap_err().contains("valid closed"));
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            let bad = Document::from_bodies(vec![bad]);
+            assert!(panel.find_z_fit(&bad, &[], &kernel).is_err());
+            assert!(panel.find_z_fit(&Document::default(), &[], &kernel).is_err());
+            assert_eq!(panel.tilt, [0.; 3]);
+        }
+    }
+
+    #[test]
     fn z_turn_controls_keep_tip_and_invalidate_prepared_print_confirmation() {
         let kernel = OcctKernel::default();
         let doc = block_doc();
@@ -3416,6 +3665,31 @@ mod tests {
             assert!(facets.printable(), "fixture must be closed and oriented");
         } else { unreachable!() }
         body
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_cold_dense_z_fit_search() {
+        let source = dense_print_mesh(100);
+        let Body::ImportedMesh { facets, .. } = source else { unreachable!() };
+        for (length, fits) in [(300., true), (400., false)] {
+            let points = facets.points();
+            let beam = Body::imported_mesh(facets.triangles().iter().map(|t|
+                t.map(|i| [(points[i][0] * length / 100.) as f32, (points[i][1] * 0.3) as f32, (points[i][2] * 0.1) as f32]))).unwrap();
+            let doc = Document::from_bodies(vec![beam]);
+            let panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let kernel = OcctKernel::default();
+                let start = Instant::now();
+                let result = panel.find_z_fit(&doc, &[], &kernel);
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+                if fits { assert!(result.unwrap().is_some()); }
+                else { assert!(result.unwrap_err().contains("No sampled 5° Z angle fits")); }
+            }
+            times.sort_by(f64::total_cmp);
+            println!("Cold actual Z-fit search CPU: dense 120000 triangles, {length}×30×10 mm, fits={fits}, median {:.3} ms", times[2]);
+        }
     }
 
     #[test]
