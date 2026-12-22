@@ -61,10 +61,26 @@ fn grid_drawers(doc: &Document) -> Vec<BodyId> {
         .collect()
 }
 
-fn marked_ids(doc: &Document) -> Vec<BodyId> {
+#[derive(Clone, Copy, PartialEq)]
+enum TrackSource {
+    Marker(Motion),
+    Drawer,
+}
+
+fn marked_sources(doc: &Document) -> Vec<(BodyId, TrackSource)> {
     let drawers = grid_drawers(doc);
-    let explicit: Vec<_> = doc.params().iter().filter_map(|line| parse(line).map(|(id, _)| id)).collect();
-    doc.ids().filter(|id| drawers.contains(id) || explicit.contains(&id.number())).collect()
+    let explicit: Vec<_> = doc.params().iter().filter_map(|line| parse(line)).collect();
+    doc.ids().filter_map(|id| {
+        explicit.iter().find(|(n, _)| *n == id.number())
+            .map(|(_, motion)| TrackSource::Marker(*motion))
+            .or_else(|| drawers.contains(&id).then_some(TrackSource::Drawer))
+            .map(|source| (id, source))
+    }).collect()
+}
+
+#[cfg(test)]
+fn marked_ids(doc: &Document) -> Vec<BodyId> {
+    marked_sources(doc).into_iter().map(|(id, _)| id).collect()
 }
 
 fn keys(motion: Motion, centre: Point) -> Vec<AnimationKey> {
@@ -100,14 +116,14 @@ fn keys(motion: Motion, centre: Point) -> Vec<AnimationKey> {
         .collect()
 }
 
-fn track(doc: &Document, id: BodyId, body: &Body) -> Option<(Vec<AnimationKey>, f64)> {
+fn track(doc: &Document, id: BodyId, body: &Body) -> Option<(TrackSource, Vec<AnimationKey>, f64)> {
     if let Some((_, motion)) = doc
         .params()
         .iter()
         .filter_map(|line| parse(line))
         .find(|(n, _)| *n == id.number())
     {
-        return Some((keys(motion, body.centre()), 0.));
+        return Some((TrackSource::Marker(motion), keys(motion, body.centre()), 0.));
     }
     if grid_drawers(doc).contains(&id) {
         // GRIDHAUS already saves its eased slide keys relative to the saved position.
@@ -121,7 +137,7 @@ fn track(doc: &Document, id: BodyId, body: &Body) -> Option<(Vec<AnimationKey>, 
         // The saved solid is already at its selected opening. Find the point
         // on the sampled track whose translation relative to that solid is zero.
         let initial = zero_translation_time(&keys).unwrap_or(0.);
-        return Some((keys, initial));
+        return Some((TrackSource::Drawer, keys, initial));
     }
     None
 }
@@ -143,6 +159,7 @@ fn zero_translation_time(keys: &[AnimationKey]) -> Option<f64> {
 
 struct Transition {
     body: Body,
+    source: TrackSource,
     keys: Vec<AnimationKey>,
     from: f64,
     to: f64,
@@ -150,6 +167,21 @@ struct Transition {
 }
 
 impl Transition {
+    fn matches(&self, body: &Body, source: TrackSource, keys: &[AnimationKey]) -> bool {
+        self.body == *body && self.source == source && self.keys == keys
+    }
+
+    fn current(&self, doc: &Document, id: BodyId, source: TrackSource) -> bool {
+        if self.source != source || doc.index_of(id).is_none_or(|i| doc.bodies()[i] != self.body) {
+            return false;
+        }
+        // Explicit source motion fully determines its generated keys. Only
+        // saved drawer tracks need comparing, and just the sampled first
+        // second. No allocation or key regeneration on ordinary frames.
+        source != TrackSource::Drawer || doc.animation().keys(id).iter()
+            .take_while(|key| key.time_ms <= 1000).eq(self.keys.iter())
+    }
+
     fn progress(&self, now: Instant) -> f64 {
         let distance = (now - self.started).as_secs_f64();
         if self.to > self.from {
@@ -175,10 +207,10 @@ impl Player {
             return false;
         };
         let body = &doc.bodies()[index];
-        let Some((keys, initial)) = track(doc, id, body) else {
+        let Some((source, keys, initial)) = track(doc, id, body) else {
             return false;
         };
-        let (from, to) = match self.active.get(&id).filter(|t| t.body == *body) {
+        let (from, to) = match self.active.get(&id).filter(|t| t.matches(body, source, &keys)) {
             Some(t) => (t.progress(now), if t.to == 1. { 0. } else { 1. }),
             None => (initial, if initial >= 0.5 { 0. } else { 1. }),
         };
@@ -186,6 +218,7 @@ impl Player {
             id,
             Transition {
                 body: body.clone(),
+                source,
                 keys,
                 from,
                 to,
@@ -223,9 +256,10 @@ impl Player {
         // Resolve the live canonical set once per frame rather than scanning
         // every body again for each candidate. Also stop displaying a prior
         // preview if its slot became missing or ambiguous.
-        let ids = marked_ids(doc);
-        self.active.retain(|id, _| ids.contains(id));
-        if ids.is_empty() {
+        let sources = marked_sources(doc);
+        self.active.retain(|id, transition| sources.iter().find(|(body, _)| body == id)
+            .is_some_and(|(_, source)| transition.current(doc, *id, *source)));
+        if sources.is_empty() {
             return;
         }
         egui::Area::new(egui::Id::new("template-motion"))
@@ -234,12 +268,12 @@ impl Player {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Open all").clicked() {
-                            for &id in &ids {
+                            for &(id, _) in &sources {
                                 self.set_open(doc, id, true, now);
                             }
                         }
                         if ui.button("Close all").clicked() {
-                            for &id in &ids {
+                            for &(id, _) in &sources {
                                 self.set_open(doc, id, false, now);
                             }
                         }
@@ -253,18 +287,19 @@ impl Player {
             return;
         };
         let body = &doc.bodies()[index];
-        let Some((keys, initial)) = track(doc, id, body) else {
+        let Some((source, keys, initial)) = track(doc, id, body) else {
             return;
         };
         let from = self
             .active
             .get(&id)
-            .filter(|t| t.body == *body)
+            .filter(|t| t.matches(body, source, &keys))
             .map_or(initial, |t| t.progress(now));
         self.active.insert(
             id,
             Transition {
                 body: body.clone(),
+                source,
                 keys,
                 from,
                 to: if open { 1. } else { 0. },
@@ -424,6 +459,76 @@ mod tests {
         assert_eq!(marked_ids(&doc), vec![prototype]);
         assert!(!player.toggle(&doc, drawer, start + Duration::from_secs(6)));
         assert_eq!(doc.animation(), &animation);
+        assert_eq!(doc.history_depth(), depth);
+    }
+
+    #[test]
+    fn edited_keyframes_invalidate_only_the_changed_template_preview() {
+        let mut doc = crate::gridhaus::template();
+        let drawer = doc.id_at(1).unwrap();
+        let other = doc.add_all(vec![Body::new([170., 0., 0.], [10.; 3]).unwrap()])[0];
+        let mut lines = doc.params().to_vec();
+        lines.push(format!("motion #{} slide 1 0 0 20", other.number()));
+        doc.set_params(lines.clone());
+        let before = doc.bodies().to_vec();
+        let depth = doc.history_depth();
+        let view = View::new(doc.bodies(), &crate::camera::Camera::default(), 1.6);
+        let centre = doc.bodies()[doc.index_of(drawer).unwrap()].centre();
+        let other_centre = doc.bodies()[doc.index_of(other).unwrap()].centre();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let mut player = Player::default();
+        assert!(player.toggle(&doc, drawer, start));
+        assert!(player.toggle(&doc, other, start));
+        let old_end = start + Duration::from_secs(2);
+        let old_drawer = player.view(view, &doc, drawer, old_end).project(centre);
+        let old_other = player.view(view, &doc, other, old_end).project(other_centre);
+        assert_ne!(old_drawer, view.project(centre));
+        assert_ne!(old_other, view.project(other_centre));
+
+        // Keys outside the sampled first second aren't used by this preview
+        // and should not invalidate an otherwise unchanged motion.
+        doc.animation_mut().set(drawer, AnimationKey {
+            time_ms: 1500,
+            pose: AnimationPose { offset: [1., 2., 3.], angles: [0.; 3] },
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx|
+            player.ui(ctx, &doc, egui::Pos2::ZERO, old_end));
+        assert_eq!(player.view(view, &doc, drawer, old_end).project(centre), old_drawer);
+        // The Animation editor saves its changes directly to this track; the
+        // body's solid and ID remain exactly the same.
+        let mut endpoint = *doc.animation().keys(drawer).iter().find(|k| k.time_ms == 1000).unwrap();
+        endpoint.pose.offset[1] = -50.;
+        doc.animation_mut().set(drawer, endpoint).unwrap();
+        assert_eq!(doc.bodies(), before);
+        let _ = ctx.run(egui::RawInput::default(), |ctx|
+            player.ui(ctx, &doc, egui::Pos2::ZERO, old_end));
+        assert_eq!(player.view(view, &doc, drawer, old_end).project(centre), view.project(centre),
+            "old completed preview must not survive an edited motion track");
+        assert_eq!(player.view(view, &doc, other, old_end).project(other_centre), old_other,
+            "unrelated preview must remain active");
+        assert!(player.toggle(&doc, drawer, old_end));
+        let half = old_end + Duration::from_millis(500);
+        let at_half = player.view(view, &doc, drawer, half).project(centre);
+        assert!(player.toggle(&doc, drawer, half));
+        assert_eq!(player.view(view, &doc, drawer, half).project(centre), at_half, "same source reverses continuously");
+        assert_eq!(player.view(view, &doc, drawer, old_end + Duration::from_secs(1)).project(centre), view.project(centre));
+        let open = old_end + Duration::from_secs(2);
+        assert!(player.toggle(&doc, drawer, open));
+        let new_end = open + Duration::from_secs(1);
+        let expected = view.posed(DMat3::IDENTITY, DVec3::from_array(endpoint.pose.offset)).project(centre);
+        assert_eq!(player.view(view, &doc, drawer, new_end).project(centre), expected);
+        assert_ne!(expected, old_drawer);
+
+        // Explicit motion can also change without a new body. A user click
+        // before the next redraw must start the new motion from its baseline.
+        *lines.last_mut().unwrap() = format!("motion #{} slide 1 0 0 40", other.number());
+        doc.set_params(lines);
+        assert!(player.toggle(&doc, other, new_end));
+        assert_eq!(player.view(view, &doc, other, new_end).project(other_centre), view.project(other_centre));
+        let new_other = view.posed(DMat3::IDENTITY, DVec3::new(40., 0., 0.)).project(other_centre);
+        assert_eq!(player.view(view, &doc, other, new_end + Duration::from_secs(1)).project(other_centre), new_other);
+        assert_eq!(doc.bodies(), before);
         assert_eq!(doc.history_depth(), depth);
     }
 
