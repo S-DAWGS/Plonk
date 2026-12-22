@@ -460,15 +460,24 @@ fn bores(mesh: &Mesh) -> Vec<bool> {
             let Some(axis) = axis(mesh, face, *radius) else {
                 return false;
             };
-            mesh.triangle_faces
+            let mine: Vec<[usize; 3]> = mesh
+                .triangles
                 .iter()
-                .position(|f| f.0 == face)
-                .is_some_and(|i| {
-                    let t = mesh.triangles[i];
-                    let d = sub(mesh.vertices[t[0]], axis.origin);
-                    let out = sub(d, scale(axis.along, dot(d, axis.along)));
-                    dot(out, area_normal(&mesh.vertices, t)) < 0.
-                })
+                .zip(&mesh.triangle_faces)
+                .filter(|(_, f)| f.0 == face)
+                .map(|(&t, _)| t)
+                .collect();
+            let Some(&first) = mine.first() else {
+                return false;
+            };
+            let start = unit(area_normal(&mesh.vertices, first));
+            // A hole goes most of the way round; a rounded inside corner doesn't.
+            let around = mine
+                .iter()
+                .any(|&t| dot(start, unit(area_normal(&mesh.vertices, t))) < -0.5);
+            let d = sub(mesh.vertices[first[0]], axis.origin);
+            let out = sub(d, scale(axis.along, dot(d, axis.along)));
+            around && dot(out, area_normal(&mesh.vertices, first)) < 0.
         })
         .collect()
 }
@@ -1165,6 +1174,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An upright cylindrical face of radius 5 seen from inside, `degrees` round.
+    fn inside_of_cylinder(degrees: f64) -> Mesh {
+        let steps = 24;
+        let mut vertices = Vec::new();
+        for i in 0..=steps {
+            let a = (degrees * i as f64 / steps as f64).to_radians();
+            vertices.push([5. * a.cos(), 5. * a.sin(), 0.]);
+            vertices.push([5. * a.cos(), 5. * a.sin(), 10.]);
+        }
+        let triangles: Vec<_> = (0..steps)
+            .flat_map(|i| {
+                let k = 2 * i;
+                [[k, k + 1, k + 2], [k + 2, k + 1, k + 3]]
+            })
+            .collect();
+        Mesh {
+            faces: vec![Surface::Cylinder { radius: 5. }],
+            triangle_faces: vec![crate::FaceId(0); triangles.len()],
+            vertices,
+            triangles,
+        }
+    }
+
+    #[test]
+    fn holes_stay_smooth_but_inside_corners_do_not() {
+        let (hole, lost) = chosen(&inside_of_cylinder(360.), &Faces::Sides);
+        assert_eq!((hole.iter().filter(|&&on| on).count(), lost), (0, 0));
+        let (corner, _) = chosen(&inside_of_cylinder(90.), &Faces::Sides);
+        assert!(corner.iter().all(|&on| on));
     }
 
     #[test]
