@@ -487,8 +487,12 @@ pub struct Panel {
     diagnostics: Diagnostics,
     preview_input: Option<PreviewInput>,
     preview_message: Option<String>,
-    /// What a 1 kg spool costs (SGD), for the cost estimate.
+    /// What a 1 kg spool costs (SGD), for the direct-sliced cost estimate.
     spool_sgd: f64,
+    /// Geometry-only mass/cost estimates for printers sliced elsewhere.
+    /// These session preferences never become a direct slicing preset.
+    external_density_g_cm3: Option<f64>,
+    external_spool_sgd: Option<f64>,
     /// The ways up worked out for one body, best first.
     orient: Option<OrientationAnalysis>,
     orient_needs_refresh: bool,
@@ -594,6 +598,57 @@ impl Panel {
 
     fn direct_slicing_available(&self) -> bool {
         !self.workspace || matches!(self.bed, Bed::Ender3)
+    }
+
+    fn geometry_density_kg_m3(&self) -> f64 {
+        let profile = self.profile.material().density_kg_m3;
+        if self.direct_slicing_available() { return profile; }
+        self.external_density_g_cm3
+            .filter(|v| (0.1..=5.).contains(v))
+            .map(|v| v * 1000.)
+            .unwrap_or(profile)
+    }
+
+    fn geometry_spool_sgd(&self) -> f64 {
+        if self.direct_slicing_available() {
+            return if self.spool_sgd > 0. { self.spool_sgd } else { 25. };
+        }
+        self.external_spool_sgd.filter(|v| (0.01..=500.).contains(v)).unwrap_or(25.)
+    }
+
+    /// Density and price only affect the geometric support estimate. They
+    /// are independent of the verified Ender-3 material/quality settings,
+    /// Fit Check allowance, and the user's actual filament in their slicer.
+    fn external_estimate_ui(&mut self, ui: &mut egui::Ui) {
+        if self.direct_slicing_available() { return; }
+        ui.strong("Estimate density & cost");
+        ui.weak("Support estimates only, not sliced print mass or printer settings. Use the density on your filament’s datasheet.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.external_density_g_cm3.is_none(), "Follow PLA/PETG selection").clicked() {
+                self.external_density_g_cm3 = None;
+            }
+            for (label, density) in [("PLA 1.24", 1.24), ("PETG 1.27", 1.27), ("PP 0.90", 0.90)] {
+                if ui.selectable_label(self.external_density_g_cm3 == Some(density), label)
+                    .on_hover_text("Approximate density in g/cm³ only. Not a print profile.")
+                    .clicked() {
+                    self.external_density_g_cm3 = Some(density);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Density");
+            let mut density = self.geometry_density_kg_m3() / 1000.;
+            if ui.add(egui::DragValue::new(&mut density).speed(0.01).fixed_decimals(3)
+                .clamp_range(0.1..=5.).suffix(" g/cm³")).changed() && (0.1..=5.).contains(&density) {
+                self.external_density_g_cm3 = Some(density);
+            }
+            ui.label("Spool price");
+            let mut price = self.geometry_spool_sgd();
+            if ui.add(egui::DragValue::new(&mut price).speed(0.25).fixed_decimals(2)
+                .clamp_range(0.01..=500.).prefix("S$").suffix(" / kg")).changed() && (0.01..=500.).contains(&price) {
+                self.external_spool_sgd = Some(price);
+            }
+        });
     }
 
     pub fn busy(&self) -> bool {
@@ -1032,6 +1087,8 @@ impl Panel {
             }
             if self.direct_slicing_available() {
                 ui.weak(self.profile.summary());
+            } else {
+                self.external_estimate_ui(ui);
             }
         });
         ui.add_space(6.);
@@ -1360,7 +1417,7 @@ impl Panel {
         let choice_name = |c: &crate::orient::Choice| {
             if self.workspace && c.degrees == 0. { "Original CAD orientation" } else { c.name }
         };
-        let density = self.profile.material().density_kg_m3;
+        let density = self.geometry_density_kg_m3();
         if self.profile.supports == crate::print_profile::Supports::Off {
             ui.weak("Supports are off. Ranked by estimated steep overhang area, then height and bed contact.");
             if let Some(best) = choices.first() {
@@ -1425,6 +1482,9 @@ impl Panel {
             .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, before slicing.");
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
             .on_hover_text("Orange pillars from each overhang down to the bed");
+        if self.preview.supports {
+            self.external_estimate_ui(ui);
+        }
         if self.preview.supports || self.preview.layer_lines {
             if self.preview.toolpath.is_some() {
                 ui.weak("Hide toolpaths to see geometry estimates.");
@@ -1437,13 +1497,13 @@ impl Panel {
                 match self.preview.estimate() {
                     Some(Ok(estimate)) => {
                         if self.preview.supports {
-                            let g = crate::orient::support_grams(estimate.support_mm3, self.profile.material().density_kg_m3);
+                            let g = crate::orient::support_grams(estimate.support_mm3, self.geometry_density_kg_m3());
                             if g < 0.05 {
                                 ui.weak("Little estimated support volume. Check the sliced layers; this is not a printability guarantee.");
                             } else {
                                 ui.weak(format!(
                                     "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
-                                    g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
+                                    g / 1000. * self.geometry_spool_sgd()
                                 ));
                             }
                         }
@@ -2945,6 +3005,128 @@ mod tests {
             assert!(!text.iter().any(|t| t.contains("Best geometry estimate") || t.contains("Turn it this way")));
             assert!(text.iter().any(|t| t.contains("Could not estimate orientation")), "{text:?}");
         }
+    }
+
+    #[test]
+    fn external_estimate_controls_change_support_mass_and_cost_without_slicing() {
+        let kernel = OcctKernel::default();
+        let doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [100., 100., 2.]).unwrap(),
+            Body::new([110., 0., 30.], [100., 100., 2.]).unwrap(),
+        ]);
+        let mut panel = Panel {
+            workspace: true,
+            bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+            spool_sgd: 12.,
+            ..Panel::default()
+        };
+        panel.profile.material = 1;
+        panel.preview.supports = true;
+        let direct = (panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance());
+        let before_3mf = cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes;
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                |ctx| egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut slice = false;
+                    panel.preview_ui(ui, &doc, &kernel, &[], 2, &mut slice);
+                    assert!(!slice);
+                }).inner,
+            )
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let click = |panel: &mut Panel, label: &str| {
+            let out = frame(panel, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("missing {label:?}: {:?}", orientation_text(&out)));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(panel, vec![press(false)]);
+        };
+        let edit = |panel: &mut Panel, label: &str, new: &str| {
+            click(panel, label);
+            frame(panel, vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Text(new.into()),
+            ]);
+            frame(panel, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        };
+        let out = frame(&mut panel, vec![]);
+        let vol = panel.preview.estimate().unwrap().unwrap().support_mm3;
+        assert!(vol > 10_000.);
+        let expected = |density, price| {
+            let g = crate::orient::support_grams(vol, density);
+            format!("Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.", g / 1000. * price)
+        };
+        assert!(orientation_text(&out).contains(&expected(1270., 25.)));
+        click(&mut panel, "PP 0.90");
+        assert_eq!(panel.external_density_g_cm3, Some(0.90));
+        let out = frame(&mut panel, vec![]);
+        assert!(orientation_text(&out).contains(&expected(900., 25.)));
+        edit(&mut panel, "S$25.00 / kg", "3.75");
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        let out = frame(&mut panel, vec![]);
+        assert!(orientation_text(&out).contains(&expected(900., 3.75)));
+        edit(&mut panel, "0.900 g/cm³", "1.05");
+        assert_eq!(panel.external_density_g_cm3, Some(1.05));
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(1050., 3.75)));
+        click(&mut panel, "Follow PLA/PETG selection");
+        assert_eq!(panel.external_density_g_cm3, None);
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(1270., 3.75)));
+        click(&mut panel, "PP 0.90");
+        assert_eq!(panel.preview.estimate().unwrap().unwrap().support_mm3, vol);
+        assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes, before_3mf);
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+        panel.bed = Bed::Ender3;
+        let text = orientation_text(&frame(&mut panel, vec![]));
+        assert!(!text.iter().any(|t| t.contains("PP 0.90")));
+        assert!(text.contains(&expected(1270., 12.)));
+        assert_eq!(panel.external_density_g_cm3, Some(0.9));
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(900., 3.75)));
+        // Invalid external metadata must not produce a false cost/mass.
+        for bad in [0., f64::NAN, f64::INFINITY, -1., 501.] {
+            panel.external_density_g_cm3 = Some(bad);
+            panel.external_spool_sgd = Some(bad);
+            assert_eq!(panel.geometry_density_kg_m3(), 1270.);
+            assert_eq!(panel.geometry_spool_sgd(), 25.);
+        }
+    }
+
+    #[test]
+    fn external_estimate_density_changes_orientation_mass_not_geometry_rank() {
+        let kernel = OcctKernel::default();
+        let doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [20.; 3]).unwrap(),
+            Body::new([50.; 3], [20.; 3]).unwrap(),
+        ]);
+        let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+        let doc = Document::from_bodies(vec![Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap()]);
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        panel.profile.material = 1;
+        panel.profile.supports = crate::print_profile::Supports::Smart;
+        let ctx = egui::Context::default();
+        let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+        let cached = panel.orient.as_ref().unwrap().result.as_ref().unwrap();
+        let vol = cached[0].support_mm3;
+        assert!(vol > 0.);
+        let rows = cached.clone();
+        let pointer = cached.as_ptr();
+        let mass = |density| format!("≈{:.1} g of support", crate::orient::support_grams(vol, density));
+        assert!(orientation_text(&out).iter().any(|t| t.contains(&mass(1270.))));
+        panel.external_density_g_cm3 = Some(0.90);
+        let out = orientation_frame(&ctx, &mut panel, &doc, &kernel, vec![]);
+        let cached = panel.orient.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(cached.as_ptr(), pointer);
+        assert_eq!(cached, &rows);
+        assert!(orientation_text(&out).iter().any(|t| t.contains(&mass(900.))));
     }
 
     #[test]
