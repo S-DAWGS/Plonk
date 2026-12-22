@@ -402,7 +402,10 @@ struct GeometryCache {
     parts: Vec<(BodyId, Option<cad_model::Body>)>,
     engine: cad_plop::Engine,
     tolerance: cad_occt::Tolerance,
-    layer_mm: f64,
+    /// A layer sample has been calculated at this height, if requested.
+    layer_mm: Option<f64>,
+    /// Support pillars have been calculated (also true if none are needed).
+    has_supports: bool,
     result: Result<GeometryEstimate, String>,
 }
 
@@ -454,21 +457,51 @@ impl Preview {
     /// Called before the panel reads numbers, not only after painting the model.
     pub fn refresh_estimate(&mut self, doc: &Document, kernel: &OcctKernel, ids: &[BodyId], layer_mm: f64) {
         if self.toolpath.is_some() || !(self.supports || self.layer_lines) { return; }
-        let fresh = self.cache.as_ref().is_some_and(|cache|
+        let same_source = self.cache.as_ref().is_some_and(|cache|
             cache.engine == kernel.engine() && cache.tolerance == kernel.tolerance()
-                && cache.layer_mm == layer_mm
                 && cache.parts.iter().map(|(id, body)| (*id, body.as_ref())).eq(part_inputs(doc, ids)));
-        if fresh { return; }
-        let result = triangles(doc, kernel, ids).map(|tris| {
+        let need_layers = self.layer_lines && (!same_source || self.cache.as_ref().unwrap().layer_mm != Some(layer_mm));
+        let need_supports = self.supports && (!same_source || !self.cache.as_ref().unwrap().has_supports);
+        if same_source && (self.cache.as_ref().unwrap().result.is_err() || (!need_layers && !need_supports)) {
+            return;
+        }
+        let tris = triangles(doc, kernel, ids);
+        if same_source {
+            // A toggle or new layer height can reuse the existing geometry
+            // estimates and any other overlay. No need to scan invisible
+            // layers, and turning an overlay off retains its cached result.
+            let cache = self.cache.as_mut().unwrap();
+            match tris {
+                Ok(tris) => {
+                    let estimate = cache.result.as_mut().unwrap();
+                    if need_layers {
+                        estimate.segments = layer_lines(&tris, layer_mm, 600).0;
+                        cache.layer_mm = Some(layer_mm);
+                    }
+                    if need_supports {
+                        estimate.pillars = crate::orient::pillars(&tris, 400);
+                        cache.has_supports = true;
+                    }
+                }
+                Err(error) => {
+                    cache.result = Err(error);
+                    cache.layer_mm = None;
+                    cache.has_supports = false;
+                }
+            }
+            return;
+        }
+        let result = tris.map(|tris| {
             let overhang_mm2 = overhang_area(&tris);
             let support_mm3 = crate::orient::measure(&tris).1;
-            let pillars = crate::orient::pillars(&tris, 400);
-            let (segments, _) = layer_lines(&tris, layer_mm, 600);
+            let pillars = if need_supports { crate::orient::pillars(&tris, 400) } else { Vec::new() };
+            let segments = if need_layers { layer_lines(&tris, layer_mm, 600).0 } else { Vec::new() };
             GeometryEstimate { overhang_mm2, support_mm3, pillars, segments }
         });
         self.cache = Some(GeometryCache {
             parts: part_inputs(doc, ids).map(|(id, body)| (id, body.cloned())).collect(),
-            engine: kernel.engine(), tolerance: kernel.tolerance(), layer_mm, result,
+            engine: kernel.engine(), tolerance: kernel.tolerance(),
+            layer_mm: need_layers.then_some(layer_mm), has_supports: need_supports, result,
         });
     }
 
@@ -670,6 +703,67 @@ G1 X110 Y105 E5
         assert!((grams(1000., 1240.) - 2.982).abs() < 0.01);
         assert_eq!(duration(754), "13 min");
         assert_eq!(duration(4980), "1 h 23 min");
+    }
+
+    #[test]
+    fn geometry_preview_builds_only_requested_overlays_and_reuses_them_when_toggled() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [20., 20., 4.]).unwrap(),
+                Body::new([30., 0., 10.], [20., 20., 4.]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let tris = triangles(&doc, &kernel, &ids).unwrap();
+            let expected_pillars = crate::orient::pillars(&tris, 400);
+            let expected = crate::orient::measure(&tris).1;
+            assert!(!expected_pillars.is_empty() && expected > 0.);
+            let mut preview = Preview { supports: true, ..Preview::default() };
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+            let current = preview.cache.as_ref().unwrap();
+            assert_eq!(current.layer_mm, None);
+            assert!(current.has_supports);
+            let ready = current.result.as_ref().unwrap();
+            assert!(ready.segments.is_empty());
+            assert_eq!(ready.pillars, expected_pillars);
+            assert_eq!(ready.support_mm3, expected);
+            let support_pointer = ready.pillars.as_ptr();
+            // Changing quality with supports only cannot generate unused layers.
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.3);
+            assert_eq!(preview.cache.as_ref().unwrap().layer_mm, None);
+            assert_eq!(preview.estimate().unwrap().unwrap().pillars.as_ptr(), support_pointer);
+            // Enabling layers constructs just the missing overlay.
+            preview.layer_lines = true;
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.3);
+            let ready = preview.estimate().unwrap().unwrap();
+            assert_eq!(ready.segments, reference_layer_lines(&tris, 0.3, 600).0);
+            assert_eq!(ready.pillars.as_ptr(), support_pointer);
+            let layer_pointer = ready.segments.as_ptr();
+            preview.supports = false;
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.3);
+            preview.supports = true;
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.3);
+            assert_eq!(preview.estimate().unwrap().unwrap().segments.as_ptr(), layer_pointer);
+            assert_eq!(preview.estimate().unwrap().unwrap().pillars.as_ptr(), support_pointer);
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+            let ready = preview.estimate().unwrap().unwrap();
+            assert_eq!(ready.segments, reference_layer_lines(&tris, 0.2, 600).0);
+            assert_eq!(ready.pillars.as_ptr(), support_pointer);
+            // A new source with layer-only mode must not build hidden pillars.
+            let subset = &ids[..1];
+            preview.supports = false;
+            preview.refresh_estimate(&doc, &kernel, subset, 0.2);
+            assert!(!preview.cache.as_ref().unwrap().has_supports);
+            assert!(preview.estimate().unwrap().unwrap().pillars.is_empty());
+            let layers = preview.estimate().unwrap().unwrap().segments.as_ptr();
+            // Genuine toolpaths bypass estimate rebuilds completely.
+            preview.show(subset.to_vec(), Prepared { toolpath: parse(SAMPLE), shift: [0.; 3] });
+            preview.supports = true;
+            preview.refresh_estimate(&doc, &kernel, &ids, 0.3);
+            assert_eq!(preview.estimate().unwrap().unwrap().segments.as_ptr(), layers);
+            assert!(!preview.cache.as_ref().unwrap().has_supports);
+            assert!(preview.toolpath.is_some());
+        }
     }
 
     #[test]

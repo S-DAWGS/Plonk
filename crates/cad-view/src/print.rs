@@ -3480,6 +3480,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_cold_support_only_print_preview() {
+        let source = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![source]);
+        let panel = Panel { workspace: true, tilt: [15., 20., 15.], ..Panel::default() };
+        let set = panel.print_set(&doc, &[]).unwrap();
+        let ids: Vec<_> = set.ids().collect();
+        let view = crate::camera::View::new(set.bodies(), &crate::camera::Camera::default(), 1.);
+        let warm_kernel = OcctKernel::default();
+        assert!(warm_kernel.evaluate(&set.bodies()[0]).as_ref().as_ref().unwrap().mesh.manifold);
+        let mut expected = None;
+        for cold_mesh in [false, true] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let cold_kernel = OcctKernel::default();
+                let kernel = if cold_mesh { &cold_kernel } else { &warm_kernel };
+                let mut preview = crate::print_preview::Preview::default();
+                preview.supports = true;
+                let start = Instant::now();
+                preview.refresh_estimate(&set, kernel, &ids, 0.2);
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+                let estimate = preview.estimate().unwrap().unwrap();
+                let stats = (estimate.support_mm3, estimate.overhang_mm2);
+                assert!(stats.0 > 0. && stats.1 > 0.);
+                let lines = preview.lines(&set, kernel, &ids, 0.2, view);
+                assert!(!lines.is_empty());
+                let sample = (stats, lines.iter().map(|l| (l.a, l.b, l.color, l.width, l.bias)).collect::<Vec<_>>());
+                if let Some(previous) = &expected { assert_eq!(previous, &sample); }
+                else { expected = Some(sample); }
+            }
+            times.sort_by(f64::total_cmp);
+            let (stats, lines) = expected.as_ref().unwrap();
+            println!("Support-only cold preview CPU, actual 120000 closed tilted triangles, {} mesh cache: median {:.3} ms, support {:.8} mm³, overhang {:.8} mm², {} pillars", if cold_mesh { "cold" } else { "warm" }, times[2], stats.0, stats.1, lines.len());
+        }
+    }
+
+    #[test]
     fn cached_print_display_matches_export_and_exact_live_candidates() {
         let source = dense_print_mesh(4);
         let mut doc = Document::from_bodies(vec![
