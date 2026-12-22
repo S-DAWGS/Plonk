@@ -63,6 +63,10 @@ impl Outliner {
         self.refresh_versions = true;
     }
 
+    pub fn cancel_engine_work(&mut self) {
+        self.params.cancel_engine_work();
+    }
+
     pub fn template_busy(&self) -> bool {
         self.params.template_busy()
     }

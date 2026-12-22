@@ -556,7 +556,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         cad_plop::Engine::Occt
                     };
-                    if engine_setting::choose(&mut kernel, engine) {
+                    if engine_setting::choose_with_templates(
+                        &mut kernel, engine, &mut template_meshes, &mut template_ticket,
+                        &mut template_to_open, &mut outliner,
+                    ) {
                         modeling.status = Some(match engine_setting::save(engine) {
                             Ok(()) => format!("Geometry engine: {}", engine_setting::label(engine)),
                             Err(error) => format!(

@@ -55,6 +55,25 @@ pub fn choose(kernel: &mut OcctKernel, engine: Engine) -> bool {
     true
 }
 
+/// A kernel change invalidates the engine-specific geometry prepared outside
+/// of the kernel, including requests that have not yet delivered their result.
+pub fn choose_with_templates(
+    kernel: &mut OcctKernel,
+    engine: Engine,
+    meshes: &mut crate::template_meshes::TemplateMeshes,
+    ticket: &mut u64,
+    ready: &mut Option<crate::template_meshes::ReadyScene>,
+    outliner: &mut crate::outliner::Outliner,
+) -> bool {
+    if !choose(kernel, engine) {
+        return false;
+    }
+    meshes.clear();
+    crate::template_meshes::invalidate_open(ticket, ready);
+    outliner.cancel_engine_work();
+    true
+}
+
 pub fn label(engine: Engine) -> &'static str {
     match engine {
         Engine::Occt => "Open CASCADE for CAD solids",
@@ -85,6 +104,40 @@ mod tests {
         assert_eq!(parse("engine fast\n"), Engine::Occt);
         assert_eq!(parse("colour red\n"), Engine::Occt);
         assert_eq!(parse("  engine plop  \n"), Engine::Plop);
+    }
+
+    #[test]
+    fn engine_switch_invalidates_prepared_template_meshes_and_tickets() {
+        use crate::{outliner::{Outliner, Tab}, template_meshes::{self, ReadyScene, TemplateMeshes, OpenRejected}};
+        use cad_model::Document;
+        let body = Body::new([0.; 3], [8.; 3]).unwrap();
+        let mut kernel = OcctKernel::with_engine(Engine::Occt);
+        let source = kernel.mesh(&body).unwrap();
+        let mut meshes = TemplateMeshes::default();
+        meshes.install(vec![(body.clone(), (*source).clone())]);
+        let cached = meshes.with_kernel(&kernel).mesh(&body).unwrap();
+        let mut ticket = 9;
+        let scene = 2;
+        let ready_scene = || ReadyScene { ticket: 9, scene, path: "test.cadscene".into(), prepared: (Document::default(), Vec::new()) };
+        let mut ready = Some(ready_scene());
+        let mut outliner = Outliner::default();
+        outliner.tab = Tab::Params;
+        assert!(!choose_with_templates(&mut kernel, Engine::Occt, &mut meshes, &mut ticket, &mut ready, &mut outliner));
+        assert_eq!(ticket, 9);
+        assert!(ready.is_some());
+        assert!(Rc::ptr_eq(&cached, &meshes.with_kernel(&kernel).mesh(&body).unwrap()));
+
+        assert!(choose_with_templates(&mut kernel, Engine::Plop, &mut meshes, &mut ticket, &mut ready, &mut outliner));
+        assert!(ready.is_none());
+        assert!(meshes.cached(&body).is_none());
+        let current = meshes.with_kernel(&kernel).mesh(&body).unwrap();
+        assert!(!Rc::ptr_eq(&cached, &current));
+        assert!(Rc::ptr_eq(&current, &kernel.mesh(&body).unwrap()));
+        assert_eq!(template_meshes::check_open(9, scene, ticket, scene, false), Err(OpenRejected::Superseded));
+        assert!(outliner.tab == Tab::Params);
+        // Even a switch back cannot re-enable the old worker ticket.
+        assert!(choose_with_templates(&mut kernel, Engine::Occt, &mut meshes, &mut ticket, &mut ready, &mut outliner));
+        assert!(matches!(ready_scene().into_current(ticket, scene, false), Err(OpenRejected::Superseded)));
     }
 
     #[test]

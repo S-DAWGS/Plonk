@@ -564,6 +564,23 @@ impl Panel {
         *self = Self::default();
     }
 
+    /// Workers hold the engine chosen at submission. Cancel their receivers on
+    /// an engine switch, but keep unsent editor fields and the document intact.
+    pub fn cancel_engine_work(&mut self) -> bool {
+        let grid = self.grid_job.take().is_some();
+        let linked = self.linked_job.take().is_some();
+        if grid {
+            self.grid_draft = None;
+        }
+        if linked {
+            self.pending = None;
+        }
+        if grid || linked {
+            self.error = Some("Geometry engine changed. Retry the cancelled size update.".into());
+        }
+        grid || linked
+    }
+
     pub fn template_busy(&self) -> bool {
         self.grid_job.is_some() || self.linked_job.is_some()
     }
@@ -1125,6 +1142,56 @@ mod tests {
         assert_eq!(radius(&restored), 2.);
         assert_eq!(restored.history_depth(), before);
         assert_eq!(restored.body_info(id).name, "Restored version");
+    }
+
+    #[test]
+    fn engine_change_discards_ready_size_jobs_but_preserves_unsent_fields() {
+        let (mut doc, kernel) = rounded_block();
+        let mut requested = Params::read(&doc);
+        requested.set_ui("round", 3.5);
+        let mut panel = Panel::default();
+        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
+        panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        panel.new_name = "unsent_size".into();
+        panel.new_value = 7.;
+        panel.editing = Some(("round".into(), 6.));
+        panel.pending = Some(("round".into(), requested));
+        let before = doc.history_depth();
+        assert!(panel.cancel_engine_work());
+        assert!(!panel.template_busy() && panel.pending.is_none());
+        assert_eq!(panel.editing, Some(("round".into(), 6.)));
+        assert_eq!((&panel.new_name[..], panel.new_value), ("unsent_size", 7.));
+        assert!(panel.error.as_deref().unwrap().contains("Retry"));
+        let (meshes, error) = panel.poll_template(&mut doc);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(radius(&doc), 2.);
+        assert_eq!(doc.history_depth(), before);
+
+        let mut grid = crate::gridhaus::template();
+        let old = grid.bodies().to_vec();
+        let before = grid.history_depth();
+        let mut cache = crate::template_meshes::TemplateMeshes::default();
+        cache.install(grid.bodies().iter().map(|body| {
+            let exact = kernel.evaluate(body);
+            (body.clone(), (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone())
+        }).collect());
+        let mut requested = Params::read(&grid);
+        requested.set_ui("open", 0.5);
+        let mut panel = Panel::default();
+        panel.grid_draft = Some(requested.clone());
+        panel.start_change(&grid, requested, "Open".into(), &kernel, Some(&cache));
+        assert!(panel.template_busy());
+        assert!(panel.cancel_engine_work());
+        assert!(panel.grid_draft.is_none());
+        let (meshes, error) = panel.poll_template(&mut grid);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(grid.bodies(), old.as_slice());
+        assert_eq!(grid.history_depth(), before);
+        let mut unsent_draft = Params::read(&grid);
+        unsent_draft.set_ui("open", 0.25);
+        panel.grid_draft = Some(unsent_draft);
+        assert!(!panel.cancel_engine_work());
+        assert_eq!(panel.grid_draft.unwrap().ui_value("open"), Some(0.25));
     }
 
     #[test]
