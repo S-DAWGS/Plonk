@@ -322,15 +322,7 @@ impl Inspector {
             ui.strong("Overall size (mm)");
             match kernel.evaluate(body).as_ref() {
                 Ok(solid) => {
-                    let low = solid.facts.lower;
-                    let high = solid.facts.upper;
-                    egui::Grid::new("overall").show(ui, |ui| {
-                        for (i, name) in ["Width", "Depth", "Height"].into_iter().enumerate() {
-                            ui.label(name);
-                            ui.label(format!("{:.3}", (high[i] - low[i]).max(0.)));
-                            ui.end_row();
-                        }
-                    });
+                    overall_dimensions(ui, &solid.facts);
                     if body.is_mesh() {
                         ui.weak("Use Scale mesh to measured size below to keep proportions.");
                     } else {
@@ -344,7 +336,11 @@ impl Inspector {
             }
             return;
         }
-        ui.strong("Size (mm)");
+        // These editable fields describe the recipe's base block, not material
+        // added or reshaped by later features. Show committed evaluated bounds
+        // separately so a boss extending beyond the block is not overlooked.
+        let featured_block = !body.features().is_empty();
+        ui.strong(if featured_block { "Base size (mm)" } else { "Size (mm)" });
         egui::Grid::new("dimensions").show(ui, |ui| {
             for (name, value) in ["Width", "Depth", "Height"]
                 .into_iter()
@@ -383,8 +379,22 @@ impl Inspector {
         if let Some(index) = self.index(doc) {
             let shape = kernel.evaluate(&doc.bodies()[index]);
             match shape.as_ref() {
-                Ok(solid) => self.metrics(ui, &solid.facts, doc, kernel),
+                Ok(solid) => {
+                    if featured_block {
+                        ui.separator();
+                        ui.strong("Committed overall size (mm)");
+                        if solid.facts.valid {
+                            overall_dimensions(ui, &solid.facts);
+                        } else {
+                            ui.colored_label(egui::Color32::LIGHT_RED, "Overall size unavailable: invalid solid.");
+                        }
+                    }
+                    self.metrics(ui, &solid.facts, doc, kernel);
+                }
                 Err(e) => {
+                    if featured_block {
+                        ui.label("Committed overall size unavailable");
+                    }
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
                 }
             }
@@ -415,6 +425,23 @@ impl Inspector {
             ui.label(label);
         }
     }
+}
+
+/// The evaluated bounds must be finite and ordered; never substitute recipe sizes
+/// or silently clamp an invalid bound to zero.
+fn overall_dimensions(ui: &mut egui::Ui, facts: &cad_occt::ShapeFacts) {
+    let dimensions: [f64; 3] = std::array::from_fn(|i| facts.upper[i] - facts.lower[i]);
+    if dimensions.iter().any(|d| !d.is_finite() || *d < 0.) {
+        ui.colored_label(egui::Color32::LIGHT_RED, "Overall size unavailable: invalid bounds.");
+        return;
+    }
+    egui::Grid::new("overall").show(ui, |ui| {
+        for (name, dimension) in ["Width", "Depth", "Height"].into_iter().zip(dimensions) {
+            ui.label(name);
+            ui.label(format!("{dimension:.3}"));
+            ui.end_row();
+        }
+    });
 }
 
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.
@@ -523,6 +550,85 @@ mod tests {
         assert!(!doc.undo());
         doc.resize(original_id.unwrap(), [6., 32., 35.]).unwrap();
         assert!(!doc.redo());
+    }
+
+    fn drawn_labels(editor: &mut Inspector, doc: &mut Document, kernel: &OcctKernel) -> Vec<String> {
+        fn labels(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 1000.))),
+            ..Default::default()
+        };
+        // Grid performs a sizing pass on the first frame; inspect the settled paint.
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, kernel));
+        });
+        let output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, kernel));
+        });
+        let mut result = Vec::new();
+        for clipped in &output.shapes {
+            labels(&clipped.shape, &mut result);
+        }
+        result
+    }
+
+    #[test]
+    fn inspector_distinguishes_committed_overall_size_from_editable_base_size() {
+        use cad_model::{Curve, Profile};
+        let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+        let extended = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+            .with_feature(Feature::Extrude {
+                profile: Profile {
+                    normal: [1., 0., 0.],
+                    curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i + 1) % 4] }).collect(),
+                },
+                distance: 100.,
+            }).unwrap();
+        let block = Body::new([0.; 3], [40., 30., 20.]).unwrap();
+        let drilled = block.clone().drill_through([0.5, 0.5], 2.).unwrap();
+        let z = [0., 0., 1.];
+        let invalid = block.clone().drawn().with_feature(Feature::Extrude {
+            profile: Profile { normal: z, curves: vec![Curve::Circle {
+                centre: [60., 60., 20.], normal: z, radius: 2.,
+            }] }, distance: 5.,
+        }).unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let evaluation = kernel.evaluate(&extended);
+            assert!((evaluation.as_ref().as_ref().unwrap().facts.upper[0] - 140.).abs() < 1e-6);
+            let mut doc = Document::from_bodies(vec![extended.clone(), block.clone(), drilled.clone(), invalid.clone()]);
+            let mut editor = Inspector::default();
+            editor.select_body(&doc, doc.id_at(0).unwrap());
+            assert_eq!(editor.fields, ["40", "30", "20"]);
+            // A draft base width must not silently change the displayed committed size.
+            editor.fields[0] = "50".into();
+            let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+            assert!(labels.contains(&"Base size (mm)".to_string()), "{labels:?}");
+            assert!(labels.contains(&"Committed overall size (mm)".to_string()), "{labels:?}");
+            assert!(labels.contains(&"140.000".to_string()), "{labels:?}");
+            assert!(std::rc::Rc::ptr_eq(&evaluation, &kernel.evaluate(&extended)));
+            for i in [1, 2] {
+                editor.select_body(&doc, doc.id_at(i).unwrap());
+                let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+                assert!(labels.contains(&"Size (mm)".to_string()));
+                assert!(!labels.contains(&"Base size (mm)".to_string()));
+                assert!(!labels.contains(&"Committed overall size (mm)".to_string()));
+            }
+            assert!(kernel.evaluate(&invalid).is_err());
+            editor.select_body(&doc, doc.id_at(3).unwrap());
+            let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+            assert!(labels.contains(&"Committed overall size unavailable".to_string()), "{labels:?}");
+            assert!(!labels.contains(&"40.000".to_string()));
+            assert_eq!(doc.bodies(), &[extended.clone(), block.clone(), drilled.clone(), invalid.clone()]);
+            assert_eq!(doc.history_depth(), 0);
+        }
     }
 
     #[test]
