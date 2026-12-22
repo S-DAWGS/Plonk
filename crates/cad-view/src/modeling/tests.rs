@@ -2736,6 +2736,7 @@ fn offset_rectangle_extrusion_gpu_renders_previously_clipped_faces() {
 
 #[test]
 fn mesh_pattern_budget_counts_copies_before_creating_them() {
+    let kernel = OcctKernel::default();
     let mesh = crate::mesh_budget_fixture();
     let doc = Document::from_bodies(vec![mesh; 2]);
     let id = doc.id_at(0).unwrap();
@@ -2743,11 +2744,11 @@ fn mesh_pattern_budget_counts_copies_before_creating_them() {
     model.pattern(&doc, Some(id));
     model.pattern.kind = PatternKind::Row;
     model.pattern.count = 4;
-    assert_eq!(model.pattern_copies(&doc).unwrap().unwrap().len(), 3);
+    assert_eq!(model.pattern_copies(&doc, &kernel).unwrap().unwrap().len(), 3);
     model.pattern.kind = PatternKind::Grid;
     model.pattern.count = 3;
     model.pattern.count2 = 2;
-    assert!(model.pattern_copies(&doc).unwrap().unwrap_err().contains("500,000 STL triangles"));
+    assert!(model.pattern_copies(&doc, &kernel).unwrap().unwrap_err().contains("500,000 STL triangles"));
     model.pattern.join = true;
     assert!(model.pattern_joined(&doc).unwrap().1.unwrap_err().contains("not joined"));
     assert_eq!(doc.bodies().len(), 2);
@@ -3336,6 +3337,167 @@ fn benchmark_exact_move_preview_with_twenty_holes() {
         samples.sort_by(f64::total_cmp);
         println!("{engine:?}: {n} triangles, exact preview times ms {samples:?}; median {:.4} ms", samples[samples.len()/2]);
         assert_eq!(doc.history_depth(), 0);
+    }
+}
+
+#[test]
+fn separate_row_and_grid_pattern_reuse_checked_rigid_geometry_and_export() {
+    let source = Body::new([0.; 3], [30., 20., 8.]).unwrap().drawn()
+        .with_feature(Feature::Hole { centre: [10., 10., 8.], direction: [0., 0., -1.], diameter: 4. }).unwrap()
+        .with_feature(Feature::Hole { centre: [20., 10., 8.], direction: [0., 0., -1.], diameter: 5. }).unwrap();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        for (kind, shifts) in [
+            (PatternKind::Row, vec![[40.,0.,0.], [80.,0.,0.], [120.,0.,0.]]),
+            (PatternKind::Grid, vec![[0.,30.,0.], [0.,60.,0.], [40.,0.,0.], [40.,30.,0.], [40.,60.,0.]]),
+        ] {
+            let kernel = OcctKernel::with_engine(engine);
+            let cold_kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![source.clone()]);
+            let id = doc.id_at(0).unwrap();
+            let evaluated = kernel.evaluate(&source);
+            let original = evaluated.as_ref().as_ref().unwrap();
+            let mut model = Modeling::default();
+            model.pattern(&doc, Some(id));
+            model.pattern.kind = kind;
+            model.pattern.count = if kind == PatternKind::Row {4} else {2};
+            model.pattern.count2 = 3;
+            model.pattern.spacing = 40.;
+            model.pattern.spacing2 = 30.;
+            let cuts = kernel.booleans();
+            let shown = model.preview(&doc, &kernel);
+            assert_eq!(shown.len(), shifts.len() + 1);
+            assert_eq!(shown[0], (id, source.clone()));
+            assert_eq!(kernel.booleans(), cuts, "rigid copies must not rebuild source holes");
+            for ((_, body), shift) in shown.iter().skip(1).zip(shifts) {
+                let recipe = source.moved(&Motion::translation(shift)).unwrap();
+                assert_eq!(*body, recipe);
+                let placed = kernel.evaluate(body);
+                let placed = placed.as_ref().as_ref().unwrap();
+                let cold = cold_kernel.evaluate(&recipe);
+                let cold = cold.as_ref().as_ref().unwrap();
+                let actual = placed.solid().unwrap().facts().unwrap();
+                assert!(actual.valid && cold.facts.valid && placed.mesh.manifold);
+                assert_eq!(actual.solids, cold.facts.solids);
+                assert_eq!(actual.faces, cold.facts.faces);
+                assert!((actual.volume - cold.facts.volume).abs() < 1e-6);
+                for i in 0..3 {
+                    assert!((actual.lower[i] - cold.facts.lower[i]).abs() < 1e-6);
+                    assert!((actual.upper[i] - cold.facts.upper[i]).abs() < 1e-6);
+                }
+                assert_eq!(placed.mesh.mesh.triangles, original.mesh.mesh.triangles);
+                assert_eq!(placed.mesh.mesh.triangle_faces, original.mesh.mesh.triangle_faces);
+                assert_eq!(placed.mesh.mesh.faces, original.mesh.mesh.faces);
+                assert_eq!(placed.mesh.mesh.vertices.len(), original.mesh.mesh.vertices.len());
+                for (a, b) in original.mesh.mesh.vertices.iter().zip(&placed.mesh.mesh.vertices) {
+                    assert_eq!(*b, std::array::from_fn(|i| a[i] + shift[i]));
+                }
+            }
+            assert_eq!(doc.history_depth(), 0);
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.is_none(), "{engine:?} {kind:?} {:?}", model.error);
+            let expected: Vec<_> = shown.iter().map(|(_, b)| b.clone()).collect();
+            assert_eq!(doc.bodies(), expected);
+            assert_eq!(doc.history_depth(), 1);
+            assert_eq!(kernel.booleans(), cuts);
+            let mut bytes = Vec::new();
+            let mut independently_built = Vec::new();
+            cad_io::write_stl(&doc, &kernel, &mut bytes).unwrap();
+            cad_io::write_stl(&doc, &cold_kernel, &mut independently_built).unwrap();
+            let placed_stl = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
+            let cold_stl = cad_io::check_stl(&cad_io::read_stl(&independently_built).unwrap());
+            assert!(placed_stl.closed && placed_stl.oriented && placed_stl.shell_issue.is_none());
+            assert!(cold_stl.closed && cold_stl.oriented && cold_stl.shell_issue.is_none());
+            assert_eq!(placed_stl.triangles, cold_stl.triangles);
+            for i in 0..3 {
+                assert!((placed_stl.low[i] - cold_stl.low[i]).abs() < 1e-5);
+                assert!((placed_stl.high[i] - cold_stl.high[i]).abs() < 1e-5);
+            }
+            assert!((placed_stl.volume - cold_stl.volume).abs() < 0.01);
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), &[source.clone()]);
+            assert!(doc.redo());
+            assert_eq!(doc.bodies(), expected);
+        }
+    }
+}
+
+#[test]
+fn separate_pattern_preserves_invalid_source_refusal_and_mesh_copy_path() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let invalid = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().drawn()
+            .with_feature(Feature::Boolean {
+                op: BooleanOp::Union,
+                body: Box::new(Body::extrude_rectangle([60.,0.,0.], 5.,5.,5.).unwrap()),
+            }).unwrap();
+        assert!(kernel.evaluate(&invalid).as_ref().is_err());
+        let mut doc = Document::from_bodies(vec![invalid.clone()]);
+        let mut model = Modeling::default();
+        model.pattern(&doc, doc.id_at(0));
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 2;
+        model.pattern.spacing = 30.;
+        assert_eq!(model.preview(&doc, &kernel).len(), 1);
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_some());
+        assert_eq!(doc.bodies(), &[invalid]);
+        assert_eq!(doc.history_depth(), 0);
+        let mesh = Body::imported_mesh(vec![[[0.,0.,0.], [1.,0.,0.], [0.,1.,0.]]]).unwrap();
+        let doc = Document::from_bodies(vec![mesh.clone()]);
+        model.pattern(&doc, doc.id_at(0));
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 2;
+        model.pattern.spacing = 20.;
+        let copies = model.pattern_copies(&doc, &kernel).unwrap().unwrap();
+        assert_eq!(copies, vec![mesh.moved(&Motion::translation([20.,0.,0.])).unwrap()]);
+    }
+}
+
+#[test]
+#[ignore = "manual timing of actual row/grid preview geometry; not GUI frame rate"]
+fn benchmark_exact_pattern_preview_with_twenty_holes() {
+    let body = move_fixture_with_holes();
+    let doc = Document::from_bodies(vec![body.clone()]);
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        for kind in [PatternKind::Row, PatternKind::Grid] {
+            let mut cold = Vec::new();
+            let mut warm = Vec::new();
+            let mut triangles = 0;
+            for sample in 0..3 {
+                // Fresh cache per sample, with the actual source already built
+                // (the usual state when a visible model enters Pattern).
+                let kernel = OcctKernel::with_engine(engine);
+                let evaluated = kernel.evaluate(&body);
+                let source = evaluated.as_ref().as_ref().unwrap();
+                assert!(source.facts.valid && source.mesh.manifold);
+                triangles = source.mesh.mesh.triangles.len();
+                let mut model = Modeling::default();
+                model.pattern(&doc, doc.id_at(0));
+                model.pattern.kind = kind;
+                model.pattern.count = if kind == PatternKind::Row { 6 } else { 3 };
+                model.pattern.count2 = 2;
+                model.pattern.spacing = 120. + sample as f64 * 5.;
+                model.pattern.spacing2 = 100. + sample as f64 * 5.;
+                let start = std::time::Instant::now();
+                let shown = model.preview(&doc, &kernel);
+                cold.push(start.elapsed().as_secs_f64() * 1000.);
+                assert_eq!(shown.len(), 6);
+                for (_, copy) in &shown {
+                    let facts = &kernel.evaluate(copy).as_ref().as_ref().unwrap().facts.clone();
+                    assert!(facts.valid && (facts.volume - source.facts.volume).abs() < 1e-6);
+                }
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    let repeated = model.preview(&doc, &kernel);
+                    warm.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(repeated, shown);
+                }
+                assert_eq!(doc.history_depth(), 0);
+            }
+            cold.sort_by(f64::total_cmp);
+            warm.sort_by(f64::total_cmp);
+            println!("{engine:?} {kind:?}: {triangles} triangles/source, 5 copies, cold ms {cold:?}; median {:.4}; warm median {:.4}", cold[1], warm[warm.len()/2]);
+        }
     }
 }
 

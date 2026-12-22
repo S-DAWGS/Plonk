@@ -776,7 +776,7 @@ impl Modeling {
                 ui.checkbox(&mut p.join, "Join into one body")
                     .on_hover_text("Union the copies with the original (they must touch)");
                 if !self.pattern.join {
-                    match self.pattern_copies(doc) {
+                    match self.pattern_copies(doc, kernel) {
                         Some(Ok(copies)) => {
                             let errors: Vec<String> = copies
                                 .iter()

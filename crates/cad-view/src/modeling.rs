@@ -1060,7 +1060,7 @@ impl Modeling {
     }
 
     /// Copies made by the pattern tool.
-    fn pattern_result(&self, doc: &Document) -> Option<(BodyId, Result<Vec<Body>, String>)> {
+    fn pattern_result(&self, doc: &Document, kernel: Option<&OcctKernel>) -> Option<(BodyId, Result<Vec<Body>, String>)> {
         let Tool::Pattern { id } = self.tool else {
             return None;
         };
@@ -1106,11 +1106,30 @@ impl Modeling {
         if motions.is_empty() {
             return Some((id, Err("Make at least 2 in the pattern".into())));
         }
+        // A separate row/grid only changes world position. As in the exact
+        // Move preview, place the checked B-rep and mesh rather than repeat
+        // every feature for every copy. A refused placement falls back to the
+        // original recipe/evaluation path; mirrors, turns, joins, mesh imports
+        // and board pieces retain their existing behavior.
+        let rigid = kernel.filter(|kernel| {
+            !p.join && matches!(p.kind, PatternKind::Row | PatternKind::Grid)
+                && !body.is_mesh() && !crate::board::is_board_piece(doc, id)
+                && kernel.evaluate(body).as_ref().as_ref().is_ok_and(|solid| {
+                    solid.facts.valid && solid.facts.solids > 0 && solid.mesh.manifold
+                    && solid.facts.volume.is_finite() && solid.facts.volume > 0.
+                })
+        });
         let copies = motions
             .iter()
-            .map(|m| body.moved(m))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_owned);
+            .map(|m| {
+                if let Some(kernel) = rigid {
+                    if let Ok(moved) = kernel.translated(body, m.point([0.; 3])) {
+                        return Ok(moved);
+                    }
+                }
+                body.moved(m).map_err(str::to_owned)
+            })
+            .collect::<Result<Vec<_>, String>>();
         Some((id, copies))
     }
 
@@ -1119,7 +1138,7 @@ impl Modeling {
         if !self.pattern.join {
             return None;
         }
-        let (id, copies) = self.pattern_result(doc)?;
+        let (id, copies) = self.pattern_result(doc, None)?;
         let body = &doc.bodies()[doc.index_of(id)?];
         Some((
             id,
@@ -1701,7 +1720,7 @@ impl Modeling {
                 }
             }
         }
-        if let Some(Ok(copies)) = self.pattern_copies(doc) {
+        if let Some(Ok(copies)) = self.pattern_copies(doc, kernel) {
             for (k, copy) in copies.into_iter().enumerate() {
                 if kernel.evaluate(&copy).is_ok() {
                     bodies.push((doc.later_body_id(k), copy));
@@ -1819,11 +1838,11 @@ impl Modeling {
     }
 
     /// New bodies from the pattern tool when its copies stay separate.
-    fn pattern_copies(&self, doc: &Document) -> Option<Result<Vec<Body>, String>> {
+    fn pattern_copies(&self, doc: &Document, kernel: &OcctKernel) -> Option<Result<Vec<Body>, String>> {
         if self.pattern.join {
             return None;
         }
-        self.pattern_result(doc).map(|(_, copies)| copies)
+        self.pattern_result(doc, Some(kernel)).map(|(_, copies)| copies)
     }
 
     /// Track the straight edge under the cursor while the fillet tool is active.

@@ -910,7 +910,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some(copies) = self.pattern_copies(doc) {
+        if let Some(copies) = self.pattern_copies(doc, kernel) {
             let result = copies.and_then(|copies| {
                 for copy in &copies {
                     kernel
