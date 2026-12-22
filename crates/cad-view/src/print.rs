@@ -364,10 +364,29 @@ fn size_fit_status(size_known: bool, axes: &[&str]) -> String {
     }
 }
 
+/// Imported facets and STEP text are immutable shared data. A matching
+/// pointer plus the placement/recipe is sufficient; a different source is a
+/// cache miss even if its bounds happen to match. Don't scan the whole mesh
+/// on every frame just to decide if the already turned part can be reused.
+fn same_print_recipe(a: &Body, b: &Body) -> bool {
+    match (a, b) {
+        (Body::ImportedMesh { block: ab, facets: af, placement: ap },
+         Body::ImportedMesh { block: bb, facets: bf, placement: bp }) =>
+            ab == bb && ap == bp && Arc::ptr_eq(af, bf),
+        (Body::Imported { block: ab, step: af, placement: ap, features: ar },
+         Body::Imported { block: bb, step: bf, placement: bp, features: br }) =>
+            ab == bb && ap == bp && ar == br && Arc::ptr_eq(af, bf),
+        _ => a == b,
+    }
+}
+
 impl PrintPrep {
     fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
-        self.tilt == tilt
-            && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+        if self.tilt != tilt { return false; }
+        let mut current = print_parts(doc, selected);
+        self.parts.iter().all(|(id, body)| {
+            current.next().is_some_and(|(now_id, now)| *id == now_id && same_print_recipe(body, now))
+        }) && current.next().is_none()
     }
 
     fn layout_bounds(&mut self, kernel: &OcctKernel) -> &LayoutBounds {
@@ -542,9 +561,9 @@ impl Panel {
 
     /// What the viewport draws in the 3D Print workspace: the shown parts
     /// tilted as they'll print. Outside it, unchanged.
-    pub fn displayed(&self, shown: Vec<(BodyId, Body)>, doc: &Document, selected: &[BodyId]) -> Vec<(BodyId, Body)> {
+    pub fn displayed(&mut self, shown: Vec<(BodyId, Body)>, doc: &Document, selected: &[BodyId]) -> Vec<(BodyId, Body)> {
         let tilt = self.active_tilt();
-        if tilt.iter().all(|t| t.abs() < 1e-9) {
+        if tilt.iter().all(|t| t.abs() < 1e-9) || shown.is_empty() {
             return shown;
         }
         // Use the same selected visible parts and pivot as print_set, not
@@ -553,8 +572,18 @@ impl Panel {
             return shown;
         };
         let ids: std::collections::HashSet<_> = print_parts(doc, selected).map(|(id, _)| id).collect();
+        self.refresh_prep(doc, selected);
+        let cached: std::collections::HashMap<_, _> = self.prep.as_ref().into_iter()
+            .flat_map(|prep| prep.parts.iter().zip(prep.set.bodies()))
+            .map(|((id, source), turned)| (*id, (source, turned))).collect();
         let turned: Result<Vec<_>, _> = shown.iter().map(|(id, body)| {
             if ids.contains(id) {
+                // A live inspector/modeling candidate may differ from the
+                // committed source despite the same ID. Keep turning it
+                // exactly as before, using the common committed pivot.
+                if let Some(&(source, turned)) = cached.get(id) {
+                    if same_print_recipe(source, body) { return Ok((*id, turned.clone())); }
+                }
                 body.moved(&motion).map(|b| (*id, b))
             } else {
                 Ok((*id, body.clone()))
@@ -2991,6 +3020,125 @@ mod tests {
         }
     }
 
+    /// A closed, consistently oriented dense cube, with exact matching
+    /// seams (integer coordinates). Exercises the real imported-mesh path.
+    fn dense_print_mesh(n: usize) -> Body {
+        let mut triangles = Vec::new();
+        for a in 0..3 {
+            for upper in [false, true] {
+                let b = (a + 1) % 3;
+                let c = (a + 2) % 3;
+                let point = |x: usize, y: usize| {
+                    let mut p = [0.; 3];
+                    p[a] = if upper { n as f32 } else { 0. };
+                    p[b] = x as f32;
+                    p[c] = y as f32;
+                    p
+                };
+                for x in 0..n {
+                    for y in 0..n {
+                        let p = point(x, y);
+                        let q = point(x + 1, y);
+                        let r = point(x + 1, y + 1);
+                        let t = point(x, y + 1);
+                        let pair = if upper { [[p, q, r], [p, r, t]] } else { [[p, r, q], [p, t, r]] };
+                        triangles.extend(pair);
+                    }
+                }
+            }
+        }
+        let body = Body::imported_mesh(triangles).unwrap();
+        if let Body::ImportedMesh { facets, .. } = &body {
+            assert_eq!(facets.triangles().len(), 12 * n * n);
+            assert!(facets.printable(), "fixture must be closed and oriented");
+        } else { unreachable!() }
+        body
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_warm_print_display_dense_closed_meshes() {
+        let mesh = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![
+            mesh.clone(),
+            mesh.moved(&cad_model::Motion::translation([120., 0., 0.])).unwrap(),
+            mesh.moved(&cad_model::Motion::translation([0., 120., 0.])).unwrap(),
+        ]);
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let mut panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        assert!(panel.refresh_prep(&doc, &[]));
+        let expected = panel.print_set(&doc, &[]).unwrap().bodies().to_vec();
+        for _ in 0..5 {
+            let actual = panel.displayed(shown.clone(), &doc, &[]);
+            assert_eq!(actual.iter().map(|(_, body)| body).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        }
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            let actual = std::hint::black_box(panel.displayed(std::hint::black_box(shown.clone()), &doc, &[]));
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            std::hint::black_box(actual);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("Warm print display CPU, 3 × 120000 closed triangles, tilt X27 Y43 Z15, 100 iterations: median {:.6} ms, p90 {:.6} ms", times[50], times[90]);
+    }
+
+    #[test]
+    fn cached_print_display_matches_export_and_exact_live_candidates() {
+        let source = dense_print_mesh(4);
+        let mut doc = Document::from_bodies(vec![
+            source.clone(), Body::new([20., 0., 0.], [10., 20., 5.]).unwrap(),
+            Body::new([40., 0., 5.], [3., 4., 5.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        let shown = |doc: &Document| doc.ids().zip(doc.bodies().iter().cloned()).collect::<Vec<_>>();
+        let chosen = &ids[..2];
+        let exported = panel.print_set(&doc, chosen).unwrap();
+        let original = shown(&doc);
+        let actual = panel.displayed(original.clone(), &doc, chosen);
+        assert_eq!(&actual[0].1, &exported.bodies()[0]);
+        assert_eq!(&actual[1].1, &exported.bodies()[1]);
+        assert_eq!(actual[2], original[2]);
+        let cached = panel.prep.as_ref().unwrap().set.bodies().as_ptr();
+        assert_eq!(panel.displayed(original.clone(), &doc, chosen), actual);
+        assert_eq!(panel.prep.as_ref().unwrap().set.bodies().as_ptr(), cached);
+        // Real draft geometry with a same-ID different placement must not
+        // borrow the committed transformed body; keep the committed pivot.
+        let mut draft = original.clone();
+        draft[0].1 = source.moved(&cad_model::Motion::translation([5., 0., 0.])).unwrap();
+        let pivot = tilt_motion(print_bodies(&doc, chosen), panel.tilt).unwrap();
+        let expected = draft[0].1.moved(&pivot).unwrap();
+        let drawn = panel.displayed(draft.clone(), &doc, chosen);
+        assert_eq!(drawn[0].1, expected);
+        assert_ne!(drawn[0].1, actual[0].1);
+        assert_eq!(drawn[1..], actual[1..]);
+        assert_eq!(panel.prep.as_ref().unwrap().set.bodies().as_ptr(), cached);
+        // Omitting a printed body's render entry (toolpath hiding) cannot
+        // change the original group pivot or reintroduce that body.
+        let subset = panel.displayed(vec![original[1].clone(), original[2].clone()], &doc, chosen);
+        assert_eq!(subset, actual[1..]);
+        // Same ID with a newly imported mesh, even a visually similar shape,
+        // must invalidate the cache instead of returning the old recipe.
+        doc.modify(ids[0], dense_print_mesh(5)).unwrap();
+        let history = doc.history_depth();
+        let now = panel.displayed(shown(&doc), &doc, chosen);
+        let exported = panel.print_set(&doc, chosen).unwrap();
+        assert_eq!(now[0].1, exported.bodies()[0]);
+        assert_eq!(now[1].1, exported.bodies()[1]);
+        assert_ne!(now[0].1, actual[0].1);
+        assert_eq!(doc.history_depth(), history);
+        // A live draft outside the valid rotated mesh placement domain
+        // still returns the entire unturned render set as before.
+        panel.tilt = [0., 0., 45.];
+        let mut unsupported = shown(&doc);
+        unsupported[0].1 = source.moved(&cad_model::Motion::translation([9e8, 9e8, 0.])).unwrap();
+        let motion = tilt_motion(print_bodies(&doc, chosen), panel.tilt).unwrap();
+        assert!(unsupported[0].1.moved(&motion).is_err());
+        assert_eq!(panel.displayed(unsupported.clone(), &doc, chosen), unsupported);
+        assert_eq!(doc.history_depth(), history);
+    }
+
     #[test]
     fn tilt_is_for_printing_only_and_never_changes_the_model() {
         let kernel = OcctKernel::default();
@@ -3023,7 +3171,7 @@ mod tests {
         ]);
         let ids: Vec<_> = doc.ids().collect();
         let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let selected = &ids[1..];
         let set = panel.print_set(&doc, selected).unwrap();
         let drawn = panel.displayed(shown.clone(), &doc, selected);
