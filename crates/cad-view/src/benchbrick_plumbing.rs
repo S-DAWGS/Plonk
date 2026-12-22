@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 const DOSE_ML: u32 = 300;
+const MAX_SETUP_ML: u32 = 10_000;
 const CHUNK_ML: u32 = 10;
 const HOLD_TICKS: u32 = 6;
 const TICK: Duration = Duration::from_millis(100);
@@ -94,27 +95,78 @@ impl Content {
     }
 }
 
+/// Illustrative water-only scenario settings. Applied as a fresh simulation
+/// so a run never changes its dose, capacity or hold-up halfway through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Setup {
+    dose: u32,
+    hold_up: u32,
+    initial: [u32; 5],
+    max: [u32; 5],
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            dose: DOSE_ML,
+            hold_up: 5,
+            initial: [400, 400, 900, 0, 0],
+            max: [500, 500, 1000, 350, 1000],
+        }
+    }
+}
+
+impl Setup {
+    fn validate(self) -> Result<(), &'static str> {
+        if !(1..=MAX_SETUP_ML).contains(&self.dose) {
+            return Err("Enter a fill/rinse dose between 1 and 10,000 mL.");
+        }
+        if self.max.iter().any(|cap| !(1..=MAX_SETUP_ML).contains(cap)) {
+            return Err("Every vessel capacity must be between 1 and 10,000 mL.");
+        }
+        if self.initial[Tank.id()] != 0 {
+            return Err("A custom run must start with an empty shared tank.");
+        }
+        if self.initial.iter().zip(self.max).any(|(&ml, cap)| ml > cap) {
+            return Err("A starting amount exceeds its vessel capacity.");
+        }
+        if self.hold_up > self.dose || self.hold_up > self.max[Tank.id()] {
+            return Err("Tank hold-up cannot exceed the dose or tank capacity.");
+        }
+        // A dose larger than an available stock/capacity is a useful fault
+        // scenario, and is diagnosed by the actual cycle, not rejected here.
+        Ok(())
+    }
+
+    fn start(self) -> Result<Sim, &'static str> {
+        self.validate()?;
+        Ok(Sim {
+            ml: self.initial,
+            max: self.max,
+            action: 0,
+            moved: 0,
+            content: Content::Empty,
+            dose: self.dose,
+            hold_up: self.hold_up,
+            fault: None,
+        })
+    }
+}
+
 struct Sim {
     ml: [u32; 5],
     max: [u32; 5],
     action: usize,
     moved: u32,
     content: Content,
+    dose: u32,
     hold_up: u32,
     fault: Option<&'static str>,
 }
 
 impl Default for Sim {
     fn default() -> Self {
-        Self {
-            ml: [400, 400, 900, 0, 0],
-            max: [500, 500, 1000, 350, 1000],
-            action: 0,
-            moved: 0,
-            content: Content::Empty,
-            hold_up: 5,
-            fault: None,
-        }
+        Setup::default().start().expect("valid baseline amounts")
     }
 }
 
@@ -144,16 +196,16 @@ impl Sim {
                 if tank > 0 && self.content != incoming {
                     return Err("Different liquid remains in the tank. This loop cannot fill.");
                 }
-                if self.moved == 0 && DOSE_ML > self.max[Tank.id()].saturating_sub(tank) {
+                if self.moved == 0 && self.dose > self.max[Tank.id()].saturating_sub(tank) {
                     return Err("Planned dose won't fit in the tank.");
                 }
-                (DOSE_ML - self.moved).min(CHUNK_ML)
+                (self.dose - self.moved).min(CHUNK_ML)
             }
             Rinse => {
-                if self.moved == 0 && DOSE_ML > self.max[Tank.id()].saturating_sub(tank) {
+                if self.moved == 0 && self.dose > self.max[Tank.id()].saturating_sub(tank) {
                     return Err("Planned rinse won't fit in the tank.");
                 }
-                (DOSE_ML - self.moved).min(CHUNK_ML)
+                (self.dose - self.moved).min(CHUNK_ML)
             }
             Return(v) => {
                 if tank > 0 && self.content != Content::loop_content(v) {
@@ -192,7 +244,7 @@ impl Sim {
         }
         self.moved += amount;
         let completed = match action {
-            Fill(_) | Rinse => self.moved >= DOSE_ML,
+            Fill(_) | Rinse => self.moved >= self.dose,
             Return(_) => self.ml[Tank.id()] <= self.hold_up,
             Drain => self.ml[Tank.id()] == 0,
             Hold => false,
@@ -204,21 +256,23 @@ impl Sim {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Scenario {
     #[default]
     Baseline,
     SmallTank,
     LowStock,
     WrongResidue,
+    Custom,
 }
 
 impl Scenario {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Baseline,
         Self::SmallTank,
         Self::LowStock,
         Self::WrongResidue,
+        Self::Custom,
     ];
 
     fn label(self) -> &'static str {
@@ -227,10 +281,12 @@ impl Scenario {
             Self::SmallTank => "Undersized tank",
             Self::LowStock => "Nearly empty stock",
             Self::WrongResidue => "Wrong liquid left in tank",
+            Self::Custom => "Custom water run",
         }
     }
 
-    fn initial(self) -> Sim {
+    fn initial(self, custom: Setup) -> Result<Sim, &'static str> {
+        if self == Self::Custom { return custom.start(); }
         let mut sim = Sim::default();
         match self {
             Self::Baseline => {}
@@ -240,8 +296,9 @@ impl Scenario {
                 sim.ml[Tank.id()] = 5;
                 sim.content = Content::Blix;
             }
+            Self::Custom => unreachable!(),
         }
-        sim
+        Ok(sim)
     }
 }
 
@@ -252,13 +309,75 @@ pub struct Panel {
     timer: Option<Instant>,
     sim: Sim,
     scenario: Scenario,
+    /// Pending user values and the validated values used by the current run.
+    custom: Setup,
+    applied_custom: Setup,
 }
 
 impl Panel {
     fn reset(&mut self) {
-        self.sim = self.scenario.initial();
+        self.sim = self.scenario.initial(self.applied_custom).expect("only validated amounts are applied");
         self.playing = false;
         self.timer = None;
+    }
+
+    fn apply_custom(&mut self) -> Result<(), &'static str> {
+        if self.playing || self.scenario != Scenario::Custom {
+            return Err("Choose the custom water run and pause before applying amounts.");
+        }
+        let sim = self.custom.start()?;
+        self.applied_custom = self.custom;
+        self.sim = sim;
+        self.timer = None;
+        Ok(())
+    }
+
+    fn pending_custom(&self) -> bool {
+        self.scenario == Scenario::Custom && self.custom != self.applied_custom
+    }
+
+    fn custom_controls(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.playing, |ui| {
+            ui.strong("Custom amounts (mL)");
+            ui.horizontal(|ui| {
+                ui.label("Fill/rinse dose");
+                ui.add(egui::DragValue::new(&mut self.custom.dose).speed(1.).clamp_range(1..=MAX_SETUP_ML).suffix(" mL"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Hold-up after stock return");
+                ui.add(egui::DragValue::new(&mut self.custom.hold_up).speed(1.).clamp_range(0..=MAX_SETUP_ML).suffix(" mL"));
+            });
+            egui::Grid::new("benchbrick-custom-amounts").num_columns(3).show(ui, |ui| {
+                ui.label("Vessel");
+                ui.strong("Start");
+                ui.strong("Capacity");
+                ui.end_row();
+                for vessel in Vessel::ALL {
+                    ui.label(vessel.label());
+                    let i = vessel.id();
+                    if vessel == Tank {
+                        ui.label("0 (empty)");
+                    } else {
+                        ui.add(egui::DragValue::new(&mut self.custom.initial[i]).speed(1.).clamp_range(0..=MAX_SETUP_ML));
+                    }
+                    ui.add(egui::DragValue::new(&mut self.custom.max[i]).speed(1.).clamp_range(1..=MAX_SETUP_ML));
+                    ui.end_row();
+                }
+            });
+        });
+        let valid = self.custom.validate();
+        if let Err(error) = valid { ui.colored_label(ui.visuals().error_fg_color, error); }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.playing && valid.is_ok(), egui::Button::new("Apply amounts / reset run")).clicked() {
+                let _ = self.apply_custom();
+            }
+            if ui.add_enabled(!self.playing && self.pending_custom(), egui::Button::new("Revert amounts")).clicked() {
+                self.custom = self.applied_custom;
+            }
+        });
+        if self.pending_custom() {
+            ui.weak("Amounts not applied. Apply them to start a fresh water run, or revert to the active setup.");
+        }
     }
 
     pub fn next_tick(&self) -> Option<Instant> {
@@ -305,16 +424,21 @@ impl Panel {
         if previous != self.scenario {
             self.reset();
         }
+        if self.scenario == Scenario::Custom {
+            self.custom_controls(ui);
+            ui.separator();
+        }
 
         ui.horizontal(|ui| {
             let ready = self.sim.current().is_some() && self.sim.fault.is_none();
+            let pending = self.pending_custom();
             let play = if self.playing { "Pause" } else { "Play" };
-            if ui.add_enabled(ready, egui::Button::new(play)).clicked() {
+            if ui.add_enabled(ready && (!pending || self.playing), egui::Button::new(play)).clicked() {
                 self.playing = !self.playing;
                 self.timer = Some(Instant::now());
             }
             if ui
-                .add_enabled(ready && !self.playing, egui::Button::new("Step"))
+                .add_enabled(ready && !self.playing && !pending, egui::Button::new("Step"))
                 .clicked()
             {
                 self.sim.tick();
@@ -326,6 +450,7 @@ impl Panel {
         ui.separator();
         let text = self.sim.current().map_or("Cycle complete", Action::label);
         ui.heading(text);
+        ui.small(format!("Active water-model dose: {} mL · hold-up: {} mL", self.sim.dose, self.sim.hold_up));
         if let Some(action) = self.sim.current() {
             ui.label(format!(
                 "Stage {} of {}   ·   {} {}",
@@ -384,6 +509,157 @@ mod tests {
     use super::*;
 
     #[test]
+    fn benchbrick_custom_water_run_is_available_in_actual_panel() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 900.))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.draw(ui)); })
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        let click = |panel: &mut Panel, label: &str| {
+            let out = frame(panel, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing {label}"));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(panel, vec![press(false)])
+        };
+        frame(&mut panel, vec![]);
+        click(&mut panel, "Baseline water run");
+        let popup = frame(&mut panel, vec![]);
+        assert!(popup.shapes.iter().any(|s| find(&s.shape, "Custom water run").is_some()),
+            "no custom bottle/tank amount scenario");
+        click(&mut panel, "Custom water run");
+        assert_eq!(panel.scenario, Scenario::Custom);
+        panel.custom = custom_setup();
+        let before = (panel.sim.ml, panel.sim.max, panel.sim.dose, panel.sim.hold_up, panel.sim.action);
+        frame(&mut panel, vec![]);
+        assert_eq!((panel.sim.ml, panel.sim.max, panel.sim.dose, panel.sim.hold_up, panel.sim.action), before);
+        // Pending values are not silently used in a running demonstration.
+        click(&mut panel, "Step");
+        assert_eq!(panel.sim.moved, 0);
+        click(&mut panel, "Apply amounts / reset run");
+        assert_eq!(panel.sim.dose, 250);
+        assert_eq!(panel.sim.hold_up, 7);
+        assert_eq!(panel.sim.ml, panel.custom.initial);
+        assert_eq!(panel.sim.max, panel.custom.max);
+        assert!(!panel.pending_custom());
+        click(&mut panel, "Step");
+        assert_eq!(panel.sim.moved, 10);
+        assert_eq!(panel.sim.ml[Tank.id()], 10);
+        let before = panel.sim.ml;
+        panel.custom.initial[Dev.id()] = 999; // invalid compared with 400 capacity.
+        assert!(panel.pending_custom());
+        click(&mut panel, "Apply amounts / reset run");
+        assert_eq!(panel.sim.ml, before);
+        assert_eq!(panel.sim.moved, 10);
+        assert_eq!(panel.sim.dose, 250);
+        click(&mut panel, "Revert amounts");
+        assert!(!panel.pending_custom());
+        assert_eq!(panel.sim.ml, before);
+        click(&mut panel, "Reset");
+        assert_eq!(panel.sim.ml, custom_setup().initial);
+        assert_eq!(panel.sim.moved, 0);
+        assert_eq!(panel.sim.dose, 250);
+    }
+
+    fn custom_setup() -> Setup {
+        Setup {
+            dose: 250,
+            hold_up: 7,
+            initial: [320, 320, 600, 0, 0],
+            max: [400, 400, 700, 300, 600],
+        }
+    }
+
+    #[test]
+    fn benchbrick_custom_water_run_conserves_amounts_and_flags_real_shortages() {
+        fn run(s: &mut Sim) {
+            let total: u32 = s.ml.iter().sum();
+            for _ in 0..1000 {
+                s.tick();
+                assert_eq!(s.ml.iter().sum::<u32>(), total);
+                assert!(s.ml.iter().zip(s.max).all(|(&m, cap)| m <= cap));
+                if s.fault.is_some() || s.current().is_none() { return; }
+            }
+            panic!("water-model cycle did not finish");
+        }
+        let mut s = custom_setup().start().unwrap();
+        run(&mut s);
+        assert_eq!(s.fault, None);
+        assert_eq!(s.current(), None);
+        assert_eq!(s.ml, [313,313,100,0,514]);
+        assert_eq!(s.content, Content::Empty);
+        // Smaller than the initial dose, enough for fill but not the rinse
+        // after hold-up, low stock/rinse, and too-small waste: all are real
+        // simulation faults, not rejected setup values or lost water.
+        for (change, expected) in [
+            (0, "Planned dose won't fit in the tank."),
+            (1, "Planned rinse won't fit in the tank."),
+            (2, "Source is empty or below the volume needed to pump."),
+            (3, "Source is empty or below the volume needed to pump."),
+            (4, "Destination would overflow. Transfer blocked."),
+        ] {
+            let mut setup = custom_setup();
+            match change {
+                0 => setup.max[Tank.id()] = 240,
+                1 => setup.max[Tank.id()] = 250,
+                2 => setup.initial[Dev.id()] = 5,
+                3 => setup.initial[Water.id()] = 100,
+                4 => setup.max[Waste.id()] = 500,
+                _ => unreachable!(),
+            }
+            let mut s = setup.start().unwrap();
+            run(&mut s);
+            assert_eq!(s.fault, Some(expected));
+        }
+    }
+
+    #[test]
+    fn benchbrick_custom_setup_rejects_invalid_amounts_and_cannot_change_active_run() {
+        let good = custom_setup();
+        for invalid in [
+            Setup { dose: 0, ..good },
+            Setup { dose: MAX_SETUP_ML + 1, ..good },
+            Setup { max: [0,400,700,300,600], ..good },
+            Setup { initial: [401,320,600,0,0], ..good },
+            Setup { initial: [320,320,600,1,0], ..good },
+            Setup { hold_up: 251, ..good },
+        ] {
+            assert!(invalid.start().is_err());
+            let mut p = Panel { open: true, scenario: Scenario::Custom, custom: invalid, ..Panel::default() };
+            let before = (p.sim.ml, p.sim.dose, p.applied_custom);
+            assert!(p.apply_custom().is_err());
+            assert_eq!((p.sim.ml, p.sim.dose, p.applied_custom), before);
+        }
+        let mut p = Panel { open: true, scenario: Scenario::Custom, custom: good, ..Panel::default() };
+        p.apply_custom().unwrap();
+        p.sim.tick();
+        let before = p.sim.ml;
+        p.playing = true;
+        p.custom.dose = 200;
+        assert!(p.apply_custom().is_err());
+        assert_eq!(p.sim.ml, before);
+        assert_eq!(p.sim.dose, 250);
+        assert_eq!(p.applied_custom.dose, 250);
+        p.sim.tick();
+        assert_eq!(p.sim.moved, 20);
+        p.playing = false;
+        p.apply_custom().unwrap();
+        assert_eq!(p.sim.dose, 200);
+        assert_eq!(p.sim.moved, 0);
+        assert_eq!(p.sim.ml, good.initial);
+    }
+
+    #[test]
     fn benchbrick_cycle_keeps_separate_stock_and_conserves_water() {
         let mut s = Sim::default();
         let initial: u32 = s.ml.iter().sum();
@@ -423,8 +699,9 @@ mod tests {
                 open: true,
                 playing: true,
                 timer: Some(now),
-                sim: scenario.initial(),
+                sim: scenario.initial(Setup::default()).unwrap(),
                 scenario,
+                ..Panel::default()
             };
             assert_eq!(p.next_tick(), Some(now + TICK));
             let before = p.sim.ml;
