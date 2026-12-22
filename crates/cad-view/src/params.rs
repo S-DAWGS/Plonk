@@ -461,53 +461,65 @@ pub fn parse(text: &str) -> Option<f64> {
     VALUES.with(|v| eval(text, &v.borrow()))
 }
 
+// A pasted number-box expression should never consume an unbounded amount
+// of memory or recurse until the UI thread runs out of stack.
+const MAX_EXPRESSION_TOKENS: usize = 4096;
+const MAX_EXPRESSION_DEPTH: usize = 64;
+
+fn finite(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
 /// Work out a sum like `(40 - wall) / 2` with + − × ÷, brackets and names.
 pub fn eval(text: &str, values: &[(String, f64)]) -> Option<f64> {
-    let tokens: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let tokens: Vec<char> = text.chars().filter(|c| !c.is_whitespace())
+        .take(MAX_EXPRESSION_TOKENS + 1).collect();
+    if tokens.len() > MAX_EXPRESSION_TOKENS { return None; }
     let mut at = 0;
-    let v = sum(&tokens, &mut at, values)?;
+    let v = sum(&tokens, &mut at, values, 0)?;
     (at == tokens.len() && v.is_finite()).then_some(v)
 }
 
-fn sum(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
-    let mut v = product(t, at, values)?;
+fn sum(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    let mut v = product(t, at, values, depth)?;
     while let Some(&op) = t.get(*at) {
-        if op != '+' && op != '-' {
+        if !matches!(op, '+' | '-' | '−') {
             break;
         }
         *at += 1;
-        let r = product(t, at, values)?;
-        v = if op == '+' { v + r } else { v - r };
+        let r = product(t, at, values, depth)?;
+        v = finite(if op == '+' { v + r } else { v - r })?;
     }
     Some(v)
 }
 
-fn product(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
-    let mut v = unary(t, at, values)?;
+fn product(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    let mut v = unary(t, at, values, depth)?;
     while let Some(&op) = t.get(*at) {
         if !matches!(op, '*' | '/' | '×' | '÷') {
             break;
         }
         *at += 1;
-        let r = unary(t, at, values)?;
-        v = if matches!(op, '*' | '×') { v * r } else { v / r };
+        let r = unary(t, at, values, depth)?;
+        v = finite(if matches!(op, '*' | '×') { v * r } else { v / r })?;
     }
     Some(v)
 }
 
-fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
+fn unary(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    if depth > MAX_EXPRESSION_DEPTH { return None; }
     match t.get(*at)? {
         '-' | '−' => {
             *at += 1;
-            Some(-unary(t, at, values)?)
+            Some(-unary(t, at, values, depth + 1)?)
         }
         '+' => {
             *at += 1;
-            unary(t, at, values)
+            unary(t, at, values, depth + 1)
         }
         '(' => {
             *at += 1;
-            let v = sum(t, at, values)?;
+            let v = sum(t, at, values, depth + 1)?;
             (t.get(*at) == Some(&')')).then(|| *at += 1)?;
             Some(v)
         }
@@ -516,7 +528,7 @@ fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
             while t.get(*at).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
                 *at += 1;
             }
-            t[start..*at].iter().collect::<String>().parse().ok()
+            t[start..*at].iter().collect::<String>().parse().ok().and_then(finite)
         }
         c if c.is_ascii_alphabetic() || *c == '_' => {
             let start = *at;
@@ -524,7 +536,7 @@ fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
                 *at += 1;
             }
             let name: String = t[start..*at].iter().collect();
-            values.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+            values.iter().find(|(n, _)| *n == name).and_then(|(_, v)| finite(*v))
         }
         _ => None,
     }
@@ -874,6 +886,29 @@ mod tests {
         assert_eq!(eval("nope", &v), None);
         assert_eq!(eval("2 +", &v), None);
         assert_eq!(eval("1/0", &v), None);
+    }
+
+    #[test]
+    fn number_boxes_reject_invalid_intermediate_values_and_accept_math_symbols() {
+        let values = [("wall".to_owned(), 2.), ("huge".to_owned(), f64::MAX),
+            ("broken".to_owned(), f64::INFINITY)];
+        assert_eq!(eval("(40 − wall) ÷ 2 × 3", &values), Some(57.));
+        assert_eq!(eval("1/(1/0)", &values), None);
+        assert_eq!(eval("1/(huge*huge)", &values), None);
+        assert_eq!(eval("1/broken", &values), None);
+        assert_eq!(parse("(40 − 2) ÷ 2 mm"), Some(19.));
+        assert_eq!(parse("1/(1/0) mm"), None);
+    }
+
+    #[test]
+    fn deeply_nested_and_oversized_number_box_expressions_are_refused() {
+        let nested = |n: usize| format!("{}2{}", "(".repeat(n), ")".repeat(n));
+        assert_eq!(eval(&nested(MAX_EXPRESSION_DEPTH), &[]), Some(2.));
+        assert_eq!(eval(&nested(MAX_EXPRESSION_DEPTH + 1), &[]), None);
+        assert_eq!(eval(&format!("{}2", "-".repeat(MAX_EXPRESSION_DEPTH + 1)), &[]), None);
+        let long_sum = format!("{}1", "1+".repeat(MAX_EXPRESSION_TOKENS));
+        assert_eq!(eval(&long_sum, &[]), None);
+        assert_eq!(eval("2 + (3 * -(4 - 5))", &[]), Some(5.));
     }
 
     #[test]
