@@ -344,6 +344,35 @@ mod tests {
     }
 
     #[test]
+    fn a_knurled_knob_with_a_hole_exports_as_a_closed_solid() {
+        let kernel = crate::test_engine::kernel();
+        let profile = cad_model::Profile {
+            curves: vec![cad_model::Curve::Circle {
+                centre: [0.; 3],
+                normal: [0., 0., 1.],
+                radius: 10.,
+            }],
+            normal: [0., 0., 1.],
+        };
+        let knob = Body::extrude_profile(profile, 12.)
+            .unwrap()
+        .with_feature(cad_model::Feature::Hole {
+            centre: [0., 0., 12.],
+            direction: [0., 0., -1.],
+            diameter: 6.,
+        })
+        .unwrap();
+        for pattern in Pattern::ALL {
+            let mut doc = Document::from_bodies(vec![knob.clone()]);
+            let id = doc.id_at(0).unwrap();
+            doc.set_texture(id, Some(Texture::preset(pattern)));
+            let (_, check) = cad_io::prepare_stl(&doc, &kernel)
+                .unwrap_or_else(|error| panic!("{pattern:?}: {error}"));
+            assert!(check.closed && check.oriented, "{pattern:?}");
+        }
+    }
+
+    #[test]
     fn the_preview_is_skipped_when_too_fine() {
         let mesh = BoxKernel.tessellate(&Body::new([0.; 3], [200.; 3]).unwrap());
         let fine = Texture {
