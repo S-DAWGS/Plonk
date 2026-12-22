@@ -2530,10 +2530,12 @@ mod tests {
             let ids: Vec<_> = doc.ids().collect();
             let before = (doc.bodies().to_vec(), doc.history_depth());
             let mut panel = Panel {
-                workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+                workspace: true, bed: Bed::KobraS1,
                 external_density_g_cm3: Some(0.90), external_spool_sgd: Some(3.75),
                 ..Panel::default()
             };
+            assert!(!panel.direct_slicing_available());
+            let initial_3mf = cad_io::write_3mf(&panel.print_set(&doc, &ids[..4]).unwrap(), &kernel).unwrap().bytes;
             let known = &ids[..4];
             let expected = [1600., 1600. - 32. * std::f64::consts::PI, 7000., 125.];
             let total: f64 = expected.iter().sum();
@@ -2551,6 +2553,7 @@ mod tests {
             assert!(panel.part_list_csv(&doc, known, &kernel).contains(",1600.000000,2.032000,0.007620,1.270000,3.750000"));
             assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr(), pointer);
             panel.external_density_g_cm3 = Some(0.90);
+            assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, known).unwrap(), &kernel).unwrap().bytes, initial_3mf);
             panel.tilt = [27., 43., 15.];
             for (row, wanted) in panel.part_layout(&doc, known, &kernel).iter().zip(expected) {
                 assert!((row.volume_mm3.unwrap() - wanted).abs() < 1e-6, "{engine:?}: rigid volume changed: {row:?}");
