@@ -946,7 +946,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 inspector.toggle_body(&doc, body);
                             }
                         } else {
-                            let ids = modeling::bodies_in_box(a, b, view, &doc, &kernel);
+                            let ids = modeling::bodies_in_box(a, b, &displayed, &doc);
                             inspector.add_bodies(&doc, &ids);
                         }
                     }

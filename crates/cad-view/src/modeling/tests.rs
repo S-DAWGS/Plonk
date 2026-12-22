@@ -1291,8 +1291,63 @@ fn perspective_pan_section_and_box_select() {
         [a[0].min(b[0]), a[1].min(b[1])],
         [a[0].max(b[0]), a[1].max(b[1])],
     );
-    let picked = bodies_in_box(lo, hi, flat, &doc, &kernel);
+    let displayed = project_bodies(doc.ids().zip(doc.bodies()), &kernel, flat, None);
+    let picked = bodies_in_box(lo, hi, &displayed, &doc);
     assert_eq!(picked, vec![doc.ids().next().unwrap()]);
+}
+
+#[test]
+fn box_select_follows_pose_and_cutaway_in_gpu_and_xray() {
+    let kernel = OcctKernel::default();
+    let mut doc = Document::from_bodies(vec![
+        Body::new([0.; 3], [8.; 3]).unwrap(),
+        Body::new([-20., 0., 0.], [8.; 3]).unwrap(),
+    ]);
+    let moving = doc.id_at(0).unwrap();
+    let fixed = doc.id_at(1).unwrap();
+    let camera = Camera {
+        yaw: 0.,
+        pitch: std::f32::consts::FRAC_PI_2,
+        focus: Some(([0.; 3], 50.)),
+        ..Camera::default()
+    };
+    let flat = View::new(doc.bodies(), &camera, 1.);
+    let posed = flat.posed(glam::DMat3::IDENTITY, glam::DVec3::X * 20.);
+    let box_near = |view, world| {
+        let [x, y] = cursor(view, world);
+        ([x - 0.01, y - 0.01], [x + 0.01, y + 0.01])
+    };
+    let (old_lo, old_hi) = box_near(flat, [0.; 3]);
+    let (new_lo, new_hi) = box_near(posed, [0.; 3]);
+    let (fixed_lo, fixed_hi) = box_near(flat, [-20., 0., 0.]);
+    let mut shown = camera::project_scene(
+        doc.ids().zip(doc.bodies()), &kernel,
+        |id| if id == moving { posed } else { flat }, &[], None,
+    );
+    for cpu in [false, true] {
+        if cpu { shown.move_to_cpu(|_| true); }
+        assert!(bodies_in_box(old_lo, old_hi, &shown, &doc).is_empty());
+        assert_eq!(bodies_in_box(new_hi, new_lo, &shown, &doc), vec![moving]);
+        assert_eq!(bodies_in_box(fixed_lo, fixed_hi, &shown, &doc), vec![fixed]);
+        doc.layer_mut(0).unwrap().locked = true;
+        assert!(bodies_in_box(new_lo, new_hi, &shown, &doc).is_empty());
+        doc.layer_mut(0).unwrap().locked = false;
+        doc.layer_mut(0).unwrap().visible = false;
+        assert!(bodies_in_box(new_lo, new_hi, &shown, &doc).is_empty());
+        doc.layer_mut(0).unwrap().visible = true;
+    }
+
+    // A real section cut removes the far-right body entirely. Its document
+    // recipe still exists, and must not leak back into selection.
+    let cut = sectioned(doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+        0, Some(-8.), false, &kernel);
+    assert_eq!(cut.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![fixed]);
+    let mut shown = project_bodies(cut.iter().map(|(id, body)| (*id, body)), &kernel, flat, None);
+    for cpu in [false, true] {
+        if cpu { shown.move_to_cpu(|_| true); }
+        assert!(bodies_in_box(old_lo, old_hi, &shown, &doc).is_empty());
+        assert_eq!(bodies_in_box(fixed_lo, fixed_hi, &shown, &doc), vec![fixed]);
+    }
 }
 
 #[test]

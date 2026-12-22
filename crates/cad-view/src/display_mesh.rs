@@ -154,6 +154,12 @@ impl DisplayMesh {
         self.triangles.len()
     }
 
+    /// Test the actual cached mesh at its displayed pose, without tessellating
+    /// the document again just because the user drew a selection box.
+    pub fn has_projected_vertex(&self, view: View, inside: impl Fn([f32; 3]) -> bool) -> bool {
+        self.points.iter().any(|p| inside(view.project(p.to_array())))
+    }
+
     /// The model edges as dark lines for this frame's camera.
     pub fn edge_lines(&self, view: View, out: &mut Vec<Line>) {
         out.extend(self.model_edges.iter().map(|&[a, b]| Line {

@@ -2855,28 +2855,16 @@ pub fn sectioned(
         .collect()
 }
 
-/// Bodies with any part inside the screen box from `a` to `b` (clip coordinates).
+/// Bodies with a displayed vertex inside the screen box. Retain document
+/// order and do not select a body that was hidden, locked or deleted since drawing.
 pub fn bodies_in_box(
     a: [f32; 2],
     b: [f32; 2],
-    view: View,
+    displayed: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
 ) -> Vec<BodyId> {
-    let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
-    let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let hits = displayed.bodies_in_box(a, b);
     doc.ids()
-        .zip(doc.bodies())
-        .filter(|(id, _)| doc.is_body_shown(*id) && !doc.is_body_locked(*id))
-        .filter(|(_, body)| {
-            let evaluated = kernel.evaluate(body);
-            evaluated.as_ref().as_ref().is_ok_and(|e| {
-                e.mesh.mesh.vertices.iter().any(|p| {
-                    let [x, y, _] = view.project(*p);
-                    (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
-                })
-            })
-        })
-        .map(|(id, _)| id)
+        .filter(|id| hits.contains(id) && doc.is_body_shown(*id) && !doc.is_body_locked(*id))
         .collect()
 }

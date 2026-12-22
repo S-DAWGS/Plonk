@@ -154,6 +154,32 @@ impl Projection {
         }
     }
 
+    /// Bodies with any displayed vertex inside a clip-space selection box.
+    /// Include both GPU meshes (with their individual poses) and the screen-space
+    /// triangles used by X-ray and simulation. Overlay lines are not bodies.
+    pub fn bodies_in_box(&self, a: [f32; 2], b: [f32; 2]) -> std::collections::HashSet<BodyId> {
+        let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
+        let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+        let inside = |[x, y, depth]: [f32; 3]| {
+            (x0..=x1).contains(&x) && (y0..=y1).contains(&y) && (0. ..1.).contains(&depth)
+        };
+        let mut hits = std::collections::HashSet::new();
+        for body in &self.bodies {
+            if !self.locked.contains(&body.id) && body.mesh.has_projected_vertex(body.view, inside) {
+                hits.insert(body.id);
+            }
+        }
+        for (&(id, _), triangle) in self.owners.iter().zip(self.vertices.chunks_exact(3)) {
+            if !hits.contains(&id)
+                && !self.locked.contains(&id)
+                && triangle.iter().any(|&[x, y, depth, ..]| inside([x, y, depth]))
+            {
+                hits.insert(id);
+            }
+        }
+        hits
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.vertices.len() / 3
             + self
