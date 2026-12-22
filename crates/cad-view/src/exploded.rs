@@ -5,10 +5,31 @@ use cad_model::{Body, BodyId};
 use glam::{DMat3, DVec3};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Direction {
+    #[default]
+    Radial,
+    X,
+    Y,
+    Z,
+}
+
+impl Direction {
+    fn axis(self) -> Option<usize> {
+        match self {
+            Self::Radial => None,
+            Self::X => Some(0),
+            Self::Y => Some(1),
+            Self::Z => Some(2),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Preview {
     pub open: bool,
     amount: f64,
+    direction: Direction,
     geometry_unavailable: bool,
 }
 
@@ -37,10 +58,19 @@ impl Preview {
                 ui.label("Preview only. The model stays assembled.");
                 ui.weak("Spacing is approximate; collisions are not checked.");
                 if self.geometry_unavailable && self.active(shown) {
-                    ui.label("Could not evaluate one or more shown bodies; preview remains assembled.");
+                    ui.label("Could not lay out all shown geometry; preview remains assembled.");
                 }
                 if shown < 2 {
                     ui.label("Show at least two separate bodies.");
+                }
+                ui.label("Spread direction");
+                ui.horizontal_wrapped(|ui| {
+                    for (direction, label) in [(Direction::Radial, "Radial"), (Direction::X, "X axis"), (Direction::Y, "Y axis"), (Direction::Z, "Z axis")] {
+                        ui.selectable_value(&mut self.direction, direction, label);
+                    }
+                });
+                if self.direction != Direction::Radial {
+                    ui.weak("Full spread separates the bounds along this axis. This does not check an assembly path.");
                 }
                 ui.add_enabled(
                     shown >= 2,
@@ -77,7 +107,12 @@ impl Preview {
             self.geometry_unavailable = true;
             return Layout::default();
         };
-        Layout::new(parts.into_iter(), self.amount)
+        let layout = match self.direction.axis() {
+            Some(axis) => Layout::along_axis(parts, self.amount, axis),
+            None => Layout::new(parts.into_iter(), self.amount),
+        };
+        self.geometry_unavailable = layout.bounds.is_none();
+        layout
     }
 }
 
@@ -152,6 +187,49 @@ impl<Id: Copy + Eq + std::hash::Hash> Layout<Id> {
             offsets,
             bounds: Some(outer),
         }
+    }
+
+    /// A single-axis view: sort by actual centre, retaining the document's
+    /// order for equal centres. Build a full spread with a modest gap between
+    /// projected intervals, then interpolate every offset by the slider.
+    /// This is not a collision-checked removal path through the assembly.
+    fn along_axis(mut parts: Vec<(Id, DVec3, DVec3)>, amount: f64, axis: usize) -> Self {
+        if parts.len() < 2 || !(amount > 0. && amount.is_finite()) || axis >= 3 {
+            return Self::default();
+        }
+        let (low, high) = parts.iter().fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(low, high), (_, a, b)| (low.min(*a), high.max(*b)),
+        );
+        let span = high[axis] - low[axis];
+        if !span.is_finite() || span < 0. {
+            return Self::default();
+        }
+        let gap = (span * 0.07).clamp(1., 20.);
+        let centre = |p: &(Id, DVec3, DVec3)| p.1[axis] * 0.5 + p.2[axis] * 0.5;
+        parts.sort_by(|a, b| centre(a).partial_cmp(&centre(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut shifts = vec![0.; parts.len()];
+        for i in 1..parts.len() {
+            let overlap = (parts[i - 1].2[axis] - parts[i].1[axis]).max(0.);
+            shifts[i] = shifts[i - 1] + overlap + gap;
+            if !shifts[i].is_finite() {
+                return Self::default();
+            }
+        }
+        let middle = 0.5 * shifts.last().unwrap();
+        let mut outer = (low, high);
+        let mut offsets = HashMap::with_capacity(parts.len());
+        for ((id, a, b), shift) in parts.into_iter().zip(shifts) {
+            let mut offset = DVec3::ZERO;
+            offset[axis] = (shift - middle) * amount.min(1.);
+            if !offset.is_finite() || !(a + offset).is_finite() || !(b + offset).is_finite() {
+                return Self::default();
+            }
+            outer.0 = outer.0.min(a + offset);
+            outer.1 = outer.1.max(b + offset);
+            offsets.insert(id, offset);
+        }
+        Self { offsets, bounds: Some(outer) }
     }
 
     pub fn fit(&self, view: View) -> View {
@@ -364,6 +442,117 @@ mod tests {
             assert!(!p.geometry_unavailable());
         }
         assert_eq!(doc.history_depth(), 0);
+    }
+
+    #[test]
+    fn axial_explosion_fully_separates_real_gridhaus_drawer_without_editing_it() {
+        use crate::{camera::{self, Camera}, template_meshes::{self, TemplateMeshes}};
+        use cad_occt::OcctKernel;
+        use cad_plop::{Engine, Shown};
+        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/gridhaus-drawer.cadscene"));
+        for engine in [Engine::Occt, Engine::Plop] {
+            let (doc, prepared) = template_meshes::prepare_scene(path, engine).unwrap();
+            let before = (doc.bodies().to_vec(), doc.history_depth(), doc.params().to_vec());
+            assert_eq!(doc.bodies().len(), 2);
+            let mut cache = TemplateMeshes::default();
+            cache.install(prepared);
+            let kernel = OcctKernel::with_engine(engine);
+            let provider = cache.with_kernel(&kernel);
+            let mut display = DisplayMeshes::default();
+            let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+            let actual: Vec<_> = shown.iter().map(|(id, body)| {
+                let (low, high) = display.get(provider.mesh(body).unwrap()).bounds().unwrap();
+                (*id, low, high)
+            }).collect();
+            assert!(actual[0].1.y < actual[1].2.y && actual[1].1.y < actual[0].2.y, "test requires nested drawer");
+            let mut p = Preview { open: true, amount: 1., ..Default::default() };
+            assert_eq!(p.direction, Direction::Radial);
+            let radial = p.layout(&shown, &provider, &mut display);
+            let ctx = egui::Context::default();
+            let frame = |p: &mut Preview, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default()
+            }, |ctx| p.show(ctx, 2));
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            let click = |p: &mut Preview, label: &str| {
+                frame(p, vec![]);
+                let out = frame(p, vec![]);
+                let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap();
+                let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(p, vec![egui::Event::PointerMoved(pos), press(true)]);
+                frame(p, vec![press(false)]);
+            };
+            click(&mut p, "Y axis");
+            assert_eq!(p.direction, Direction::Y);
+            let axial = p.layout(&shown, &provider, &mut display);
+            let view = axial.fit(View::new(doc.bodies(), &Camera::default(), 1.5));
+            let projected = camera::project_scene_styled(doc.ids().zip(doc.bodies()), &Shown(&provider), &mut display,
+                |id| axial.body_view(view, id), &[], None, false);
+            assert_eq!(projected.bodies.len(), 2);
+            let spans: Vec<_> = actual.iter().map(|(id, lo, hi)| {
+                let offset = axial.offsets[id];
+                assert_eq!([offset.x, offset.z], [0., 0.]);
+                (lo.y + offset.y, hi.y + offset.y)
+            }).collect();
+            assert!(spans[0].1 < spans[1].0 || spans[1].1 < spans[0].0, "{engine:?} {spans:?}");
+            let gap = (spans[0].0 - spans[1].1).max(spans[1].0 - spans[0].1);
+            assert!(gap >= 1. - 1e-6, "{engine:?} gap={gap}");
+            for ((id, body), drawn) in shown.iter().zip(&projected.bodies) {
+                assert_eq!(*id, drawn.id);
+                for point in &provider.mesh(body).unwrap().vertices {
+                    let clip = drawn.view.project(*point);
+                    assert!(clip[0].abs() <= 1. && clip[1].abs() <= 1. && (0.0..=1.0).contains(&clip[2]), "{engine:?} {clip:?}");
+                }
+            }
+            p.amount = 0.5;
+            let half = p.layout(&shown, &provider, &mut display);
+            for (id, offset) in &axial.offsets { assert_eq!(half.offsets[id] * 2., *offset); }
+            p.amount = 1.;
+            click(&mut p, "Radial");
+            assert_eq!(p.direction, Direction::Radial);
+            assert_eq!(p.layout(&shown, &provider, &mut display).offsets, radial.offsets);
+            assert_eq!(kernel.cached_shapes(), 0);
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth(), doc.params().to_vec()), before);
+        }
+    }
+
+    #[test]
+    fn axial_spread_orders_modular_stack_on_all_axes_and_keeps_ties_deterministic() {
+        use cad_model::Document;
+        use cad_occt::OcctKernel;
+        use cad_plop::Engine;
+        let doc = Document::from_bodies((0..3).map(|i| Body::new([0., 0., 200. * i as f64], [120., 80., 200.]).unwrap()).collect());
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut display = DisplayMeshes::default();
+            let actual: Vec<_> = shown.iter().map(|(id, body)| {
+                let (low, high) = display.get(kernel.mesh(body).unwrap()).bounds().unwrap();
+                (*id, low, high)
+            }).collect();
+            for direction in [Direction::X, Direction::Y, Direction::Z] {
+                let axis = direction.axis().unwrap();
+                let mut p = Preview { open: true, amount: 1., direction, ..Default::default() };
+                let layout = p.layout(&shown, &kernel, &mut display);
+                let mut previous_high = f64::NEG_INFINITY;
+                for (id, low, high) in &actual {
+                    let offset = layout.offsets[id];
+                    for other in (0..3).filter(|&other| other != axis) { assert_eq!(offset[other], 0.); }
+                    assert!(low[axis] + offset[axis] > previous_high);
+                    previous_high = high[axis] + offset[axis];
+                }
+                let first = shown[0].0; let last = shown[2].0;
+                assert_eq!(layout.offsets[&first][axis], -layout.offsets[&last][axis]);
+                assert_eq!(layout.offsets, p.layout(&shown, &kernel, &mut display).offsets);
+                p.amount = 0.;
+                assert!(p.layout(&shown, &kernel, &mut display).offsets.is_empty());
+            }
+        }
     }
 
     #[test]
