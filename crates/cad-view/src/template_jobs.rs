@@ -47,12 +47,31 @@ impl Job {
             })();
             let _ = send.send(result);
         });
-        Ok(Self {
+        Ok(Self::with_result(doc, params, name, receive))
+    }
+
+    pub fn start_with_cached(
+        doc: &Document, params: Params, name: String, engine: Engine,
+        cache: &crate::template_meshes::TemplateMeshes,
+    ) -> Result<Self, String> {
+        if let Some(result) = gridhaus::cached_open(&params, doc, cache) {
+            let (send, receive) = mpsc::channel();
+            let _ = send.send(Ok(result));
+            return Ok(Self::with_result(doc, params, name, receive));
+        }
+        Self::start(doc, params, name, engine)
+    }
+
+    fn with_result(
+        doc: &Document, params: Params, name: String,
+        receive: Receiver<Result<(Vec<gridhaus::Part>, Prepared), String>>,
+    ) -> Self {
+        Self {
             before_bodies: doc.bodies().to_vec(), before_ids: doc.ids().collect(),
             before_params: doc.params().to_vec(), before_animation: doc.animation().clone(),
             before_names: doc.ids().map(|id| doc.body_info(id).name).collect(),
             params, name, receive,
-        })
+        }
     }
 
     pub fn poll(&self) -> Option<Result<(Vec<gridhaus::Part>, Prepared), String>> {
@@ -121,6 +140,105 @@ mod tests {
             times.sort_by(f64::total_cmp);
             eprintln!("{label}_median_ms={:.2}", times[1]);
         }
+    }
+
+    fn prepared_cache(doc: &Document, kernel: &cad_occt::OcctKernel) -> crate::template_meshes::TemplateMeshes {
+        let prepared = doc.bodies().iter().map(|body| {
+            let exact = kernel.evaluate(body);
+            (body.clone(), (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone())
+        }).collect();
+        let mut cache = crate::template_meshes::TemplateMeshes::default();
+        cache.install(prepared);
+        cache
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_open_and_pull_change() {
+        for (parameter, value) in [("open", 0.5), ("pull", 1.)] {
+            for cached in [false, true] {
+                let mut times = Vec::new();
+                for _ in 0..3 {
+                    let mut doc = gridhaus::template();
+                    let kernel = cad_occt::OcctKernel::default();
+                    let cache = cached.then(|| prepared_cache(&doc, &kernel));
+                    let mut params = Params::read(&doc);
+                    params.set_ui(parameter, value);
+                    let start = Instant::now();
+                    let job = match &cache {
+                        Some(cache) => Job::start_with_cached(&doc, params, "Measure".into(), Engine::default(), cache),
+                        None => Job::start(&doc, params, "Measure".into(), Engine::default()),
+                    }.unwrap();
+                    let (parts, prepared) = finish(&job).unwrap();
+                    job.apply(&mut doc, parts).unwrap();
+                    times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert!(!prepared.is_empty());
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!("{parameter}_cached_{cached}_ready_median_ms={:.2}", times[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_rigid_open_moves_exact_mesh_and_recipe_in_one_undo_step() {
+        let mut doc = gridhaus::template();
+        let kernel = cad_occt::OcctKernel::default();
+        let cache = prepared_cache(&doc, &kernel);
+        let old = doc.bodies().to_vec();
+        let drawer = old[1].clone();
+        let source = cache.cached(&drawer).unwrap();
+        let old_shape = kernel.evaluate(&drawer);
+        let volume = old_shape.as_ref().as_ref().unwrap().facts.volume;
+        let mut params = Params::read(&doc);
+        params.set_ui("open", 0.5);
+        let delta = -0.67 * params.value("depth").unwrap() * 0.5;
+        let before = doc.history_depth();
+        let keys = doc.animation().keys(doc.id_at(1).unwrap()).to_vec();
+        let job = Job::start_with_cached(&doc, params.clone(), "Open".into(), Engine::default(), &cache).unwrap();
+        let (parts, prepared) = job.poll().expect("cached opening must be immediately ready").unwrap();
+        assert_eq!(prepared.len(), 1);
+        let (recipe, mesh) = &prepared[0];
+        assert_eq!(mesh.triangles, source.triangles);
+        assert_eq!(mesh.triangle_faces, source.triangle_faces);
+        for (old, new) in source.vertices.iter().zip(&mesh.vertices) {
+            assert_eq!(*new, [old[0], old[1] + delta, old[2]]);
+        }
+        assert_eq!(recipe, &drawer.moved(&cad_model::Motion::translation([0., delta, 0.])).unwrap());
+        job.apply(&mut doc, parts).unwrap();
+        assert_eq!(doc.bodies()[0], old[0]);
+        assert_eq!(doc.bodies()[1], *recipe);
+        assert_eq!(doc.history_depth(), before + 1);
+        let id = doc.id_at(1).unwrap();
+        for (old, new) in keys.iter().zip(doc.animation().keys(id)) {
+            assert_eq!(new.pose.offset[1], old.pose.offset[1] - delta);
+        }
+        let exact = kernel.evaluate(recipe);
+        let facts = &exact.as_ref().as_ref().unwrap().facts;
+        assert!(facts.valid);
+        assert!((facts.volume - volume).abs() < 1e-6);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), old.as_slice());
+        // A ready cache result is still subject to full stale-job checks.
+        let job = Job::start_with_cached(&doc, params.clone(), "Open".into(), Engine::default(), &cache).unwrap();
+        let (parts, _) = job.poll().unwrap().unwrap();
+        let mut info = doc.body_info(id);
+        info.name = "Renamed drawer".into();
+        doc.set_body_info(id, info);
+        assert!(job.apply(&mut doc, parts).is_err());
+        assert_eq!(doc.bodies(), old.as_slice());
+        let mut info = doc.body_info(id);
+        info.name = "GRIDHAUS drawer 1".into();
+        doc.set_body_info(id, info);
+
+        // Missing exact source must use the ordinary worker path.
+        let empty = crate::template_meshes::TemplateMeshes::default();
+        assert!(gridhaus::cached_open(&params, &doc, &empty).is_none());
+        let job = Job::start_with_cached(&doc, params, "Open".into(), Engine::default(), &empty).unwrap();
+        let (parts, meshes) = finish(&job).unwrap();
+        assert!(!meshes.is_empty());
+        job.apply(&mut doc, parts).unwrap();
+        assert_eq!(doc.bodies()[1], *recipe);
     }
 
     #[test]

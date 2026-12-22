@@ -568,13 +568,17 @@ impl Panel {
         self.grid_job.is_some() || self.linked_job.is_some()
     }
 
-    fn start_change(&mut self, doc: &Document, params: Params, name: String, kernel: &OcctKernel) {
+    fn start_change(&mut self, doc: &Document, params: Params, name: String, kernel: &OcctKernel, cache: Option<&crate::template_meshes::TemplateMeshes>) {
         if self.template_busy() {
             self.error = Some("A size update is already running.".into());
             return;
         }
         if crate::gridhaus::is_gridhaus(doc) {
-            match crate::template_jobs::Job::start(doc, params, name, kernel.engine()) {
+            let job = match cache {
+                Some(cache) => crate::template_jobs::Job::start_with_cached(doc, params, name, kernel.engine(), cache),
+                None => crate::template_jobs::Job::start(doc, params, name, kernel.engine()),
+            };
+            match job {
                 Ok(job) => { self.grid_job = Some(job); self.error = None; }
                 Err(error) => self.error = Some(error),
             }
@@ -612,7 +616,7 @@ impl Panel {
         }
     }
 
-    fn gridhaus_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, params: &Params) {
+    fn gridhaus_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, params: &Params, cache: &crate::template_meshes::TemplateMeshes) {
         let mut draft = self.grid_draft.clone().unwrap_or_else(|| params.clone());
         let mut submit = false;
         ui.add_enabled_ui(!self.template_busy(), |ui| {
@@ -649,7 +653,7 @@ impl Panel {
             }
         });
         if submit && draft.lines() != params.lines() {
-            match crate::template_jobs::Job::start(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine()) {
+            match crate::template_jobs::Job::start_with_cached(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine(), cache) {
                 Ok(job) => { self.grid_job = Some(job); self.error = None; }
                 Err(error) => self.error = Some(error),
             }
@@ -663,10 +667,10 @@ impl Panel {
     fn slider_finish_params<'a>(name: &str, current: &'a Params, pending: Option<&'a (String, Params)>) -> &'a Params {
         pending.filter(|(pending_name, _)| pending_name == name).map_or(current, |(_, params)| params)
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, cache: &crate::template_meshes::TemplateMeshes) {
         let params = Params::read(doc);
         if let Some(template) = params.template.clone() {
-            self.template_ui(ui, doc, kernel, &params, template);
+            self.template_ui(ui, doc, kernel, &params, template, cache);
         }
         if self.template_busy() { return; }
         ui.label(
@@ -743,7 +747,7 @@ impl Panel {
             }
         });
         if let Some((p, step)) = change {
-            self.start_change(doc, p, step, kernel);
+            self.start_change(doc, p, step, kernel, Some(cache));
         }
         if let Some(e) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, e);
@@ -757,12 +761,13 @@ impl Panel {
         kernel: &OcctKernel,
         params: &Params,
         template: TemplateInfo,
+        cache: &crate::template_meshes::TemplateMeshes,
     ) {
         ui.heading(template.title);
         ui.label(template.description);
         ui.add_space(8.);
         if crate::gridhaus::is_gridhaus(doc) {
-            self.gridhaus_ui(ui, doc, kernel, params);
+            self.gridhaus_ui(ui, doc, kernel, params, cache);
             if let Some(error) = &self.error {
                 ui.colored_label(Color32::RED, error);
             }
@@ -824,7 +829,7 @@ impl Panel {
         }
         if let Some((updated, name)) = changed {
             self.pending = None;
-            self.start_change(doc, updated, name, kernel);
+            self.start_change(doc, updated, name, kernel, Some(cache));
         }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::RED, error);
@@ -1090,7 +1095,7 @@ mod tests {
         // Demonstrate the old behaviour with a real linked worker: the result
         // applies to the replacement, despite the user choosing the old version.
         let mut unsafe_panel = Panel::default();
-        unsafe_panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel);
+        unsafe_panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
         unsafe_panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
         let mut accidental = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
         accidental.set_body_info(id, restored.body_info(id));
@@ -1104,7 +1109,7 @@ mod tests {
         assert_eq!(radius(&accidental), 3.5);
 
         let mut panel = Panel::default();
-        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel);
+        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
         assert!(panel.template_busy());
         panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
         panel.editing = Some(("round".into(), 6.));

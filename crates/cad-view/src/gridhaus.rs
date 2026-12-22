@@ -344,13 +344,7 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
     Ok(s)
 }
 
-pub fn rebuild(
-    params: &crate::params::Params,
-    doc: &mut Document,
-    kernel: &cad_occt::OcctKernel,
-    name: &str,
-) -> Result<(), String> {
-    let s = sizes(params)?;
+fn template_ids(doc: &Document) -> Result<Vec<cad_model::BodyId>, String> {
     let ids: Vec<_> = doc
         .ids()
         .filter(|&id| {
@@ -370,28 +364,83 @@ pub fn rebuild(
     {
         return Err("A GRIDHAUS part is missing or renamed. Restore its original name to resize the template.".into());
     }
-    // Opening is a rigid translation. Keep the carcass and its cached mesh intact.
-    let current = crate::params::Params::read(doc);
+    Ok(ids)
+}
+
+fn opening_delta(params: &crate::params::Params, current: &crate::params::Params, s: Sizes) -> Option<f64> {
     let mut same = current.clone();
     same.set_ui("open", s.open);
-    if same.lines() == params.lines() {
-        let old_open = current.value("open").unwrap_or(0.);
-        let delta = -0.67 * s.d * (s.open - old_open);
-        let mut assembly = Vec::new();
-        for &id in &ids {
-            let body = &doc.bodies()[doc.index_of(id).unwrap()];
-            let label = doc.body_info(id).name;
-            let mut keys = doc.animation().keys(id).to_vec();
-            let body = if label.starts_with("GRIDHAUS drawer ") {
-                for key in &mut keys {
-                    key.pose.offset[1] -= delta;
-                }
-                kernel.translated(body, [0., delta, 0.])?
-            } else {
-                body.clone()
-            };
-            assembly.push((label, body, keys));
+    (same.lines() == params.lines()).then(|| -0.67 * s.d * (s.open - current.value("open").unwrap_or(0.)))
+}
+
+/// Build only the rigid opening change; callers decide how to move validated solids.
+fn opened_parts(
+    doc: &Document,
+    ids: &[cad_model::BodyId],
+    delta: f64,
+    mut translate: impl FnMut(&Body, Point) -> Result<Body, String>,
+) -> Result<Vec<Part>, String> {
+    let mut assembly = Vec::new();
+    for &id in ids {
+        let body = &doc.bodies()[doc.index_of(id).unwrap()];
+        let label = doc.body_info(id).name;
+        let mut keys = doc.animation().keys(id).to_vec();
+        let body = if label.starts_with("GRIDHAUS drawer ") {
+            for key in &mut keys {
+                key.pose.offset[1] -= delta;
+            }
+            translate(body, [0., delta, 0.])?
+        } else {
+            body.clone()
+        };
+        assembly.push((label, body, keys));
+    }
+    Ok(assembly)
+}
+
+/// The gallery and size workers already validated these exact recipes. A pure
+/// drawer translation can move their prepared meshes without rebuilding solids.
+/// Any missing/mismatched source falls back to the normal background kernel.
+pub fn cached_open(
+    params: &crate::params::Params,
+    doc: &Document,
+    cache: &crate::template_meshes::TemplateMeshes,
+) -> Option<(Vec<Part>, crate::template_meshes::Prepared)> {
+    let s = sizes(params).ok()?;
+    let current = crate::params::Params::read(doc);
+    sizes(&current).ok()?;
+    let delta = opening_delta(params, &current, s)?;
+    if !delta.is_finite() { return None; }
+    let ids = template_ids(doc).ok()?;
+    let mut prepared = Vec::new();
+    let assembly = opened_parts(doc, &ids, delta, |body, shift| {
+        let mut mesh = cache.cached(body).ok_or("Source mesh is not ready")?.clone();
+        let motion = cad_model::Motion::translation(shift);
+        let moved = body.moved(&motion).map_err(str::to_owned)?;
+        for point in &mut mesh.vertices {
+            *point = motion.point(*point);
         }
+        if !mesh.vertices.iter().flatten().all(|v| v.is_finite()) {
+            return Err("Moved mesh is not finite".into());
+        }
+        prepared.push((moved.clone(), mesh));
+        Ok(moved)
+    }).ok()?;
+    Some((assembly, prepared))
+}
+
+pub fn rebuild(
+    params: &crate::params::Params,
+    doc: &mut Document,
+    kernel: &cad_occt::OcctKernel,
+    name: &str,
+) -> Result<(), String> {
+    let s = sizes(params)?;
+    let ids = template_ids(doc)?;
+    // Opening is a rigid translation. Keep the carcass and its cached mesh intact.
+    let current = crate::params::Params::read(doc);
+    if let Some(delta) = opening_delta(params, &current, s) {
+        let assembly = opened_parts(doc, &ids, delta, |body, shift| kernel.translated(body, shift))?;
         doc.change_template_assembly(params.lines(), &ids, assembly).map_err(str::to_owned)?;
         doc.name_last_step(name);
         return Ok(());

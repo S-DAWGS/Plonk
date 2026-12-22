@@ -88,6 +88,7 @@ impl Outliner {
         kernel: &cad_occt::OcctKernel,
         selected: Option<BodyId>,
         scene: Option<&Path>,
+        template_meshes: &crate::template_meshes::TemplateMeshes,
     ) -> Option<BodyId> {
         let mut clicked = None;
         egui::SidePanel::left("outliner")
@@ -123,7 +124,7 @@ impl Outliner {
                     return;
                 }
                 if self.tab == Tab::Params {
-                    self.params.ui(ui, doc, kernel);
+                    self.params.ui(ui, doc, kernel, template_meshes);
                     return;
                 }
                 self.workplanes.draw(ui, doc);

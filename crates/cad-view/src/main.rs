@@ -1585,7 +1585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // 3D Print keeps one slim side panel: no layers list.
                     if let Some(id) = (show_layers && !print_panel.workspace)
                         .then(|| {
-                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
+                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref(), &template_meshes)
                         })
                         .flatten()
                     {

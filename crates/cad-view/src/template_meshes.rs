@@ -85,6 +85,11 @@ impl TemplateMeshes {
         }
     }
 
+    /// Only exact previously prepared body recipes can reuse a verified mesh.
+    pub fn cached(&self, body: &Body) -> Option<&Mesh> {
+        self.0.iter().find(|(recipe, _)| recipe == body).map(|(_, mesh)| mesh.as_ref())
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }
