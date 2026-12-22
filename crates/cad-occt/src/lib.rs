@@ -944,6 +944,7 @@ impl OcctKernel {
         // e.g. a 1 mm box at x=1e16. Do not attach the old valid facts/mesh to
         // a recipe whose translated coordinates cannot preserve its geometry.
         const WELD_PRECISION_MM: f64 = 1e-8;
+        const WELD_GRID_PER_MM: f64 = 1e8;
         let not_representable = || "Translation cannot preserve geometry at these coordinates.".to_string();
         if shift.iter().any(|v| !v.is_finite()) {
             return Err(not_representable());
@@ -961,9 +962,17 @@ impl OcctKernel {
             let moved = motion.point(point);
             // Check both reconstruction of the original coordinate and the
             // requested displacement, within the existing mesh weld precision.
-            if (0..3).any(|i| !point[i].is_finite() || !moved[i].is_finite()
-                || ((moved[i] - shift[i]) - point[i]).abs() > WELD_PRECISION_MM
-                || ((moved[i] - point[i]) - shift[i]).abs() > WELD_PRECISION_MM) {
+            if (0..3).any(|i| {
+                let grid = moved[i] * WELD_GRID_PER_MM;
+                // Both welders index points on this signed i64 grid. The
+                // upper f64 boundary rounds to 2^63 (exclusive); spacing at
+                // either boundary exceeds one integer, so rounding cannot
+                // push another representable in-range key over it.
+                !point[i].is_finite() || !moved[i].is_finite() || !grid.is_finite()
+                    || grid < i64::MIN as f64 || grid >= i64::MAX as f64
+                    || ((moved[i] - shift[i]) - point[i]).abs() > WELD_PRECISION_MM
+                    || ((moved[i] - point[i]) - shift[i]).abs() > WELD_PRECISION_MM
+            }) {
                 return Err(not_representable());
             }
             Ok(moved)
@@ -2341,6 +2350,48 @@ mod tests {
             let cached = warm.cached_shapes();
             assert!(warm.translated(&drilled, offset).is_err());
             assert_eq!(warm.cached_shapes(), cached, "no distorted curved mesh result inserted");
+        }
+    }
+
+    #[test]
+    fn cached_translation_agrees_with_cold_meshing_at_weld_key_limit() {
+        let body = Body::new([0.; 3], [1.; 3]).unwrap();
+        // The 1mm extent is still representable in f64, but multiplying
+        // world positions by the weld grid scale exceeds i64.
+        for engine in [Engine::Occt, Engine::Plop] {
+            let warm = OcctKernel::with_engine(engine);
+            let cold = OcctKernel::with_engine(engine);
+            assert!(warm.evaluate(&body).as_ref().as_ref().unwrap().facts.valid);
+            for x in [1e12, -1e12] {
+                let offset = [x, 0., 0.];
+                let recipe = body.moved(&cad_model::Motion::translation(offset)).unwrap();
+                assert!(Body::new(recipe.origin(), recipe.size()).is_ok());
+                let rebuilt = cold.evaluate(&recipe);
+                let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+                // The existing cold evaluator still has an out-of-range weld
+                // limitation; do not let cached placement hide its result.
+                assert!(rebuilt.facts.valid && !rebuilt.mesh.manifold);
+                assert!(rebuilt.mesh.collapsed_edges > 0);
+                let cached = warm.cached_shapes();
+                assert!(warm.translated(&body, offset).is_err());
+                assert_eq!(warm.cached_shapes(), cached);
+                let fallback = warm.evaluate(&recipe);
+                let fallback = fallback.as_ref().as_ref().unwrap();
+                assert_eq!(fallback.mesh.manifold, rebuilt.mesh.manifold);
+                assert_eq!(fallback.mesh.collapsed_edges, rebuilt.mesh.collapsed_edges);
+                assert_eq!(fallback.mesh.mesh.vertices.len(), rebuilt.mesh.mesh.vertices.len());
+            }
+            // This large but in-domain integer translation does not impose an
+            // arbitrary cap on otherwise representable, weldable coordinates.
+            let offset = [1e9, 0., 0.];
+            let recipe = warm.translated(&body, offset).unwrap();
+            let placed = warm.evaluate(&recipe);
+            let placed = placed.as_ref().as_ref().unwrap();
+            let rebuilt = cold.evaluate(&recipe);
+            let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+            assert!(placed.mesh.manifold && rebuilt.mesh.manifold);
+            assert_eq!(placed.mesh.mesh.vertices.len(), rebuilt.mesh.mesh.vertices.len());
+            assert_eq!(placed.mesh.mesh.triangles.len(), rebuilt.mesh.mesh.triangles.len());
         }
     }
 
