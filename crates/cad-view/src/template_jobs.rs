@@ -248,6 +248,41 @@ mod tests {
     }
 
     #[test]
+    fn cached_open_respects_a_real_drawers_translation_precision() {
+        // Actual valid geometry at this coordinate loses the intended
+        // fractional shift beyond the existing weld precision (red probe).
+        let y = 2e8;
+        for engine in [Engine::Occt, Engine::Plop] {
+            let mut doc = gridhaus::template();
+            let id = doc.id_at(1).unwrap();
+            let motion = cad_model::Motion::translation([0., y, 0.]);
+            let drawer = doc.bodies()[1].moved(&motion).unwrap();
+            let kernel = cad_occt::OcctKernel::with_engine(engine);
+            let source = kernel.evaluate(&drawer);
+            let shape = source.as_ref().as_ref().unwrap();
+            assert!(shape.facts.valid && shape.facts.volume > 0.);
+            doc.modify(id, drawer.clone()).unwrap();
+            let mut cache = crate::template_meshes::TemplateMeshes::default();
+            cache.install(vec![(drawer.clone(), (*shape.mesh.mesh).clone())]);
+            let mut params = Params::read(&doc);
+            let opening = params.set_ui("open", 0.21).unwrap();
+            let delta = -0.67 * params.value("depth").unwrap() * opening;
+            let guarded = kernel.translated(&drawer, [0., delta, 0.]);
+            assert!(guarded.unwrap_err().contains("Translation cannot preserve geometry"));
+            assert!(gridhaus::cached_open(&params, &doc, &cache).is_none());
+            // The usual background path makes the same refusal, and neither
+            // body recipes nor history change after the rejected job.
+            let before = doc.bodies().to_vec();
+            let history = doc.history_depth();
+            let job = Job::start_with_cached(&doc, params, "Open".into(), engine, &cache).unwrap();
+            let error = match finish(&job) { Err(error) => error, Ok(_) => panic!("worker accepted unrepresentable drawer shift") };
+            assert!(error.contains("Translation cannot preserve geometry"), "{error}");
+            assert_eq!(doc.bodies(), before.as_slice());
+            assert_eq!(doc.history_depth(), history);
+        }
+    }
+
+    #[test]
     fn cached_pull_change_rebuilds_changed_drawer_and_keeps_verified_carcass() {
         let mut doc = gridhaus::template();
         let seed_kernel = cad_occt::OcctKernel::default();

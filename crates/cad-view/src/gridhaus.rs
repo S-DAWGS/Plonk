@@ -413,14 +413,18 @@ pub fn cached_open(
     let mut prepared = Vec::new();
     let assembly = opened_parts(doc, &ids, delta, |body, shift| {
         let mut mesh = cache.cached(body).ok_or("Source mesh is not ready")?.clone();
-        let motion = cad_model::Motion::translation(shift);
-        let moved = body.moved(&motion).map_err(str::to_owned)?;
+        let translation = cad_occt::CheckedTranslation::new(shift)?;
+        let moved = translation.body(body)?;
+        let mut lower = [f64::INFINITY; 3];
+        let mut upper = [f64::NEG_INFINITY; 3];
         for point in &mut mesh.vertices {
-            *point = motion.point(*point);
+            for i in 0..3 {
+                lower[i] = lower[i].min(point[i]);
+                upper[i] = upper[i].max(point[i]);
+            }
+            *point = translation.point(*point)?;
         }
-        if !mesh.vertices.iter().flatten().all(|v| v.is_finite()) {
-            return Err("Moved mesh is not finite".into());
-        }
+        translation.bounds(lower, upper)?;
         prepared.push((moved.clone(), mesh));
         Ok(moved)
     }).ok()?;

@@ -887,6 +887,70 @@ struct Cached {
     used: u64,
 }
 
+/// A rigid translation that preserves coordinates at the existing signed weld
+/// grid's precision. Shared by the exact-kernel cache and prepared-mesh caches.
+pub struct CheckedTranslation {
+    motion: cad_model::Motion,
+    shift: Point,
+}
+
+impl CheckedTranslation {
+    fn error() -> String {
+        "Translation cannot preserve geometry at these coordinates.".to_string()
+    }
+
+    pub fn new(shift: Point) -> Result<Self, String> {
+        if shift.iter().any(|v| !v.is_finite()) {
+            return Err(Self::error());
+        }
+        Ok(Self { motion: cad_model::Motion::translation(shift), shift })
+    }
+
+    /// A positive-size recipe must not become unrepresentable after moving it.
+    pub fn body(&self, body: &Body) -> Result<Body, String> {
+        let moved = body.moved(&self.motion).map_err(str::to_owned)?;
+        for i in 0..3 {
+            let origin = moved.origin()[i];
+            let end = origin + moved.size()[i];
+            if !origin.is_finite() || !end.is_finite() || (body.size()[i] > 0. && end <= origin) {
+                return Err(Self::error());
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Check reconstruction of the source and the requested displacement,
+    /// within the existing mesh weld precision and signed key domain.
+    pub fn point(&self, point: Point) -> Result<Point, String> {
+        const WELD_PRECISION_MM: f64 = 1e-8;
+        const WELD_GRID_PER_MM: f64 = 1e8;
+        let moved = self.motion.point(point);
+        if (0..3).any(|i| {
+            let grid = moved[i] * WELD_GRID_PER_MM;
+            // Both welders index points on this signed i64 grid. The upper
+            // f64 boundary rounds to 2^63 (exclusive); spacing at either
+            // boundary exceeds one integer.
+            !point[i].is_finite() || !moved[i].is_finite() || !grid.is_finite()
+                || grid < i64::MIN as f64 || grid >= i64::MAX as f64
+                || ((moved[i] - self.shift[i]) - point[i]).abs() > WELD_PRECISION_MM
+                || ((moved[i] - point[i]) - self.shift[i]).abs() > WELD_PRECISION_MM
+        }) {
+            return Err(Self::error());
+        }
+        Ok(moved)
+    }
+
+    /// Reject any collapsed positive extent, in addition to point precision.
+    pub fn bounds(&self, lower: Point, upper: Point) -> Result<(Point, Point), String> {
+        let moved_lower = self.point(lower)?;
+        let moved_upper = self.point(upper)?;
+        if (0..3).any(|i| upper[i] > lower[i] && moved_upper[i] <= moved_lower[i]) {
+            return Err(Self::error());
+        }
+        Ok((moved_lower, moved_upper))
+    }
+}
+
 /// Evaluates body recipes with Open CASCADE and caches each distinct recipe.
 #[derive(Default)]
 pub struct OcctKernel {
@@ -940,43 +1004,8 @@ impl OcctKernel {
     /// Move an evaluated solid without repeating its cuts, fillets or meshing.
     /// The returned recipe and its exact solid remain available for editing and export.
     pub fn translated(&self, body: &Body, shift: Point) -> Result<Body, String> {
-        // A positive-size recipe can lose representability once translated,
-        // e.g. a 1 mm box at x=1e16. Do not attach the old valid facts/mesh to
-        // a recipe whose translated coordinates cannot preserve its geometry.
-        const WELD_PRECISION_MM: f64 = 1e-8;
-        const WELD_GRID_PER_MM: f64 = 1e8;
-        let not_representable = || "Translation cannot preserve geometry at these coordinates.".to_string();
-        if shift.iter().any(|v| !v.is_finite()) {
-            return Err(not_representable());
-        }
-        let motion = cad_model::Motion::translation(shift);
-        let moved = body.moved(&motion).map_err(str::to_owned)?;
-        for i in 0..3 {
-            let origin = moved.origin()[i];
-            let end = origin + moved.size()[i];
-            if !origin.is_finite() || !end.is_finite() || (body.size()[i] > 0. && end <= origin) {
-                return Err(not_representable());
-            }
-        }
-        let checked_point = |point: Point| -> Result<Point, String> {
-            let moved = motion.point(point);
-            // Check both reconstruction of the original coordinate and the
-            // requested displacement, within the existing mesh weld precision.
-            if (0..3).any(|i| {
-                let grid = moved[i] * WELD_GRID_PER_MM;
-                // Both welders index points on this signed i64 grid. The
-                // upper f64 boundary rounds to 2^63 (exclusive); spacing at
-                // either boundary exceeds one integer, so rounding cannot
-                // push another representable in-range key over it.
-                !point[i].is_finite() || !moved[i].is_finite() || !grid.is_finite()
-                    || grid < i64::MIN as f64 || grid >= i64::MAX as f64
-                    || ((moved[i] - shift[i]) - point[i]).abs() > WELD_PRECISION_MM
-                    || ((moved[i] - point[i]) - shift[i]).abs() > WELD_PRECISION_MM
-            }) {
-                return Err(not_representable());
-            }
-            Ok(moved)
-        };
+        let translation = CheckedTranslation::new(shift)?;
+        let moved = translation.body(body)?;
         let key = recipe(&moved);
         if self.cache.borrow().contains_key(&key) {
             return Ok(moved);
@@ -984,30 +1013,26 @@ impl OcctKernel {
         let source = self.evaluate(body);
         let source = source.as_ref().as_ref().map_err(Clone::clone)?;
         let mut facts = source.facts.clone();
-        facts.lower = checked_point(facts.lower)?;
-        facts.upper = checked_point(facts.upper)?;
-        if (0..3).any(|i| source.facts.upper[i] > source.facts.lower[i] && facts.upper[i] <= facts.lower[i]) {
-            return Err(not_representable());
-        }
+        (facts.lower, facts.upper) = translation.bounds(facts.lower, facts.upper)?;
         for cylinder in &mut facts.cylinders {
-            [cylinder.x, cylinder.y, cylinder.z] = checked_point([cylinder.x, cylinder.y, cylinder.z])?;
+            [cylinder.x, cylinder.y, cylinder.z] = translation.point([cylinder.x, cylinder.y, cylinder.z])?;
         }
         let mut mesh = source.mesh.clone();
         let mut points = (*mesh.mesh).clone();
         for point in &mut points.vertices {
-            *point = checked_point(*point)?;
+            *point = translation.point(*point)?;
         }
         mesh.mesh = Rc::new(points);
         for plane in mesh.planes.iter_mut().flatten() {
-            plane.origin = checked_point(plane.origin)?;
+            plane.origin = translation.point(plane.origin)?;
         }
         let mut edges = source.edges.clone();
         for edge in &mut edges {
             for point in &mut edge.points {
-                *point = checked_point(*point)?;
+                *point = translation.point(*point)?;
             }
         }
-        let solid = source.solid()?.placed(&motion.placement())?;
+        let solid = source.solid()?.placed(&translation.motion.placement())?;
         let shape = Evaluated { solid: Some(solid), facts, mesh, edges };
         self.cache.borrow_mut().insert(key, Cached {
             shape: Rc::new(Ok(shape)), used: self.frame.get(),
