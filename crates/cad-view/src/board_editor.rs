@@ -257,6 +257,9 @@ struct Editor {
     status: String,
     undo: Vec<Undo>,
     checks: Option<Checks>,
+    /// The last DRC issue explicitly located (not an edit of the board).
+    focused_issue: Option<route::Issue>,
+    locate_pending: bool,
     lcsc: BTreeMap<String, String>,
     size: Xy,
     adding: String,
@@ -287,6 +290,8 @@ impl Default for Editor {
             status: String::new(),
             undo: Vec::new(),
             checks: None,
+            focused_issue: None,
+            locate_pending: false,
             lcsc: BTreeMap::new(),
             size: [70., 55.],
             adding: "MountingHole_M3".into(),
@@ -347,6 +352,8 @@ impl Editor {
         self.moving = None;
         self.selected = None;
         self.checks = None;
+        self.focused_issue = None;
+        self.locate_pending = false;
     }
 
     fn show(
@@ -365,6 +372,12 @@ impl Editor {
             })
             .issues
             .len();
+        if self.focused_issue.as_ref().is_some_and(|issue| {
+            !self.checks.as_ref().unwrap().issues.contains(issue)
+        }) {
+            self.focused_issue = None;
+            self.locate_pending = false;
+        }
         egui::TopBottomPanel::top("board-tools").show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 let routing=ui.selectable_value(&mut self.tool,Tool::Route,"Route").changed();
@@ -481,11 +494,35 @@ impl Editor {
                 if let Some(checks) = &self.checks {
                     ui.strong(format!("Design rules · {}", checks.issues.len()));
                     ui.weak(format!("{} connections left", checks.links.len()));
+                    ui.weak("Click a check to locate it.");
+                    let busy = self.anchor.is_some() || self.moving.is_some();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for issue in &checks.issues {
                             let [x, y] = issue.at;
-                            ui.colored_label(AMBER, &issue.detail)
-                                .on_hover_text(format!("X {x:.2} · Y {y:.2} mm"));
+                            let side = match issue.side {
+                                Some(Side::Top) => "Top",
+                                Some(Side::Bottom) => "Bottom",
+                                None => "Either layer",
+                            };
+                            let text = egui::RichText::new(&issue.detail).color(AMBER);
+                            let enabled = !busy && x.is_finite() && y.is_finite();
+                            if ui.add_enabled(
+                                enabled,
+                                egui::SelectableLabel::new(self.focused_issue.as_ref() == Some(issue), text),
+                            )
+                            .on_hover_text(format!("{side} · X {x:.2} · Y {y:.2} mm · Click to locate"))
+                            .on_disabled_hover_text(if busy {
+                                "Finish or cancel the current route or move first."
+                            } else {
+                                "This check has no finite location to show."
+                            })
+                            .clicked() {
+                                self.focused_issue = Some(issue.clone());
+                                self.locate_pending = true;
+                                if let Some(side) = issue.side {
+                                    self.side = side;
+                                }
+                            }
                         }
                     });
                 }
@@ -568,13 +605,18 @@ impl Editor {
             ui.available_size().max(Vec2::splat(2.)),
             Sense::click_and_drag(),
         );
-        let canvas = Canvas::new(
+        let mut canvas = Canvas::new(
             ui,
             &response,
             board.bounds().unwrap_or(([0., 0.], [70., 55.])),
             &mut self.camera_zoom,
             &mut self.pan,
         );
+        if std::mem::take(&mut self.locate_pending) {
+            if let Some(issue) = &self.focused_issue {
+                canvas.centre_on(response.rect, issue.at, &mut self.pan);
+            }
+        }
         canvas.grid(&painter, response.rect);
         let mouse = response
             .hover_pos()
@@ -589,6 +631,7 @@ impl Editor {
             self.anchor = None;
             self.moving = None;
             self.status.clear();
+            self.focused_issue = None;
         }
         if self.tool == Tool::Route {
             let dragging = response.drag_started_by(egui::PointerButton::Primary);
@@ -782,7 +825,12 @@ impl Editor {
                 .iter()
                 .filter(|i| i.side.is_none_or(|side| side == self.side))
             {
-                painter.circle_stroke(canvas.screen(issue.at), 5., Stroke::new(1.2, AMBER));
+                let selected = self.focused_issue.as_ref() == Some(issue);
+                painter.circle_stroke(
+                    canvas.screen(issue.at),
+                    if selected { 10. } else { 5. },
+                    Stroke::new(if selected { 2.5 } else { 1.2 }, AMBER),
+                );
             }
         }
     }
@@ -961,6 +1009,126 @@ mod tests {
         frame(vec![pointer(end, false)]);
         assert_eq!(board.tracks.len(), 1);
         assert!(route::drc(&board).is_empty(), "{:?}", route::drc(&board));
+    }
+
+    #[test]
+    fn drc_issue_click_centres_the_marker_and_keeps_board_unchanged() {
+        let ctx = egui::Context::default();
+        let mut board = Pcb::rectangle(60., 40.);
+        let net = board.net("signal");
+        board.tracks.push(cad_pcb::Track {
+            side: Side::Bottom, start: [10., 12.], end: [20., 12.], width: 0.1, net,
+        });
+        board.vias.push(cad_pcb::Via { at: [45., 30.], diameter: 0.4, drill: 0.3, net });
+        board.footprints.push(cad_pcb::library::part("R_0805", "R1", [25., 25.], 0.).unwrap());
+        let before = board.clone();
+        let mut editor = Editor { camera_zoom: 2., pan: Vec2::new(180., -110.), ..Editor::default() };
+        let mut synced = None;
+        let issues = route::drc(&board);
+        let bottom = issues.iter().find(|i| i.rule == route::Rule::Width && i.side == Some(Side::Bottom)).unwrap().clone();
+        let via = issues.iter().find(|i| i.rule == route::Rule::Width && i.side.is_none()).unwrap().clone();
+
+        fn shape_find<T>(shape: &egui::Shape, predicate: &impl Fn(&egui::Shape) -> Option<T>) -> Option<T> {
+            predicate(shape).or_else(|| match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| shape_find(s, predicate)),
+                _ => None,
+            })
+        }
+        fn find<T>(output: &egui::FullOutput, predicate: impl Fn(&egui::Shape) -> Option<T>) -> Option<T> {
+            output.shapes.iter().find_map(|s| shape_find(&s.shape, &predicate))
+        }
+        fn button(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+            find(output, |shape| match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("Missing button {label}"))
+        }
+        fn marker(output: &egui::FullOutput) -> Option<egui::Pos2> {
+            find(output, |shape| match shape {
+                egui::Shape::Circle(c) if c.radius == 10. && c.stroke.color == AMBER => Some(c.center),
+                _ => None,
+            })
+        }
+        fn centre(output: &egui::FullOutput) -> egui::Pos2 {
+            find(output, |shape| match shape {
+                egui::Shape::Rect(r) if r.fill == schematic::BG => Some(r.rect.center()),
+                _ => None,
+            }).unwrap()
+        }
+        let frame = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                    events, ..Default::default()
+                },
+                |ctx| editor.show(ctx, board, false, synced),
+            )
+        };
+        let click = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, label: &str| {
+            let output = frame(editor, board, synced, vec![]);
+            let pos = button(&output, label);
+            let press = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            frame(editor, board, synced, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(editor, board, synced, vec![press(false)])
+        };
+        frame(&mut editor, &mut board, &mut synced, vec![]);
+        let original = frame(&mut editor, &mut board, &mut synced, vec![]);
+        assert!(marker(&original).is_none());
+        assert_eq!(editor.side, Side::Top);
+
+        // While a route is in progress, clicking an issue is a no-op.
+        editor.anchor = Some(Anchor { at: [10., 12.], net });
+        let busy = click(&mut editor, &mut board, &mut synced, &bottom.detail);
+        assert!(marker(&busy).is_none());
+        assert!(editor.anchor.is_some());
+        assert_eq!(editor.side, Side::Top);
+        editor.anchor = None;
+
+        // A part drag must not be silently cancelled by locating a check.
+        editor.tool = Tool::Move;
+        editor.moving = Some(Moving { index: 0, origin: [25., 25.], position: [26., 25.] });
+        let busy = click(&mut editor, &mut board, &mut synced, &bottom.detail);
+        assert!(marker(&busy).is_none());
+        assert!(editor.moving.is_some());
+        assert_eq!(editor.side, Side::Top);
+        assert_eq!(board, before);
+        editor.moving = None;
+        editor.tool = Tool::Route;
+
+        // The actual Bottom-layer DRC width check changes side and pans its
+        // midpoint to the center, without changing the user's zoom.
+        let located = click(&mut editor, &mut board, &mut synced, &bottom.detail);
+        assert_eq!(editor.side, Side::Bottom);
+        assert_eq!(editor.focused_issue.as_ref(), Some(&bottom));
+        assert_eq!(editor.camera_zoom, 2.);
+        assert!(marker(&located).unwrap().distance(centre(&located)) < 0.01);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+
+        // A side-agnostic via check leaves the current side alone and
+        // centers its own marker, not the previous track marker.
+        let previous_pan = editor.pan;
+        let located = click(&mut editor, &mut board, &mut synced, &via.detail);
+        assert_eq!(editor.side, Side::Bottom);
+        assert_eq!(editor.focused_issue.as_ref(), Some(&via));
+        assert_eq!(editor.camera_zoom, 2.);
+        assert_ne!(editor.pan, previous_pan);
+        assert!(marker(&located).unwrap().distance(centre(&located)) < 0.01);
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty());
+
+        // Once the DRC is recomputed and the selected issue disappears, its
+        // highlight must not linger or move the camera again.
+        board.vias[0].diameter = board.rules.via_diameter;
+        editor.checks = None;
+        let pan = editor.pan;
+        let refreshed = frame(&mut editor, &mut board, &mut synced, vec![]);
+        assert!(editor.focused_issue.is_none() && marker(&refreshed).is_none());
+        assert_eq!(editor.pan, pan);
     }
 
     #[test]

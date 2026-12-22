@@ -91,6 +91,15 @@ impl Canvas {
             self.world[1] - f64::from(d.y),
         ]
     }
+    /// Center a reported world point without changing the current zoom.
+    pub(crate) fn centre_on(&mut self, rect: Rect, point: [f64; 2], pan: &mut Vec2) {
+        let delta = rect.center() - self.screen(point);
+        if delta.is_finite() && (*pan + delta).is_finite() {
+            *pan += delta;
+            self.centre += delta;
+        }
+    }
+
     pub(crate) fn grid(self, painter: &Painter, rect: Rect) {
         painter.rect_filled(rect, 8., BG);
         let step = [1., 2., 5., 10., 20., 50., 100., 250., 500., 1000., 5000.]
