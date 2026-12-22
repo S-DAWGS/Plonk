@@ -357,6 +357,68 @@ mod tests {
     }
 
     #[test]
+    fn reordered_three_drawer_background_reduction_round_trips_undo_and_redo() {
+        let mut normal = gridhaus::template();
+        let kernel = cad_occt::OcctKernel::default();
+        let mut three = Params::read(&normal);
+        three.set_ui("height", 240.);
+        three.set_ui("drawers", 3.);
+        three.commit(&mut normal, &kernel, "Three drawers").unwrap();
+        let drawing_order = [0, 1, 3, 2];
+        let independent = Body::new([600., 0., 0.], [5.; 3]).unwrap();
+        let mut bodies = drawing_order.iter().map(|&i| normal.bodies()[i].clone()).collect::<Vec<_>>();
+        bodies.push(independent.clone());
+        let mut doc = Document::from_bodies(bodies.clone());
+        let ids = doc.ids().collect::<Vec<_>>();
+        for (&source, &target) in drawing_order.iter().zip(&ids) {
+            let source = normal.id_at(source).unwrap();
+            doc.set_body_info(target, normal.body_info(source));
+            for key in normal.animation().keys(source) {
+                doc.animation_mut().set(target, *key).unwrap();
+            }
+        }
+        let unrelated = ids[4];
+        let mut info = doc.body_info(unrelated);
+        info.name = "GRIDHAUS drawer prototype".into();
+        info.layer = doc.add_layer("Independent");
+        info.visible = false;
+        doc.set_body_info(unrelated, info);
+        doc.animation_mut().set(unrelated, cad_model::AnimationKey { time_ms: 1000,
+            pose: cad_model::AnimationPose { offset: [1., 2., 3.], angles: [0.; 3] } }).unwrap();
+        let reference = format!("motion #{} slide 1 0 0 10", unrelated.number());
+        let mut lines = normal.params().to_vec();
+        lines.push(reference.clone());
+        doc.set_params(lines.clone());
+        let original_info: Vec<_> = ids.iter().map(|&id| doc.body_info(id)).collect();
+        let original_animation = doc.animation().clone();
+        let mut one = Params::read(&doc);
+        one.set_ui("drawers", 1.);
+        let job = Job::start(&doc, one, "One drawer".into(), Engine::default()).unwrap();
+        let (parts, _) = finish(&job).unwrap();
+        job.apply(&mut doc, parts).unwrap();
+        let after_ids = [ids[0], ids[1], unrelated];
+        let after_bodies = doc.bodies().to_vec();
+        let after_animation = doc.animation().clone();
+        let after_params = doc.params().to_vec();
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.bodies()[2], independent);
+        assert_eq!(doc.body_info(unrelated), original_info[4]);
+        assert!(doc.params().contains(&reference));
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+        assert_eq!(doc.bodies(), bodies.as_slice());
+        assert_eq!(ids.iter().map(|&id| doc.body_info(id)).collect::<Vec<_>>(), original_info);
+        assert_eq!(doc.animation(), &original_animation);
+        assert_eq!(doc.params(), lines.as_slice());
+        assert!(doc.redo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.bodies(), after_bodies.as_slice());
+        assert_eq!(doc.animation(), &after_animation);
+        assert_eq!(doc.params(), after_params.as_slice());
+    }
+
+    #[test]
     fn missing_or_duplicate_canonical_slots_refuse_resize_without_edits() {
         let mut doc = gridhaus::template();
         let kernel = cad_occt::OcctKernel::default();

@@ -878,8 +878,14 @@ impl Document {
             }
             names.push((id, name));
         }
-        for &id in existing.iter().skip(names.len()) {
-            let index = self.index_of(id).unwrap();
+        // Replacements follow canonical template slots, but removals must be
+        // committed in document order. Undo restores the reverse order, so
+        // each saved successor is already live even when slots were reordered.
+        let mut removals: Vec<_> = existing.iter().skip(names.len()).map(|&id| {
+            (self.index_of(id).expect("validated template ID"), id)
+        }).collect();
+        removals.sort_by_key(|&(index, _)| index);
+        for (index, id) in removals {
             edits.push(Edit::Delete {
                 id,
                 body: self.bodies[index].clone(),
@@ -1747,6 +1753,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn template_removals_undo_in_document_order_even_when_slots_are_reordered() {
+        let bodies: Vec<_> = (0..5).map(|i| Body::new([i as f64 * 10., 0., 0.], [5.; 3]).unwrap()).collect();
+        let mut doc = Document::from_bodies(bodies.clone());
+        let ids: Vec<_> = doc.ids().collect();
+        // Canonical slot order is deliberately different from drawing order.
+        let names = ["GRIDHAUS carcass", "GRIDHAUS drawer 1", "GRIDHAUS drawer 3", "GRIDHAUS drawer 2", "Independent part"];
+        let layer = doc.add_layer("Protected parts");
+        for (i, id) in ids.iter().copied().enumerate() {
+            doc.set_body_info(id, ItemInfo { name: names[i].into(), visible: i != 4, layer: if i == 4 { layer } else { PARTS_LAYER } });
+            doc.animation_mut().set(id, AnimationKey { time_ms: 1000, pose: AnimationPose { offset: [i as f64, 0., 0.], angles: [0.; 3] } }).unwrap();
+        }
+        let reference = format!("motion #{} slide 1 0 0 5", ids[4].number());
+        let before_params = vec!["value drawers 3".into(), reference.clone()];
+        let after_params = vec!["value drawers 1".into(), reference];
+        doc.set_params(before_params.clone());
+        let original_info: Vec<_> = ids.iter().map(|id| doc.body_info(*id)).collect();
+        let original_animation = doc.animation().clone();
+        let canonical = [ids[0], ids[1], ids[3], ids[2]];
+        let parts = (0..2).map(|i| (names[i].into(), bodies[i].clone(), doc.animation().keys(ids[i]).to_vec())).collect();
+        doc.change_template_assembly(after_params.clone(), &canonical, parts).unwrap();
+        let after_ids = [ids[0], ids[1], ids[4]];
+        let after_bodies = doc.bodies().to_vec();
+        let after_animation = doc.animation().clone();
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.body_info(ids[4]), original_info[4]);
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+        assert_eq!(doc.bodies(), bodies.as_slice());
+        assert_eq!(ids.iter().map(|id| doc.body_info(*id)).collect::<Vec<_>>(), original_info);
+        assert_eq!(doc.animation(), &original_animation);
+        assert_eq!(doc.params(), before_params.as_slice());
+        assert!(doc.redo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.bodies(), after_bodies.as_slice());
+        assert_eq!(doc.animation(), &after_animation);
+        assert_eq!(doc.params(), after_params.as_slice());
+    }
 
     #[test]
     fn body_lookup_keeps_stable_ids_through_delete_undo_redo_and_add() {
