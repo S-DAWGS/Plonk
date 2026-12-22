@@ -288,14 +288,151 @@ impl Body {
         })
     }
 
+    /// Uniformly scale an imported STL to a measured overall X/Y/Z length.
+    /// Resize the local f32 facets rather than storing a non-rigid placement
+    /// or hidden f64 precision that the scene file cannot round-trip.
+    pub fn scaled_mesh_to_size(&self, axis: usize, target_mm: f64) -> Result<Self, &'static str> {
+        const MAX_SIZE_MM: f64 = 10_000.;
+        let Self::ImportedMesh { facets, placement, block } = self else {
+            return Err("Only imported STL meshes can be scaled this way.");
+        };
+        let extent = *block.size.get(axis).ok_or("Pick X, Y or Z.")?;
+        if !target_mm.is_finite() || target_mm <= 0. || target_mm > MAX_SIZE_MM {
+            return Err("Enter a measured size greater than 0 and at most 10,000 mm.");
+        }
+        if !extent.is_finite() || extent <= 1e-9 {
+            return Err("The mesh has no measurable thickness on this axis.");
+        }
+        let factor = target_mm / extent;
+        let desired = block.size.map(|v| v * factor);
+        if desired.iter().any(|v| !v.is_finite() || *v > MAX_SIZE_MM) {
+            return Err("The scaled mesh would exceed 10,000 mm. Check the units.");
+        }
+        if factor == 1. {
+            return Ok(self.clone());
+        }
+        // Rebase to a mesh vertex before scaling to reduce rounding loss
+        // when an imported file uses a large local coordinate offset.
+        let anchor = facets.points()[0];
+        let scaled = facets.triangles().iter().map(|tri| tri.map(|i| {
+            std::array::from_fn(|j| ((facets.points()[i][j] - anchor[j]) * factor) as f32)
+        }));
+        let next = Arc::new(Facets::new(scaled)?);
+        if next.triangles().len() != facets.triangles().len()
+            || next.points().len() != facets.points().len()
+            || next.unmatched_edges != facets.unmatched_edges
+            || next.overused_edges != facets.overused_edges
+            || next.oriented != facets.oriented
+            || next.printable() != facets.printable()
+        {
+            return Err("Scaling would change the mesh topology at STL precision.");
+        }
+        if facets.printable() {
+            let wanted = facets.volume * factor.powi(3);
+            if !wanted.is_finite() || wanted <= 0.
+                || (next.volume - wanted).abs() > wanted * 1e-4
+            {
+                return Err("Scaling would change the mesh volume beyond STL precision.");
+            }
+        }
+        let mut position = *placement;
+        position[9..12].fill(0.);
+        let moved = Self::placed_mesh(next.clone(), position)?;
+        let Self::ImportedMesh { block: now, .. } = &moved else { unreachable!() };
+        // Keep the center in X/Y, and stay on Z=0 if the original
+        // mesh was resting there. Otherwise preserve its Z center.
+        for i in 0..3 {
+            let center = |b: &Block| b.origin[i] + b.size[i] * 0.5;
+            position[9 + i] += if i == 2 && block.origin[2].abs() < 1e-9 {
+                block.origin[2] - now.origin[2]
+            } else {
+                center(block) - center(now)
+            };
+        }
+        let result = Self::placed_mesh(next, position)?;
+        if result.size().iter().zip(desired).any(|(&actual, expected)| {
+            (expected > 0. && actual <= 0.) || (actual - expected).abs() > (expected.abs() * 1e-5).max(1e-9)
+        }) {
+            return Err("The scaled size cannot be represented accurately here.");
+        }
+        Ok(result)
+    }
+
     pub fn is_mesh(&self) -> bool {
         matches!(self, Self::ImportedMesh { .. })
+    }
+}
+
+impl crate::Document {
+    /// One reversible named edit, with no history entry for a no-op or rejection.
+    pub fn scale_mesh_to_size(&mut self, id: crate::BodyId, axis: usize, target_mm: f64) -> Result<(), &'static str> {
+        let index = self.index_of(id).ok_or("Body no longer exists.")?;
+        let before = &self.bodies()[index];
+        let after = before.scaled_mesh_to_size(axis, target_mm)?;
+        if *before != after {
+            self.modify(id, after)?;
+            self.name_last_step("Scale mesh to measured size");
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn box_mesh(origin: Point, size: Point) -> Body {
+        use crate::{BoxKernel, Tessellator};
+        let mesh = BoxKernel.tessellate(&Body::new(origin, size).unwrap());
+        Body::imported_mesh(mesh.triangles.iter().map(|tri| tri.map(|i| mesh.vertices[i].map(|x| x as f32)))).unwrap()
+    }
+
+    #[test]
+    fn measured_mesh_scale_keeps_proportions_center_bed_and_undo() {
+        let body = box_mesh([5., -3., 0.], [20., 30., 10.]);
+        let mut doc = crate::Document::from_bodies(vec![body.clone()]);
+        let id = doc.id_at(0).unwrap();
+        let before = doc.history_depth();
+        for bad in [0., -1., f64::NAN, f64::INFINITY, 20_000.] {
+            assert!(doc.scale_mesh_to_size(id, 0, bad).is_err());
+        }
+        assert!(doc.scale_mesh_to_size(id, 3, 20.).is_err());
+        assert_eq!(doc.bodies()[0], body);
+        doc.scale_mesh_to_size(id, 0, 20.).unwrap();
+        assert_eq!(doc.history_depth(), before);
+        doc.scale_mesh_to_size(id, 1, 45.).unwrap();
+        let after = &doc.bodies()[0];
+        assert_eq!(after.size(), [30., 45., 15.]);
+        assert_eq!(after.origin(), [0., -10.5, 0.]);
+        assert_eq!(doc.history_depth(), before + 1);
+        assert!(doc.undo());
+        assert_eq!(&doc.bodies()[0], &body);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies()[0].size(), [30., 45., 15.]);
+        let rotated = body.moved(&Motion::rotation(2, 90., [0.; 3])).unwrap();
+        let mirror = rotated.moved(&Motion::mirror(0, 0.)).unwrap();
+        let scaled = mirror.scaled_mesh_to_size(0, 60.).unwrap();
+        assert_eq!(scaled.size(), [60., 40., 20.]);
+        assert_eq!(scaled.origin()[2], 0.);
+        for axis in 0..2 {
+            assert!((scaled.origin()[axis] + scaled.size()[axis] / 2.
+                - mirror.origin()[axis] - mirror.size()[axis] / 2.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn measured_mesh_scale_handles_large_source_offsets_and_rejects_bad_dimensions() {
+        let body = box_mesh([1_000_000., 1_000_000., 4.], [10., 20., 30.]);
+        let scaled = body.scaled_mesh_to_size(0, 13.7).unwrap();
+        assert!((scaled.size()[0] - 13.7).abs() < 1e-5);
+        assert!((scaled.origin()[2] + scaled.size()[2] / 2. - 19.).abs() < 1e-7);
+        let Body::ImportedMesh { facets, .. } = scaled else { panic!("expected mesh") };
+        assert!(facets.printable());
+        assert!(box_mesh([0.; 3], [1., 100., 100.]).scaled_mesh_to_size(0, 1000.).is_err());
+        let flat = Body::imported_mesh([[[0., 0., 0.], [2., 0., 0.], [0., 2., 0.]]]).unwrap();
+        assert!(flat.scaled_mesh_to_size(2, 1.).is_err());
+        assert!(Body::new([0.; 3], [1.; 3]).unwrap().scaled_mesh_to_size(0, 5.).is_err());
+    }
 
     #[test]
     fn replaces_a_boundary_sliver_with_real_faces_without_hiding_open_meshes() {

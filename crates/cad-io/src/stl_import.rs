@@ -189,6 +189,25 @@ mod tests {
         parse_with_budget(bytes, MAX_MESH_TRIANGLES)
     }
     #[test]
+    fn measured_stl_scale_round_trips_and_preserves_printable_geometry() {
+        use cad_model::{BoxKernel, Document, Tessellator};
+        let mesh = BoxKernel.tessellate(&Body::new([5., -3., 0.], [10., 20., 30.]).unwrap());
+        let body = Body::imported_mesh(mesh.triangles.iter().map(|tri| tri.map(|i| mesh.vertices[i].map(|x| x as f32)))).unwrap();
+        let mut doc = Document::from_bodies(vec![body]);
+        let id = doc.id_at(0).unwrap();
+        doc.scale_mesh_to_size(id, 0, 13.7).unwrap();
+        let mut bytes = Vec::new();
+        crate::encode(&doc, &mut bytes).unwrap();
+        let reopened = crate::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(doc.bodies(), reopened.bodies(), "local f32 facets and placement survive reopen");
+        let scaled = &reopened.bodies()[0];
+        assert!((scaled.size()[0] - 13.7).abs() < 1e-5);
+        let Body::ImportedMesh { facets, .. } = scaled else { panic!("expected mesh") };
+        assert!(facets.printable());
+        assert!((facets.volume - 6000. * 1.37_f64.powi(3)).abs() < 0.01);
+    }
+
+    #[test]
     fn binary_header_starting_with_solid_and_text_both_import() {
         let mut binary = vec![0; 84];
         binary[..5].copy_from_slice(b"solid");

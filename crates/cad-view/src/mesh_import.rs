@@ -174,6 +174,24 @@ pub fn drop_hint(ctx: &egui::Context, canvas: egui::Rect, supported: bool) {
 mod tests {
     use super::*;
     #[test]
+    fn measured_mesh_scale_survives_round_trip_and_exports_at_actual_size() {
+        let kernel = cad_occt::OcctKernel::default();
+        let solid = Document::from_bodies(vec![Body::new([0.; 3], [10., 20., 30.]).unwrap()]);
+        let stl = cad_io::prepare_stl(&solid, &kernel).unwrap().0;
+        let mesh = Body::imported_mesh(cad_io::read_stl(&stl).unwrap()).unwrap();
+        let mut doc = Document::from_bodies(vec![mesh]);
+        doc.scale_mesh_to_size(doc.id_at(0).unwrap(), 2, 45.).unwrap();
+        let mut encoded = Vec::new();
+        cad_io::encode(&doc, &mut encoded).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        let (_, check) = cad_io::prepare_stl(&reopened, &kernel).unwrap();
+        assert!(check.closed && check.oriented);
+        assert_eq!(std::array::from_fn::<_, 3, _>(|i| check.high[i] - check.low[i]), [15., 30., 45.]);
+        assert!((check.volume - 20_250.).abs() < 1e-6);
+        assert_eq!(cad_io::write_3mf(&reopened, &kernel).unwrap().objects, 1);
+    }
+
+    #[test]
     fn imports_into_current_scene_with_one_undo_and_round_trips_for_print() {
         let path = std::env::temp_dir().join(format!("plonk-drop-{}.STL", std::process::id()));
         let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10., 12., 15.]).unwrap()]);

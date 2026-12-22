@@ -2,6 +2,20 @@ use crate::selection::EdgeHit;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Surface};
 use cad_occt::OcctKernel;
 
+struct MeasuredScale {
+    id: BodyId,
+    axis: usize,
+    target: String,
+    message: Option<Result<String, String>>,
+}
+
+impl MeasuredScale {
+    fn new(id: BodyId, size: [f64; 3]) -> Self {
+        let axis = (1..3).fold(0, |best, i| if size[i] > size[best] { i } else { best });
+        Self { id, axis, target: size[axis].to_string(), message: None }
+    }
+}
+
 #[derive(Default)]
 pub struct Inspector {
     selected: Option<BodyId>,
@@ -16,6 +30,7 @@ pub struct Inspector {
     more_edges: Vec<EdgeHit>,
     fields: [String; 3],
     history: crate::history::History,
+    measured_scale: Option<MeasuredScale>,
 }
 
 impl Inspector {
@@ -155,6 +170,7 @@ impl Inspector {
     }
 
     pub fn reset(&mut self, doc: &Document) {
+        self.measured_scale = None;
         self.face = None;
         self.edge = None;
         self.more_edges.clear();
@@ -210,12 +226,69 @@ impl Inspector {
                 self.mold.ui(ui, doc, kernel, id);
                 ui.separator();
                 self.text.ui(ui, doc, kernel, id);
+                self.draw_measured_scale(ui, doc, id);
             }
             ui.separator();
             if self.history.ui(ui, doc, kernel, id) {
                 self.reset(doc);
             }
         }
+    }
+
+    fn draw_measured_scale(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: BodyId) {
+        let Some(body) = doc.index_of(id).map(|i| &doc.bodies()[i]).filter(|b| b.is_mesh()) else { return; };
+        let size = body.size();
+        if self.measured_scale.as_ref().is_none_or(|state| state.id != id) {
+            self.measured_scale = Some(MeasuredScale::new(id, size));
+        }
+        let Some(state) = &mut self.measured_scale else { return; };
+        ui.separator();
+        ui.collapsing("Scale mesh to measured size", |ui| {
+            ui.weak("Scale all dimensions uniformly, preserving proportions. STL coordinates are interpreted as millimetres.");
+            ui.label(format!("Now: {:.3} × {:.3} × {:.3} mm", size[0], size[1], size[2]));
+            let old = state.axis;
+            ui.horizontal_wrapped(|ui| {
+                for (axis, name) in ["X width", "Y depth", "Z height"].into_iter().enumerate() {
+                    ui.selectable_value(&mut state.axis, axis, name);
+                }
+            });
+            if old != state.axis {
+                state.target = size[state.axis].to_string();
+                state.message = None;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Measured length");
+                if ui.add(egui::TextEdit::singleline(&mut state.target).desired_width(80.)).changed() {
+                    state.message = None;
+                }
+                ui.label("mm");
+            });
+            let target = state.target.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0. && *v <= 10_000.);
+            let result = target.and_then(|v| {
+                let factor = v / size[state.axis];
+                let next = size.map(|x| x * factor);
+                (size[state.axis] > 1e-9 && next.iter().all(|v| v.is_finite() && *v <= 10_000.)).then_some(next)
+            });
+            if let Some(next) = result {
+                ui.weak(format!("Proposed: {:.3} × {:.3} × {:.3} mm", next[0], next[1], next[2]));
+            } else {
+                ui.colored_label(egui::Color32::LIGHT_RED, "Enter a positive length; the scaled mesh must fit within 10,000 mm.");
+            }
+            if ui.add_enabled(result.is_some(), egui::Button::new("Apply uniform scale")).clicked() {
+                state.message = Some(match target {
+                    Some(mm) => doc.scale_mesh_to_size(id, state.axis, mm)
+                        .map(|()| "Scaled mesh. Undo restores the original.".to_owned())
+                        .map_err(str::to_owned),
+                    None => Err("Enter a measured size in millimetres.".to_owned()),
+                });
+            }
+            if let Some(message) = &state.message {
+                match message {
+                    Ok(text) => { ui.label(text); }
+                    Err(text) => { ui.colored_label(egui::Color32::LIGHT_RED, text); }
+                }
+            }
+        });
     }
 
     fn draw_body(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
@@ -258,7 +331,11 @@ impl Inspector {
                             ui.end_row();
                         }
                     });
-                    ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
+                    if body.is_mesh() {
+                        ui.weak("Use Scale mesh to measured size below to keep proportions.");
+                    } else {
+                        ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
+                    }
                     self.metrics(ui, &solid.facts, doc, kernel);
                 }
                 Err(e) => {
