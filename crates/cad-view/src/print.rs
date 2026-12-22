@@ -81,6 +81,8 @@ pub const ENDER3_ENVELOPE: [f64; 3] = [196., 196., 240.];
 pub enum Bed {
     /// The tested Creality Ender-3 / Ender-3 v2: the only one Plonk makes G-code for.
     Ender3,
+    /// Nominal Anycubic Kobra S1 build volume; external slicing only.
+    KobraS1,
     /// Any FDM printer: shown and checked here, sliced elsewhere (3MF, STL, Cura).
     Custom { width: f64, depth: f64, height: f64 },
 }
@@ -96,6 +98,7 @@ impl Bed {
     pub fn plate(self) -> [f64; 2] {
         match self {
             Bed::Ender3 => BED_MM,
+            Bed::KobraS1 => [250., 250.],
             Bed::Custom { width, depth, .. } => [width, depth],
         }
     }
@@ -103,6 +106,7 @@ impl Bed {
     pub fn envelope(self) -> [f64; 3] {
         match self {
             Bed::Ender3 => ENDER3_ENVELOPE,
+            Bed::KobraS1 => [250.; 3],
             Bed::Custom { width, depth, height } => [width, depth, height],
         }
     }
@@ -384,7 +388,11 @@ impl Panel {
     /// Slice in the background just to look at the toolpaths.
     fn start_preview(&mut self, doc: &Document, selected: &[BodyId]) -> Result<(), String> {
         if !self.direct_slicing_available() {
-            return Err("The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed.".into());
+            return Err(if self.bed == Bed::KobraS1 {
+                "The Kobra S1 uses external slicing. Preview its toolpaths in Anycubic Slicer Next or OrcaSlicer."
+            } else {
+                "The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed."
+            }.into());
         }
         if self.preview_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
             let state = if self.preview_job.is_some() { "running" } else { "stopping" };
@@ -611,6 +619,8 @@ impl Panel {
                     ui.heading("3D Print");
                     ui.weak(if self.direct_slicing_available() {
                         "Ender-3 · slice in Plonk"
+                    } else if self.bed == Bed::KobraS1 {
+                        "Kobra S1 · export to your slicer"
                     } else {
                         "Custom printer · export to your slicer"
                     });
@@ -726,8 +736,12 @@ impl Panel {
         let previous_bed = self.bed;
         ui.horizontal_wrapped(|ui| {
             let custom = matches!(self.bed, Bed::Custom { .. });
-            if ui.selectable_label(!custom, "Ender-3").on_hover_text("220 × 220 mm plate. The tested printer: Plonk makes its G-code").clicked() {
+            if ui.selectable_label(self.bed == Bed::Ender3, "Ender-3").on_hover_text("220 × 220 mm plate. The tested printer: Plonk makes its G-code").clicked() {
                 self.bed = Bed::Ender3;
+            }
+            if ui.selectable_label(self.bed == Bed::KobraS1, "Kobra S1")
+                .on_hover_text("250 × 250 × 250 mm nominal build volume. Check fit here; slice in Anycubic Slicer Next or OrcaSlicer.").clicked() {
+                self.bed = Bed::KobraS1;
             }
             if ui.selectable_label(custom, "Custom FDM").on_hover_text("Any printer: check the fit here, slice in its own slicer").clicked() && !custom {
                 self.bed = Bed::Custom { width: 256., depth: 256., height: 256. };
@@ -744,6 +758,9 @@ impl Panel {
         if self.bed != previous_bed {
             self.confirmed = false;
             self.preview_message = None;
+        }
+        if self.bed == Bed::KobraS1 {
+            ui.weak("Nominal build volume only. Check skirt, supports and restricted areas in your slicer.");
         }
         ui.add_space(4.);
         ui.strong("Tilt for printing");
@@ -1895,6 +1912,37 @@ mod tests {
         assert!(!panel.busy(), "nothing was started");
         assert_eq!(big.plate(), [350., 350.]);
         assert_eq!(Bed::Ender3.envelope(), ENDER3_ENVELOPE);
+    }
+
+    #[test]
+    fn kobra_s1_preset_checks_nominal_fit_and_refuses_direct_slicing() {
+        let bed = Bed::KobraS1;
+        assert_eq!(bed.plate(), [250., 250.]);
+        assert_eq!(bed.envelope(), [250.; 3]);
+        assert!(fit_bounds(Some(([0.; 3], [250.; 3])), bed).1.is_empty());
+        assert_eq!(
+            fit_bounds(Some(([0.; 3], [251., 252., 253.])), bed).1,
+            vec!["width", "depth", "height"]
+        );
+        let kernel = OcctKernel::default();
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 240., 20., 5.).unwrap());
+        assert_eq!(fit(doc.bodies(), &kernel, Bed::Ender3).1, vec!["width"]);
+        assert!(fit(doc.bodies(), &kernel, bed).1.is_empty());
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        panel.preview_input = Some(panel.preview_input(&doc, &[]));
+        panel.preview.toolpath = Some(Default::default());
+        panel.preview.playing = true;
+        let (_send, stop) = running_preview(&mut panel, &doc, &[]);
+        panel.bed = bed;
+        panel.check_preview(&doc, &[]);
+        assert!(stop.load(Ordering::Relaxed) && panel.preview_job.is_none());
+        assert!(panel.preview.toolpath.is_none() && !panel.preview.playing);
+        assert!(!panel.direct_slicing_available());
+        assert!(panel.start_preview(&doc, &[]).unwrap_err().contains("Kobra S1"));
+        let gcode = panel.start(&doc, &[], std::env::temp_dir().join("never-kobra.gcode"));
+        assert!(gcode.unwrap_err().contains("only makes G-code for the tested Ender-3"));
+        assert!(!panel.busy());
     }
 
     #[test]
