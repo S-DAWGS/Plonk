@@ -49,14 +49,22 @@ fn parse(line: &str) -> Option<(usize, Motion)> {
     Some((id, motion))
 }
 
-fn marked(doc: &Document, id: BodyId) -> bool {
-    doc.params()
-        .iter()
-        .filter_map(|line| parse(line))
-        .any(|(n, _)| n == id.number())
-        || (crate::gridhaus::is_gridhaus(doc)
-            && doc.body_info(id).name.starts_with("GRIDHAUS drawer ")
-            && doc.animation().keys(id).len() >= 9)
+fn grid_drawers(doc: &Document) -> Vec<BodyId> {
+    if !crate::gridhaus::is_gridhaus(doc) {
+        return Vec::new();
+    }
+    // Use the same unambiguous slots as template resizing. A prefix-like
+    // name and an unrelated animation track must not make a user body move.
+    crate::gridhaus::template_ids(doc).unwrap_or_default().into_iter()
+        .skip(1)
+        .filter(|id| doc.animation().keys(*id).len() >= 9)
+        .collect()
+}
+
+fn marked_ids(doc: &Document) -> Vec<BodyId> {
+    let drawers = grid_drawers(doc);
+    let explicit: Vec<_> = doc.params().iter().filter_map(|line| parse(line).map(|(id, _)| id)).collect();
+    doc.ids().filter(|id| drawers.contains(id) || explicit.contains(&id.number())).collect()
 }
 
 fn keys(motion: Motion, centre: Point) -> Vec<AnimationKey> {
@@ -101,7 +109,7 @@ fn track(doc: &Document, id: BodyId, body: &Body) -> Option<(Vec<AnimationKey>, 
     {
         return Some((keys(motion, body.centre()), 0.));
     }
-    if marked(doc, id) {
+    if grid_drawers(doc).contains(&id) {
         // GRIDHAUS already saves its eased slide keys relative to the saved position.
         let keys: Vec<_> = doc
             .animation()
@@ -162,10 +170,6 @@ impl Player {
         self.active.clear();
     }
 
-    pub fn available(&self, doc: &Document) -> bool {
-        doc.ids().any(|id| marked(doc, id))
-    }
-
     pub fn toggle(&mut self, doc: &Document, id: BodyId, now: Instant) -> bool {
         let Some(index) = doc.index_of(id) else {
             return false;
@@ -216,7 +220,12 @@ impl Player {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, doc: &Document, at: egui::Pos2, now: Instant) {
-        if !self.available(doc) {
+        // Resolve the live canonical set once per frame rather than scanning
+        // every body again for each candidate. Also stop displaying a prior
+        // preview if its slot became missing or ambiguous.
+        let ids = marked_ids(doc);
+        self.active.retain(|id, _| ids.contains(id));
+        if ids.is_empty() {
             return;
         }
         egui::Area::new(egui::Id::new("template-motion"))
@@ -225,12 +234,12 @@ impl Player {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Open all").clicked() {
-                            for id in doc.ids().filter(|&id| marked(doc, id)) {
+                            for &id in &ids {
                                 self.set_open(doc, id, true, now);
                             }
                         }
                         if ui.button("Close all").clicked() {
-                            for id in doc.ids().filter(|&id| marked(doc, id)) {
+                            for &id in &ids {
                                 self.set_open(doc, id, false, now);
                             }
                         }
@@ -328,6 +337,94 @@ mod tests {
         let time = zero_translation_time(&keys).unwrap();
         let pose = animation::pose_at(&keys, (time * 1000.).round() as u32);
         assert!(pose.offset[1].abs() < 0.15, "offset {}", pose.offset[1]);
+    }
+
+    #[test]
+    fn open_and_close_all_only_move_actual_gridhaus_drawers() {
+        fn find(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+            fn in_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| in_shape(s, needle)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| in_shape(&s.shape, needle))
+        }
+        let mut doc = crate::gridhaus::template();
+        let drawer = doc.id_at(1).unwrap();
+        let prototype = doc.add_all(vec![Body::new([160., 0., 0.], [10.; 3]).unwrap()])[0];
+        let mut info = doc.body_info(prototype);
+        info.name = "GRIDHAUS drawer prototype".into();
+        doc.set_body_info(prototype, info);
+        for frame in 0..=8 {
+            doc.animation_mut().set(prototype, AnimationKey {
+                time_ms: frame * 125,
+                pose: AnimationPose { offset: [0., -(frame as f64) * 10., 0.], angles: [0.; 3] },
+            }).unwrap();
+        }
+        let animation = doc.animation().clone();
+        let before = doc.bodies().to_vec();
+        let depth = doc.history_depth();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let mut player = Player::default();
+        let frame = |player: &mut Player, doc: &Document, time: f64, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| {
+                player.ui(ctx, doc, egui::pos2(20., 20.), start + Duration::from_secs_f64(time));
+            })
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut player, &doc, 0., vec![]);
+        let output = frame(&mut player, &doc, 0.5, vec![]);
+        let open = find(&output, "Open all").expect("visible Open all button");
+        frame(&mut player, &doc, 0.52, vec![egui::Event::PointerMoved(open), press(open, true)]);
+        frame(&mut player, &doc, 0.54, vec![press(open, false)]);
+        assert_eq!(player.active.get(&drawer).unwrap().to, 1.);
+        assert!(!player.active.contains_key(&prototype), "unrelated prototype must not be an Open all target");
+        let output = frame(&mut player, &doc, 2., vec![]);
+        let close = find(&output, "Close all").expect("visible Close all button");
+        frame(&mut player, &doc, 2.02, vec![egui::Event::PointerMoved(close), press(close, true)]);
+        frame(&mut player, &doc, 2.04, vec![press(close, false)]);
+        assert_eq!(player.active.get(&drawer).unwrap().to, 0.);
+        assert!(!player.active.contains_key(&prototype));
+        assert!(!player.toggle(&doc, prototype, start + Duration::from_secs(4)));
+        assert_eq!(doc.animation(), &animation);
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), depth);
+
+        // A duplicate canonical name is ambiguous. Retain the deliberate
+        // explicit motion marker path even if canonical discovery is refused.
+        let mut info = doc.body_info(prototype);
+        info.name = "GRIDHAUS drawer 1".into();
+        doc.set_body_info(prototype, info);
+        frame(&mut player, &doc, 4.5, vec![]);
+        assert!(player.active.is_empty(), "ambiguous slots also stop an existing preview");
+        assert!(marked_ids(&doc).is_empty());
+        assert!(!player.toggle(&doc, drawer, start + Duration::from_secs(5)));
+        let mut lines = doc.params().to_vec();
+        lines.push(format!("motion #{} slide 1 0 0 20", prototype.number()));
+        doc.set_params(lines);
+        assert_eq!(marked_ids(&doc), vec![prototype]);
+        assert!(player.toggle(&doc, prototype, start + Duration::from_secs(5)));
+        assert!(!player.toggle(&doc, drawer, start + Duration::from_secs(5)));
+        // Missing canonical slot also refuses implicit preview, even with
+        // valid independent user animation keys and explicit markers.
+        for id in [drawer, prototype] {
+            let mut info = doc.body_info(id);
+            info.name = format!("Custom part {}", id.number());
+            doc.set_body_info(id, info);
+        }
+        assert_eq!(marked_ids(&doc), vec![prototype]);
+        assert!(!player.toggle(&doc, drawer, start + Duration::from_secs(6)));
+        assert_eq!(doc.animation(), &animation);
+        assert_eq!(doc.history_depth(), depth);
     }
 
     #[test]
