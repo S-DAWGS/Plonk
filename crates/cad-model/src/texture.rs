@@ -388,6 +388,11 @@ fn marked_triangle(mesh: &Mesh, mark: &FaceMark) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, &t)| dot(unit(area_normal(&mesh.vertices, t)), normal) > 0.85)
+        .filter(|(_, &t)| {
+            // Off the surface means another face, however close it is.
+            let off = dot(sub(p, mesh.vertices[t[0]]), unit(area_normal(&mesh.vertices, t)));
+            off.abs() <= reach * 0.1
+        })
         .map(|(i, &t)| (i, triangle_distance(p, t.map(|v| mesh.vertices[v]))))
         .filter(|&(_, d)| d <= reach)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -440,6 +445,36 @@ pub fn face_of(mesh: &Mesh, start: usize) -> Vec<usize> {
 
 /// Which triangles get the texture, and how many picked faces were not found.
 pub fn chosen(mesh: &Mesh, faces: &Faces) -> (Vec<bool>, usize) {
+    chosen_up(mesh, faces, [0., 0., 1.])
+}
+
+/// Whether each face is the inside of a hole: a cylinder facing its own axis.
+fn bores(mesh: &Mesh) -> Vec<bool> {
+    mesh.faces
+        .iter()
+        .enumerate()
+        .map(|(face, surface)| {
+            let Surface::Cylinder { radius } = surface else {
+                return false;
+            };
+            let Some(axis) = axis(mesh, face, *radius) else {
+                return false;
+            };
+            mesh.triangle_faces
+                .iter()
+                .position(|f| f.0 == face)
+                .is_some_and(|i| {
+                    let t = mesh.triangles[i];
+                    let d = sub(mesh.vertices[t[0]], axis.origin);
+                    let out = sub(d, scale(axis.along, dot(d, axis.along)));
+                    dot(out, area_normal(&mesh.vertices, t)) < 0.
+                })
+        })
+        .collect()
+}
+
+/// [`chosen`], with `up` being the way off the print bed.
+fn chosen_up(mesh: &Mesh, faces: &Faces, up: Point) -> (Vec<bool>, usize) {
     let count = mesh.triangles.len();
     let mut on = vec![false; count];
     let mut lost = 0;
@@ -452,16 +487,27 @@ pub fn chosen(mesh: &Mesh, faces: &Faces) -> (Vec<bool>, usize) {
         }
         return (on, lost);
     }
-    let (lo, _) = bounds(&mesh.vertices);
+    let floor = mesh
+        .vertices
+        .iter()
+        .map(|&v| dot(v, up))
+        .fold(f64::INFINITY, f64::min);
+    let bores = bores(mesh);
     for (i, &t) in mesh.triangles.iter().enumerate() {
-        let n = unit(area_normal(&mesh.vertices, t));
+        let rise = dot(unit(area_normal(&mesh.vertices, t)), up);
+        let bore = bores
+            .get(mesh.triangle_faces[i].0)
+            .copied()
+            .unwrap_or(false);
         on[i] = match faces {
             Faces::All => true,
             Faces::NotBottom => {
-                !(n[2] < -0.99 && t.iter().all(|&v| mesh.vertices[v][2] - lo[2] < 1e-6))
+                !bore
+                    && !(rise < -0.99
+                        && t.iter().all(|&v| dot(mesh.vertices[v], up) - floor < 1e-6))
             }
-            Faces::Sides => n[2].abs() < 0.5,
-            Faces::Top => n[2] >= 0.5,
+            Faces::Sides => !bore && rise.abs() < 0.5,
+            Faces::Top => !bore && rise >= 0.5,
             Faces::Picked(_) => unreachable!("handled above"),
         };
     }
@@ -788,28 +834,53 @@ fn height(texture: &Texture, p: Point, normal: Point, axis: Option<&Axis>) -> f6
         Pattern::Leather => return leather(p, size, texture.seed),
         _ => {}
     }
-    let (u, v, size) = match axis {
+    let (u, v, size, angle) = match axis {
         Some(axis) => {
             let d = sub(p, axis.origin);
             let v = dot(d, axis.along);
             let x = dot(d, axis.side);
             let y = dot(d, cross(axis.along, axis.side));
             let round = std::f64::consts::TAU * axis.radius;
-            // A whole number of repeats around, so there is no seam.
-            let fitted = round / (round / size).round().max(1.);
-            (y.atan2(x) * axis.radius, v, fitted)
+            let (size, angle) = fit_around(texture.pattern, round, size, texture.angle);
+            (y.atan2(x) * axis.radius, v, size, angle)
         }
-        None if normal[2].abs() > 0.7 => (p[0], p[1], size),
-        None if normal[0].abs() > normal[1].abs() => (p[1], p[2], size),
-        None => (p[0], p[2], size),
+        None => {
+            let angle = texture.angle.to_radians();
+            if normal[2].abs() > 0.7 {
+                (p[0], p[1], size, angle)
+            } else if normal[0].abs() > normal[1].abs() {
+                (p[1], p[2], size, angle)
+            } else {
+                (p[0], p[2], size, angle)
+            }
+        }
     };
-    let (sin, cos) = texture.angle.to_radians().sin_cos();
+    let (sin, cos) = angle.sin_cos();
     flat_height(
         texture.pattern,
         u * cos + v * sin,
         v * cos - u * sin,
         size,
     )
+}
+
+/// The repeat size and angle (radians) nearest to those asked for that join up
+/// after once round a cylinder of circumference `round`.
+fn fit_around(pattern: Pattern, round: f64, size: f64, degrees: f64) -> (f64, f64) {
+    // How far up the pattern repeats, in repeat sizes.
+    let tall = match pattern {
+        Pattern::Waves => 2.,
+        Pattern::Dots | Pattern::Honeycomb => 3f64.sqrt(),
+        _ => 1.,
+    };
+    let repeats = (round / size).max(1.);
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let mut across = (repeats * cos).round();
+    let up = (repeats * sin / tall).round() * tall;
+    if across == 0. && up == 0. {
+        across = 1.;
+    }
+    (round / across.hypot(up), up.atan2(across))
 }
 
 /// The mesh with its texture, and how many picked faces no longer match.
@@ -819,6 +890,12 @@ pub struct Textured {
 }
 
 pub fn apply(mesh: &Mesh, texture: &Texture) -> Result<Textured, String> {
+    apply_up(mesh, texture, [0., 0., 1.])
+}
+
+/// [`apply`] for a part that will be turned before printing: `up` is the
+/// direction in this mesh that will point away from the bed.
+pub fn apply_up(mesh: &Mesh, texture: &Texture, up: Point) -> Result<Textured, String> {
     texture.validate()?;
     let mut clean = mesh.clone();
     // Triangles with a repeated corner have no area and confuse the edge count.
@@ -832,7 +909,7 @@ pub fn apply(mesh: &Mesh, texture: &Texture) -> Result<Textured, String> {
     let mut k = keep.iter();
     clean.triangle_faces.retain(|_| *k.next().unwrap_or(&false));
 
-    let (on, lost_faces) = chosen(&clean, &texture.faces);
+    let (on, lost_faces) = chosen_up(&clean, &texture.faces, up);
     if !on.contains(&true) {
         return Ok(Textured {
             mesh: clean,
@@ -863,19 +940,22 @@ pub fn apply(mesh: &Mesh, texture: &Texture) -> Result<Textured, String> {
     let cell = reach.max(texture.pattern.edge(texture.size) * 4.);
     let slot = |p: Point| p.map(|v| (v / cell).floor() as i64);
     let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-    let mut everywhere = Vec::new();
+    let around = reach + cell / 2.;
     for (index, &(a, b)) in pinned.iter().enumerate() {
-        let lo = slot(std::array::from_fn(|i| a[i].min(b[i]) - reach));
-        let hi = slot(std::array::from_fn(|i| a[i].max(b[i]) + reach));
-        let cells: i64 = (0..3).map(|i| hi[i] - lo[i] + 1).product();
-        if cells > 4096 {
-            everywhere.push(index);
-            continue;
-        }
-        for x in lo[0]..=hi[0] {
-            for y in lo[1]..=hi[1] {
-                for z in lo[2]..=hi[2] {
-                    grid.entry([x, y, z]).or_default().push(index);
+        // Walk along the edge, so a long one only fills the cells it passes.
+        let steps = (length(sub(b, a)) / cell).ceil().max(1.) as usize;
+        for step in 0..=steps {
+            let p = add(a, scale(sub(b, a), step as f64 / steps as f64));
+            let lo = slot(p.map(|v| v - around));
+            let hi = slot(p.map(|v| v + around));
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let list = grid.entry([x, y, z]).or_default();
+                        if list.last() != Some(&index) {
+                            list.push(index);
+                        }
+                    }
                 }
             }
         }
@@ -911,7 +991,6 @@ pub fn apply(mesh: &Mesh, texture: &Texture) -> Result<Textured, String> {
             .get(&slot(p))
             .into_iter()
             .flatten()
-            .chain(&everywhere)
             .map(|&s| segment_distance2(p, pinned[s].0, pinned[s].1))
             .fold(f64::INFINITY, f64::min)
             .sqrt();
@@ -1065,6 +1144,37 @@ mod tests {
         for bad in ["", "fuzzy", "fuzzy 9 1 out 0 0 1 all", "fuzzy 0.3 0 out 0 0 1 all"] {
             assert!(Texture::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_turned_pattern_still_joins_up_around_a_cylinder() {
+        let round = 62.8;
+        for pattern in Pattern::ALL {
+            if matches!(pattern, Pattern::Fuzzy | Pattern::Leather) {
+                continue;
+            }
+            for degrees in [0., 17., 30., 45., 90.] {
+                let (size, angle) = fit_around(pattern, round, 3., degrees);
+                let (sin, cos) = angle.sin_cos();
+                let at = |u: f64, v: f64| {
+                    flat_height(pattern, u * cos + v * sin, v * cos - u * sin, size)
+                };
+                for (u, v) in [(0.3, 0.1), (11., 4.2), (-20., 7.7)] {
+                    let gap = (at(u, v) - at(u + round, v)).abs();
+                    assert!(gap < 1e-6, "{pattern:?} {degrees}: {gap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_step_does_not_hand_its_texture_to_the_face_below() {
+        let plate = BoxKernel.tessellate(&Body::new([0.; 3], [100., 100., 4.]).unwrap());
+        let above = FaceMark {
+            at: [0.5, 0.5, 1.25],
+            normal: [0., 0., 1.],
+        };
+        assert_eq!(chosen(&plate, &Faces::Picked(vec![above])).1, 1);
     }
 
     #[test]

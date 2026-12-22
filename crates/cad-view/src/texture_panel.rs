@@ -185,7 +185,11 @@ fn build(
     if let Some(turn) = turn {
         mesh.vertices.iter_mut().for_each(|p| *p = turn.unmoved(*p));
     }
-    let mut out = texture::apply(&mesh, texture)?;
+    let up = turn.map_or([0., 0., 1.], |turn| {
+        let (tip, foot) = (turn.unmoved([0., 0., 1.]), turn.unmoved([0.; 3]));
+        std::array::from_fn(|i| tip[i] - foot[i])
+    });
+    let mut out = texture::apply_up(&mesh, texture, up)?;
     if let Some(turn) = turn {
         out.mesh.vertices.iter_mut().for_each(|p| *p = turn.point(*p));
     }

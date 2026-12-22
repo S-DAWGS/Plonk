@@ -983,7 +983,11 @@ impl Document {
                 if let Some(turned) = &self.print_frame {
                     mesh.vertices.iter_mut().for_each(|p| *p = turned.unmoved(*p));
                 }
-                let mut out = texture::apply(&mesh, texture)
+                let up = self.print_frame.as_ref().map_or([0., 0., 1.], |turned| {
+                    let (tip, foot) = (turned.unmoved([0., 0., 1.]), turned.unmoved([0.; 3]));
+                    std::array::from_fn(|i| tip[i] - foot[i])
+                });
+                let mut out = texture::apply_up(&mesh, texture, up)
                     .map_err(|e| format!("{}: {e}", self.body_info(id).name))?
                     .mesh;
                 if let Some(turned) = &self.print_frame {
@@ -1375,6 +1379,7 @@ impl Document {
             Edit::Add(new, second),
         ];
         self.commit(Edit::Group(edits));
+        self.copy_texture(id, new);
         Ok(new)
     }
 

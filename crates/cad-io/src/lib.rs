@@ -217,7 +217,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
         // Board lines keep their own spacing: they are a file inside the file.
-        if version >= 17 && importing.is_none() {
+        if version >= 17 {
             if let Some(rest) = line.trim_start().strip_prefix("pcb |") {
                 // LF scenes can contain a board that uses CRLF.
                 let rest = if crlf {
@@ -229,7 +229,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
                 continue;
             }
         }
-        if version >= 20 && importing.is_none() {
+        if version >= 20 {
             if let Some(rest) = line.trim_start().strip_prefix("sch |") {
                 let rest = if crlf {
                     rest.strip_suffix('\r').unwrap_or(rest)
@@ -244,26 +244,27 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if version >= 21 && importing.is_none() {
+        // STEP text lines all start with `|`, so these can't be mistaken for it.
+        if version >= 21 {
             if let Some(rest) = line.strip_prefix("texture ") {
                 textures.push((index + 2, rest));
                 continue;
             }
         }
-        if version >= 18 && importing.is_none() {
+        if version >= 18 {
             if let Some(rest) = line.strip_prefix("param ") {
                 params.push(rest.trim().to_string());
                 continue;
             }
         }
         // Motion and fit setup: kept as text for the app to read.
-        if version >= 15 && importing.is_none() {
+        if version >= 15 {
             if let Some(rest) = line.strip_prefix("study ") {
                 study.push(rest.trim().to_string());
                 continue;
             }
         }
-        if version >= 16 && importing.is_none() && nested.is_empty() {
+        if version >= 16 && nested.is_empty() {
             if let Some(rest) = line.strip_prefix("keyframe ") {
                 keyframes.push((index + 2, rest));
                 continue;
@@ -1281,9 +1282,11 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
 pub fn write_obj(doc: &Document, kernel: &impl Tessellator, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "# millimetres; Z up")?;
     let mut offset = 1;
-    for (index, body) in doc.bodies().iter().enumerate() {
+    for (index, (id, body)) in doc.ids().zip(doc.bodies()).enumerate() {
         writeln!(out, "o Body_{}", index + 1)?;
-        let mesh = kernel.tessellate(body);
+        let mesh = doc
+            .print_mesh(id, kernel.tessellate(body))
+            .map_err(io::Error::other)?;
         for [x, y, z] in &mesh.vertices {
             writeln!(out, "v {x} {y} {z}")?;
         }
@@ -1545,6 +1548,25 @@ mod tests {
         assert!(doc.redo());
         assert_eq!(doc.texture(id), Some(&texture));
         assert!(decode("cadscene 21 mm\nbox 0 0 0 1 1 1\ntexture 4 fuzzy\n").is_err());
+    }
+
+    #[test]
+    fn an_imported_solid_keeps_its_texture_and_parameters() {
+        let step = std::sync::Arc::new("ISO-10303-21;\nEND-ISO-10303-21;\n".to_string());
+        let body = Body::imported((*step).clone(), [0.; 3], [5.; 3]);
+        let mut doc = Document::from_bodies(vec![body]);
+        let id = doc.id_at(0).unwrap();
+        doc.set_texture(id, Some(cad_model::Texture::default()));
+        doc.set_params(vec!["wall 2".into()]);
+        doc.set_pcb(vec!["(kicad_pcb)".into()]);
+        doc.set_schematic(vec!["cassch 1".into()]);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let back = decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(back.params(), ["wall 2".to_string()]);
+        assert_eq!(back.pcb(), doc.pcb());
+        assert_eq!(back.schematic(), doc.schematic());
+        assert!(back.texture(back.id_at(0).unwrap()).is_some());
     }
 
     #[test]

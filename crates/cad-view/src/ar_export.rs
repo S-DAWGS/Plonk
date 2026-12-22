@@ -62,9 +62,13 @@ fn visible_meshes(
             doc.is_body_shown(*id) && (selection.is_empty() || selection.contains(id))
         })
         .map(|(id, body)| {
-            kernel
+            let mesh = kernel
                 .mesh(body)
-                .map_err(|error| format!("{}: {error}", doc.body_info(id).name))
+                .map_err(|error| format!("{}: {error}", doc.body_info(id).name))?;
+            match doc.texture(id) {
+                Some(_) => doc.print_mesh(id, (*mesh).clone()).map(Rc::new),
+                None => Ok(mesh),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     if meshes.is_empty() {
