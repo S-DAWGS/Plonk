@@ -2402,6 +2402,94 @@ fn blind_round_hole_refuses_stale_face_and_hidden_source() {
 }
 
 #[test]
+fn heat_set_insert_warning_tracks_same_id_geometry_and_rejects_invalid_source() {
+    fn has_text(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains(text),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_text(s, text)),
+            _ => false,
+        }
+    }
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::default();
+        let thick = Body::extrude_rectangle([0.; 3], 30., 20., 12.).unwrap();
+        doc.add(thick.clone());
+        let id = doc.ids().next().unwrap();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.hole();
+        model.press(cursor(view, [15., 10., 12.]), view, &shown, &mut doc, &kernel);
+        let Tool::Hole(place) = model.tool else { panic!("hole placement"); };
+        model.insert = Some(cad_fit::inserts::DEFAULT);
+        model.insert_hole = 4.;
+        let first = model.insert_wall(&doc, &kernel, place).unwrap();
+        assert!((first.room - 12.).abs() < 1e-9);
+        assert!(!model.insert_too_thin(&doc, &kernel));
+        // Keep the same ID and picked top face at z12; reduce material behind
+        // it from 12 to 6mm.
+        let thin = Body::extrude_rectangle([0., 0., 6.], 30., 20., 6.).unwrap();
+        doc.modify(id, thin.clone()).unwrap();
+        let now = model.insert_wall(&doc, &kernel, place).unwrap();
+        println!("{engine:?}: same-ID wall room {:.1}→{:.1}mm", first.room, now.room);
+        assert!((now.room - 6.).abs() < 1e-9);
+        assert!(model.insert_too_thin(&doc, &kernel));
+        let ctx = egui::Context::default();
+        let frame = |model: &mut Modeling, doc: &mut Document| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))),
+                ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, doc, &kernel); }); })
+        };
+        let before = doc.history_depth();
+        let output = frame(&mut model, &mut doc);
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, "The part is only 6.0 mm thick here")));
+        assert_eq!(doc.history_depth(), before);
+        let invalid = thin.drawn().with_feature(Feature::Boolean {
+            op: BooleanOp::Union,
+            body: Box::new(Body::extrude_rectangle([60., 0., 0.], 5., 5., 5.).unwrap()),
+        }).unwrap();
+        assert!(kernel.evaluate(&invalid).as_ref().is_err());
+        doc.modify(id, invalid).unwrap();
+        let before = doc.history_depth();
+        let output = frame(&mut model, &mut doc);
+        assert!(model.insert_wall(&doc, &kernel, place).is_none());
+        assert!(!model.insert_too_thin(&doc, &kernel));
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, "Wall estimate unavailable")));
+        assert!(output.shapes.iter().all(|s| !has_text(&s.shape, "of plastic around it")));
+        assert_eq!(doc.history_depth(), before);
+        assert!(doc.undo());
+        assert!((model.insert_wall(&doc, &kernel, place).unwrap().room - 6.).abs() < 1e-9);
+        assert!(doc.undo());
+        assert!((model.insert_wall(&doc, &kernel, place).unwrap().room - 12.).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn heat_set_insert_warning_tracks_drill_direction_at_same_point() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 30., 20., 12.).unwrap());
+        let id = doc.ids().next().unwrap();
+        let mut model = Modeling::default();
+        model.insert = Some(cad_fit::inserts::DEFAULT);
+        model.insert_hole = 4.;
+        let centre = [0., 10., 12.];
+        let top = HolePlacement::new(id, Plane { origin: centre, normal: [0., 0., 1.] }, centre, None);
+        let side = HolePlacement::new(id, Plane { origin: centre, normal: [-1., 0., 0.] }, centre, None);
+        assert_eq!(top.centre(), side.centre());
+        let a = model.insert_wall(&doc, &kernel, top).unwrap();
+        let b = model.insert_wall(&doc, &kernel, side).unwrap();
+        println!("{engine:?}: same-point drill direction room {:.1}→{:.1}mm", a.room, b.room);
+        assert!((a.room - 12.).abs() < 1e-9);
+        assert!((b.room - 30.).abs() < 1e-9);
+        assert_eq!(model.insert_wall(&doc, &kernel, side), Some(b));
+    }
+}
+
+#[test]
 fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
     let mut doc = Document::default();
     let kernel = OcctKernel::default();
@@ -2419,7 +2507,7 @@ fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
     model.insert_hole = 4.;
     let check = model.insert_wall(&doc, &kernel, place).unwrap();
     assert!((check.wall - 8.).abs() < 0.1, "{check:?}");
-    assert!(!model.insert_too_thin());
+    assert!(!model.insert_too_thin(&doc, &kernel));
     assert_eq!(model.readout(&doc).as_deref(), Some("X 15, Y 10 mm · Ø4 · R2 mm"));
     let before = kernel.evaluate(&doc.bodies()[0]).as_ref().as_ref().unwrap().facts.volume;
     model.commit(&mut doc, &kernel);
@@ -2438,7 +2526,7 @@ fn the_hole_tool_makes_heat_set_insert_holes_and_checks_the_wall() {
         panic!("no hole placement: {:?}", model.error)
     };
     model.insert_wall(&doc, &kernel, place).unwrap();
-    assert!(model.insert_too_thin());
+    assert!(model.insert_too_thin(&doc, &kernel));
 }
 
 #[test]

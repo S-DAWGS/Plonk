@@ -606,7 +606,7 @@ pub struct Modeling {
     /// The insert hole's diameter, starting at the chart size and typeable.
     insert_hole: f64,
     /// The last wall check: where it was measured, and what it found.
-    insert_check: Option<(BodyId, [u64; 5], cad_fit::inserts::Check)>,
+    insert_check: Option<insert_ui::WallCheck>,
     radius: f64,
     /// Largest working radius found after a fillet failed: (failed radius, result).
     hint: Option<(u64, Option<f64>)>,

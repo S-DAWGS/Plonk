@@ -312,9 +312,10 @@ impl Modeling {
                 .collect()
         };
         let accent = Stroke::new(2.5, Color32::from_rgb(255, 176, 64));
+        let insert_too_thin = self.insert_too_thin(doc, kernel);
         match &self.tool {
             Tool::Hole(place) => {
-                let ring = if self.insert_too_thin() {
+                let ring = if insert_too_thin {
                     Stroke::new(2.5, Color32::from_rgb(240, 90, 80))
                 } else {
                     accent

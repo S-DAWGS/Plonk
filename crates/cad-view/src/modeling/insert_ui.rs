@@ -3,11 +3,21 @@
 //! around them.
 use super::*;
 use cad_fit::inserts::{self, Check, INSERTS};
-use cad_model::Tessellator;
+use cad_model::Mesh;
+use std::rc::{Rc, Weak};
 use egui::RichText;
 
 const RED: Color32 = Color32::from_rgb(240, 110, 100);
 const GREEN: Color32 = Color32::from_rgb(120, 210, 140);
+
+/// The exact immutable evaluated mesh, not the body ID alone: another edit
+/// or engine may produce different walls under the same picked point.
+pub(super) struct WallCheck {
+    id: BodyId,
+    key: [u64; 8],
+    mesh: Weak<Mesh>,
+    check: Check,
+}
 
 impl Modeling {
     pub(super) fn hole_kind_ui(
@@ -103,6 +113,8 @@ impl Modeling {
                     ),
                 );
             }
+        } else {
+            ui.weak("Wall estimate unavailable for this geometry.");
         }
         ui.label(
             RichText::new("Tip: print at least 3–4 walls so the plastic around inserts is solid.")
@@ -110,39 +122,65 @@ impl Modeling {
         );
     }
 
-    /// The wall check for an insert hole at `place`, cached until the hole
-    /// moves or changes size.
+    /// Reuse a check only for the same actual evaluated mesh, drill
+    /// direction, centre and dimensions. Invalid geometry has no estimate.
     pub(super) fn insert_wall(&mut self, doc: &Document, kernel: &OcctKernel, place: HolePlacement) -> Option<Check> {
-        let insert = INSERTS[self.insert?];
+        let Some(insert) = self.insert.and_then(|i| INSERTS.get(i)) else {
+            self.insert_check = None;
+            return None;
+        };
         let c = place.centre();
+        let into = place.inward();
+        if !c.iter().chain(&into).all(|v| v.is_finite())
+            || !self.insert_hole.is_finite() || self.insert_hole <= 0.
+            || !doc.is_body_shown(place.id) || doc.is_body_locked(place.id)
+        {
+            self.insert_check = None;
+            return None;
+        }
         let key = [
-            c[0].to_bits(),
-            c[1].to_bits(),
-            c[2].to_bits(),
-            self.insert_hole.to_bits(),
-            insert.depth().to_bits(),
+            c[0].to_bits(), c[1].to_bits(), c[2].to_bits(),
+            into[0].to_bits(), into[1].to_bits(), into[2].to_bits(),
+            self.insert_hole.to_bits(), insert.depth().to_bits(),
         ];
-        if let Some((id, k, check)) = self.insert_check {
-            if id == place.id && k == key {
-                return Some(check);
+        let Some(body) = doc.index_of(place.id).and_then(|i| doc.bodies().get(i)) else {
+            self.insert_check = None;
+            return None;
+        };
+        let evaluated = kernel.evaluate(body);
+        let Ok(actual) = evaluated.as_ref() else {
+            self.insert_check = None;
+            return None;
+        };
+        if !actual.facts.valid || actual.facts.solids == 0 || !actual.mesh.manifold
+            || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
+        {
+            self.insert_check = None;
+            return None;
+        }
+        let mesh = &actual.mesh.mesh;
+        if let Some(cached) = &self.insert_check {
+            if cached.id == place.id && cached.key == key
+                && Weak::ptr_eq(&cached.mesh, &Rc::downgrade(mesh))
+            {
+                return Some(cached.check);
             }
         }
-        let body = &doc.bodies()[doc.index_of(place.id)?];
-        let mesh = kernel.shared_mesh(body);
-        let check = inserts::check(&mesh, c, place.inward(), self.insert_hole, insert.depth());
-        self.insert_check = Some((place.id, key, check));
+        let check = inserts::check(mesh, c, into, self.insert_hole, insert.depth());
+        self.insert_check = Some(WallCheck { id: place.id, key, mesh: Rc::downgrade(mesh), check });
         Some(check)
     }
 
-    /// True when the planned insert hole has too little plastic around it.
-    pub(super) fn insert_too_thin(&self) -> bool {
-        let (Some(i), Some((_, _, check))) = (self.insert, self.insert_check) else {
-            return false;
-        };
-        matches!(self.tool, Tool::Hole(_))
-            && (!check.room.is_finite()
+    /// True when the current planned insert hole has too little plastic.
+    /// The overlay shares the same check as the UI, never a prior placement.
+    pub(super) fn insert_too_thin(&mut self, doc: &Document, kernel: &OcctKernel) -> bool {
+        let (Some(i), Tool::Hole(place)) = (self.insert, self.tool) else { return false; };
+        self.insert_wall(doc, kernel, place).is_some_and(|check| {
+            !check.room.is_finite()
+                || !check.wall.is_finite()
                 || check.wall < INSERTS[i].min_wall()
-                || check.room < INSERTS[i].depth() + 0.4)
+                || check.room < INSERTS[i].depth() + 0.4
+        })
     }
 
     /// The hole's diameter as drawn and labelled.
