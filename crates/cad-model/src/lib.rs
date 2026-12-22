@@ -4,6 +4,7 @@ mod bore;
 mod motion;
 mod offset;
 mod mesh_body;
+pub mod mesh_shell;
 pub use mesh_body::{Facets, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
 mod profile_solid;
 mod sketch;

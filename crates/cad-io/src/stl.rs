@@ -1,7 +1,7 @@
 //! Binary STL export and an independent re-read check of the written file.
-use cad_model::{Body, Document, Mesh, Tessellator};
+use cad_model::{mesh_shell, Body, Document, Mesh, Tessellator};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fmt,
     io::{self, Write},
 };
@@ -114,18 +114,25 @@ pub fn prepare_stl(
 /// The name of the first imported mesh in `doc` that isn't a closed solid.
 /// Check a set that still has its users' names before handing it on as bare bodies.
 pub fn open_mesh_name(doc: &Document) -> Option<String> {
-    doc.ids()
-        .zip(doc.bodies())
-        .find(|(_, body)| matches!(body, Body::ImportedMesh { facets, .. } if !facets.printable()))
-        .map(|(id, _)| doc.body_info(id).name)
+    invalid_imported(doc).map(|(name, _)| name)
+}
+
+fn invalid_imported(doc: &Document) -> Option<(String, Option<mesh_shell::Issue>)> {
+    doc.ids().zip(doc.bodies()).find_map(|(id, body)| match body {
+        Body::ImportedMesh { facets, .. } if !facets.printable() => Some((doc.body_info(id).name, facets.shell_issue())),
+        _ => None,
+    })
 }
 
 pub fn prepare_stl_checked(
     doc: &Document,
     kernel: &impl Tessellator,
 ) -> Result<(Vec<u8>, StlCheck), StlPrepareError> {
-    if let Some(name) = open_mesh_name(doc) {
-        return Err(StlPrepareError::ImportedMesh(name));
+    if let Some((name, issue)) = invalid_imported(doc) {
+        return Err(match issue {
+            Some(issue) => StlPrepareError::BodyShell(name, issue.description()),
+            None => StlPrepareError::ImportedMesh(name),
+        });
     }
     let meshes = stl_meshes(doc, kernel)
         .map_err(|error| StlPrepareError::Serialization(error.to_string()))?;
@@ -206,48 +213,6 @@ impl StlCheck {
     }
 }
 
-fn root(parents: &mut [usize], mut n: usize) -> usize {
-    while parents[n] != n {
-        parents[n] = parents[parents[n]];
-        n = parents[n];
-    }
-    n
-}
-
-struct Shell {
-    origin: [f64; 3],
-    min: [f64; 3],
-    max: [f64; 3],
-    volume: f64,
-}
-
-impl Shell {
-    fn new(origin: [f64; 3]) -> Self {
-        Self { origin, min: origin, max: origin, volume: 0. }
-    }
-
-    fn add(&mut self, points: [[f64; 3]; 3]) {
-        for point in points {
-            for k in 0..3 {
-                self.min[k] = self.min[k].min(point[k]);
-                self.max[k] = self.max[k].max(point[k]);
-            }
-        }
-        self.volume += signed_volume(points, self.origin);
-    }
-
-    fn bounds_contain(&self, other: &Self) -> bool {
-        (0..3).all(|k| self.min[k] <= other.min[k] && self.max[k] >= other.max[k])
-    }
-}
-
-fn signed_volume(points: [[f64; 3]; 3], origin: [f64; 3]) -> f64 {
-    let [a, b, c] = points.map(|p| std::array::from_fn::<_, 3, _>(|i| p[i] - origin[i]));
-    (a[0] * (b[1] * c[2] - b[2] * c[1])
-        + a[1] * (b[2] * c[0] - b[0] * c[2])
-        + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.
-}
-
 pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
     let mut ids: HashMap<[u32; 3], usize> = HashMap::new();
     let mut edges: HashMap<(usize, usize), (usize, i64, usize)> = HashMap::new();
@@ -271,14 +236,12 @@ pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
             let (a, b) = (index[k], index[(k + 1) % 3]);
             let edge = edges.entry((a.min(b), a.max(b))).or_insert((0, 0, i));
             if edge.0 == 1 {
-                let first = root(&mut parents, edge.2);
-                let second = root(&mut parents, i);
-                parents[second] = first;
+                mesh_shell::join(&mut parents, edge.2, i);
             }
             edge.0 += 1;
             edge.1 += if a < b { 1 } else { -1 };
         }
-        volume += signed_volume(tri.map(|p| p.map(f64::from)), origin);
+        volume += mesh_shell::signed_volume(tri.map(|p| p.map(f64::from)), origin);
     }
     let (mut closed, mut oriented) = (!triangles.is_empty(), !triangles.is_empty());
     for (&(a, b), &(count, balance, _)) in &edges {
@@ -289,21 +252,9 @@ pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
     if closed && oriented {
         // Edge-connected shells, not vertex-connected ones. Local volume for
         // each shell prevents cancellation between small distant components.
-        let mut shells = BTreeMap::<usize, Shell>::new();
-        for (i, tri) in triangles.iter().enumerate() {
-            let points = tri.map(|p| p.map(f64::from));
-            shells.entry(root(&mut parents, i)).or_insert_with(|| Shell::new(points[0])).add(points);
-        }
-        volume = shells.values().map(|s| s.volume).sum();
-        if shells.values().any(|s| !s.volume.is_finite() || s.volume == 0.) {
-            shell_issue = Some("contains a shell without finite nonzero volume");
-        } else if shells.values().filter(|s| s.volume < 0.).any(|negative| {
-            !shells.values().any(|positive| positive.volume > 0. && positive.bounds_contain(negative))
-        }) {
-            // Negative enclosed shells can be valid cavities. AABB containment
-            // is deliberately conservative: it cannot prove actual enclosure.
-            shell_issue = Some("contains an inward-facing shell outside any possible outer shell");
-        }
+        let checked = mesh_shell::summarize(&mut parents, triangles.iter().map(|tri| tri.map(|p| p.map(f64::from))));
+        volume = checked.volume;
+        shell_issue = checked.issue.map(mesh_shell::Issue::description);
     }
     StlCheck {
         triangles: triangles.len(),

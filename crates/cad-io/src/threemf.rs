@@ -2,8 +2,8 @@
 //! millimetres, keeps each part as its own named object, and is smaller.
 //! A 3MF file is a ZIP holding a little XML; entries are stored uncompressed,
 //! which every slicer reads.
-use cad_model::{Document, Tessellator};
-use std::collections::{BTreeMap, HashMap};
+use cad_model::{mesh_shell, Document, Tessellator};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 fn crc32(data: &[u8]) -> u32 {
@@ -105,48 +105,6 @@ pub struct ThreeMf {
     pub triangles: usize,
 }
 
-// Edge-connected components are separate shells; touching only at a vertex
-// must not let an unrelated shell mask an invalid component's volume.
-fn root(parents: &mut [usize], mut n: usize) -> usize {
-    while parents[n] != n {
-        parents[n] = parents[parents[n]];
-        n = parents[n];
-    }
-    n
-}
-
-struct Shell {
-    origin: cad_model::Point,
-    min: cad_model::Point,
-    max: cad_model::Point,
-    volume: f64,
-}
-
-impl Shell {
-    fn new(origin: cad_model::Point) -> Self {
-        Self { origin, min: origin, max: origin, volume: 0. }
-    }
-
-    fn add(&mut self, points: [cad_model::Point; 3]) {
-        for point in points {
-            for k in 0..3 {
-                self.min[k] = self.min[k].min(point[k]);
-                self.max[k] = self.max[k].max(point[k]);
-            }
-        }
-        // Translate per shell, not per object: small, distant components
-        // should not lose their volume to cancellation at large coordinates.
-        let [a, b, c] = points.map(|p| std::array::from_fn::<_, 3, _>(|k| p[k] - self.origin[k]));
-        self.volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
-            + a[1] * (b[2] * c[0] - b[0] * c[2])
-            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.;
-    }
-
-    fn bounds_contain(&self, other: &Self) -> bool {
-        (0..3).all(|k| self.min[k] <= other.min[k] && self.max[k] >= other.max[k])
-    }
-}
-
 /// Validate the mesh that will actually be serialized, at 3MF's existing
 /// five-decimal coordinate precision. STL's f32 check is not appropriate:
 /// it can merge distinct vertices that this XML representation preserves.
@@ -187,9 +145,7 @@ fn printable_mesh(mesh: &cad_model::Mesh) -> Result<(Vec<cad_model::Point>, Vec<
                 return Err("mesh has an edge shared by more than two triangles");
             }
             if edge.0 == 1 {
-                let first = root(&mut parents, edge.2);
-                let second = root(&mut parents, triangle);
-                parents[second] = first;
+                mesh_shell::join(&mut parents, edge.2, triangle);
             }
             edge.0 += 1;
             edge.1 += if u < v { 1 } else { -1 };
@@ -204,25 +160,9 @@ fn printable_mesh(mesh: &cad_model::Mesh) -> Result<(Vec<cad_model::Point>, Vec<
     if edges.values().any(|&(_, direction, _)| direction != 0) {
         return Err("mesh has inconsistent triangle orientation");
     }
-    let mut shells = BTreeMap::<usize, Shell>::new();
-    for (i, triangle) in triangles.iter().enumerate() {
-        let points = triangle.map(|j| vertices[j]);
-        shells.entry(root(&mut parents, i))
-            .or_insert_with(|| Shell::new(points[0]))
-            .add(points);
-    }
-    if shells.values().any(|shell| !shell.volume.is_finite() || shell.volume == 0.) {
-        return Err("mesh contains a shell without finite nonzero volume");
-    }
-    // A negative shell may be the inner wall of a cavity. Reject it only
-    // if no positive shell could contain it based on bounds. Bounds cannot
-    // prove actual containment or absence of self-intersections.
-    if shells.values().filter(|s| s.volume < 0.).any(|negative| {
-        !shells.values().any(|positive| positive.volume > 0. && positive.bounds_contain(negative))
-    }) {
-        return Err("mesh contains an inward-facing shell outside any possible outer shell");
-    }
-    let volume: f64 = shells.values().map(|s| s.volume).sum();
+    let checked = mesh_shell::summarize(&mut parents, triangles.iter().map(|triangle| triangle.map(|j| vertices[j])));
+    if let Some(issue) = checked.issue { return Err(issue.mesh_description()); }
+    let volume = checked.volume;
     if !volume.is_finite() || volume <= 0. {
         return Err("mesh does not have positive volume");
     }
@@ -239,10 +179,15 @@ pub fn write_3mf(doc: &Document, kernel: &impl Tessellator) -> Result<ThreeMf, S
         if !doc.is_body_shown(id) {
             continue;
         }
-        if matches!(body, cad_model::Body::ImportedMesh { facets, .. } if !facets.printable()) {
-            return Err(crate::stl::repair_stl_message(&doc.body_info(id).name));
-        }
         let name = doc.body_info(id).name;
+        if let cad_model::Body::ImportedMesh { facets, .. } = body {
+            if !facets.printable() {
+                if let Some(issue) = facets.shell_issue() {
+                    return Err(format!("Cannot export ‘{name}’ to 3MF: {}. Hide or repair the body and try again.", issue.mesh_description()));
+                }
+                return Err(crate::stl::repair_stl_message(&name));
+            }
+        }
         if !valid_xml_name(&name) {
             return Err("Cannot export to 3MF: a shown body name contains characters invalid in XML. Rename the body and try again.".into());
         }

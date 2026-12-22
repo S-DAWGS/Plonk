@@ -2648,6 +2648,64 @@ mod tests {
     }
 
     #[test]
+    fn imported_shell_validity_matches_export_and_print_estimates() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let cube = |origin, size| {
+                let doc = Document::from_bodies(vec![Body::new(origin, [size; 3]).unwrap()]);
+                let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+                cad_io::read_stl(&bytes).unwrap()
+            };
+            let outer = cube([0.; 3], 20.);
+            let inner = cube([30., 0., 0.], 10.);
+            let inward = outer.iter().copied().chain(inner.iter().copied().map(|mut tri| { tri.swap(1, 2); tri })).collect::<Vec<_>>();
+            let inspection = cad_io::check_stl(&inward);
+            assert!((inspection.volume - 7000.).abs() < 1e-6 && inspection.closed && inspection.oriented);
+            assert!(inspection.shell_issue.unwrap().contains("inward-facing shell"));
+            let body = Body::imported_mesh(inward).unwrap();
+            let doc = Document::from_bodies(vec![body.clone()]);
+            assert!(cad_io::prepare_stl(&doc, &kernel).unwrap_err().contains("inward-facing shell"));
+            assert!(cad_io::write_3mf(&doc, &kernel).unwrap_err().contains("inward-facing shell"));
+            let (bounds, volume) = print_part_facts(&body, &kernel);
+            assert_eq!(bounds, Some(([0.; 3], [40., 20., 20.])));
+            assert_eq!(volume, None, "{engine:?}: exporter refuses this inward shell, but the print estimate returns a solid volume");
+            let evaluated = kernel.evaluate(&body);
+            assert!(!evaluated.as_ref().as_ref().unwrap().facts.valid);
+            assert!(crate::inspector::solid_summary(&body, &kernel).iter().any(|s| s.contains("Repair this mesh")));
+            let mut panel = Panel { workspace: true, bed: Bed::KobraS1, ..Default::default() };
+            assert!(panel.find_z_fit(&doc, &[], &kernel).unwrap_err().contains("valid closed"));
+            assert!(orientation_choices(&body, &kernel, [0.; 3], panel.profile.supports).is_err());
+            assert!(panel.sliceable_set(&doc, &[]).is_err());
+            panel.preview.layer_lines = true;
+            panel.preview.supports = true;
+            let ids: Vec<_> = doc.ids().collect();
+            panel.preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+            assert!(panel.preview.estimate().unwrap().is_err());
+            let repaired = Body::imported_mesh(outer.iter().copied().chain(inner.iter().copied())).unwrap();
+            let cavity = Body::imported_mesh(outer.iter().copied().chain(cube([5.; 3], 10.).into_iter().map(|mut tri| { tri.swap(1, 2); tri }))).unwrap();
+            for (valid, expected) in [(repaired, 9000.), (cavity, 7000.)] {
+                let valid_doc = Document::from_bodies(vec![valid.clone()]);
+                assert!(kernel.evaluate(&valid).as_ref().as_ref().unwrap().facts.valid);
+                assert!((print_part_facts(&valid, &kernel).1.unwrap() - expected).abs() < 1e-6);
+                assert!((cad_io::prepare_stl(&valid_doc, &kernel).unwrap().1.volume - expected).abs() < 1e-6);
+                assert!(cad_io::write_3mf(&valid_doc, &kernel).is_ok());
+                assert_eq!(panel.find_z_fit(&valid_doc, &[], &kernel).unwrap(), None);
+                let valid_ids: Vec<_> = valid_doc.ids().collect();
+                panel.preview.refresh_estimate(&valid_doc, &kernel, &valid_ids, 0.2);
+                assert!(panel.preview.estimate().unwrap().is_ok());
+            }
+            let moved = body.moved(&cad_model::Motion::rotation(2, 45., [0.; 3])).unwrap();
+            if let (Body::ImportedMesh { facets: original, .. }, Body::ImportedMesh { facets: transformed, .. }) = (&body, &moved) {
+                assert!(std::sync::Arc::ptr_eq(original, transformed), "rigid placement must keep cached shell identity");
+            } else { panic!("expected imported mesh"); }
+            assert_eq!(print_part_facts(&moved, &kernel).1, None);
+            let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+            assert_eq!(print_part_facts(&open, &kernel), (Some(([0.; 3], [20., 20., 0.])), None));
+            assert_eq!(doc.history_depth(), 0);
+        }
+    }
+
+    #[test]
     fn solid_equivalent_material_uses_checked_volumes_including_cavities_and_reports_partial() {
         for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
             let kernel = OcctKernel::with_engine(engine);
@@ -3680,6 +3738,24 @@ mod tests {
             assert!(facets.printable(), "fixture must be closed and oriented");
         } else { unreachable!() }
         body
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_dense_import_shell_check() {
+        let source = dense_print_mesh(100);
+        let Body::ImportedMesh { facets, .. } = source else { unreachable!() };
+        let triangles: Vec<_> = facets.triangles().iter().map(|t| t.map(|i| facets.points()[i].map(|v| v as f32))).collect();
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let imported = Body::imported_mesh(triangles.iter().copied()).unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            let Body::ImportedMesh { facets, .. } = imported else { unreachable!() };
+            assert!(facets.printable() && facets.triangles().len() == 120000);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("Cold imported Facets build, 120000 closed triangles median {:.3} ms", times[4]);
     }
 
     #[test]
