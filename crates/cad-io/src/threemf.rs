@@ -3,7 +3,7 @@
 //! A 3MF file is a ZIP holding a little XML; entries are stored uncompressed,
 //! which every slicer reads.
 use cad_model::{Document, Tessellator};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 fn crc32(data: &[u8]) -> u32 {
@@ -68,11 +68,20 @@ fn zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+fn valid_xml_name(text: &str) -> bool {
+    text.chars().all(|c| matches!(c,
+        '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' |
+        '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'))
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -96,6 +105,48 @@ pub struct ThreeMf {
     pub triangles: usize,
 }
 
+// Edge-connected components are separate shells; touching only at a vertex
+// must not let an unrelated shell mask an invalid component's volume.
+fn root(parents: &mut [usize], mut n: usize) -> usize {
+    while parents[n] != n {
+        parents[n] = parents[parents[n]];
+        n = parents[n];
+    }
+    n
+}
+
+struct Shell {
+    origin: cad_model::Point,
+    min: cad_model::Point,
+    max: cad_model::Point,
+    volume: f64,
+}
+
+impl Shell {
+    fn new(origin: cad_model::Point) -> Self {
+        Self { origin, min: origin, max: origin, volume: 0. }
+    }
+
+    fn add(&mut self, points: [cad_model::Point; 3]) {
+        for point in points {
+            for k in 0..3 {
+                self.min[k] = self.min[k].min(point[k]);
+                self.max[k] = self.max[k].max(point[k]);
+            }
+        }
+        // Translate per shell, not per object: small, distant components
+        // should not lose their volume to cancellation at large coordinates.
+        let [a, b, c] = points.map(|p| std::array::from_fn::<_, 3, _>(|k| p[k] - self.origin[k]));
+        self.volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.;
+    }
+
+    fn bounds_contain(&self, other: &Self) -> bool {
+        (0..3).all(|k| self.min[k] <= other.min[k] && self.max[k] >= other.max[k])
+    }
+}
+
 /// Validate the mesh that will actually be serialized, at 3MF's existing
 /// five-decimal coordinate precision. STL's f32 check is not appropriate:
 /// it can merge distinct vertices that this XML representation preserves.
@@ -117,10 +168,8 @@ fn printable_mesh(mesh: &cad_model::Mesh) -> Result<(Vec<cad_model::Point>, Vec<
         welded.push(id);
     }
     let mut triangles = Vec::with_capacity(mesh.triangles.len());
-    let mut edges = HashMap::<(usize, usize), (u8, i8)>::new();
-    let mut volume = 0.;
-    let origin = vertices.first().copied().unwrap_or([0.; 3]);
-    let sub = |p: cad_model::Point| -> cad_model::Point { std::array::from_fn(|k| p[k] - origin[k]) };
+    let mut edges = HashMap::<(usize, usize), (u8, i8, usize)>::new();
+    let mut parents = Vec::with_capacity(mesh.triangles.len());
     for &[i, j, k] in &mesh.triangles {
         let (Some(&a), Some(&b), Some(&c)) = (welded.get(i), welded.get(j), welded.get(k)) else {
             return Err("triangle references a missing vertex");
@@ -129,29 +178,51 @@ fn printable_mesh(mesh: &cad_model::Mesh) -> Result<(Vec<cad_model::Point>, Vec<
         if a == b || b == c || a == c {
             continue;
         }
+        let triangle = triangles.len();
         triangles.push([a, b, c]);
+        parents.push(triangle);
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let edge = edges.entry((u.min(v), u.max(v))).or_default();
+            let edge = edges.entry((u.min(v), u.max(v))).or_insert((0, 0, triangle));
             if edge.0 == 2 {
                 return Err("mesh has an edge shared by more than two triangles");
+            }
+            if edge.0 == 1 {
+                let first = root(&mut parents, edge.2);
+                let second = root(&mut parents, triangle);
+                parents[second] = first;
             }
             edge.0 += 1;
             edge.1 += if u < v { 1 } else { -1 };
         }
-        let [a, b, c] = [a, b, c].map(|i| sub(vertices[i]));
-        volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
-            + a[1] * (b[2] * c[0] - b[0] * c[2])
-            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.;
     }
     if triangles.is_empty() {
         return Err("mesh has no usable triangles");
     }
-    if edges.values().any(|&(count, _)| count != 2) {
+    if edges.values().any(|&(count, _, _)| count != 2) {
         return Err("mesh has an open boundary");
     }
-    if edges.values().any(|&(_, direction)| direction != 0) {
+    if edges.values().any(|&(_, direction, _)| direction != 0) {
         return Err("mesh has inconsistent triangle orientation");
     }
+    let mut shells = BTreeMap::<usize, Shell>::new();
+    for (i, triangle) in triangles.iter().enumerate() {
+        let points = triangle.map(|j| vertices[j]);
+        shells.entry(root(&mut parents, i))
+            .or_insert_with(|| Shell::new(points[0]))
+            .add(points);
+    }
+    if shells.values().any(|shell| !shell.volume.is_finite() || shell.volume == 0.) {
+        return Err("mesh contains a shell without finite nonzero volume");
+    }
+    // A negative shell may be the inner wall of a cavity. Reject it only
+    // if no positive shell could contain it based on bounds. Bounds cannot
+    // prove actual containment or absence of self-intersections.
+    if shells.values().filter(|s| s.volume < 0.).any(|negative| {
+        !shells.values().any(|positive| positive.volume > 0. && positive.bounds_contain(negative))
+    }) {
+        return Err("mesh contains an inward-facing shell outside any possible outer shell");
+    }
+    let volume: f64 = shells.values().map(|s| s.volume).sum();
     if !volume.is_finite() || volume <= 0. {
         return Err("mesh does not have positive volume");
     }
@@ -172,6 +243,9 @@ pub fn write_3mf(doc: &Document, kernel: &impl Tessellator) -> Result<ThreeMf, S
             return Err(crate::stl::repair_stl_message(&doc.body_info(id).name));
         }
         let name = doc.body_info(id).name;
+        if !valid_xml_name(&name) {
+            return Err("Cannot export to 3MF: a shown body name contains characters invalid in XML. Rename the body and try again.".into());
+        }
         let mesh = kernel.tessellate(body);
         let (vertices, welded) = printable_mesh(&mesh)
             .map_err(|why| format!("Cannot export ‘{name}’ to 3MF: {why}. Hide or repair the body and try again."))?;
@@ -279,6 +353,75 @@ mod tests {
             [2., 3., 4.]).unwrap()]);
         assert_eq!(write_3mf(&near, &BoxKernel).unwrap().triangles, 12);
         assert_eq!(write_3mf(&far, &BoxKernel).unwrap().triangles, 12);
+    }
+
+    #[test]
+    fn disconnected_shells_need_individual_validation() {
+        #[derive(Clone, Copy)]
+        enum ExtraShell { ZeroVolume, DisjointInward, ValidCavity, DisjointOutward }
+        impl Tessellator for ExtraShell {
+            fn tessellate(&self, body: &Body) -> cad_model::Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                let offset = mesh.vertices.len();
+                match self {
+                    Self::ZeroVolume => {
+                        // Four distinct collinear points form a topologically
+                        // closed tetrahedron, with paired edges but no volume.
+                        mesh.vertices.extend([[20., 0., 0.], [21., 0., 0.],
+                            [22., 0., 0.], [23., 0., 0.]]);
+                        mesh.triangles.extend([[0, 2, 1], [0, 1, 3],
+                            [1, 2, 3], [2, 0, 3]].map(|t| t.map(|i| i + offset)));
+                    }
+                    _ => {
+                        let origin = if matches!(self, Self::ValidCavity) {
+                            [2., 2., 2.]
+                        } else {
+                            [20., 0., 0.]
+                        };
+                        let extra = BoxKernel.tessellate(&Body::new(origin, [1.; 3]).unwrap());
+                        mesh.vertices.extend(extra.vertices);
+                        mesh.triangles.extend(extra.triangles.into_iter().map(|mut t| {
+                            if !matches!(self, Self::DisjointOutward) {
+                                t.swap(1, 2);
+                            }
+                            t.map(|i| i + offset)
+                        }));
+                    }
+                }
+                mesh
+            }
+        }
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        for (extra, expected) in [
+            (ExtraShell::ZeroVolume, "nonzero volume"),
+            (ExtraShell::DisjointInward, "inward-facing shell"),
+        ] {
+            let error = write_3mf(&doc, &extra).unwrap_err();
+            assert!(error.contains("Body 1") && error.contains(expected), "{error}");
+        }
+        for extra in [ExtraShell::ValidCavity, ExtraShell::DisjointOutward] {
+            let file = write_3mf(&doc, &extra).unwrap();
+            assert_eq!((file.objects, file.triangles), (1, 24));
+        }
+    }
+
+    #[test]
+    fn xml_name_controls_are_rejected_or_escaped_without_losing_valid_whitespace() {
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let id = doc.ids().next().unwrap();
+        for invalid in ['\0', '\u{1f}', '\u{fffe}', '\u{ffff}'] {
+            let mut info = doc.body_info(id);
+            info.name = format!("Part {invalid}");
+            doc.set_body_info(id, info);
+            let error = write_3mf(&doc, &BoxKernel).unwrap_err();
+            assert!(error.contains("invalid in XML"), "{error}");
+        }
+        let mut info = doc.body_info(id);
+        info.name = "Part & <新> \"\t\r\n".into();
+        doc.set_body_info(id, info);
+        let file = write_3mf(&doc, &BoxKernel).unwrap();
+        assert!(String::from_utf8_lossy(&file.bytes).contains(
+            "name=\"Part &amp; &lt;新&gt; &quot;&#9;&#13;&#10;\""));
     }
 
     #[test]
