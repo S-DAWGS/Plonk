@@ -74,6 +74,7 @@ impl Modeling {
         &mut self,
         ctx: &egui::Context,
         doc: &Document,
+        kernel: &OcctKernel,
         bounds: egui::Rect,
         view: View,
         timeline_visible: bool,
@@ -108,7 +109,7 @@ impl Modeling {
                 painter.circle_stroke(end, 6., Stroke::new(2., red));
             }
         }
-        self.edit_overlay(&painter, &screen, doc, bounds);
+        self.edit_overlay(&painter, &screen, doc, kernel, bounds);
         super::dimensions::paint(&painter, &screen, &self.dimensions(doc));
         if let Some(tool) = &self.shape_tool {
             tool.overlay(doc, &painter, &screen);
@@ -779,6 +780,7 @@ impl Modeling {
         painter: &egui::Painter,
         screen: &dyn Fn(Point) -> Pos2,
         doc: &Document,
+        kernel: &OcctKernel,
         bounds: egui::Rect,
     ) {
         let amber = Color32::from_rgb(255, 196, 84);
@@ -877,41 +879,19 @@ impl Modeling {
                 }
             }
         }
-        if let Tool::Split { id } = self.tool {
-            if let Some(index) = doc.index_of(id) {
-                let (mut low, mut high) = doc.bodies()[index].bounds();
-                for i in 0..3 {
-                    low[i] -= 4.;
-                    high[i] += 4.;
-                }
-                let axis = self.split_axis;
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                let corner = |a: bool, b: bool| {
-                    let mut p = [0.; 3];
-                    p[axis] = self.split_at;
-                    p[u] = if a { high[u] } else { low[u] };
-                    p[v] = if b { high[v] } else { low[v] };
-                    screen(p)
-                };
-                let ring = [
-                    corner(false, false),
-                    corner(true, false),
-                    corner(true, true),
-                    corner(false, true),
-                    corner(false, false),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    ring[..4].to_vec(),
-                    Color32::from_rgba_unmultiplied(240, 90, 80, 30),
-                    Stroke::NONE,
-                ));
-                painter.extend(egui::Shape::dashed_line(
-                    &ring,
-                    Stroke::new(1.5, Color32::from_rgb(240, 90, 80)),
-                    6.,
-                    4.,
-                ));
-            }
+        if let Some(corners) = self.split_plane_ring(doc, kernel) {
+            let ring = corners.map(screen);
+            painter.add(egui::Shape::convex_polygon(
+                ring[..4].to_vec(),
+                Color32::from_rgba_unmultiplied(240, 90, 80, 30),
+                Stroke::NONE,
+            ));
+            painter.extend(egui::Shape::dashed_line(
+                &ring,
+                Stroke::new(1.5, Color32::from_rgb(240, 90, 80)),
+                6.,
+                4.,
+            ));
         }
     }
 

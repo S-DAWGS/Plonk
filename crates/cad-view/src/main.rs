@@ -1692,7 +1692,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
-                    modeling.overlay(ctx, &doc, workspace, render_view, timeline_visible);
+                    modeling.overlay(ctx, &doc, &kernel, workspace, render_view, timeline_visible);
                     simulation.heat_overlay(ctx, workspace, render_view);
                     scans.draw(ctx, workspace, render_view, &doc);
 

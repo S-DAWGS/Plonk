@@ -164,6 +164,19 @@ fn split_uses_evaluated_bounds_and_conserves_extended_solid() {
             model.split_tool(&doc, doc.id_at(0), &kernel);
             assert!((model.split_at - if axis == 0 { 70. } else { 10. }).abs() < 1e-6);
             assert!((model.split_pin.centre[0] - 70.).abs() < 1e-6);
+            let ring = model.split_plane_ring(&doc, &kernel).unwrap();
+            assert!(ring.iter().all(|p| (p[axis] - model.split_at).abs() < 1e-6));
+            for coordinate in 0..3 {
+                if coordinate != axis {
+                    let low = ring.iter().map(|p| p[coordinate]).fold(f64::INFINITY, f64::min);
+                    let high = ring.iter().map(|p| p[coordinate]).fold(f64::NEG_INFINITY, f64::max);
+                    assert!((low - (source.lower[coordinate] - 4.)).abs() < 1e-6);
+                    assert!((high - (source.upper[coordinate] + 4.)).abs() < 1e-6);
+                }
+            }
+            assert_eq!(ring[0], ring[4]);
+            // The overlay uses the cached source, not a second solid evaluation.
+            assert!(std::rc::Rc::ptr_eq(&evaluated, &kernel.evaluate(&original)));
             model.split_pin.enabled = pinned;
             let preview = model.preview(&doc, &kernel);
             assert_eq!(preview.len(), if pinned { 3 } else { 2 });

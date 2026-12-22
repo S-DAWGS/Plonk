@@ -914,6 +914,33 @@ impl Modeling {
         self.tool = Tool::Split { id };
     }
 
+    /// The plane shown in the viewport must span the same evaluated source as the cut.
+    /// The controls/preview already evaluate this recipe; source_bounds reuses the
+    /// kernel result by recipe rather than tessellating the source again each frame.
+    fn split_plane_ring(&self, doc: &Document, kernel: &OcctKernel) -> Option<[Point; 5]> {
+        let Tool::Split { id } = self.tool else { return None; };
+        if self.split_axis >= 3 || !self.split_at.is_finite()
+            || !doc.is_body_shown(id) || doc.is_body_locked(id) { return None; }
+        let body = doc.bodies().get(doc.index_of(id)?)?;
+        if body.is_mesh() { return None; }
+        let (mut low, mut high) = split_pin::source_bounds(kernel, body).ok()?;
+        for i in 0..3 {
+            low[i] -= 4.;
+            high[i] += 4.;
+        }
+        let axis = self.split_axis;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let corner = |a: bool, b: bool| {
+            let mut p = [0.; 3];
+            p[axis] = self.split_at;
+            p[u] = if a { high[u] } else { low[u] };
+            p[v] = if b { high[v] } else { low[v] };
+            p
+        };
+        Some([corner(false, false), corner(true, false), corner(true, true),
+            corner(false, true), corner(false, false)])
+    }
+
     /// The two pieces of the body being split: the low side, then the high side.
     fn split_pieces(&self, doc: &Document, kernel: &OcctKernel) -> Option<(BodyId, SplitPieces)> {
         let Tool::Split { id } = self.tool else {
