@@ -8,6 +8,80 @@ fn cursor(view: View, p: [f64; 3]) -> [f32; 2] {
 }
 
 #[test]
+fn pipe_clicks_choose_an_open_sketch_without_editing_until_apply() {
+    let mut doc = Document::default();
+    let line = |y, len| Curve::Line { a: [0., y, 0.], b: [len, y, 0.] };
+    doc.load_sketch(vec![line(0., 20.)], None);
+    doc.load_sketch(vec![line(14., 30.)], None);
+    let hidden = doc.load_sketch(vec![line(-16., 10.)], None);
+    let mut info = doc.sketch_info(hidden);
+    info.visible = false;
+    doc.set_sketch_info(hidden, info);
+    let locked = doc.load_sketch(vec![line(28., 10.)], None);
+    let layer = doc.add_layer("Locked path");
+    doc.layer_mut(layer).unwrap().locked = true;
+    let mut info = doc.sketch_info(locked);
+    info.layer = layer;
+    doc.set_sketch_info(locked, info);
+    doc.load_sketch(vec![Curve::Circle { centre: [28., -20., 0.], normal: [0., 0., 1.], radius: 4. }], None);
+    let before = doc.curves().to_vec();
+    let mut model = Modeling::default();
+    let kernel = OcctKernel::default();
+    let camera = Camera {
+        yaw: 0.,
+        pitch: std::f32::consts::FRAC_PI_2,
+        focus: Some(([15., 4., 0.], 30.)),
+        ..Camera::default()
+    };
+    let view = View::new(doc.bodies(), &camera, 1.25);
+    let blank = Projection::default();
+    model.profile_solid(ShapeKind::Pipe);
+    let click = |model: &mut Modeling, doc: &mut Document, at| {
+        let pos = cursor(view, at);
+        model.hover(pos, view, &blank, doc, &kernel, [1000., 800.], 9.);
+        model.press(pos, view, &blank, doc, &kernel);
+    };
+    let volume = |model: &Modeling, doc: &Document| {
+        let body = model.shape_tool.as_ref().unwrap().candidate(doc).unwrap().unwrap();
+        let solid = kernel.evaluate(&body);
+        let facts = &solid.as_ref().as_ref().unwrap().facts;
+        assert!(facts.valid && facts.solids == 1);
+        facts.volume
+    };
+    click(&mut model, &mut doc, [5., 0., 0.]);
+    let ring = std::f64::consts::PI * (4_f64.powi(2) - 3_f64.powi(2));
+    assert!((volume(&model, &doc) - 20. * ring).abs() < 1e-5);
+    // Clicking invalid paths must not replace the selected path.
+    for p in [[5., -16., 0.], [5., 28., 0.], [32., -20., 0.]] {
+        click(&mut model, &mut doc, p);
+        assert!((volume(&model, &doc) - 20. * ring).abs() < 1e-5);
+    }
+    click(&mut model, &mut doc, [15., 14., 0.]);
+    assert!((volume(&model, &doc) - 30. * ring).abs() < 1e-5);
+    assert!(doc.bodies().is_empty());
+    assert_eq!(doc.curves(), before.as_slice());
+    assert_eq!(doc.history_depth(), 0);
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))),
+        events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert!(model.controls(ui, &mut doc, &kernel).is_none());
+        });
+    });
+    assert_eq!(doc.bodies().len(), 1);
+    assert_eq!(doc.history_depth(), 1);
+    assert_eq!(doc.curves(), before.as_slice());
+    assert!(doc.undo());
+    assert!(doc.bodies().is_empty());
+    assert_eq!(doc.curves(), before.as_slice());
+}
+
+#[test]
 fn draw_pull_drag_and_reopen() {
     let mut doc = Document::default();
     let kernel = OcctKernel::default();

@@ -117,7 +117,13 @@ impl Modeling {
             return;
         }
         if let Some(tool) = &mut self.shape_tool {
-            tool.press(pos, view, doc, self.snap);
+            if tool.kind() == ShapeKind::Pipe {
+                if let Some((index, _)) = curve_near(pos, view, doc, self.reach.0) {
+                    self.error = tool.select_pipe_path(doc, index).err();
+                }
+            } else {
+                tool.press(pos, view, doc, self.snap);
+            }
             return;
         }
         if self.sketching() {

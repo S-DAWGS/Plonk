@@ -63,7 +63,7 @@ impl ShapeTool {
             ShapeKind::Revolve => "Revolve · Set the angle and apply",
             ShapeKind::Loft => "Loft · Pick closed sketches in order, then apply",
             ShapeKind::Sweep => "Sweep · Pick a closed profile and an open sketch path",
-            ShapeKind::Pipe => "Pipe · Choose an open sketch path and set the outside diameter",
+            ShapeKind::Pipe => "Pipe · Click an open sketch path and set the outside diameter",
         }
     }
 
@@ -112,8 +112,19 @@ impl ShapeTool {
         }
     }
 
-    fn path(&self, doc: &Document) -> Option<Vec<Curve>> {
-        let id = self.path?;
+    /// Use the sketch containing the curve clicked in the viewport. The
+    /// dropdown below uses the same open-path eligibility check.
+    pub(crate) fn select_pipe_path(&mut self, doc: &Document, index: usize) -> Result<(), String> {
+        let id = doc.curve_sketch(index).ok_or("Choose a sketch path.")?;
+        let path = self.sketch_path(doc, id).ok_or("Choose a visible, unlocked sketch path.")?;
+        if self.kind != ShapeKind::Pipe || !open_pipe_path(&path) {
+            return Err("Pipe needs one continuous open sketch. Choose an open line or chain.".into());
+        }
+        self.path = Some(id);
+        Ok(())
+    }
+
+    fn sketch_path(&self, doc: &Document, id: SketchId) -> Option<Vec<Curve>> {
         if !doc.is_sketch_shown(id) || doc.is_sketch_locked(id) {
             return None;
         }
@@ -121,7 +132,14 @@ impl ShapeTool {
             .sketches()
             .into_iter()
             .find(|(sketch, _)| *sketch == id)?;
-        let mut path: Vec<_> = members.into_iter().map(|i| doc.curves()[i]).collect();
+        Some(members.into_iter().map(|i| doc.curves()[i]).collect())
+    }
+
+    fn path(&self, doc: &Document) -> Option<Vec<Curve>> {
+        let mut path = self.sketch_path(doc, self.path?)?;
+        if self.kind == ShapeKind::Pipe && !open_pipe_path(&path) {
+            return None;
+        }
         if self.reverse {
             path = path.into_iter().rev().map(|c| c.reversed()).collect();
         }
@@ -162,8 +180,8 @@ impl ShapeTool {
     ) -> (Option<Body>, Option<String>) {
         ui.strong(self.kind.label());
         ui.label(self.hint());
-        let profiles = closed_loops(&doc.visible_curves());
-        if self.kind != ShapeKind::Pipe && !profiles.is_empty() {
+        let profiles = if self.kind == ShapeKind::Pipe { Vec::new() } else { closed_loops(&doc.visible_curves()) };
+        if !profiles.is_empty() {
             self.section_index = self.section_index.min(profiles.len() - 1);
             egui::ComboBox::from_id_source("profile-solid-section")
                 .selected_text(format!("Profile {}", self.section_index + 1))
@@ -230,11 +248,7 @@ impl ShapeTool {
                     .filter(|(_, members)| {
                         let path: Vec<_> = members.iter().map(|&i| doc.curves()[i]).collect();
                         if self.kind == ShapeKind::Pipe {
-                            let start = path.first().and_then(Curve::ends).map(|(a, _)| a);
-                            let end = path.last().and_then(Curve::ends).map(|(_, b)| b);
-                            start.zip(end).is_some_and(|(a, b)| {
-                                DVec3::from_array(a).distance_squared(DVec3::from_array(b)) > 1e-12
-                            })
+                            open_pipe_path(&path)
                         } else {
                             sweep_start(&path).is_ok()
                         }
@@ -248,7 +262,7 @@ impl ShapeTool {
                     self.path = Some(paths[0].0);
                 }
                 if paths.is_empty() {
-                    ui.label("Finish an open sketch line or arc to use as a path.");
+                    ui.label("Finish one continuous open sketch line or arc to use as a path.");
                 } else {
                     let label = paths
                         .iter()
@@ -334,6 +348,19 @@ impl ShapeTool {
             painter.line_segment([screen(a), screen(b)], stroke);
         }
     }
+}
+
+/// One continuous open chain (sharp corners are allowed; Pipe rounds them).
+fn open_pipe_path(path: &[Curve]) -> bool {
+    let Some((start, mut end)) = path.first().and_then(Curve::ends) else { return false };
+    for curve in &path[1..] {
+        let Some((a, b)) = curve.ends() else { return false };
+        if DVec3::from_array(a).distance_squared(DVec3::from_array(end)) > 1e-12 {
+            return false;
+        }
+        end = b;
+    }
+    DVec3::from_array(start).distance_squared(DVec3::from_array(end)) > 1e-12
 }
 
 /// Round an ordered polyline without changing its sketch. The centreline bend
