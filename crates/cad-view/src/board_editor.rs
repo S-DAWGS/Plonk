@@ -12,6 +12,11 @@ use std::{
 const TOP: Color32 = Color32::from_rgb(243, 119, 104);
 const BOTTOM: Color32 = Color32::from_rgb(111, 160, 245);
 const OTHER: Color32 = Color32::from_rgb(66, 78, 97);
+const NET_HALO: Color32 = Color32::from_rgb(222, 132, 255);
+
+fn net_halo(active: bool) -> Color32 {
+    if active { NET_HALO } else { NET_HALO.gamma_multiply(0.5) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -233,6 +238,7 @@ fn board_status(update: cad_sch::BoardUpdate) -> String {
 enum Tool {
     Route,
     Move,
+    InspectNet,
 }
 #[derive(Clone, Copy)]
 struct Anchor {
@@ -244,6 +250,37 @@ struct Moving {
     index: usize,
     origin: Xy,
     position: Xy,
+}
+
+/// Net numbers are PCB-local. Keep the name and the physical assigned
+/// pad identities so a renumbered or reconnected net can't inherit focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetFocus {
+    id: NetId,
+    name: String,
+    pads: Vec<(String, usize, String)>,
+}
+
+impl NetFocus {
+    fn from_board(pcb: &Pcb, id: NetId) -> Option<Self> {
+        if id == NetId(0) { return None; }
+        let name = pcb.nets.get(id.0)?.name.clone();
+        let mut pads: Vec<_> = pcb.footprints.iter().flat_map(|part| {
+            part.pads.iter().enumerate()
+                .filter(move |(_, pad)| pad.kind != PadKind::Hole && pad.net == id)
+                .map(move |(index, pad)| (part.reference.clone(), index, pad.number.clone()))
+        }).collect();
+        pads.sort();
+        if pads.is_empty() && !pcb.tracks.iter().any(|track| track.net == id)
+            && !pcb.vias.iter().any(|via| via.net == id) {
+            return None;
+        }
+        Some(Self { id, name, pads })
+    }
+
+    fn is_current(&self, pcb: &Pcb) -> bool {
+        Self::from_board(pcb, self.id).as_ref() == Some(self)
+    }
 }
 
 struct Editor {
@@ -259,6 +296,7 @@ struct Editor {
     checks: Option<Checks>,
     /// The last DRC issue explicitly located (not an edit of the board).
     focused_issue: Option<route::Issue>,
+    highlighted_net: Option<NetFocus>,
     locate_pending: bool,
     lcsc: BTreeMap<String, String>,
     size: Xy,
@@ -291,6 +329,7 @@ impl Default for Editor {
             undo: Vec::new(),
             checks: None,
             focused_issue: None,
+            highlighted_net: None,
             locate_pending: false,
             lcsc: BTreeMap::new(),
             size: [70., 55.],
@@ -353,6 +392,7 @@ impl Editor {
         self.selected = None;
         self.checks = None;
         self.focused_issue = None;
+        self.highlighted_net = None;
         self.locate_pending = false;
     }
 
@@ -378,11 +418,16 @@ impl Editor {
             self.focused_issue = None;
             self.locate_pending = false;
         }
+        if self.highlighted_net.as_ref().is_some_and(|net| !net.is_current(pcb)) {
+            self.highlighted_net = None;
+        }
         egui::TopBottomPanel::top("board-tools").show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 let routing=ui.selectable_value(&mut self.tool,Tool::Route,"Route").changed();
                 let moving=ui.selectable_value(&mut self.tool,Tool::Move,"Move part").changed();
-                if routing || moving {
+                let inspecting=ui.selectable_value(&mut self.tool,Tool::InspectNet,"Inspect net")
+                    .on_hover_text("Click copper or a pad to highlight its assigned net without editing.").changed();
+                if routing || moving || inspecting {
                     self.anchor=None; self.moving=None;
                 }
                 ui.separator();
@@ -480,6 +525,21 @@ impl Editor {
                         self.checks = None;
                     }
                 }
+                if let Some(net) = &self.highlighted_net {
+                    ui.separator();
+                    ui.colored_label(NET_HALO, format!("Highlighted: {}", net.name));
+                    let tracks = pcb.tracks.iter().filter(|t| t.net == net.id).count();
+                    let vias = pcb.vias.iter().filter(|v| v.net == net.id).count();
+                    let count = |n: usize, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+                    ui.label(format!("{} · {} · {}", count(net.pads.len(), "pad"), count(tracks, "track"), count(vias, "via")));
+                    if let Some(checks) = &self.checks {
+                        let links = checks.links.iter().filter(|l| l.net == net.id).count();
+                        ui.weak(format!("{links} remaining airwire link{} (not an electrical pass)", if links == 1 { "" } else { "s" }));
+                    }
+                    if ui.button("Clear highlight").clicked() {
+                        self.highlighted_net = None;
+                    }
+                }
                 if let Some(anchor) = self.anchor {
                     ui.separator();
                     ui.colored_label(MINT, pcb.net_name(anchor.net));
@@ -532,6 +592,7 @@ impl Editor {
                 match self.tool {
                     Tool::Route=>"Drag from a pad to route. V places a via at the cursor and switches layers. Esc cancels.",
                     Tool::Move=>"Drag a footprint. Use Undo if moving it disconnects existing copper.",
+                    Tool::InspectNet=>"Click a pad, track or via on this layer to inspect its net. No edits. Esc clears.",
                 }
             }else{&self.status});
         });
@@ -632,6 +693,7 @@ impl Editor {
             self.moving = None;
             self.status.clear();
             self.focused_issue = None;
+            self.highlighted_net = None;
         }
         if self.tool == Tool::Route {
             let dragging = response.drag_started_by(egui::PointerButton::Primary);
@@ -672,7 +734,7 @@ impl Editor {
                     }
                 }
             }
-        } else {
+        } else if self.tool == Tool::Move {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 self.selected = press.and_then(|p| part_at(board, p));
                 self.moving = self.selected.zip(press).map(|(index, origin)| Moving {
@@ -698,7 +760,15 @@ impl Editor {
             } else if response.clicked() {
                 self.selected = mouse.and_then(|p| part_at(board, canvas.world(p)));
             }
+        } else if response.clicked() {
+            // Inspection uses the same copper hit test, including unassigned
+            // pads/copper so selecting them clears any previous highlight.
+            self.highlighted_net = mouse
+                .and_then(|p| copper_at(board, self.side, canvas.world(p), tolerance, false))
+                .and_then(|hit| NetFocus::from_board(board, hit.net));
+            self.status.clear();
         }
+        let highlighted = self.highlighted_net.as_ref().map(|net| net.id);
         if let Some(checks) = &self.checks {
             for poly in &checks.outline {
                 painter.add(egui::Shape::closed_line(
@@ -715,7 +785,11 @@ impl Editor {
                             a.lerp(b, i as f32 / steps as f32),
                             a.lerp(b, (i + 1) as f32 / steps as f32),
                         ],
-                        Stroke::new(1., Color32::from_rgb(188, 173, 100)),
+                        if Some(link.net) == highlighted {
+                            Stroke::new(2., NET_HALO)
+                        } else {
+                            Stroke::new(1., Color32::from_rgb(188, 173, 100))
+                        },
                     );
                 }
             }
@@ -727,15 +801,21 @@ impl Editor {
             } else {
                 OTHER
             };
-            painter.line_segment(
-                [canvas.screen(t.start), canvas.screen(t.end)],
-                Stroke::new((t.width as f32 * canvas.scale).max(1.), color),
-            );
+            let points = [canvas.screen(t.start), canvas.screen(t.end)];
+            let width = (t.width as f32 * canvas.scale).max(1.);
+            if Some(t.net) == highlighted {
+                painter.line_segment(points, Stroke::new(width + 4., net_halo(t.side == self.side)));
+            }
+            painter.line_segment(points, Stroke::new(width, color));
         }
         for v in &board.vias {
             let p = canvas.screen(v.at);
-            painter.circle_filled(p, (v.diameter as f32 * canvas.scale / 2.).max(2.), MINT);
+            let radius = (v.diameter as f32 * canvas.scale / 2.).max(2.);
+            painter.circle_filled(p, radius, MINT);
             painter.circle_filled(p, v.drill as f32 * canvas.scale / 2., schematic::BG);
+            if Some(v.net) == highlighted {
+                painter.circle_stroke(p, radius + 2.5, Stroke::new(2., NET_HALO));
+            }
         }
         for (index, part) in board.footprints.iter().enumerate() {
             let moved = self.moving.filter(|m| m.index == index).map(|m| {
@@ -766,14 +846,14 @@ impl Editor {
                     } else {
                         OTHER
                     };
-                    painter.add(egui::Shape::convex_polygon(
-                        route::pad_outline(part, p, 0.)
-                            .into_iter()
-                            .map(|p| canvas.screen(p))
-                            .collect(),
-                        fill,
-                        Stroke::NONE,
-                    ));
+                    let outline: Vec<_> = route::pad_outline(part, p, 0.)
+                        .into_iter()
+                        .map(|p| canvas.screen(p))
+                        .collect();
+                    if Some(p.net) == highlighted {
+                        painter.add(egui::Shape::closed_line(outline.clone(), Stroke::new(3., net_halo(active))));
+                    }
+                    painter.add(egui::Shape::convex_polygon(outline, fill, Stroke::NONE));
                 }
                 if let Some(d) = p.drill {
                     painter.circle_filled(at, d as f32 * canvas.scale / 2., schematic::BG);
@@ -893,7 +973,11 @@ fn part_at(pcb: &Pcb, p: Xy) -> Option<usize> {
 }
 
 fn copper_anchor(pcb: &Pcb, side: Side, p: Xy, tolerance: f64) -> Option<Anchor> {
-    if let Some(pad) = route::pick_pad(pcb, side, p, tolerance).filter(|hit| hit.net != NetId(0)) {
+    copper_at(pcb, side, p, tolerance, true)
+}
+
+fn copper_at(pcb: &Pcb, side: Side, p: Xy, tolerance: f64, assigned_only: bool) -> Option<Anchor> {
+    if let Some(pad) = route::pick_pad(pcb, side, p, tolerance).filter(|hit| !assigned_only || hit.net != NetId(0)) {
         return Some(Anchor {
             at: pad.at,
             net: pad.net,
@@ -902,7 +986,7 @@ fn copper_anchor(pcb: &Pcb, side: Side, p: Xy, tolerance: f64) -> Option<Anchor>
     let through = pcb
         .vias
         .iter()
-        .filter(|v| v.net != NetId(0) && distance(v.at, p) <= v.diameter / 2. + tolerance)
+        .filter(|v| (!assigned_only || v.net != NetId(0)) && distance(v.at, p) <= v.diameter / 2. + tolerance)
         .map(|v| Anchor {
             at: v.at,
             net: v.net,
@@ -910,7 +994,7 @@ fn copper_anchor(pcb: &Pcb, side: Side, p: Xy, tolerance: f64) -> Option<Anchor>
     let traces = pcb
         .tracks
         .iter()
-        .filter(|t| t.side == side && t.net != NetId(0))
+        .filter(|t| t.side == side && (!assigned_only || t.net != NetId(0)))
         .filter_map(|t| {
             let [x, y] = [t.end[0] - t.start[0], t.end[1] - t.start[1]];
             let denom = x * x + y * y;
@@ -1129,6 +1213,184 @@ mod tests {
         let refreshed = frame(&mut editor, &mut board, &mut synced, vec![]);
         assert!(editor.focused_issue.is_none() && marker(&refreshed).is_none());
         assert_eq!(editor.pan, pan);
+    }
+
+    #[test]
+    fn inspect_net_highlights_assigned_copper_without_changing_the_board() {
+        let ctx = egui::Context::default();
+        let mut board = Pcb::rectangle(40., 30.);
+        let signal = board.net("PUMP_ENABLE");
+        let other = board.net("OTHER");
+        let mut a = cad_pcb::library::part("R_0805", "R1", [6., 10.], 0.).unwrap();
+        let mut b = cad_pcb::library::part("R_0805", "R2", [30., 12.], 0.).unwrap();
+        b.side = Side::Bottom;
+        a.pads[1].net = signal;
+        b.pads[0].net = signal;
+        let first_pad = a.pad_position(&a.pads[1]);
+        let unassigned = a.pad_position(&a.pads[0]);
+        let peer_pad = b.pad_position(&b.pads[0]);
+        board.footprints.extend([a, b]);
+        let top = cad_pcb::Track { side: Side::Top, start: first_pad, end: [12., 10.], width: 0.3, net: signal };
+        let bottom = cad_pcb::Track { side: Side::Bottom, start: [20., 12.], end: peer_pad, width: 0.3, net: signal };
+        let unrelated = cad_pcb::Track { side: Side::Top, start: [4., 22.], end: [11., 22.], width: 0.3, net: other };
+        board.tracks.extend([top, bottom, unrelated]);
+        board.vias.extend([
+            cad_pcb::Via { at: [16., 10.], diameter: 0.6, drill: 0.3, net: signal },
+            cad_pcb::Via { at: [15., 22.], diameter: 0.6, drill: 0.3, net: other },
+        ]);
+        let before = board.clone();
+        let mut editor = Editor { selected: Some(0), ..Editor::default() };
+        let mut synced = None;
+        let frame = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                    events, ..Default::default()
+                },
+                |ctx| editor.show(ctx, board, false, synced),
+            )
+        };
+        fn find<T>(shape: &egui::Shape, predicate: &impl Fn(&egui::Shape) -> Option<T>) -> Option<T> {
+            predicate(shape).or_else(|| match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, predicate)),
+                _ => None,
+            })
+        }
+        fn button(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+            output.shapes.iter().find_map(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
+                _ => None,
+            })).unwrap_or_else(|| panic!("Missing {label}"))
+        }
+        fn screen(output: &egui::FullOutput, at: Xy) -> egui::Pos2 {
+            let rect = output.shapes.iter().find_map(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::Rect(r) if r.fill == schematic::BG => Some(r.rect),
+                _ => None,
+            })).unwrap();
+            let scale = (rect.width() * 0.86 / 40.).min(rect.height() * 0.84 / 30.);
+            rect.center() + Vec2::new((at[0] - 20.) as f32, (15. - at[1]) as f32) * scale
+        }
+        fn track_stroke(output: &egui::FullOutput, track: cad_pcb::Track, color: Color32) -> bool {
+            let points = [screen(output, track.start), screen(output, track.end)];
+            output.shapes.iter().any(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::LineSegment { points: drawn, stroke } if stroke.color == color
+                    && drawn[0].distance(points[0]) < 0.01 && drawn[1].distance(points[1]) < 0.01 => Some(()),
+                _ => None,
+            }).is_some())
+        }
+        fn via_ring(output: &egui::FullOutput, at: Xy) -> bool {
+            let center = screen(output, at);
+            output.shapes.iter().any(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::Circle(c) if c.stroke.color == NET_HALO && c.center.distance(center) < 0.01 => Some(()),
+                _ => None,
+            }).is_some())
+        }
+        fn pad_outline(output: &egui::FullOutput, at: Xy, color: Color32) -> bool {
+            let center = screen(output, at);
+            output.shapes.iter().any(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::Path(p) if p.closed && p.stroke.color == color
+                    && !p.points.is_empty() && egui::Rect::from_points(&p.points).center().distance(center) < 0.01 => Some(()),
+                _ => None,
+            }).is_some())
+        }
+        let click = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, pos| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            frame(editor, board, synced, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(editor, board, synced, vec![press(false)])
+        };
+        let toolbar = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, label| {
+            let output = frame(editor, board, synced, vec![]);
+            click(editor, board, synced, button(&output, label))
+        };
+        let copper = |editor: &mut Editor, board: &mut Pcb, synced: &mut Option<Schematic>, at| {
+            let output = frame(editor, board, synced, vec![]);
+            click(editor, board, synced, screen(&output, at))
+        };
+
+        frame(&mut editor, &mut board, &mut synced, vec![]);
+        toolbar(&mut editor, &mut board, &mut synced, "Inspect net");
+        assert!(editor.tool == Tool::InspectNet);
+        let traced = copper(&mut editor, &mut board, &mut synced, first_pad);
+        assert_eq!(editor.highlighted_net.as_ref().unwrap().id, signal);
+        assert!(track_stroke(&traced, top, NET_HALO) && track_stroke(&traced, top, TOP));
+        assert!(track_stroke(&traced, bottom, net_halo(false)) && track_stroke(&traced, bottom, OTHER));
+        assert!(!track_stroke(&traced, unrelated, NET_HALO));
+        assert!(track_stroke(&traced, unrelated, TOP));
+        assert!(via_ring(&traced, [16., 10.]) && !via_ring(&traced, [15., 22.]));
+        assert!(pad_outline(&traced, first_pad, NET_HALO));
+        assert!(pad_outline(&traced, peer_pad, net_halo(false)));
+        assert!(!pad_outline(&traced, unassigned, NET_HALO));
+        let summary = frame(&mut editor, &mut board, &mut synced, vec![]);
+        button(&summary, "Highlighted: PUMP_ENABLE");
+        button(&summary, "2 pads · 2 tracks · 1 via");
+        let links = route::ratsnest(&board);
+        let count = links.iter().filter(|l| l.net == signal).count();
+        button(&summary, &format!("{count} remaining airwire link{} (not an electrical pass)", if count == 1 { "" } else { "s" }));
+        assert!(count > 0);
+        for link in links {
+            let (a, b) = (screen(&traced, link.start), screen(&traced, link.end));
+            let steps = (a.distance(b) / 9.).ceil().clamp(1., 250.) as usize;
+            let end = a.lerp(b, 1. / steps as f32);
+            let color = if link.net == signal { NET_HALO } else { Color32::from_rgb(188, 173, 100) };
+            assert!(traced.shapes.iter().any(|s| find(&s.shape, &|shape| match shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == color
+                    && points[0].distance(a) < 0.01 && points[1].distance(end) < 0.01 => Some(()),
+                _ => None,
+            }).is_some()), "airwire keeps its dashed shape and correct color");
+        }
+
+        // Layer and tool changes preserve the read-only trace unless cleared.
+        let switched = toolbar(&mut editor, &mut board, &mut synced, "Bottom");
+        assert_eq!(editor.side, Side::Bottom);
+        assert!(track_stroke(&switched, bottom, NET_HALO));
+        assert!(track_stroke(&switched, top, net_halo(false)));
+        toolbar(&mut editor, &mut board, &mut synced, "Move part");
+        assert_eq!(editor.highlighted_net.as_ref().unwrap().id, signal);
+        toolbar(&mut editor, &mut board, &mut synced, "Inspect net");
+        copper(&mut editor, &mut board, &mut synced, [25., 12.]);
+        assert_eq!(editor.highlighted_net.as_ref().unwrap().id, signal);
+        // A via on either layer can select another actual assigned net.
+        let traced = copper(&mut editor, &mut board, &mut synced, [15., 22.]);
+        assert_eq!(editor.highlighted_net.as_ref().unwrap().id, other);
+        assert!(via_ring(&traced, [15., 22.]) && !via_ring(&traced, [16., 10.]));
+        toolbar(&mut editor, &mut board, &mut synced, "Top");
+        copper(&mut editor, &mut board, &mut synced, [8., 22.]);
+        assert_eq!(editor.highlighted_net.as_ref().unwrap().id, other);
+        copper(&mut editor, &mut board, &mut synced, unassigned);
+        assert!(editor.highlighted_net.is_none());
+        assert_eq!(editor.selected, Some(0));
+        assert!(editor.anchor.is_none() && editor.moving.is_none() && editor.undo.is_empty());
+        assert_eq!(board, before);
+
+        // Both explicit clear and Escape work, without entering route mode.
+        copper(&mut editor, &mut board, &mut synced, first_pad);
+        toolbar(&mut editor, &mut board, &mut synced, "Clear highlight");
+        assert!(editor.highlighted_net.is_none());
+        copper(&mut editor, &mut board, &mut synced, first_pad);
+        frame(&mut editor, &mut board, &mut synced, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(editor.highlighted_net.is_none());
+        assert_eq!(board, before);
+        assert!(editor.undo.is_empty() && editor.anchor.is_none());
+
+        // A changed assignment invalidates a focused group even when net
+        // number and name remain unchanged.
+        copper(&mut editor, &mut board, &mut synced, first_pad);
+        board.footprints[1].pads[0].net = other;
+        editor.checks = None;
+        frame(&mut editor, &mut board, &mut synced, vec![]);
+        assert!(editor.highlighted_net.is_none());
+        // A board undo invalidates a trace, even if the restored board has
+        // an identically named net (it may have different members).
+        editor.checkpoint(before.clone());
+        copper(&mut editor, &mut board, &mut synced, first_pad);
+        assert!(editor.highlighted_net.is_some());
+        toolbar(&mut editor, &mut board, &mut synced, "Undo");
+        assert_eq!(board, before);
+        assert!(editor.highlighted_net.is_none() && editor.undo.is_empty());
     }
 
     #[test]
