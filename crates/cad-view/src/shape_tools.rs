@@ -34,6 +34,9 @@ pub struct ShapeTool {
     reverse: bool,
     diameter: f64,
     wall: f64,
+    /// Optional radius of bends added to sharp polyline corners. None
+    /// preserves the automatic radius of one outside diameter.
+    bend_radius: Option<f64>,
 }
 
 impl ShapeTool {
@@ -48,6 +51,7 @@ impl ShapeTool {
             reverse: false,
             diameter: 8.,
             wall: 1.,
+            bend_radius: None,
         }
     }
 
@@ -163,7 +167,7 @@ impl ShapeTool {
                 path: self.path(doc)?,
             },
             ShapeKind::Pipe => {
-                return Some(pipe_path(self.path(doc)?, self.diameter).and_then(|path| {
+                return Some(pipe_path(self.path(doc)?, self.diameter, self.bend_radius).and_then(|path| {
                     Body::round_sweep(path, self.diameter, self.wall).map_err(str::to_owned)
                 }))
             }
@@ -286,6 +290,17 @@ impl ShapeTool {
                         ui.label(name);
                         ui.add(egui::DragValue::new(value).speed(0.1).suffix(" mm"));
                     }
+                    let mut custom = self.bend_radius.is_some();
+                    if ui.checkbox(&mut custom, "Custom elbow radius").changed() {
+                        self.bend_radius = custom.then_some(self.diameter);
+                    }
+                    if let Some(radius) = &mut self.bend_radius {
+                        ui.label("Centreline bend radius");
+                        ui.add(egui::DragValue::new(radius).speed(0.1).fixed_decimals(2).suffix(" mm"));
+                        ui.weak("Must be larger than half the outside diameter. Existing smooth sketch arcs are kept.");
+                    } else {
+                        ui.weak(format!("Automatic centreline bend radius: {:.2} mm (one outside diameter).", self.diameter));
+                    }
                 }
             }
             ShapeKind::Loft => {
@@ -330,7 +345,7 @@ impl ShapeTool {
         }
         if let Some(mut path) = self.path(doc) {
             if self.kind == ShapeKind::Pipe {
-                if let Ok(rounded) = pipe_path(path.clone(), self.diameter) {
+                if let Ok(rounded) = pipe_path(path.clone(), self.diameter, self.bend_radius) {
                     path = rounded;
                 }
             }
@@ -363,9 +378,18 @@ fn open_pipe_path(path: &[Curve]) -> bool {
     DVec3::from_array(start).distance_squared(DVec3::from_array(end)) > 1e-12
 }
 
-/// Round an ordered polyline without changing its sketch. The centreline bend
-/// radius is one outside diameter, larger than the pipe's outside radius.
-fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
+/// Round an ordered polyline without changing its sketch. Automatic bends
+/// use one outside diameter; an explicit centreline radius may be smaller
+/// but must exceed the outside radius. Already smooth paths stay unchanged.
+fn pipe_path(path: Vec<Curve>, diameter: f64, custom_radius: Option<f64>) -> Result<Vec<Curve>, String> {
+    if let Some(radius) = custom_radius {
+        if !diameter.is_finite() || diameter <= 0. {
+            return Err("Enter a positive outside diameter.".into());
+        }
+        if !radius.is_finite() || radius <= diameter / 2. {
+            return Err("Use a finite centreline bend radius larger than half the outside diameter.".into());
+        }
+    }
     let original_error = match sweep_start(&path) {
         Ok(_) => return Ok(path),
         Err(e) => e,
@@ -387,6 +411,7 @@ fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
     if (lines[0].0 - lines.last().unwrap().1).length_squared() <= 1e-12 {
         return Err("Pipe needs an open path. Leave its two ends apart.".into());
     }
+    let radius = custom_radius.unwrap_or(diameter);
     let mut bends = vec![None; lines.len() - 1];
     for (i, pair) in lines.windows(2).enumerate() {
         let [(a, corner), (next, b)] = pair else {
@@ -409,10 +434,10 @@ fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
             return Err(format!("Corner {} doubles back. Change the turn.", i + 1));
         }
         let normal = incoming.cross(outgoing).normalize();
-        let trim = diameter * ((1. - cos) / (1. + cos)).sqrt();
+        let trim = radius * ((1. - cos) / (1. + cos)).sqrt();
         let start = *corner - trim * incoming;
         let end = *corner + trim * outgoing;
-        let centre = start + normal.cross(incoming) * diameter;
+        let centre = start + normal.cross(incoming) * radius;
         bends[i] = Some((
             trim,
             Curve::Arc {
@@ -437,7 +462,7 @@ fn pipe_path(path: Vec<Curve>, diameter: f64) -> Result<Vec<Curve>, String> {
                 (None, None) => format!("at segment {}", i + 1),
             };
             return Err(format!(
-                "Not enough straight length {position}. Use a smaller pipe or move the corner."
+                "Not enough straight length {position}. Use a smaller bend radius or pipe, or move the corner."
             ));
         }
         let a = left
@@ -477,7 +502,7 @@ mod pipe_tests {
         tool.path = Some(doc.sketches()[0].0);
         tool.diameter = 13.3;
         tool.wall = 1.;
-        let curves = pipe_path(input.clone(), tool.diameter).unwrap();
+        let curves = pipe_path(input.clone(), tool.diameter, None).unwrap();
         assert_eq!(curves.len(), 3);
         assert!(matches!(curves[1], Curve::Arc { .. }));
         let body = tool.candidate(&doc).unwrap().unwrap();
@@ -540,13 +565,32 @@ mod pipe_tests {
     }
 
     #[test]
+    fn custom_bend_radius_retains_smooth_paths_and_rejects_impossible_bends() {
+        let tight = path(&[[0., 0., 0.], [7., 0., 0.], [7., 7., 0.]]);
+        assert!(pipe_path(tight.clone(), 8., None).is_err());
+        let rounded = pipe_path(tight.clone(), 8., Some(5.)).unwrap();
+        let Curve::Arc { centre, start, end, .. } = rounded[1] else { panic!("expected elbow"); };
+        assert!((DVec3::from_array(centre).distance(DVec3::from_array(start)) - 5.).abs() < 1e-9);
+        assert!((DVec3::from_array(centre).distance(DVec3::from_array(end)) - 5.).abs() < 1e-9);
+        assert_eq!(pipe_path(rounded.clone(), 8., Some(6.)).unwrap(), rounded, "existing smooth arcs stay as designed");
+        for invalid in [0., 4., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(pipe_path(tight.clone(), 8., Some(invalid)).unwrap_err().contains("larger than half"));
+        }
+        assert!(pipe_path(tight.clone(), 8., Some(8.)).unwrap_err().contains("Not enough straight length"));
+        let overlap = path(&[[0., 0., 0.], [20., 0., 0.], [20., 6., 0.], [40., 6., 0.]]);
+        assert!(pipe_path(overlap, 4., Some(3.)).unwrap_err().contains("between corners 1 and 2"));
+        let long = path(&[[0., 0., 0.], [30., 0., 0.], [30., 30., 0.]]);
+        assert_eq!(pipe_path(long.clone(), 8., None).unwrap(), pipe_path(long, 8., Some(8.)).unwrap());
+    }
+
+    #[test]
     fn pipe_rejects_overlapping_bend_allowance_and_doubling_back() {
         let short = path(&[[0., 0., 0.], [20., 0., 0.], [20., 6., 0.], [40., 6., 0.]]);
-        assert!(pipe_path(short, 4.)
+        assert!(pipe_path(short, 4., None)
             .unwrap_err()
             .contains("between corners 1 and 2"));
         let back = path(&[[0., 0., 0.], [20., 0., 0.], [10., 0., 0.]]);
-        assert!(pipe_path(back, 4.)
+        assert!(pipe_path(back, 4., None)
             .unwrap_err()
             .contains("Corner 1 doubles back"));
     }
@@ -554,13 +598,13 @@ mod pipe_tests {
     #[test]
     fn pipe_preserves_a_straight_path_and_rejects_a_gap() {
         let straight = path(&[[0., 0., 0.], [20., 0., 0.]]);
-        assert_eq!(pipe_path(straight.clone(), 4.).unwrap(), straight);
+        assert_eq!(pipe_path(straight.clone(), 4., None).unwrap(), straight);
         let mut broken = straight;
         broken.push(Curve::Line {
             a: [22., 0., 0.],
             b: [30., 0., 0.],
         });
-        assert!(pipe_path(broken, 4.)
+        assert!(pipe_path(broken, 4., None)
             .unwrap_err()
             .contains("gap after segment 1"));
     }

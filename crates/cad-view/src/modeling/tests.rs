@@ -82,6 +82,93 @@ fn pipe_clicks_choose_an_open_sketch_without_editing_until_apply() {
 }
 
 #[test]
+fn pipe_custom_centreline_radius_fits_tight_corner_without_changing_sketch() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let mut doc = Document::default();
+        doc.load_sketch(vec![
+            Curve::Line { a: [0.; 3], b: [7., 0., 0.] },
+            Curve::Line { a: [7., 0., 0.], b: [7., 7., 0.] },
+        ], None);
+        let before = doc.curves().to_vec();
+        let kernel = OcctKernel::with_engine(engine);
+        let mut model = Modeling::default();
+        model.profile_solid(ShapeKind::Pipe);
+        let ctx = egui::Context::default();
+        let frame = |model: &mut Modeling, doc: &mut Document, events: Vec<egui::Event>| {
+            let mut error = None;
+            let out = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| { error = model.controls(ui, doc, &kernel); });
+                }
+            );
+            (out, error)
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let click = |model: &mut Modeling, doc: &mut Document, label: &str| {
+            let (out, _) = frame(model, doc, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing UI control: {label}"));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(model, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(model, doc, vec![press(false)])
+        };
+        let edit = |model: &mut Modeling, doc: &mut Document, label: &str, value: &str| {
+            click(model, doc, label);
+            frame(model, doc, vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Text(value.into()),
+            ]);
+            // Losing numeric focus should update the preview, not apply.
+            click(model, doc, "Pipe")
+        };
+        let (out, error) = frame(&mut model, &mut doc, vec![]);
+        assert!(error.unwrap().contains("Not enough straight length"));
+        assert!(doc.bodies().is_empty());
+        assert!(model.preview(&doc, &kernel).is_empty());
+        assert_eq!(doc.curves(), before);
+        println!("{engine:?}: OD8 default R8 refuses 7mm + 7mm open sketch.");
+        assert!(out.shapes.iter().any(|s| find(&s.shape, "Custom elbow radius").is_some()), "missing custom radius control");
+        click(&mut model, &mut doc, "Custom elbow radius");
+        let (_, error) = edit(&mut model, &mut doc, "8.00 mm", "4");
+        assert!(error.unwrap().contains("larger than half the outside diameter"));
+        // Enter must do nothing while the requested bend is invalid.
+        frame(&mut model, &mut doc, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(doc.bodies().is_empty());
+        assert_eq!(doc.curves(), before);
+        assert_eq!(doc.history_depth(), 0);
+        assert!(model.preview(&doc, &kernel).is_empty());
+        let (_, error) = edit(&mut model, &mut doc, "4.00 mm", "5");
+        assert!(error.is_none(), "{error:?}");
+        let candidate = model.shape_tool.as_ref().unwrap().candidate(&doc).unwrap().unwrap();
+        let cad_model::ProfileSolid::Sweep { path, .. } = candidate.profile_solid().unwrap() else { panic!("expected round sweep"); };
+        let Curve::Arc { centre, start, .. } = path[1] else { panic!("expected curved elbow"); };
+        assert!((distance(centre, start) - 5.).abs() < 1e-9);
+        assert_eq!(model.preview(&doc, &kernel), vec![(doc.next_body_id(), candidate.clone())]);
+        let evaluated = kernel.evaluate(&candidate);
+        let actual = evaluated.as_ref().as_ref().unwrap();
+        assert!(actual.facts.valid && actual.facts.solids == 1 && actual.mesh.manifold);
+        let length = 4. + 5. * std::f64::consts::FRAC_PI_2;
+        let expected = 7. * std::f64::consts::PI * length;
+        assert!((actual.facts.volume - expected).abs() < 0.02, "{engine:?}: {}", actual.facts.volume);
+        assert!(doc.bodies().is_empty());
+        assert_eq!(doc.curves(), before);
+        click(&mut model, &mut doc, "Apply");
+        assert_eq!(doc.bodies(), &[candidate]);
+        assert_eq!(doc.history_depth(), 1);
+        assert_eq!(doc.curves(), before);
+        assert!(doc.undo());
+        assert!(doc.bodies().is_empty());
+        assert_eq!(doc.curves(), before);
+    }
+}
+
+#[test]
 fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_pin() {
     let original = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn();
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
