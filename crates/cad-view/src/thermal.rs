@@ -8,7 +8,7 @@
 //! and a warning when the print material would soften.
 use crate::print_profile::Material;
 use crate::simulation::input;
-use cad_model::{BodyId, Document, Point, Tessellator};
+use cad_model::{BodyId, Document, Point};
 use cad_occt::OcctKernel;
 use cad_sim::thermal::{Curve, Enclosure, Estimate, Source, Vents, Wall};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
@@ -72,43 +72,49 @@ impl Default for Panel {
     }
 }
 
-/// Bodies that can take part: shown and evaluating cleanly.
+/// Shown bodies can be assigned a thermal role; validate participating geometry before estimating.
 fn candidates(doc: &Document) -> Vec<BodyId> {
     doc.ids().filter(|&id| doc.is_body_shown(id)).collect()
 }
 
-fn volume_mm3(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Option<f64> {
-    let body = &doc.bodies()[doc.index_of(id)?];
-    let evaluated = kernel.evaluate(body);
-    evaluated.as_ref().as_ref().ok().map(|e| e.facts.volume)
+/// Facts measured from one actual evaluated part. Box walls need volume and
+/// bounds; heat sources additionally need the actual meshed surface area.
+struct Measured {
+    low: Point,
+    high: Point,
+    volume_mm3: f64,
+    surface_mm2: f64,
 }
 
-fn surface_mm2(doc: &Document, kernel: &OcctKernel, id: BodyId) -> f64 {
-    let Some(index) = doc.index_of(id) else {
-        return 0.;
-    };
-    let mesh = kernel.shared_mesh(&doc.bodies()[index]);
-    mesh.triangles
-        .iter()
-        .map(|t| {
+fn measure(doc: &Document, kernel: &OcctKernel, id: BodyId, inside: bool) -> Result<Measured, String> {
+    let body = &doc.bodies()[doc.index_of(id).ok_or("A heat part no longer exists")?];
+    let name = doc.body_info(id).name;
+    let evaluated = kernel.evaluate(body);
+    let actual = evaluated.as_ref().as_ref()
+        .map_err(|problem| format!("Heat estimate cannot evaluate {name}: {problem}"))?;
+    let facts = &actual.facts;
+    let invalid = || format!("Heat estimate cannot measure {name}: its actual geometry is invalid or empty.");
+    if !facts.valid || !facts.volume.is_finite() || facts.volume <= 0.
+        || actual.mesh.mesh.triangles.is_empty()
+        || (0..3).any(|i| !facts.lower[i].is_finite() || !facts.upper[i].is_finite()
+            || facts.upper[i] <= facts.lower[i])
+    {
+        return Err(invalid());
+    }
+    let surface_mm2 = if inside {
+        let mesh = &actual.mesh.mesh;
+        let area: f64 = mesh.triangles.iter().map(|t| {
             let [a, b, c] = t.map(|i| glam::DVec3::from_array(mesh.vertices[i]));
             0.5 * (b - a).cross(c - a).length()
-        })
-        .sum()
-}
-
-/// Union of the bodies' bounds.
-fn bounds(doc: &Document, ids: &[BodyId]) -> Option<(Point, Point)> {
-    let mut low = [f64::INFINITY; 3];
-    let mut high = [f64::NEG_INFINITY; 3];
-    for &id in ids {
-        let (l, h) = doc.bodies()[doc.index_of(id)?].bounds();
-        for i in 0..3 {
-            low[i] = low[i].min(l[i]);
-            high[i] = high[i].max(h[i]);
+        }).sum();
+        if !area.is_finite() || area <= 0. {
+            return Err(invalid());
         }
-    }
-    low[0].is_finite().then_some((low, high))
+        area
+    } else {
+        0.
+    };
+    Ok(Measured { low: facts.lower, high: facts.upper, volume_mm3: facts.volume, surface_mm2 })
 }
 
 impl Panel {
@@ -159,28 +165,44 @@ impl Panel {
             .copied()
             .filter(|id| self.roles.get(id) == Some(&Role::Inside))
             .collect();
-        let (low, high) = bounds(doc, &walls).ok_or("Mark at least one body as the box.")?;
+        if walls.is_empty() {
+            return Err("Mark at least one body as the box.".into());
+        }
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        let mut solid = 0.;
+        for id in walls {
+            let wall = measure(doc, kernel, id, false)?;
+            for i in 0..3 {
+                low[i] = low[i].min(wall.low[i]);
+                high[i] = high[i].max(wall.high[i]);
+            }
+            solid += wall.volume_mm3 * 1e-9;
+        }
         let size = [0, 1, 2].map(|i| (high[i] - low[i]) * 1e-3);
         let area = 2. * (size[0] * size[1] + size[0] * size[2] + size[1] * size[2]);
+        if size.iter().any(|s| !s.is_finite() || *s <= 0.) || !area.is_finite()
+            || area <= 0. || !solid.is_finite() || solid <= 0.
+        {
+            return Err("The box's actual dimensions or volume cannot be measured.".into());
+        }
         // Walls are thin: their volume over the outside area is the thickness.
-        let solid: f64 = walls
-            .iter()
-            .filter_map(|&id| volume_mm3(doc, kernel, id))
-            .sum::<f64>()
-            * 1e-9;
+        if 0.5 * size[2] < 0.0004 {
+            return Err("The box is too shallow for the 0.4 mm minimum wall estimate (needs at least 0.8 mm outside height).".into());
+        }
         let thickness = (solid / area).clamp(0.0004, 0.5 * size[2]);
         let inner: f64 = size.iter().map(|s| (s - 2. * thickness).max(0.)).product();
         let mut sources = Vec::new();
         let mut taken = 0.;
         for &id in &inside {
-            let body = &doc.bodies()[doc.index_of(id).unwrap()];
-            let volume = volume_mm3(doc, kernel, id).unwrap_or(0.) * 1e-9;
+            let part = measure(doc, kernel, id, true)?;
+            let volume = part.volume_mm3 * 1e-9;
             taken += volume;
             sources.push(Source {
                 name: doc.body_info(id).name,
                 power_w: self.watts.get(&id).copied().unwrap_or(0.),
-                area_m2: surface_mm2(doc, kernel, id) * 1e-6,
-                height_m: body.size()[2] * 1e-3,
+                area_m2: part.surface_mm2 * 1e-6,
+                height_m: (part.high[2] - part.low[2]) * 1e-3,
                 capacity_j_k: volume * PART_HEAT_CAPACITY,
             });
         }
@@ -589,6 +611,116 @@ fn chart(ui: &mut egui::Ui, warm: &Curve, cool: &Curve, ambient: f64) {
 mod tests {
     use super::*;
     use crate::print_profile::MATERIALS;
+
+    #[test]
+    fn heat_inputs_use_the_actual_extended_solids() {
+        use cad_model::{Body, Curve, Feature, Profile};
+        let wall_points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+        let wall = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+            .with_feature(Feature::Extrude { profile: Profile {
+                normal: [1., 0., 0.],
+                curves: (0..4).map(|i| Curve::Line { a: wall_points[i], b: wall_points[(i + 1) % 4] }).collect(),
+            }, distance: 100. }).unwrap();
+        let part_points = [[5., 5., 7.], [7., 5., 7.], [7., 7., 7.], [5., 7., 7.]];
+        let part = Body::new([5.; 3], [2.; 3]).unwrap().drawn()
+            .with_feature(Feature::Extrude { profile: Profile {
+                normal: [0., 0., 1.],
+                curves: (0..4).map(|i| Curve::Line { a: part_points[i], b: part_points[(i + 1) % 4] }).collect(),
+            }, distance: 4. }).unwrap();
+        assert_eq!(wall.bounds().1[0], 40.);
+        assert_eq!(part.size()[2], 2.);
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            assert!((kernel.evaluate(&wall).as_ref().as_ref().unwrap().facts.upper[0] - 140.).abs() < 1e-6);
+            assert!((kernel.evaluate(&part).as_ref().as_ref().unwrap().facts.upper[2] - 11.).abs() < 1e-6);
+            let doc = Document::from_bodies(vec![wall.clone(), part.clone()]);
+            let mut panel = Panel::default();
+            panel.roles.insert(doc.id_at(0).unwrap(), Role::Box);
+            panel.roles.insert(doc.id_at(1).unwrap(), Role::Inside);
+            let (case, _, size) = panel.case(&doc, &kernel, &MATERIALS[0]).unwrap();
+            assert!((size[0] - 140.).abs() < 1e-6, "{engine:?}: heat box used recipe bounds {size:?}");
+            assert!((case.wall.area_m2 - 0.0152).abs() < 1e-9);
+            assert!((case.wall.thickness_m - 84_000e-9 / 0.0152).abs() < 1e-9);
+            assert!((case.sources[0].height_m - 0.006).abs() < 1e-9);
+            assert!((case.sources[0].area_m2 - 56e-6).abs() < 1e-9);
+            assert!((case.sources[0].capacity_j_k - 24e-9 * PART_HEAT_CAPACITY).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn heat_refuses_failed_part_geometry_until_repaired_or_excluded() {
+        use cad_model::{Body, Curve, Feature, Profile};
+        let invalid = |body: &Body| {
+            let normal = [0., 0., 1.];
+            body.clone().drawn().with_feature(Feature::Extrude { profile: Profile {
+                normal, curves: vec![Curve::Circle { centre: [1000., 1000., 1000.], normal, radius: 2. }],
+            }, distance: 5. }).unwrap()
+        };
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let (mut doc, _) = cad_fit::demo::switch_enclosure();
+            let mut panel = Panel::default();
+            panel.guess_roles(&doc);
+            let wall = doc.id_at(0).unwrap();
+            let source = doc.id_at(2).unwrap();
+            let original_wall = doc.bodies()[0].clone();
+            let original_source = doc.bodies()[2].clone();
+            for (id, name) in [(wall, "Housing walls"), (source, "Heated knob")] {
+                let mut info = doc.body_info(id);
+                info.name = name.into();
+                doc.set_body_info(id, info);
+            }
+            panel.watts.insert(source, 0.5);
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert!(panel.solved.as_ref().unwrap().result.is_ok());
+            assert_eq!(panel.labels.len(), 1);
+
+            let broken = invalid(&original_wall);
+            assert!(kernel.evaluate(&broken).is_err());
+            doc.modify(wall, broken).unwrap();
+            let depth = doc.history_depth();
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert!(panel.solved.is_none(), "{engine:?}: invalid assigned wall yielded a partial heat estimate");
+            assert!(panel.problem.as_ref().unwrap().contains("Housing walls"));
+            assert!(panel.labels.is_empty());
+            assert_eq!(doc.history_depth(), depth);
+            doc.modify(wall, original_wall).unwrap();
+
+            let broken = invalid(&original_source);
+            assert!(kernel.evaluate(&broken).is_err());
+            doc.modify(source, broken).unwrap();
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert!(panel.solved.is_none(), "invalid heat source yielded a fallback estimate");
+            assert!(panel.problem.as_ref().unwrap().contains("Heated knob"));
+            assert!(panel.labels.is_empty());
+            panel.roles.insert(source, Role::Ignore);
+            assert!(panel.case(&doc, &kernel, &MATERIALS[0]).unwrap().0.sources.is_empty());
+            panel.roles.insert(source, Role::Inside);
+            let mut info = doc.body_info(source);
+            info.visible = false;
+            doc.set_body_info(source, info.clone());
+            assert!(panel.case(&doc, &kernel, &MATERIALS[0]).unwrap().0.sources.is_empty());
+            info.visible = true;
+            doc.set_body_info(source, info);
+            doc.modify(source, original_source).unwrap();
+            let depth = doc.history_depth();
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert!(panel.solved.as_ref().unwrap().result.is_ok());
+            assert!(panel.problem.is_none());
+            assert_eq!(panel.labels.len(), 1);
+            assert_eq!(panel.watts[&source], 0.5);
+            assert_eq!(doc.history_depth(), depth);
+        }
+    }
+
+    #[test]
+    fn heat_rejects_a_box_too_shallow_for_estimated_wall_thickness_without_panicking() {
+        let doc = Document::from_bodies(vec![cad_model::Body::new([0.; 3], [20., 20., 0.6]).unwrap()]);
+        let mut panel = Panel::default();
+        panel.roles.insert(doc.id_at(0).unwrap(), Role::Box);
+        let kernel = OcctKernel::default();
+        assert!(panel.case(&doc, &kernel, &MATERIALS[0]).is_err());
+    }
 
     #[test]
     fn the_switch_box_is_measured_and_warms_its_knob() {
