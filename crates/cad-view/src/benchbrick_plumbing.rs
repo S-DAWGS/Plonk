@@ -328,6 +328,78 @@ impl Scenario {
     }
 }
 
+/// Independent ideal liquid-water heating arithmetic. Not a heater rating,
+/// thermal loss model or control system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WaterHeat {
+    volume_ml: f64,
+    start_c: f64,
+    target_c: f64,
+    delivered_w: f64,
+}
+
+impl Default for WaterHeat {
+    fn default() -> Self {
+        Self { volume_ml: 500., start_c: 27., target_c: 39., delivered_w: 9. }
+    }
+}
+
+struct IdealHeat {
+    joules: f64,
+    seconds: f64,
+}
+
+impl WaterHeat {
+    fn estimate(self) -> Result<IdealHeat, &'static str> {
+        if ![self.volume_ml, self.start_c, self.target_c, self.delivered_w].iter().all(|v| v.is_finite()) {
+            return Err("Enter finite water volume, temperatures and delivered power.");
+        }
+        if !(1. ..=f64::from(MAX_SETUP_ML)).contains(&self.volume_ml) {
+            return Err("Enter a water volume from 1 to 10,000 mL.");
+        }
+        if !(0.1..=5000.).contains(&self.delivered_w) {
+            return Err("Enter positive thermal power delivered to the water (0.1–5,000 W).");
+        }
+        if !(0. ..=90.).contains(&self.start_c) || !(0. ..=90.).contains(&self.target_c) {
+            return Err("Use liquid-water temperatures from 0 to 90 °C in this estimate.");
+        }
+        if self.target_c < self.start_c {
+            return Err("Target temperature must be at least the starting temperature.");
+        }
+        // Approximate liquid water density of 1 kg/L and specific heat
+        // capacity of 4.186 kJ/(kg K), constant delivered thermal power.
+        let joules = (self.volume_ml / 1000.) * 4186. * (self.target_c - self.start_c);
+        Ok(IdealHeat { joules, seconds: joules / self.delivered_w })
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Ideal water heat-up estimate", |ui| {
+            ui.weak("Independent of the plumbing cycle. Liquid water only.");
+            for (label, value, low, high, unit) in [
+                ("Water volume", &mut self.volume_ml, 1., f64::from(MAX_SETUP_ML), " mL"),
+                ("Starting temperature", &mut self.start_c, 0., 90., " °C"),
+                ("Target temperature", &mut self.target_c, 0., 90., " °C"),
+                ("Delivered thermal power", &mut self.delivered_w, 0.1, 5000., " W"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(value).speed(0.1).fixed_decimals(1)
+                        .clamp_range(low..=high).suffix(unit));
+                });
+            }
+            ui.weak("Enter thermal watts delivered to the water, not an electrical nameplate rating.");
+            match self.estimate() {
+                Ok(ideal) => {
+                    ui.label(format!("Ideal input energy: {:.3} kJ", ideal.joules / 1000.));
+                    ui.strong(format!("Ideal lower-bound time: {:.2} min", ideal.seconds / 60.));
+                }
+                Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+            }
+            ui.small("Assumes 1 kg/L and 4.186 kJ/kg·K, with no heat loss, container heating or phase change. Real heating can take longer. Does not predict another bottle's liquid temperature or control a heater.");
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub open: bool,
@@ -338,6 +410,8 @@ pub struct Panel {
     /// Pending user values and the validated values used by the current run.
     custom: Setup,
     applied_custom: Setup,
+    // Independent illustrative heat estimate, never read by the water cycle.
+    heat: WaterHeat,
 }
 
 impl Panel {
@@ -550,12 +624,84 @@ impl Panel {
         if let Some(fault) = self.sim.fault {
             ui.colored_label(ui.visuals().error_fg_color, fault);
         }
+        ui.separator();
+        self.heat.ui(ui);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchbrick_panel_has_independent_ideal_water_heat_estimate() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        let before = (panel.sim.ml, panel.sim.max, panel.sim.dose, panel.sim.hold_up, panel.sim.action);
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.,900.))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.draw(ui)); })
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        let present = |out: &egui::FullOutput, label| out.shapes.iter().any(|s| find(&s.shape, label).is_some());
+        let out = frame(&mut panel, vec![]);
+        let pos = out.shapes.iter().find_map(|s| find(&s.shape, "Ideal water heat-up estimate"))
+            .expect("independent illustrative water heating estimate");
+        let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        frame(&mut panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+        frame(&mut panel, vec![press(false)]);
+        let mut out = frame(&mut panel, vec![]);
+        for _ in 0..20 { out = frame(&mut panel, vec![]); }
+        assert!(present(&out, "Water volume"));
+        assert!(present(&out, "Starting temperature"));
+        assert!(present(&out, "Target temperature"));
+        assert!(present(&out, "Delivered thermal power"));
+        assert!(present(&out, "Ideal input energy: 25.116 kJ"));
+        assert!(present(&out, "Ideal lower-bound time: 46.51 min"));
+        panel.heat.target_c = 27.;
+        let out = frame(&mut panel, vec![]);
+        assert!(present(&out, "Ideal lower-bound time: 0.00 min"));
+        panel.heat.target_c = 26.;
+        let out = frame(&mut panel, vec![]);
+        assert!(present(&out, "Target temperature must be at least the starting temperature."));
+        assert!(!present(&out, "Ideal lower-bound time: 46.51 min"));
+        assert_eq!((panel.sim.ml, panel.sim.max, panel.sim.dose, panel.sim.hold_up, panel.sim.action), before);
+        assert!(!panel.playing);
+    }
+
+    #[test]
+    fn benchbrick_ideal_water_heat_known_example_and_bounded_inputs() {
+        let example = WaterHeat::default();
+        let heat = example.estimate().unwrap();
+        assert!((heat.joules - 25_116.).abs() < 1e-9);
+        assert!((heat.seconds / 60. - 46.5111111111).abs() < 1e-9);
+        let zero = WaterHeat { target_c: example.start_c, ..example }.estimate().unwrap();
+        assert_eq!(zero.joules, 0.);
+        assert_eq!(zero.seconds, 0.);
+        let other = WaterHeat { volume_ml: 1000., start_c: 20., target_c: 30., delivered_w: 100. }.estimate().unwrap();
+        assert!((other.seconds - 418.6).abs() < 1e-9);
+        for invalid in [
+            WaterHeat { volume_ml: 0., ..example },
+            WaterHeat { volume_ml: 10_001., ..example },
+            WaterHeat { delivered_w: 0., ..example },
+            WaterHeat { delivered_w: 5001., ..example },
+            WaterHeat { delivered_w: f64::INFINITY, ..example },
+            WaterHeat { start_c: f64::NAN, ..example },
+            WaterHeat { start_c: -1., ..example },
+            WaterHeat { target_c: 91., ..example },
+            WaterHeat { target_c: 26., ..example },
+        ] {
+            assert!(invalid.estimate().is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn benchbrick_custom_water_run_is_available_in_actual_panel() {
