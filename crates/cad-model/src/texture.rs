@@ -122,6 +122,9 @@ pub enum Faces {
     NotBottom,
     /// The upright walls.
     Sides,
+    /// Upright walls with nothing of the same body facing them, so the inside
+    /// of a box stays smooth.
+    Outside,
     /// Faces that look upwards.
     Top,
     Picked(Vec<FaceMark>),
@@ -133,6 +136,7 @@ impl Faces {
             Self::All => "All faces",
             Self::NotBottom => "All but the bottom",
             Self::Sides => "Side walls",
+            Self::Outside => "Outside walls",
             Self::Top => "Top faces",
             Self::Picked(_) => "Picked faces",
         }
@@ -215,6 +219,7 @@ impl Texture {
             Faces::All => "all".into(),
             Faces::NotBottom => "notbottom".into(),
             Faces::Sides => "sides".into(),
+            Faces::Outside => "outside".into(),
             Faces::Top => "top".into(),
             Faces::Picked(marks) => marks.iter().fold("picked".to_string(), |mut s, m| {
                 for v in m.at.iter().chain(&m.normal) {
@@ -263,6 +268,7 @@ impl Texture {
             "all" => Faces::All,
             "notbottom" => Faces::NotBottom,
             "sides" => Faces::Sides,
+            "outside" => Faces::Outside,
             "top" => Faces::Top,
             "picked" if rest.len() % 6 == 0 => Faces::Picked(
                 rest.chunks(6)
@@ -448,6 +454,38 @@ pub fn chosen(mesh: &Mesh, faces: &Faces) -> (Vec<bool>, usize) {
     chosen_up(mesh, faces, [0., 0., 1.])
 }
 
+/// Above this many triangles, looking for facing walls would stall the screen;
+/// every upright wall then counts as outside.
+const MAX_RAY_TRIANGLES: usize = 20_000;
+
+/// Whether nothing of the body is in front of triangle `from`.
+fn open_air(mesh: &Mesh, from: usize) -> bool {
+    if mesh.triangles.len() > MAX_RAY_TRIANGLES {
+        return true;
+    }
+    let t = mesh.triangles[from].map(|i| mesh.vertices[i]);
+    let ray = unit(area_normal(&mesh.vertices, mesh.triangles[from]));
+    // Slightly off centre, so the ray doesn't run exactly along a shared edge.
+    let start: Point = std::array::from_fn(|i| 0.33 * t[0][i] + 0.34 * t[1][i] + 0.33 * t[2][i]);
+    !mesh.triangles.iter().enumerate().any(|(other, &o)| {
+        if other == from {
+            return false;
+        }
+        let [a, b, c] = o.map(|i| mesh.vertices[i]);
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let p = cross(ray, e2);
+        let det = dot(e1, p);
+        if det.abs() < 1e-12 {
+            return false;
+        }
+        let s = sub(start, a);
+        let u = dot(s, p) / det;
+        let q = cross(s, e1);
+        let v = dot(ray, q) / det;
+        u >= -1e-9 && v >= -1e-9 && u + v <= 1. + 1e-9 && dot(e2, q) / det > 1e-6
+    })
+}
+
 /// Whether each face is the inside of a hole: a cylinder facing its own axis.
 fn bores(mesh: &Mesh) -> Vec<bool> {
     mesh.faces
@@ -517,6 +555,8 @@ fn chosen_up(mesh: &Mesh, faces: &Faces, up: Point) -> (Vec<bool>, usize) {
             }
             Faces::Sides => !bore && rise.abs() < 0.5,
             Faces::Top => !bore && rise >= 0.5,
+            // Not `bore`: an outward ray already tells a hole from a wall.
+            Faces::Outside => rise.abs() < 0.5 && open_air(mesh, i),
             Faces::Picked(_) => unreachable!("handled above"),
         };
     }
@@ -1205,6 +1245,37 @@ mod tests {
         assert_eq!((hole.iter().filter(|&&on| on).count(), lost), (0, 0));
         let (corner, _) = chosen(&inside_of_cylinder(90.), &Faces::Sides);
         assert!(corner.iter().all(|&on| on));
+    }
+
+    #[test]
+    fn outside_walls_leave_the_inside_of_a_tube_smooth() {
+        let mut both = inside_of_cylinder(360.);
+        // Around it, a wider wall seen from outside.
+        let shift = both.vertices.len();
+        let outer: Vec<Point> = both.vertices.iter().map(|v| [v[0] * 2., v[1] * 2., v[2]]).collect();
+        let turned: Vec<[usize; 3]> = both
+            .triangles
+            .iter()
+            .map(|&[a, b, c]| {
+                // Whichever way the inner wall faces, face the other way.
+                [a + shift, c + shift, b + shift]
+            })
+            .collect();
+        let inner = turned.len();
+        both.vertices.extend(outer);
+        both.triangles.extend(turned);
+        both.triangle_faces.extend(vec![crate::FaceId(0); inner]);
+        both.faces = vec![Surface::Other];
+        let (on, _) = chosen(&both, &Faces::Outside);
+        let count = |range: &[bool]| range.iter().filter(|&&on| on).count();
+        // One wall of the pair faces open air and the other faces across the tube.
+        assert_eq!(count(&on[..inner]) + count(&on[inner..]), inner);
+        assert!(count(&on[..inner]) == 0 || count(&on[inner..]) == 0);
+        let texture = Texture {
+            faces: Faces::Outside,
+            ..Texture::default()
+        };
+        assert_eq!(Texture::parse(&texture.encode()), Ok(texture));
     }
 
     #[test]
