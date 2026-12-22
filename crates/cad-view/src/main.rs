@@ -1388,6 +1388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 kernel.forget_unused();
                 let mut render_view = view;
+                let command_scene_generation = scene_generation;
                 let mut selected_command = None;
                 let mut plane_choice = None;
                 let mut shelf_pick = None;
@@ -1750,7 +1751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A toolbar opening action is consumed below; discard any older
                 // prepared template before it gets a chance to replace the scene.
-                if modeling.has_scene_open_request() || reopen_recovery {
+                if explicit_scene_open_pending(&modeling, selected_command) || reopen_recovery {
                     template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                 }
                 let recovered_or_opened = if let Some(choice) = recovery_choice {
@@ -1857,6 +1858,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     outliner.tab = outliner::Tab::Params;
                     show_layers = true;
                 }
+                discard_queued_scene_commands(command_scene_generation != scene_generation, &mut modeling, &mut selected_command);
                 if let Some(action) = selected_command {
                     if let Action::Display(mode) = action {
                         display_mode = mode;
@@ -2496,6 +2498,70 @@ fn restore_version(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
     ))
+}
+
+fn explicit_scene_open_pending(modeling: &modeling::Modeling, selected: Option<Action>) -> bool {
+    modeling.has_scene_open_request()
+        || matches!(selected, Some(Action::Request(Request::Open | Request::NewFromTemplate)))
+}
+
+/// These requests open a new scene or change UI modes without applying the
+/// previous scene's geometry, selection, file path or history to the next one.
+fn request_survives_scene_replacement(request: Request) -> bool {
+    matches!(request, Request::Open | Request::NewFromTemplate | Request::CommandPalette
+        | Request::Simulation | Request::ExplodedView | Request::BenchbrickPlumbing
+        | Request::Animate | Request::PrintWorkspace | Request::MotionStudio
+        | Request::FitCheck | Request::Enclosure)
+}
+
+fn action_survives_scene_replacement(action: Action) -> bool {
+    match action {
+        Action::Request(request) => request_survives_scene_replacement(request),
+        // Display/navigation preferences and tools that start from a fresh
+        // unselected state, rather than editing a body or using old picks.
+        Action::Select | Action::Line | Action::Circle | Action::Arc | Action::Rectangle
+        | Action::SketchRectangle | Action::Polygon | Action::Spline | Action::Measure
+        | Action::ViewTop | Action::ViewBottom | Action::ViewFront | Action::ViewBack
+        | Action::ViewLeft | Action::ViewRight | Action::ViewIso | Action::Perspective
+        | Action::Grid | Action::Snap | Action::ResetView | Action::Display(_)
+        | Action::CycleDisplay | Action::Section | Action::CustomiseToolbar
+        | Action::ExportRender => true,
+        _ => false,
+    }
+}
+
+/// A native/toolbar/palette command can have been queued on the previous
+/// scene, before a prepared template, Finder, recent file, or restored
+/// version finishes replacing it in this same frame. Never apply an old
+/// edit, export, save or history step to the replacement by accident.
+fn discard_queued_scene_commands(replaced: bool, modeling: &mut modeling::Modeling, selected: &mut Option<Action>) {
+    if !replaced {
+        return;
+    }
+    let mut discarded = false;
+    if let Some(request) = modeling.take_request() {
+        if request_survives_scene_replacement(request) {
+            modeling.ask(request);
+        } else {
+            discarded = true;
+        }
+    }
+    if selected.is_some_and(|action| !action_survives_scene_replacement(action))
+        // A retained explicit open must not be overwritten by a different
+        // queued panel request when that palette action is executed below.
+        || (modeling.has_scene_open_request() && matches!(selected,
+            Some(Action::Request(request)) if !matches!(request, Request::Open | Request::NewFromTemplate)))
+    {
+        *selected = None;
+        discarded = true;
+    }
+    if discarded {
+        let notice = "Previous scene command cancelled because another scene opened.";
+        match &mut modeling.status {
+            Some(message) => { message.push_str("\n"); message.push_str(notice); }
+            None => modeling.status = Some(notice.into()),
+        }
+    }
 }
 
 // Print UI is drawn before asynchronous scene replacement in a frame.
@@ -3169,6 +3235,102 @@ mod tests {
 
         assert!(restore_version(&mut doc, None, &version(path)).is_ok());
         assert_eq!(doc.bodies(), saved.bodies());
+    }
+
+    #[test]
+    fn scene_replacement_discards_queued_old_modeling_actions_before_executing_on_new_document() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [5.; 3]).unwrap()]);
+        let new = Document::from_bodies(vec![Body::new([100., 20., 30.], [8.; 3]).unwrap()]);
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&new, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(new.id_at(0), old.id_at(0));
+
+        let mut modeling = modeling::Modeling::default();
+        // Native menu requests can be pending before redraw; the old scene's
+        // palette or shelf command is resolved in the UI before the swap.
+        modeling.ask(Request::ExportStl);
+        let mut selected = Some(Action::AddBlock);
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        discard_queued_scene_commands(failed.is_ok(), &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::AddBlock));
+        assert_eq!(modeling.take_request(), Some(Request::ExportStl));
+        modeling.ask(Request::ExportStl);
+
+        let loaded = document_save::open_scene(&path);
+        assert!(loaded.is_ok());
+        // The event loop cancels the scene's tool then dispatches what the
+        // old UI queued; cancel() itself does not remove a file request.
+        modeling.cancel();
+        discard_queued_scene_commands(loaded.is_ok(), &mut modeling, &mut selected);
+        let (mut doc, _) = loaded.unwrap();
+        let mut inspector = inspector::Inspector::default();
+        let mut camera = Camera::default();
+        let kernel = cad_occt::OcctKernel::default();
+        if let Some(action) = selected {
+            execute(action, &mut modeling, &mut inspector, &mut doc, &mut camera, &kernel, scratch.path());
+        }
+        assert_eq!(doc.bodies(), new.bodies(), "old AddBlock command mutated the newly opened scene");
+        assert_eq!(doc.history_depth(), 0);
+        assert_eq!(modeling.take_request(), None, "old export was still about to run against the replacement scene");
+        assert!(modeling.status.as_deref().unwrap().contains("Previous scene command cancelled"));
+    }
+
+    #[test]
+    fn scene_replacement_discards_only_document_intents_and_keeps_explicit_scene_open() {
+        let mut modeling = modeling::Modeling::default();
+        for request in [Request::Save, Request::SaveAs, Request::SaveVersion, Request::Undo, Request::Redo,
+            Request::ExportStl, Request::Export3mf, Request::ExportStep, Request::SlicePrint,
+            Request::OpenCura, Request::ImportStl, Request::ImportKicad, Request::Duplicate, Request::SelectAll] {
+            modeling.ask(request);
+            let mut selected = None;
+            discard_queued_scene_commands(true, &mut modeling, &mut selected);
+            assert_eq!(modeling.take_request(), None, "old {request:?} crossed the scene replacement");
+        }
+        modeling.ask(Request::Simulation);
+        let mut selected = Some(Action::Grid);
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Simulation));
+        assert_eq!(selected, Some(Action::Grid));
+        modeling.ask(Request::Open);
+        let mut selected = Some(Action::Request(Request::SaveAs));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Open));
+        assert!(selected.is_none());
+        modeling.ask(Request::Open);
+        let mut selected = Some(Action::Request(Request::Simulation));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Open));
+        assert!(selected.is_none(), "retained explicit Open must not be overwritten by a panel request");
+        let mut selected = Some(Action::Line);
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::Line), "safe fresh tool selection survives");
+        let mut selected = Some(Action::Request(Request::NewFromTemplate));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::Request(Request::NewFromTemplate)));
+    }
+
+    #[test]
+    fn explicit_palette_open_supersedes_an_older_prepared_template_before_consumption() {
+        let modeling = modeling::Modeling::default();
+        let mut ticket = 21;
+        let mut queued = Some(template_meshes::ReadyScene {
+            ticket, scene: 5, path: "older-template.cadscene".into(),
+            prepared: (Document::default(), Vec::new()),
+        });
+        // The palette command is not yet transferred to modeling.request,
+        // but is already a newer explicit choice made by the user.
+        let selected = Some(Action::Request(Request::Open));
+        if explicit_scene_open_pending(&modeling, selected) {
+            template_meshes::invalidate_open(&mut ticket, &mut queued);
+        }
+        assert!(queued.is_none(), "old prepared template could consume the scene before palette Open");
+        assert_ne!(ticket, 21);
+        assert!(explicit_scene_open_pending(&modeling, Some(Action::Request(Request::NewFromTemplate))));
+        assert!(!explicit_scene_open_pending(&modeling, Some(Action::Request(Request::Save))));
     }
 
     #[test]
