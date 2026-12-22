@@ -1898,8 +1898,33 @@ mod tests {
         first.design.labels.insert([0, 0], "FIRST".into());
         first.save_to(path.clone()).unwrap();
         other.design.labels.insert([0, 0], "SECOND".into());
-        assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        let expected = fs::read(&path).unwrap();
+        let local = other.design.clone();
+        // A simultaneous writer must refuse to save without clearing edits.
+        let writer = document_save::lock(&path).unwrap();
+        assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert!(other.dirty());
+        assert_eq!(other.design, local);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        drop(writer);
+
+        // Under parallel tests, a transient lock can outlive close briefly
+        // while another test spawns a process. Still require the exact stale
+        // revision rejection once the lock is gone, never a successful save.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let error = other.save_to(path.clone()).unwrap_err();
+            assert!(other.dirty());
+            assert_eq!(other.design, local);
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                assert!(std::time::Instant::now() < deadline, "schematic writer lock did not release");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            break;
+        }
         assert_eq!(cad_sch::decode(&fs::read_to_string(path).unwrap()).unwrap(), first.design);
     }
 
