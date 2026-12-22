@@ -2894,6 +2894,28 @@ mod tests {
     }
 
     #[test]
+    fn pattern_copies_report_meaningful_live_names_in_part_list_csv() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [20.,10.,8.]).unwrap()]);
+        let source = doc.id_at(0).unwrap();
+        let mut info = doc.body_info(source);
+        info.name = "Magnet socket".into();
+        doc.set_body_info(source, info);
+        let mut model = crate::modeling::Modeling::default();
+        model.pattern(&doc, Some(source), &kernel);
+        // Default mirror produces one real independent CAD body on Apply.
+        model.commit(&mut doc, &kernel);
+        assert_eq!(doc.bodies().len(), 2);
+        let copy = doc.id_at(1).unwrap();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        let csv = panel.part_list_csv(&doc, &[copy], &kernel);
+        println!("Pattern copy CSV: {csv}");
+        assert_eq!(csv.lines().count(), 2);
+        assert!(csv.contains("\"Magnet socket copy 1\""));
+        assert!(!csv.contains("\"Magnet socket\""));
+    }
+
+    #[test]
     fn csv_part_list_reports_live_names_and_current_transformed_print_set() {
         let kernel = OcctKernel::default();
         let mut doc = Document::from_bodies(vec![

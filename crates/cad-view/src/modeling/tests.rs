@@ -3471,6 +3471,101 @@ fn pattern_axis_controls_use_actual_extents_and_keep_manual_spacing() {
 }
 
 #[test]
+fn pattern_copies_preserve_source_names_layers_history_and_independent_visibility() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let source = Body::extrude_rectangle([0.; 3], 30., 20., 8.).unwrap();
+        let mut doc = Document::from_bodies(vec![source.clone(), Body::new([100., 100., 0.], [5.; 3]).unwrap()]);
+        let ids: Vec<_> = doc.ids().collect();
+        let layer = doc.add_layer("Magnet hardware");
+        let mut info = doc.body_info(ids[0]);
+        info.name = "Magnet socket".into();
+        info.layer = layer;
+        doc.set_body_info(ids[0], info.clone());
+        let mut existing = doc.body_info(ids[1]);
+        existing.name = "Magnet socket copy 1".into();
+        doc.set_body_info(ids[1], existing.clone());
+        let mut model = Modeling::default();
+        model.pattern(&doc, Some(ids[0]), &kernel);
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 3;
+        model.pattern.spacing = 40.;
+        let history = doc.history_depth();
+        let before = doc.bodies().to_vec();
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        let all: Vec<_> = doc.ids().collect();
+        let copies = &all[2..];
+        assert_eq!(copies.len(), 2);
+        let copy_info: Vec<_> = copies.iter().map(|&id| doc.body_info(id)).collect();
+        println!("{engine:?}: pattern copy metadata {copy_info:?}");
+        assert_eq!(copy_info.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Magnet socket copy 2", "Magnet socket copy 3"]);
+        assert!(copy_info.iter().all(|i| i.layer == layer && i.visible));
+        assert_eq!(doc.body_info(ids[0]), info);
+        assert_eq!(doc.body_info(ids[1]), existing);
+        assert_eq!(&doc.bodies()[..2], before);
+        assert_eq!(doc.history_depth(), history + 1);
+        let after = doc.bodies().to_vec();
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before);
+        assert!(doc.redo());
+        assert_eq!(doc.bodies(), after);
+        for (&copy, expected) in copies.iter().zip(&copy_info) {
+            assert_eq!(&doc.body_info(copy), expected);
+        }
+        let mut hidden = doc.body_info(copies[0]);
+        hidden.visible = false;
+        doc.set_body_info(copies[0], hidden);
+        assert!(!doc.is_body_shown(copies[0]));
+        assert!(doc.is_body_shown(copies[1]));
+        assert!(doc.is_body_shown(ids[0]));
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let reopened_ids: Vec<_> = reopened.ids().collect();
+        assert_eq!(reopened.bodies(), doc.bodies());
+        for (&original, reopened_id) in all.iter().zip(reopened_ids) {
+            assert_eq!(reopened.body_info(reopened_id), doc.body_info(original));
+        }
+        assert_eq!(reopened.layers()[layer].name, "Magnet hardware");
+    }
+}
+
+#[test]
+fn pattern_copies_of_board_pieces_are_named_plain_parts_not_live_board_members() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::default();
+        let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
+        pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10.,10.], 0.).unwrap());
+        crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+        let pieces = crate::board::pieces(&doc);
+        assert_eq!(pieces.len(), 2);
+        let id = pieces[1].0;
+        let info = doc.body_info(id);
+        assert!(crate::board::is_board_piece(&doc, id));
+        let mut model = Modeling::default();
+        model.pattern(&doc, Some(id), &kernel);
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 2;
+        model.pattern.spacing = 20.;
+        let before = doc.history_depth();
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_none(), "{:?}", model.error);
+        assert_eq!(doc.bodies().len(), 3);
+        let copy = doc.id_at(2).unwrap();
+        let copied = doc.body_info(copy);
+        println!("{engine:?}: board piece {} → {}", info.name, copied.name);
+        assert_eq!(copied.name, format!("{} copy 1", info.name));
+        assert_eq!(copied.layer, cad_model::PARTS_LAYER);
+        assert!(!crate::board::is_board_piece(&doc, copy));
+        assert_eq!(crate::board::pieces(&doc), pieces);
+        assert_eq!(doc.body_info(id), info);
+        assert_eq!(doc.history_depth(), before + 1);
+    }
+}
+
+#[test]
 fn separate_row_and_grid_pattern_reuse_checked_rigid_geometry_and_export() {
     let source = Body::new([0.; 3], [30., 20., 8.]).unwrap().drawn()
         .with_feature(Feature::Hole { centre: [10., 10., 8.], direction: [0., 0., -1.], diameter: 4. }).unwrap()

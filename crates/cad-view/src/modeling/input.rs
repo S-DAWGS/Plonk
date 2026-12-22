@@ -910,7 +910,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some(copies) = self.pattern_copies(doc, kernel) {
+        if let (Tool::Pattern { id: source }, Some(copies)) = (self.tool, self.pattern_copies(doc, kernel)) {
             let result = copies.and_then(|copies| {
                 for copy in &copies {
                     kernel
@@ -919,7 +919,27 @@ impl Modeling {
                         .as_ref()
                         .map_err(Clone::clone)?;
                 }
-                Ok(doc.add_all(copies))
+                let source_info = doc.body_info(source);
+                // Like Duplicate, keep the source's layer except for PCB
+                // members: copied shapes are plain parts, not live board pieces.
+                let layer = if crate::board::is_board_piece(doc, source) {
+                    cad_model::PARTS_LAYER
+                } else {
+                    source_info.layer
+                };
+                let mut names: std::collections::HashSet<_> = doc.ids()
+                    .map(|id| doc.body_info(id).name).collect();
+                let ids = doc.add_all(copies);
+                let mut serial = 1;
+                for &copy in &ids {
+                    let name = loop {
+                        let name = format!("{} copy {serial}", source_info.name);
+                        serial += 1;
+                        if names.insert(name.clone()) { break name; }
+                    };
+                    doc.set_body_info(copy, cad_model::ItemInfo { name, visible: true, layer });
+                }
+                Ok(ids)
             });
             match result {
                 Ok(ids) => {
