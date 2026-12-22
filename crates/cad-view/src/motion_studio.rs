@@ -62,6 +62,33 @@ struct SweepInputs {
     others: Vec<(BodyId, MeshIdentity, [u64; 12])>,
 }
 
+/// Collision analysis works on the actual evaluated solid, never the
+/// analytic fallback that exists only to keep a broken model visible.
+fn checked_motion_mesh(doc: &Document, id: BodyId, kernel: &OcctKernel) -> Result<Rc<Mesh>, String> {
+    let body = &doc.bodies()[doc.index_of(id).ok_or("A motion part no longer exists")?];
+    let name = doc.body_info(id).name;
+    let evaluated = kernel.evaluate(body);
+    let solid = evaluated.as_ref().as_ref()
+        .map_err(|error| format!("Motion check cannot evaluate {name}: {error}"))?;
+    if !solid.facts.valid || solid.mesh.mesh.triangles.is_empty() {
+        return Err(format!("Motion check cannot measure {name}: its actual geometry is invalid or empty."));
+    }
+    Ok(solid.mesh.mesh.clone())
+}
+
+struct CollisionMeshes {
+    moving: Rc<Mesh>,
+    others: Vec<(BodyId, Rc<Mesh>)>,
+}
+
+fn collision_meshes(doc: &Document, id: BodyId, kernel: &OcctKernel) -> Result<CollisionMeshes, String> {
+    let moving = checked_motion_mesh(doc, id, kernel)?;
+    let others = doc.ids().filter(|other| *other != id && doc.is_body_shown(*other))
+        .map(|other| checked_motion_mesh(doc, other, kernel).map(|mesh| (other, mesh)))
+        .collect::<Result<_, _>>()?;
+    Ok(CollisionMeshes { moving, others })
+}
+
 impl MotionStudio {
     /// Forget positions and results (another scene was opened).
     pub fn reset(&mut self) {
@@ -209,12 +236,28 @@ impl MotionStudio {
             self.playing = false;
         }
 
-        // Range check, rerun whenever the joint or any part changes.
-        let inputs = self.inputs(doc, study, id, kernel);
+        // Refuse uncheckable geometry before playback or displaying a
+        // result. Keep the user's joint and current position so repairing the
+        // part can resume the check without losing the setup.
+        let meshes = match collision_meshes(doc, id, kernel) {
+            Ok(meshes) => meshes,
+            Err(problem) => {
+                self.sweep = None;
+                self.now = None;
+                self.playing = false;
+                self.last_clock = None;
+                self.note = None;
+                ui.colored_label(Color32::LIGHT_RED, problem);
+                return;
+            }
+        };
+        // Use the same evaluated meshes for the range and current checks.
+        // Weak mesh identities and the pose/BVH cache still avoid rebuilding
+        // an unchanged report or the obstacles' collision geometry.
+        let inputs = self.inputs(study, id, &meshes);
+        let others = self.other_parts(doc, study, &meshes.others);
         if self.sweep.as_ref().is_none_or(|(old, _)| *old != inputs) {
-            let others = self.other_parts(doc, study, id, kernel);
-            let body = &doc.bodies()[doc.index_of(id).expect("joint body exists")];
-            let result = sweep(id, &kernel.shared_mesh(body), &joint, &others, SWEEP_STEPS);
+            let result = sweep(id, &meshes.moving, &joint, &others, SWEEP_STEPS);
             self.sweep = Some((inputs, result));
         }
         let first_collision = self
@@ -260,8 +303,7 @@ impl MotionStudio {
         }
 
         // Readout at the current position.
-        let moving = self.part(doc, study, id, kernel);
-        let others = self.other_parts(doc, study, id, kernel);
+        let moving = self.parts.get(id, &meshes.moving, self.pose(study, id));
         let now = check_against(&moving, &others);
         ui.separator();
         ui.label(RichText::new(format!("At {:.1}{unit}", self.value(id))).strong());
@@ -361,52 +403,24 @@ impl MotionStudio {
         ui.ctx().request_repaint();
     }
 
-    fn inputs(
-        &self,
-        doc: &Document,
-        study: &Study,
-        id: BodyId,
-        kernel: &OcctKernel,
-    ) -> SweepInputs {
-        let others = doc
-            .ids()
-            .zip(doc.bodies())
-            .filter(|(other, _)| *other != id && doc.is_body_shown(*other))
-            .map(|(other, body)| {
-                let mesh = MeshIdentity::of(&kernel.shared_mesh(body));
-                (other, mesh, pose_bits(self.pose(study, other)))
-            })
+    fn inputs(&self, study: &Study, id: BodyId, meshes: &CollisionMeshes) -> SweepInputs {
+        let others = meshes.others.iter()
+            .map(|(other, mesh)| (*other, MeshIdentity::of(mesh), pose_bits(self.pose(study, *other))))
             .collect();
-        let body = &doc.bodies()[doc.index_of(id).expect("chosen body exists")];
         SweepInputs {
             body: id,
-            moving_mesh: MeshIdentity::of(&kernel.shared_mesh(body)),
+            moving_mesh: MeshIdentity::of(&meshes.moving),
             joint: *study.joint(id).expect("chosen joint exists"),
             others,
         }
     }
 
-    /// `id` where it is now.
-    fn part(&mut self, doc: &Document, study: &Study, id: BodyId, kernel: &OcctKernel) -> Part {
-        let body = &doc.bodies()[doc.index_of(id).expect("part exists")];
-        let pose = self.pose(study, id);
-        self.parts.get(id, body, pose, kernel)
-    }
-
     /// Every other shown part, where it is now.
-    fn other_parts(
-        &mut self,
-        doc: &Document,
-        study: &Study,
-        id: BodyId,
-        kernel: &OcctKernel,
-    ) -> Vec<Part> {
+    fn other_parts(&mut self, doc: &Document, study: &Study, meshes: &[(BodyId, Rc<Mesh>)]) -> Vec<Part> {
         let mut parts = Vec::new();
-        for (other, body) in doc.ids().zip(doc.bodies()) {
-            if other != id && doc.is_body_shown(other) {
-                let pose = self.pose(study, other);
-                parts.push(self.parts.get(other, body, pose, kernel));
-            }
+        for (other, mesh) in meshes {
+            let pose = self.pose(study, *other);
+            parts.push(self.parts.get(*other, mesh, pose));
         }
         self.parts.keep(doc);
         parts
@@ -565,13 +579,12 @@ struct PartCache {
 }
 
 impl PartCache {
-    fn get(&mut self, id: BodyId, body: &Body, pose: Option<Pose>, kernel: &OcctKernel) -> Part {
-        let mesh = kernel.shared_mesh(body);
-        let key = (MeshIdentity::of(&mesh), pose_bits(pose));
+    fn get(&mut self, id: BodyId, mesh: &Rc<Mesh>, pose: Option<Pose>) -> Part {
+        let key = (MeshIdentity::of(mesh), pose_bits(pose));
         match self.kept.get(&id) {
             Some((m, p, part)) if *m == key.0 && *p == key.1 => part.clone(),
             _ => {
-                let part = Part::posed(id, &mesh, &pose.unwrap_or(Pose::IDENTITY));
+                let part = Part::posed(id, mesh, &pose.unwrap_or(Pose::IDENTITY));
                 self.kept.insert(id, (key.0, key.1, part.clone()));
                 part
             }
@@ -673,6 +686,108 @@ mod tests {
         let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert!(reopened.study().is_empty());
         assert_eq!(reopened.bodies().len(), 1);
+    }
+
+    #[test]
+    fn motion_reports_refuse_invalid_real_geometry_instead_of_display_fallback() {
+        use cad_model::{Curve, Feature, Profile};
+        fn frame(studio: &mut MotionStudio, doc: &Document, study: &mut Study, kernel: &OcctKernel) -> egui::FullOutput {
+            let ctx = egui::Context::default();
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 900.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.ui(ui, doc, study, studio.chosen, kernel));
+            })
+        }
+        fn contains(output: &egui::FullOutput, needle: &str) -> bool {
+            fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| shape_contains(s, needle)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|s| shape_contains(&s.shape, needle))
+        }
+        let invalid = |body: &Body| {
+            let normal = [0., 0., 1.];
+            body.clone().drawn().with_feature(Feature::Extrude { profile: Profile {
+                normal, curves: vec![Curve::Circle { centre: [100., 100., 20.], normal, radius: 2. }],
+            }, distance: 5. }).unwrap()
+        };
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let moving = Body::new([0.; 3], [2.; 3]).unwrap();
+            let wall = Body::new([12., -5., -5.], [2., 12., 12.]).unwrap();
+            let mut doc = Document::from_bodies(vec![moving.clone(), wall.clone()]);
+            let id = doc.id_at(0).unwrap();
+            let obstacle = doc.id_at(1).unwrap();
+            for (body, name) in [(id, "Sliding piece"), (obstacle, "Obstacle piece")] {
+                let mut info = doc.body_info(body);
+                info.name = name.into();
+                doc.set_body_info(body, info);
+            }
+            let mut study = Study::default();
+            let joint = Joint::Slider { direction: [1., 0., 0.], from: 0., to: 20. };
+            study.joints.push((id, joint));
+            let mut studio = MotionStudio { open: true, chosen: Some(id), ..MotionStudio::default() };
+            studio.positions.insert(id, 1.);
+            frame(&mut studio, &doc, &mut study, &kernel);
+            assert!((studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value - 10.).abs() < 1e-3);
+            assert!((studio.now.as_ref().unwrap().clearance.as_ref().unwrap().mm - 9.).abs() < 1e-3);
+
+            let invalid_wall = invalid(&wall);
+            assert!(kernel.evaluate(&invalid_wall).is_err());
+            doc.modify(obstacle, invalid_wall).unwrap();
+            let depth = doc.history_depth();
+            studio.playing = true;
+            studio.keep_going = true;
+            let output = frame(&mut studio, &doc, &mut study, &kernel);
+            assert!(studio.sweep.is_none(), "{engine:?}: invalid obstacle reported a collision range from display fallback");
+            assert!(studio.now.is_none());
+            assert!(contains(&output, "Obstacle piece"));
+            assert!(!contains(&output, "Whole range,"));
+            assert!(!contains(&output, "Clearance "));
+            assert!(!studio.playing);
+            assert_eq!(studio.value(id), 1.);
+            assert_eq!(doc.history_depth(), depth);
+            assert_eq!(study.joints, vec![(id, joint)]);
+
+            // Hidden bodies are not collision obstacles in this workspace.
+            let mut info = doc.body_info(obstacle);
+            info.visible = false;
+            doc.set_body_info(obstacle, info.clone());
+            frame(&mut studio, &doc, &mut study, &kernel);
+            assert!(studio.sweep.as_ref().unwrap().1.first_collision.is_none());
+            assert!(studio.now.as_ref().unwrap().clearance.is_none());
+
+            // A failed moving part cannot yield a range either.
+            let invalid_moving = invalid(&moving);
+            assert!(kernel.evaluate(&invalid_moving).is_err());
+            doc.modify(id, invalid_moving).unwrap();
+            let depth = doc.history_depth();
+            let output = frame(&mut studio, &doc, &mut study, &kernel);
+            assert!(studio.sweep.is_none() && studio.now.is_none());
+            assert!(contains(&output, "Sliding piece"));
+            assert!(!contains(&output, "No collisions over the whole range"));
+            assert_eq!(studio.value(id), 1.);
+            assert_eq!(doc.history_depth(), depth);
+
+            doc.modify(id, Body::new([0.; 3], [5., 2., 2.]).unwrap()).unwrap();
+            doc.modify(obstacle, wall).unwrap();
+            info.visible = true;
+            doc.set_body_info(obstacle, info);
+            let depth = doc.history_depth();
+            frame(&mut studio, &doc, &mut study, &kernel);
+            assert!((studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value - 7.).abs() < 1e-3);
+            assert!((studio.now.as_ref().unwrap().clearance.as_ref().unwrap().mm - 6.).abs() < 1e-3);
+            let samples = studio.sweep.as_ref().unwrap().1.samples.as_ptr();
+            frame(&mut studio, &doc, &mut study, &kernel);
+            assert_eq!(studio.sweep.as_ref().unwrap().1.samples.as_ptr(), samples);
+            assert_eq!(study.joints, vec![(id, joint)]);
+            assert_eq!(doc.history_depth(), depth);
+        }
     }
 
     #[test]
@@ -857,7 +972,8 @@ mod tests {
             ..MotionStudio::default()
         };
         let lid = study.joints[0].0;
-        let others = studio.other_parts(&doc, &study, lid, &kernel);
+        let meshes = collision_meshes(&doc, lid, &kernel).unwrap();
+        let others = studio.other_parts(&doc, &study, &meshes.others);
         let body = &doc.bodies()[doc.index_of(lid).unwrap()];
         let result = sweep(
             lid,
