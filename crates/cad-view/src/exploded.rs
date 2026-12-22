@@ -33,6 +33,7 @@ impl Preview {
             .default_width(265.)
             .show(ctx, |ui| {
                 ui.label("Preview only. The model stays assembled.");
+                ui.weak("Spacing is approximate; collisions are not checked.");
                 if shown < 2 {
                     ui.label("Show at least two separate bodies.");
                 }
@@ -91,20 +92,39 @@ impl<Id: Copy + Eq + std::hash::Hash> Layout<Id> {
         );
         let centre = 0.5 * low + 0.5 * high;
         let span = (high - low).max_element().max(1.);
+        if !span.is_finite() {
+            return Self::default();
+        }
         let distance = span * 0.55 * amount.min(1.);
         let mut outer = (low, high);
         let mut offsets = HashMap::with_capacity(parts.len());
-        let n = parts.len() as f64;
-        for (i, (id, a, b)) in parts.into_iter().enumerate() {
-            let radial = (0.5 * a + 0.5 * b - centre) / span;
-            // Offset is proportional to signed distance from the assembly centre,
-            // so bodies further out receive larger displacements. Nested or stacked
-            // bodies share a centre and are spread along Z in document order instead.
-            let offset = if radial.length_squared() > 1e-16 {
-                radial * distance
-            } else {
-                DVec3::Z * distance * (2. * i as f64 / (n - 1.) - 1.)
-            };
+        let radials: Vec<_> = parts.iter().map(|(_, a, b)| {
+            (0.5 * *a + 0.5 * *b - centre) / span
+        }).collect();
+        // Group shared centres wherever they occur in the assembly, not just
+        // at the origin. Quantise at a tiny fraction of its total span to
+        // accommodate round-off. Centres on opposite sides of a rounding
+        // boundary are not grouped. This is a visual spacing aid, not a
+        // collision solver. Hashing keeps the pass linear for assemblies,
+        // and group order remains the document's drawing order.
+        let centre_key = |radial: DVec3| radial.to_array().map(|v| (v * 1e8).round() as i64);
+        let mut counts = HashMap::<_, usize>::new();
+        for &radial in &radials {
+            *counts.entry(centre_key(radial)).or_default() += 1;
+        }
+        let mut seen = HashMap::<_, usize>::new();
+        for ((id, a, b), radial) in parts.into_iter().zip(radials) {
+            let key = centre_key(radial);
+            let count = counts[&key];
+            let mut offset = radial * distance;
+            if count > 1 {
+                // Concentric pieces keep their common radial displacement,
+                // with extra symmetric Z separation within the group. A
+                // solitary body at the assembly centre stays centred.
+                let i = seen.entry(key).or_default();
+                offset += DVec3::Z * distance * (2. * *i as f64 / (count - 1) as f64 - 1.);
+                *i += 1;
+            }
             if offset.is_finite() && (a + offset).is_finite() && (b + offset).is_finite() {
                 offsets.insert(id, offset);
                 outer.0 = outer.0.min(a + offset);
@@ -160,6 +180,72 @@ mod tests {
         assert!(Layout::new(nested.into_iter().take(1), 1.)
             .offsets
             .is_empty());
+    }
+
+    #[test]
+    fn off_centre_concentric_parts_receive_distinct_cached_display_poses_in_both_engines() {
+        use crate::{camera::{self, Camera}, display_mesh::DisplayMeshes};
+        use cad_model::{Cylinder, Document};
+        use cad_occt::OcctKernel;
+        use cad_plop::{Engine, Shown};
+        use std::rc::Rc;
+
+        let peg = Body::new([9., -1., -1.], [2.; 3]).unwrap();
+        let sleeve = Body::new([6., -4., -4.], [8.; 3]).unwrap()
+            .subtract(Cylinder::new([10., 0., -5.], 3., 10.).unwrap()).unwrap();
+        let bracket = Body::new([100., -1., -1.], [2.; 3]).unwrap();
+        let doc = Document::from_bodies(vec![peg, sleeve, bracket]);
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let ids: Vec<_> = doc.ids().collect();
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let mut p = Preview { open: true, amount: 1. };
+        let apart = p.layout(&shown);
+        let [a, b] = [apart.offsets[&ids[0]], apart.offsets[&ids[1]]];
+        assert_eq!([a.x, a.y], [b.x, b.y]);
+        assert!(a.z < b.z, "off-centre nested pieces must separate");
+        assert!(a.x < 0. && b.x < 0.);
+        assert!(apart.offsets[&ids[2]].x > 0.);
+        assert!((a.z + b.z).abs() < 1e-10);
+        p.amount = 0.5;
+        let half = p.layout(&shown);
+        assert_eq!(half.offsets[&ids[0]] * 2., a);
+        assert_eq!(half.offsets[&ids[1]] * 2., b);
+        p.amount = 0.;
+        let collapsed = p.layout(&shown);
+        let centre = [10., 0., 0.];
+        let before = view.project(centre);
+        for engine in [Engine::Occt, Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            assert!(doc.bodies().iter().all(|body| cad_plop::Plop::mesh(&kernel, body).is_ok()));
+            let mut meshes = DisplayMeshes::default();
+            let normal = camera::project_scene_styled(
+                doc.ids().zip(doc.bodies()), &Shown(&kernel), &mut meshes,
+                |id| collapsed.body_view(view, id), &[], None, false,
+            );
+            let shifted_view = apart.fit(view);
+            let exploded = camera::project_scene_styled(
+                doc.ids().zip(doc.bodies()), &Shown(&kernel), &mut meshes,
+                |id| apart.body_view(shifted_view, id), &[], None, false,
+            );
+            assert_eq!(normal.bodies.len(), 3);
+            assert_eq!(exploded.bodies.len(), 3);
+            assert_eq!(normal.bodies[0].view.project(centre), before);
+            assert_eq!(normal.bodies[1].view.project(centre), before);
+            assert_ne!(exploded.bodies[0].view.project(centre), exploded.bodies[1].view.project(centre));
+            for (assembled, separated) in normal.bodies.iter().zip(&exploded.bodies) {
+                assert_eq!(assembled.id, separated.id);
+                assert!(Rc::ptr_eq(&assembled.mesh, &separated.mesh), "{engine:?} rebuilt a display mesh");
+            }
+        }
+        assert_eq!(doc.bodies(), shown.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>());
+        assert_eq!(doc.history_depth(), 0);
+    }
+
+    #[test]
+    fn solitary_centre_does_not_get_an_arbitrary_z_offset() {
+        let parts = [(1, -DVec3::X, -DVec3::X), (2, DVec3::ZERO, DVec3::ZERO), (3, DVec3::X, DVec3::X)];
+        let layout = Layout::new(parts.into_iter(), 1.);
+        assert_eq!(layout.offsets[&2], DVec3::ZERO);
     }
 
     #[test]
