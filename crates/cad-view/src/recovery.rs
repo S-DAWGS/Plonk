@@ -264,8 +264,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        // Closing the file releases the lock.
-        held_here().retain(|held| *held != self.path);
+        // A subprocess may have inherited the open descriptor. Release the
+        // lock explicitly before removing the same-process lease record.
+        let mut held = held_here();
+        let _ = self._file.unlock();
+        held.retain(|path| *path != self.path);
     }
 }
 
@@ -279,7 +282,16 @@ fn held_elsewhere(backup: &Path) -> bool {
     let Ok(file) = OpenOptions::new().write(true).open(&path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    match file.try_lock() {
+        Ok(()) => {
+            // This is only a probe, not a lease. Do not leave an inherited
+            // descriptor holding it after the check has returned.
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }
 
 /// Hold the lease before checking or changing this backup. A failed check
@@ -750,6 +762,26 @@ mod tests {
         offered[0].discard().unwrap();
         assert!(!path.exists() && !lock_path(&path).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn released_autosave_lease_is_not_held_by_a_forked_child() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Forked.cadscene");
+        fs::write(&path, b"original").unwrap();
+        let lease = Lease::take(&path).unwrap().unwrap();
+        let (blocked, elsewhere, released) = crate::scratch::with_inherited_fds(|| {
+            let blocked = Lease::take(&path).unwrap().is_none();
+            drop(lease);
+            let elsewhere = held_elsewhere(&path);
+            let released = Lease::take(&path).unwrap();
+            (blocked, elsewhere, released)
+        });
+        assert!(blocked, "another writer must not get a live lease");
+        assert!(!elsewhere, "released autosave must be available for recovery while inherited descriptor is alive");
+        assert!(released.is_some(), "a new lease must be available after release");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 
     #[test]
