@@ -116,6 +116,17 @@ impl Default for Setup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VolumeNeed {
+    label: &'static str,
+    needed: u32,
+    available: u32,
+}
+
+impl VolumeNeed {
+    fn shortage(self) -> u32 { self.needed.saturating_sub(self.available) }
+}
+
 impl Setup {
     fn validate(self) -> Result<(), &'static str> {
         if !(1..=MAX_SETUP_ML).contains(&self.dose) {
@@ -136,6 +147,21 @@ impl Setup {
         // A dose larger than an available stock/capacity is a useful fault
         // scenario, and is diagnosed by the actual cycle, not rejected here.
         Ok(())
+    }
+
+    /// Idealized requirements of this exact two-rinse cycle, from its
+    /// empty-tank start. Each stock return leaves hold-up; each rinse adds a
+    /// dose and drains completely. No physical/tubing/measurement margin.
+    fn minimums(self) -> Result<[VolumeNeed; 5], &'static str> {
+        self.validate()?;
+        let tank_peak = self.dose + self.hold_up;
+        Ok([
+            VolumeNeed { label: "Starting developer stock", needed: self.dose, available: self.initial[Dev.id()] },
+            VolumeNeed { label: "Starting blix stock", needed: self.dose, available: self.initial[Blix.id()] },
+            VolumeNeed { label: "Shared tank capacity", needed: tank_peak, available: self.max[Tank.id()] },
+            VolumeNeed { label: "Starting rinse water", needed: 2 * self.dose, available: self.initial[Water.id()] },
+            VolumeNeed { label: "Starting free waste space", needed: 2 * tank_peak, available: self.max[Waste.id()] - self.initial[Waste.id()] },
+        ])
     }
 
     fn start(self) -> Result<Sim, &'static str> {
@@ -378,6 +404,28 @@ impl Panel {
         if self.pending_custom() {
             ui.weak("Amounts not applied. Apply them to start a fresh water run, or revert to the active setup.");
         }
+        if let Ok(needs) = self.custom.minimums() {
+            let short = needs.iter().filter(|need| need.shortage() > 0).count();
+            let title = if short == 0 { "Idealized volume minimums · met".to_owned() }
+                else { format!("Idealized volume minimums · {short} short") };
+            egui::CollapsingHeader::new(title).id_source("benchbrick-volume-minimums").show(ui, |ui| {
+                ui.weak(if self.pending_custom() {
+                    "For pending amounts (not the active run)."
+                } else {
+                    "For the active custom setup, from the start of the run."
+                });
+                for need in needs {
+                    let mut text = format!("{}: {} mL needed · {} mL in setup", need.label, need.needed, need.available);
+                    if need.shortage() > 0 {
+                        text.push_str(&format!(" · short by {} mL", need.shortage()));
+                        ui.colored_label(ui.visuals().error_fg_color, text);
+                    } else {
+                        ui.label(text);
+                    }
+                }
+                ui.small("Empty tank, two rinses, complete drain. Idealized water-model volumes only; real tubing, pump behavior and physical margins are not included.");
+            });
+        }
     }
 
     pub fn next_tick(&self) -> Option<Instant> {
@@ -403,6 +451,7 @@ impl Panel {
         egui::Window::new("Benchbrick plumbing preview")
             .open(&mut open)
             .default_width(425.)
+            .vscroll(true)
             .show(ctx, |ui| self.draw(ui));
         self.open = open;
         if !open {
@@ -577,6 +626,89 @@ mod tests {
             hold_up: 7,
             initial: [320, 320, 600, 0, 0],
             max: [400, 400, 700, 300, 600],
+        }
+    }
+
+    #[test]
+    fn benchbrick_custom_panel_shows_idealized_minimum_volumes_before_running() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel { scenario: Scenario::Custom, custom: custom_setup(), ..Panel::default() };
+        panel.apply_custom().unwrap();
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.,900.))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.draw(ui)); })
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        let present = |out: &egui::FullOutput, label| out.shapes.iter().any(|s| find(&s.shape, label).is_some());
+        let out = frame(&mut panel, vec![]);
+        let pos = out.shapes.iter().find_map(|s| find(&s.shape, "Idealized volume minimums · met"))
+            .expect("custom water model has starting capacity guidance");
+        let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        frame(&mut panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+        frame(&mut panel, vec![press(false)]);
+        let mut out = frame(&mut panel, vec![]);
+        for _ in 0..20 { out = frame(&mut panel, vec![]); }
+        assert!(present(&out, "Shared tank capacity: 257 mL needed · 300 mL in setup"));
+        assert!(present(&out, "Starting free waste space: 514 mL needed · 600 mL in setup"));
+        assert!(present(&out, "For the active custom setup, from the start of the run."));
+        let before = panel.sim.ml;
+        panel.custom.max[Tank.id()] = 250;
+        let out = frame(&mut panel, vec![]);
+        assert!(present(&out, "Idealized volume minimums · 1 short"));
+        assert!(present(&out, "Shared tank capacity: 257 mL needed · 250 mL in setup · short by 7 mL"));
+        assert!(present(&out, "For pending amounts (not the active run)."));
+        assert_eq!(panel.sim.ml, before);
+        assert_eq!(panel.sim.max[Tank.id()], 300);
+    }
+
+    #[test]
+    fn benchbrick_idealized_minimums_match_actual_cycle_boundaries() {
+        fn run(setup: Setup) -> Sim {
+            let mut sim = setup.start().unwrap();
+            let total: u32 = sim.ml.iter().sum();
+            for _ in 0..1000 {
+                sim.tick();
+                assert_eq!(sim.ml.iter().sum::<u32>(), total);
+                assert!(sim.ml.iter().zip(sim.max).all(|(&ml, cap)| ml <= cap));
+                if sim.fault.is_some() || sim.current().is_none() { return sim; }
+            }
+            panic!("cycle did not finish");
+        }
+        // Exactly the idealized minimums, including a partly filled waste jug.
+        let boundary = Setup {
+            dose: 250, hold_up: 7,
+            initial: [250,250,500,0,13],
+            max: [250,250,500,257,527],
+        };
+        let needs = boundary.minimums().unwrap();
+        assert_eq!(needs.map(|n| n.needed), [250,250,257,500,514]);
+        assert_eq!(needs.map(|n| n.shortage()), [0; 5]);
+        let done = run(boundary);
+        assert_eq!(done.fault, None);
+        assert_eq!(done.current(), None);
+        assert_eq!(done.ml, [243,243,0,0,527]);
+        for deficient in 0..5 {
+            let mut setup = boundary;
+            match deficient {
+                0 => setup.initial[Dev.id()] -= 1,
+                1 => setup.initial[Blix.id()] -= 1,
+                2 => setup.max[Tank.id()] -= 1,
+                3 => setup.initial[Water.id()] -= 1,
+                4 => setup.max[Waste.id()] -= 1,
+                _ => unreachable!(),
+            }
+            let needs = setup.minimums().unwrap();
+            assert_eq!(needs[deficient].shortage(), 1);
+            assert_eq!(needs.iter().filter(|n| n.shortage() > 0).count(), 1);
+            assert!(run(setup).fault.is_some(), "1 mL deficit {deficient} must not claim idealized completion");
         }
     }
 
