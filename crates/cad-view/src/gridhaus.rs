@@ -435,6 +435,18 @@ pub fn rebuild(
     kernel: &cad_occt::OcctKernel,
     name: &str,
 ) -> Result<(), String> {
+    rebuild_with_verified(params, doc, kernel, name, &[])
+}
+
+/// Rebuild as usual except for a part that is unchanged in this document and
+/// exactly matches a recipe already validated by the prepared-mesh cache.
+pub(crate) fn rebuild_with_verified(
+    params: &crate::params::Params,
+    doc: &mut Document,
+    kernel: &cad_occt::OcctKernel,
+    name: &str,
+    verified: &[Body],
+) -> Result<(), String> {
     let s = sizes(params)?;
     let ids = template_ids(doc)?;
     // Opening is a rigid translation. Keep the carcass and its cached mesh intact.
@@ -446,7 +458,12 @@ pub fn rebuild(
         return Ok(());
     }
     let parts = parts(s);
-    for (name, body, _) in &parts {
+    for (i, (name, body, _)) in parts.iter().enumerate() {
+        let unchanged = ids.get(i).and_then(|id| doc.index_of(*id))
+            .is_some_and(|index| &doc.bodies()[index] == body);
+        if unchanged && verified.contains(body) {
+            continue;
+        }
         kernel
             .evaluate(body)
             .as_ref()

@@ -17,6 +17,12 @@ pub struct Job {
 
 impl Job {
     pub fn start(doc: &Document, params: Params, name: String, engine: Engine) -> Result<Self, String> {
+        Self::start_verified(doc, params, name, engine, Vec::new())
+    }
+
+    fn start_verified(
+        doc: &Document, params: Params, name: String, engine: Engine, verified: Vec<Body>,
+    ) -> Result<Self, String> {
         let mut bytes = Vec::new();
         cad_io::encode(doc, &mut bytes).map_err(|e| e.to_string())?;
         let values = params.values.clone();
@@ -29,7 +35,7 @@ impl Job {
                 let mut requested = Params::read(&copy);
                 requested.values = values;
                 let kernel = cad_occt::OcctKernel::with_engine(engine);
-                gridhaus::rebuild(&requested, &mut copy, &kernel, "Build drawer cell")?;
+                gridhaus::rebuild_with_verified(&requested, &mut copy, &kernel, "Build drawer cell", &verified)?;
                 let mut parts = Vec::new();
                 let mut meshes = Vec::new();
                 for (id, body) in copy.ids().zip(copy.bodies()) {
@@ -59,7 +65,10 @@ impl Job {
             let _ = send.send(Ok(result));
             return Ok(Self::with_result(doc, params, name, receive));
         }
-        Self::start(doc, params, name, engine)
+        // Only recipes in the current document and present in the verified
+        // prepared cache qualify. All changed or uncached parts still rebuild.
+        let verified = doc.bodies().iter().filter(|body| cache.cached(body).is_some()).cloned().collect();
+        Self::start_verified(doc, params, name, engine, verified)
     }
 
     fn with_result(
@@ -239,6 +248,55 @@ mod tests {
         assert!(!meshes.is_empty());
         job.apply(&mut doc, parts).unwrap();
         assert_eq!(doc.bodies()[1], *recipe);
+    }
+
+    #[test]
+    fn cached_pull_change_rebuilds_changed_drawer_and_keeps_verified_carcass() {
+        let mut doc = gridhaus::template();
+        let seed_kernel = cad_occt::OcctKernel::default();
+        let cache = prepared_cache(&doc, &seed_kernel);
+        let old = doc.bodies().to_vec();
+        let mut params = Params::read(&doc);
+        params.set_ui("pull", 1.);
+        let before = doc.history_depth();
+
+        // Same operation, cold worker engine with and without verified source.
+        let mut ordinary = gridhaus::template();
+        let cold = cad_occt::OcctKernel::default();
+        gridhaus::rebuild(&params, &mut ordinary, &cold, "Pull").unwrap();
+        let cold_count = cold.booleans();
+        let mut optimized = gridhaus::template();
+        let cached = cad_occt::OcctKernel::default();
+        gridhaus::rebuild_with_verified(&params, &mut optimized, &cached, "Pull", &old).unwrap();
+        assert_eq!(ordinary.bodies(), optimized.bodies());
+        assert_eq!(ordinary.animation(), optimized.animation());
+        assert_eq!(ordinary.params(), optimized.params());
+        assert!(cached.booleans() < cold_count && cached.booleans() > 0,
+            "changed drawer must rebuild; booleans cold={cold_count}, cached={}", cached.booleans());
+        assert_eq!(optimized.bodies()[0], old[0]);
+        assert_ne!(optimized.bodies()[1], old[1]);
+
+        // Exercise the same UI job entry point and retained mesh identity.
+        let job = Job::start_with_cached(&doc, params.clone(), "Pull".into(), Engine::default(), &cache).unwrap();
+        let (parts, prepared) = finish(&job).unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, optimized.bodies()[1]);
+        job.apply(&mut doc, parts).unwrap();
+        assert_eq!(doc.bodies(), optimized.bodies());
+        assert_eq!(doc.history_depth(), before + 1);
+        let result = seed_kernel.evaluate(&doc.bodies()[1]);
+        let facts = &result.as_ref().as_ref().unwrap().facts;
+        assert!(facts.valid && facts.volume > 0.);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), old.as_slice());
+        // A moved recipe with the same name is not the validated cached source.
+        let id = doc.id_at(0).unwrap();
+        let moved = doc.bodies()[0].moved(&cad_model::Motion::translation([1., 0., 0.])).unwrap();
+        doc.modify(id, moved).unwrap();
+        assert!(cache.cached(&doc.bodies()[0]).is_none());
+        let repair = cad_occt::OcctKernel::default();
+        gridhaus::rebuild_with_verified(&params, &mut doc, &repair, "Pull", &old).unwrap();
+        assert_eq!(repair.booleans(), cold_count, "changed carcass must also be validated");
     }
 
     #[test]
