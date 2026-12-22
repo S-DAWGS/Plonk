@@ -1325,23 +1325,29 @@ impl Panel {
             }
         };
         ui.weak("Geometry estimate only. Check bed size and sliced layers separately.");
+        if self.workspace {
+            ui.weak("Six sides of the original CAD orientation, keeping your Z turn on the plate.");
+        }
+        let choice_name = |c: &crate::orient::Choice| {
+            if self.workspace && c.degrees == 0. { "Original CAD orientation" } else { c.name }
+        };
         let density = self.profile.material().density_kg_m3;
         if self.profile.supports == crate::print_profile::Supports::Off {
             ui.weak("Supports are off. Ranked by estimated steep overhang area, then height and bed contact.");
             if let Some(best) = choices.first() {
-                ui.label(format!("Best geometry estimate: {}. Check bridge and overhang layers in your slicer.", best.name));
+                ui.label(format!("Best geometry estimate: {}. Check bridge and overhang layers in your slicer.", choice_name(best)));
             }
         } else if let Some(best) = choices.first() {
             ui.label(format!(
                 "Least estimated support ({}): {}",
                 self.profile.supports.label(),
-                best.name
+                choice_name(best)
             ));
         }
         let mut chosen = None;
         for (rank, c) in choices.iter().take(3).enumerate() {
             ui.horizontal_wrapped(|ui| {
-                let title = if rank == 0 { format!("★ {}", c.name) } else { c.name.to_owned() };
+                let title = if rank == 0 { format!("★ {}", choice_name(c)) } else { choice_name(c).to_owned() };
                 ui.strong(title);
                 let support = crate::orient::support_grams(c.support_mm3, density);
                 let mut notes = c.notes.join(" · ");
@@ -1349,7 +1355,14 @@ impl Panel {
                     notes.push_str(&format!(" · ≈{support:.1} g of support"));
                 }
                 ui.label(egui::RichText::new(notes).weak());
-                if c.degrees != 0. && ui.small_button("Turn it this way").clicked() {
+                let action = if c.degrees != 0. {
+                    Some("Turn it this way")
+                } else if self.workspace && self.tilt[..2] != [0., 0.] {
+                    Some("Reset X/Y to original")
+                } else {
+                    None
+                };
+                if action.is_some_and(|label| ui.small_button(label).clicked()) {
                     chosen = Some(c.clone());
                 }
             });
@@ -2775,7 +2788,7 @@ mod tests {
             let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, tilt: [0., 0., 45.], ..Panel::default() };
             panel.profile.supports = crate::print_profile::Supports::Off;
             let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
-            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: As it is")));
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: Original CAD orientation")));
             let choices = panel.orient.as_ref().unwrap().result.as_ref().unwrap().as_ptr();
             let cache = kernel.cached_shapes();
             find_orientation(&ctx, &mut panel, &doc, &kernel);
@@ -2787,7 +2800,7 @@ mod tests {
             assert_eq!(kernel.cached_shapes(), cache, "invalidating stale choices must not rebuild during editing");
             assert!(panel.orient.is_none());
             assert!(orientation_text(&output).iter().any(|t| t.contains("Find the best way up again")));
-            let stale = orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: As it is"));
+            let stale = orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: Original CAD orientation"));
             if stale { println!("{engine:?}: old flat-shape orientation remains after same-ID change to 80 mm tall"); }
             assert!(!stale, "stale orientation must not be shown for changed geometry");
             let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
@@ -2800,6 +2813,37 @@ mod tests {
             assert!(panel.tilt[1].abs() == 90. && panel.tilt[0] == 0.);
             assert!(!panel.confirmed && panel.turn.is_none(), "print orientation does not request a CAD edit");
             assert_eq!((doc.bodies().to_vec(), doc.history_depth(), panel.bed), (before.0, before.1, before.3));
+        }
+    }
+
+    #[test]
+    fn original_cad_orientation_can_be_applied_after_manual_tipping() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let doc = Document::from_bodies(vec![Body::new([0.; 3], [80., 20., 5.]).unwrap()]);
+            let mut panel = Panel { workspace: true, tilt: [90., 0., 45.], ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let before = (doc.bodies().to_vec(), doc.history_depth(), panel.bed);
+            let (low, high) = panel.print_bounds(&doc, &[], &kernel).unwrap();
+            assert!((high[2] - low[2] - 20.).abs() < 1e-6);
+            let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let best = &panel.orient.as_ref().unwrap().result.as_ref().unwrap()[0];
+            assert_eq!(best.degrees, 0.);
+            assert!((best.height - 5.).abs() < 1e-6);
+            let text = orientation_text(&out);
+            println!("{engine:?}: manual X90 height 20 mm, recommended original 5 mm: {text:?}");
+            assert!(text.iter().any(|t| t.contains("Reset X/Y to original")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("Original CAD orientation")), "{text:?}");
+            panel.confirmed = true;
+            orientation_click(&ctx, &mut panel, &doc, &kernel, "Reset X/Y to original");
+            assert_eq!(panel.tilt, [0., 0., 45.]);
+            assert!(!panel.confirmed && panel.turn.is_none());
+            let (low, high) = panel.print_bounds(&doc, &[], &kernel).unwrap();
+            assert!((high[2] - low[2] - 5.).abs() < 1e-6);
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth(), panel.bed), before);
+            let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Reset X/Y to original")));
         }
     }
 
