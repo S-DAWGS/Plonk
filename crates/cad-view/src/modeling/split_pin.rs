@@ -138,7 +138,7 @@ fn solid_volume(kernel: &OcctKernel, body: &Body) -> Result<f64, String> {
     let evaluated = kernel.evaluate(body);
     let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
     let facts = &solid.facts;
-    if !facts.valid || facts.solids != 1 || !facts.volume.is_finite() || facts.volume <= 0. || !solid.mesh.manifold {
+    if !facts.valid || facts.solids != 1 || !facts.volume.is_finite() || facts.volume <= 0. || solid.mesh.checked_print_triangles().is_none() {
         return Err("Expected one valid closed solid.".into());
     }
     Ok(facts.volume)

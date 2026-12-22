@@ -435,6 +435,46 @@ fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_
 }
 
 #[test]
+fn split_pin_top_wall_gridhaus_uses_checked_seam_surfaces() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let original = crate::gridhaus::template().bodies()[0].clone();
+        let actual = kernel.evaluate(&original);
+        let actual = actual.as_ref().as_ref().unwrap();
+        assert!(actual.facts.valid && actual.mesh.checked_print_triangles().is_some());
+        let mut doc = Document::from_bodies(vec![original.clone()]);
+        let id = doc.id_at(0).unwrap();
+        let mut model = Modeling::default(); model.split_axis=0;
+        model.split_tool(&doc,Some(id),&kernel);
+        model.split_at=60.; model.split_pin.enabled=true;
+        model.split_pin.diameter=3.; model.split_pin.clearance=0.2;
+        model.split_pin.centre=[60.,100.,77.];
+        let (_,pieces)=model.split_pieces(&doc,&kernel).unwrap();
+        let plan=pieces.unwrap();
+        for (i, body) in [&plan.low,&plan.high,plan.pin.as_ref().unwrap()].iter().enumerate() {
+            let shape=kernel.evaluate(body);
+            let shape=shape.as_ref().as_ref().unwrap_or_else(|e| panic!("{engine:?} piece {i}: {e}"));
+            eprintln!("{engine:?} piece {i}: raw manifold={}, checked={}, bounds={:?}..{:?}", shape.mesh.manifold, shape.mesh.checked_print_triangles().is_some(), shape.facts.lower,shape.facts.upper);
+            assert!(shape.facts.valid && shape.mesh.checked_print_triangles().is_some());
+            let piece=Document::from_bodies(vec![(*body).clone()]);
+            assert!(cad_io::prepare_stl(&piece,&kernel).is_ok());
+            assert!(cad_io::write_3mf(&piece,&kernel).is_ok());
+        }
+        plan.validate(&kernel).unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        let preview=model.preview(&doc,&kernel); assert_eq!(preview.len(),3);
+        assert_eq!(doc.bodies(), &[original.clone()]);
+        let history=doc.history_depth(); model.commit(&mut doc,&kernel);
+        assert!(model.error.is_none(), "{engine:?} {:?}",model.error);
+        assert_eq!(doc.history_depth(),history+1); assert_eq!(doc.bodies().len(),3);
+        let removed=std::f64::consts::PI*1.6f64.powi(2)*5.25*2.;
+        let total: f64=doc.bodies()[..2].iter().map(|b|kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume).sum();
+        assert!((total-(actual.facts.volume-removed)).abs()<1e-5);
+        assert_eq!(cad_io::write_3mf(&doc,&kernel).unwrap().objects,3);
+        let after=doc.bodies().to_vec(); assert!(doc.undo()); assert_eq!(doc.bodies(), &[original]); assert!(doc.redo()); assert_eq!(doc.bodies(),after.as_slice());
+    }
+}
+
+#[test]
 fn split_uses_evaluated_bounds_and_conserves_extended_solid() {
     let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
     let normal = [1., 0., 0.];
