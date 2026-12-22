@@ -6,11 +6,11 @@
 use crate::camera::{Line, View};
 use cad_fit::measured_fit::{self, SampleShape};
 use cad_fit::{Allowance, FeatureKind, FeatureRef, FitCheck, FitReport, Part, Study};
-use cad_model::{BodyId, Document, FaceId, Point, Surface, Tessellator};
+use cad_model::{BodyId, Document, FaceId, Mesh, Point, Surface};
 use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use glam::DVec3;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 #[derive(Default)]
 pub struct FitCheckPanel {
@@ -21,12 +21,25 @@ pub struct FitCheckPanel {
     /// The check whose gap is drawn in the viewport.
     shown: Option<usize>,
     /// Each saved check's result and the inputs it was worked out for.
-    reports: Vec<(FitCheck, [usize; 2], Result<FitReport, String>)>,
+    reports: Vec<(FitCheck, Option<[Weak<Mesh>; 2]>, Result<FitReport, String>)>,
     /// The print profile's allowance the reports were judged by.
     judged_by: Option<Allowance>,
     /// What the last "Make fit coupon" did.
     message: Option<Result<String, String>>,
     measured_test: MeasuredTest,
+}
+
+/// The analytic fallback is useful for display, not for measured geometry.
+/// Require evaluated valid parts before resolving a fit feature or computing a gap.
+fn checked_fit_mesh(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Result<Rc<Mesh>, String> {
+    let body = &doc.bodies()[doc.index_of(id).ok_or("A fit part no longer exists")?];
+    let name = doc.body_info(id).name;
+    let evaluated = kernel.evaluate(body);
+    let solid = evaluated.as_ref().as_ref().map_err(|error| format!("Fit check cannot evaluate {name}: {error}"))?;
+    if !solid.facts.valid || solid.mesh.mesh.triangles.is_empty() {
+        return Err(format!("Fit check cannot measure {name}: its actual geometry is invalid or empty."));
+    }
+    Ok(solid.mesh.mesh.clone())
 }
 
 type MeasuredPick = (BodyId, FaceId, SampleShape, f64);
@@ -61,8 +74,7 @@ impl Default for MeasuredTest {
 
 impl MeasuredTest {
     fn pick(doc: &Document, kernel: &OcctKernel, id: BodyId, face: FaceId) -> Option<MeasuredPick> {
-        let body = doc.bodies().get(doc.index_of(id)?)?;
-        let mesh = kernel.shared_mesh(body);
+        let mesh = checked_fit_mesh(doc, kernel, id).ok()?;
         Self::pick_mesh(id, face, &mesh)
     }
 
@@ -90,8 +102,7 @@ impl MeasuredTest {
         let (id, face, shape, diameter) = picked;
         // A face ID can be reused when the geometry changes. Recheck its
         // cylinder role and diameter on a new mesh, not on every UI frame.
-        if let Some(idx) = doc.index_of(id) {
-            let mesh = kernel.shared_mesh(&doc.bodies()[idx]);
+        if let Ok(mesh) = checked_fit_mesh(doc, kernel, id) {
             let identity = Rc::downgrade(&mesh);
             if self.checked.as_ref().is_some_and(|(last, cached)| {
                 *last == picked && cached.ptr_eq(&identity)
@@ -313,7 +324,7 @@ impl FitCheckPanel {
 
         // Picking the two faces.
         let picked = selected_face.and_then(|(body, face)| {
-            let mesh = kernel.shared_mesh(&doc.bodies()[doc.index_of(body)?]);
+            let mesh = checked_fit_mesh(doc, kernel, body).ok()?;
             point_on_face(&mesh, face).map(|point| FeatureRef { body, point })
         });
         if picked.is_none() && self.first.is_none() {
@@ -520,21 +531,27 @@ impl FitCheckPanel {
     fn refresh(&mut self, doc: &Document, study: &Study, kernel: &OcctKernel) {
         self.reports.truncate(study.fits.len());
         for (index, fit) in study.fits.iter().enumerate() {
-            let meshes = fit.features.map(|f| {
-                let body = &doc.bodies()[doc.index_of(f.body).expect("kept above")];
-                kernel.shared_mesh(body)
-            });
-            let key = meshes.clone().map(|m| Rc::as_ptr(&m) as usize);
-            let current = self
-                .reports
-                .get(index)
-                .is_some_and(|(old, k, _)| old == fit && *k == key);
-            if current {
-                continue;
-            }
-            let parts = [0, 1].map(|i| Part::new(fit.features[i].body, &meshes[i]));
-            let report =
-                fit.evaluate_with([&parts[0], &parts[1]], self.judged_by.unwrap_or_default());
+            let meshes = (|| -> Result<[Rc<Mesh>; 2], String> {
+                Ok([checked_fit_mesh(doc, kernel, fit.features[0].body)?, checked_fit_mesh(doc, kernel, fit.features[1].body)?])
+            })();
+            let (key, report) = match meshes {
+                Ok(meshes) => {
+                    // A dropped mesh's raw address could be reused after eviction.
+                    // Weak identity prevents false cache matches without retaining
+                    // the old geometry allocation's payload.
+                    let key = meshes.each_ref().map(Rc::downgrade);
+                    let current = self.reports.get(index).is_some_and(|(old, cached, _)| {
+                        old == fit && cached.as_ref().is_some_and(|cached| {
+                            cached.iter().zip(&key).all(|(old, new)| old.ptr_eq(new))
+                        })
+                    });
+                    if current { continue; }
+                    let parts = [0, 1].map(|i| Part::new(fit.features[i].body, &meshes[i]));
+                    let report = fit.evaluate_with([&parts[0], &parts[1]], self.judged_by.unwrap_or_default());
+                    (Some(key), report)
+                }
+                Err(error) => (None, Err(error)),
+            };
             let entry = (fit.clone(), key, report);
             if index < self.reports.len() {
                 self.reports[index] = entry;
@@ -646,6 +663,7 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
 #[cfg(test)]
 mod measured_tests {
     use super::*;
+    use cad_model::Tessellator;
 
     #[test]
     fn invalid_fit_coupon_leaves_document_untouched_and_valid_coupon_is_one_step() {
@@ -665,14 +683,14 @@ mod measured_tests {
             verdict: cad_fit::Verdict::Loose,
         };
         let mut panel = FitCheckPanel::default();
-        panel.reports.push((fit.clone(), [0; 2], Ok(report.clone())));
+        panel.reports.push((fit.clone(), None, Ok(report.clone())));
         panel.make_coupon(&mut doc, &study, 0, &kernel);
         assert!(panel.message.as_ref().unwrap().as_ref().unwrap_err().contains("peg zero or negative"));
         assert_eq!(doc.bodies(), before.as_slice());
         assert_eq!(doc.history_depth(), 0);
         let mut valid = report;
         valid.design.mm = 0.2;
-        panel.reports[0] = (fit, [0; 2], Ok(valid));
+        panel.reports[0] = (fit, None, Ok(valid));
         panel.make_coupon(&mut doc, &study, 0, &kernel);
         assert!(panel.message.as_ref().unwrap().is_ok());
         assert_eq!(doc.bodies().len(), 3);
@@ -684,6 +702,53 @@ mod measured_tests {
         }
         assert!(doc.undo());
         assert_eq!(doc.bodies(), before.as_slice());
+    }
+
+    #[test]
+    fn fit_report_does_not_claim_a_gap_from_an_invalid_analytic_fallback() {
+        use cad_model::{Body, Curve, Feature, Profile};
+        let mut kernel = OcctKernel::default();
+        let first = Body::new([0.; 3], [10.; 3]).unwrap();
+        let second = Body::new([12., 0., 0.], [10.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![first.clone(), second]);
+        let a = doc.id_at(0).unwrap();
+        let b = doc.id_at(1).unwrap();
+        let mut info = doc.body_info(a);
+        info.name = "Actual first part".into();
+        doc.set_body_info(a, info);
+        let mut study = Study::default();
+        study.fits.push(FitCheck::new("Face gap", FeatureRef { body: a, point: [10., 5., 5.] }, FeatureRef { body: b, point: [12., 5., 5.] }));
+        let mut panel = FitCheckPanel::default();
+        panel.refresh(&doc, &study, &kernel);
+        assert!((panel.reports[0].2.as_ref().unwrap().design.mm - 2.).abs() < 1e-6);
+        let original_identity = panel.reports[0].1.as_ref().unwrap().clone();
+        panel.refresh(&doc, &study, &kernel);
+        assert!(panel.reports[0].1.as_ref().unwrap().iter().zip(&original_identity).all(|(a, b)| a.ptr_eq(b)));
+        let normal = [0., 0., 1.];
+        let invalid = first.drawn().with_feature(Feature::Extrude { profile: Profile {
+            normal, curves: vec![Curve::Circle { centre: [100., 100., 20.], normal, radius: 2. }],
+        }, distance: 5. }).unwrap();
+        assert!(kernel.evaluate(&invalid).is_err());
+        doc.modify(a, invalid).unwrap();
+        let before = doc.history_depth();
+        panel.refresh(&doc, &study, &kernel);
+        let error = panel.reports[0].2.as_ref().expect_err("invalid CAD geometry must not report an analytic fit gap");
+        assert!(error.contains("Actual first part"));
+        assert!(panel.reports[0].1.is_none());
+        let mut measured = MeasuredTest::default();
+        measured.select_manual(SampleShape::Peg);
+        assert_eq!(measured.shape(&doc, &kernel), Some(SampleShape::Peg));
+        panel.make_coupon(&mut doc, &study, 0, &kernel);
+        assert_eq!(doc.history_depth(), before);
+        assert_eq!(doc.bodies().len(), 2);
+        let repaired = Body::new([0.; 3], [8., 10., 10.]).unwrap();
+        doc.modify(a, repaired).unwrap();
+        // Simulate cache eviction by replacing the kernel. The old weak
+        // allocation identity cannot be confused with the new valid meshes.
+        kernel = OcctKernel::default();
+        panel.refresh(&doc, &study, &kernel);
+        assert!((panel.reports[0].2.as_ref().unwrap().design.mm - 4.).abs() < 1e-6);
+        assert!(panel.reports[0].1.as_ref().unwrap().iter().zip(&original_identity).all(|(a, b)| !a.ptr_eq(b)));
     }
 
     #[test]
@@ -721,7 +786,7 @@ mod measured_tests {
                 verdict: cad_fit::Verdict::Loose,
             };
             let mut panel = FitCheckPanel::default();
-            panel.reports.push((fit, [0; 2], Ok(report)));
+            panel.reports.push((fit, None, Ok(report)));
             panel.make_coupon(&mut doc, &study, 0, &kernel);
             assert!(panel.message.as_ref().unwrap().is_ok());
             assert_eq!(doc.history_depth(), 1);
