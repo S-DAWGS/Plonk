@@ -153,7 +153,7 @@ impl Panel {
         doc: &Document,
         kernel: &OcctKernel,
         material: &Material,
-    ) -> Result<(Enclosure, Vec<BodyId>, Point), String> {
+    ) -> Result<(Enclosure, Vec<BodyId>, Point, Vec<Point>), String> {
         let ids = candidates(doc);
         let walls: Vec<_> = ids
             .iter()
@@ -193,9 +193,11 @@ impl Panel {
         let thickness = (solid / area).clamp(0.0004, 0.5 * size[2]);
         let inner: f64 = size.iter().map(|s| (s - 2. * thickness).max(0.)).product();
         let mut sources = Vec::new();
+        let mut centres = Vec::new();
         let mut taken = 0.;
         for &id in &inside {
             let part = measure(doc, kernel, id, true)?;
+            centres.push([0, 1, 2].map(|i| 0.5 * part.low[i] + 0.5 * part.high[i]));
             let volume = part.volume_mm3 * 1e-9;
             taken += volume;
             sources.push(Source {
@@ -227,12 +229,12 @@ impl Panel {
             fan_m3_s: self.fan_cfm * CFM_TO_M3_S,
             wind_m_s: self.wind_m_s,
         };
-        Ok((case, inside, [0, 1, 2].map(|i| high[i] - low[i])))
+        Ok((case, inside, [0, 1, 2].map(|i| high[i] - low[i]), centres))
     }
 
     /// Solve again only when an input changed.
     fn update(&mut self, doc: &Document, kernel: &OcctKernel, material: &Material) {
-        let (case, ids, size_mm) = match self.case(doc, kernel, material) {
+        let (case, ids, size_mm, centres) = match self.case(doc, kernel, material) {
             Ok(found) => found,
             Err(problem) => {
                 self.solved = None;
@@ -242,11 +244,13 @@ impl Panel {
             }
         };
         self.problem = None;
-        if self
-            .solved
-            .as_ref()
-            .is_some_and(|s| s.case == case && s.ids == ids)
-        {
+        if let Some(solved) = self.solved.as_mut().filter(|s| s.case == case && s.ids == ids) {
+            // A source can move without changing the lumped thermal model's
+            // inputs. Keep the computed temperatures, but their labels must
+            // follow the current evaluated geometry (and the displayed box
+            // dimensions must reflect the current outside bounds).
+            solved.size_mm = size_mm;
+            self.labels = heat_labels(&solved.result, &centres);
             return;
         }
         let result = case.steady().and_then(|estimate| {
@@ -257,14 +261,7 @@ impl Panel {
                 case.cool_down(span, 120)?,
             ))
         });
-        self.labels = match &result {
-            Ok((estimate, ..)) => ids
-                .iter()
-                .zip(&estimate.sources_c)
-                .filter_map(|(&id, &t)| Some((doc.bodies()[doc.index_of(id)?].centre(), t)))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+        self.labels = heat_labels(&result, &centres);
         self.solved = Some(Solved {
             case,
             ids,
@@ -394,6 +391,13 @@ impl Panel {
 }
 
 /// Blue at room temperature, through yellow, to red 40 K above it.
+fn heat_labels(result: &Result<(Estimate, Curve, Curve), String>, centres: &[Point]) -> Vec<(Point, f64)> {
+    match result {
+        Ok((estimate, ..)) => centres.iter().copied().zip(estimate.sources_c.iter().copied()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn heat_colour(t: f64, ambient: f64) -> Color32 {
     let x = ((t - ambient) / 40.).clamp(0., 1.) as f32;
     let mix = |a: [u8; 3], b: [u8; 3], f: f32| {
@@ -637,7 +641,7 @@ mod tests {
             let mut panel = Panel::default();
             panel.roles.insert(doc.id_at(0).unwrap(), Role::Box);
             panel.roles.insert(doc.id_at(1).unwrap(), Role::Inside);
-            let (case, _, size) = panel.case(&doc, &kernel, &MATERIALS[0]).unwrap();
+            let (case, _, size, _) = panel.case(&doc, &kernel, &MATERIALS[0]).unwrap();
             assert!((size[0] - 140.).abs() < 1e-6, "{engine:?}: heat box used recipe bounds {size:?}");
             assert!((case.wall.area_m2 - 0.0152).abs() < 1e-9);
             assert!((case.wall.thickness_m - 84_000e-9 / 0.0152).abs() < 1e-9);
@@ -759,6 +763,70 @@ mod tests {
         simulation.heat.update(&new, &kernel, &MATERIALS[0]);
         assert_eq!(simulation.heat.solved.as_ref().unwrap().case.sources.len(), 2);
         assert!(simulation.heat.solved.as_ref().unwrap().case.sources.iter().all(|source| source.power_w == 0.));
+    }
+
+    fn heat_label_scene() -> Document {
+        cad_io::decode("cadscene 15 mm\nextrude-rect 0 0 0 60 40 30\nbegin subtract\nextrude-rect 2 2 2 56 36 26\nend\nmeta 0 1 Enclosure\nextrude-rect 8 8 8 8 8 8\nmeta 0 1 Heater\n").unwrap()
+    }
+
+    #[test]
+    fn heat_label_follows_a_moved_source_without_resolving_unchanged_thermal_inputs() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = heat_label_scene();
+            let mut panel = Panel::default();
+            panel.guess_roles(&doc);
+            let source = doc.id_at(1).unwrap();
+            panel.watts.insert(source, 0.5);
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            let solved = panel.solved.as_ref().unwrap();
+            let baseline_case = solved.case.clone();
+            let times = solved.result.as_ref().unwrap().1.times_s.as_ptr();
+            let before = panel.labels[0];
+            let body = doc.bodies()[1].moved(&cad_model::Motion::translation([8., 0., 0.])).unwrap();
+            doc.modify(source, body).unwrap();
+            let (moved_case, _, _, _) = panel.case(&doc, &kernel, &MATERIALS[0]).unwrap();
+            assert_eq!(moved_case, baseline_case, "{engine:?}: rigid source translation should leave the measured thermal inputs unchanged");
+            let depth = doc.history_depth();
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert_eq!(panel.labels.len(), 1);
+            assert!((panel.labels[0].0[0] - (before.0[0] + 8.)).abs() < 1e-6,
+                "{engine:?}: label stayed at {:?} after source moved from {:?}", panel.labels[0].0, before.0);
+            assert_eq!(panel.labels[0].1, before.1);
+            assert_eq!(panel.solved.as_ref().unwrap().result.as_ref().unwrap().1.times_s.as_ptr(), times,
+                "unchanged thermal solution should be reused");
+            assert_eq!(doc.history_depth(), depth);
+        }
+    }
+
+    #[test]
+    fn heat_label_uses_the_actual_extended_source_centre() {
+        use cad_model::{Curve, Feature, Profile};
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = heat_label_scene();
+            let id = doc.id_at(1).unwrap();
+            let points = [[8., 8., 16.], [16., 8., 16.], [16., 16., 16.], [8., 16., 16.]];
+            let body = doc.bodies()[1].clone().drawn().with_feature(Feature::Extrude {
+                profile: Profile { normal: [0., 0., 1.],
+                    curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i+1)%4] }).collect() },
+                distance: 4.,
+            }).unwrap();
+            assert_eq!(body.centre()[2], 12.);
+            let actual = kernel.evaluate(&body);
+            let facts = &actual.as_ref().as_ref().unwrap().facts;
+            let centre_z = (facts.lower[2] + facts.upper[2]) * 0.5;
+            assert!((centre_z - 14.).abs() < 1e-6);
+            doc.modify(id, body).unwrap();
+            let mut panel = Panel::default();
+            panel.guess_roles(&doc);
+            panel.watts.insert(id, 0.5);
+            panel.update(&doc, &kernel, &MATERIALS[0]);
+            assert!(panel.solved.as_ref().unwrap().result.is_ok());
+            assert_eq!(panel.labels.len(), 1);
+            assert!((panel.labels[0].0[2] - centre_z).abs() < 1e-6,
+                "{engine:?}: source label uses base centre {:?}, actual centre z {centre_z}", panel.labels[0].0);
+        }
     }
 
     #[test]
