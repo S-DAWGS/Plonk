@@ -56,6 +56,13 @@ enum Dragged {
 }
 
 impl Outliner {
+    /// Keep History open and its saved versions, but forget pending sizes from
+    /// the replaced scene. Only call after the replacement succeeds.
+    pub fn version_restored(&mut self) {
+        self.params.discard_scene_work();
+        self.refresh_versions = true;
+    }
+
     pub fn template_busy(&self) -> bool {
         self.params.template_busy()
     }
@@ -585,6 +592,15 @@ fn layer_picker(
 mod tests {
     use super::*;
     use cad_model::Body;
+
+    #[test]
+    fn version_restored_keeps_history_open_and_requests_refresh() {
+        let mut outliner = Outliner { tab: Tab::History, ..Outliner::default() };
+        outliner.version_restored();
+        assert!(outliner.tab == Tab::History);
+        assert!(outliner.refresh_versions);
+        assert!(!outliner.template_busy());
+    }
 
     #[test]
     fn dropping_moves_to_the_layer_but_keeps_the_board_layer_apart() {

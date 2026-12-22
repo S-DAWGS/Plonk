@@ -161,6 +161,8 @@ pub struct LinkedJob {
     lines: Vec<String>,
     name: String,
     receive: Receiver<Result<(Vec<(BodyId, Body)>, Prepared), String>>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LinkedJob {
@@ -181,7 +183,7 @@ impl LinkedJob {
         }
         let (send, receive) = mpsc::channel();
         let worker_ids = ids.clone();
-        std::thread::spawn(move || {
+        let _worker = std::thread::spawn(move || {
             let result = (|| {
                 let kernel = cad_occt::OcctKernel::with_engine(engine);
                 let rebuilt = params.rebuilt(&snapshot, &kernel)?;
@@ -201,7 +203,20 @@ impl LinkedJob {
         Ok(Self {
             before_bodies: doc.bodies().to_vec(), before_ids: ids,
             before_params: doc.params().to_vec(), lines: original.lines(), name, receive,
+            #[cfg(test)]
+            worker: Some(_worker),
         })
+    }
+
+    /// Keep a real ready result queued for cancellation tests, but join the worker
+    /// so the test executable cannot unload OCCT while a detached job is running.
+    #[cfg(test)]
+    pub fn queue_ready_result_for_test(&mut self) {
+        let result = self.receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        self.worker.take().unwrap().join().unwrap();
+        let (send, receive) = mpsc::channel();
+        send.send(result).unwrap();
+        self.receive = receive;
     }
 
     pub fn poll(&self) -> Option<Result<(Vec<(BodyId, Body)>, Prepared), String>> {

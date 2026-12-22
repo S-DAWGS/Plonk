@@ -558,6 +558,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// Pending size edits and job receivers belong to the scene they started in.
+    /// A restored version may reuse exactly the same body IDs and values.
+    pub fn discard_scene_work(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn template_busy(&self) -> bool {
         self.grid_job.is_some() || self.linked_job.is_some()
     }
@@ -1061,6 +1067,59 @@ mod tests {
             Feature::Fillet { radius, .. } => radius,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn restored_version_discards_pending_size_work_even_when_recipe_matches() {
+        let (doc, kernel) = rounded_block();
+        let id = doc.id_at(0).unwrap();
+        // A saved version with the same geometry, parameters and IDs but a
+        // different body name passes the background geometry equality guard.
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let mut restored = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let mut info = restored.body_info(id);
+        info.name = "Restored version".into();
+        restored.set_body_info(id, info);
+        assert_eq!(restored.bodies(), doc.bodies());
+        assert_eq!(restored.params(), doc.params());
+        assert_eq!(restored.ids().collect::<Vec<_>>(), doc.ids().collect::<Vec<_>>());
+        let mut requested = Params::read(&doc);
+        requested.set_ui("round", 3.5);
+
+        // Demonstrate the old behaviour with a real linked worker: the result
+        // applies to the replacement, despite the user choosing the old version.
+        let mut unsafe_panel = Panel::default();
+        unsafe_panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel);
+        unsafe_panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        let mut accidental = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        accidental.set_body_info(id, restored.body_info(id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unsafe_panel.template_busy() {
+            let (_, error) = unsafe_panel.poll_template(&mut accidental);
+            assert!(error.is_none(), "{error:?}");
+            assert!(std::time::Instant::now() < deadline, "size worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(radius(&accidental), 3.5);
+
+        let mut panel = Panel::default();
+        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel);
+        assert!(panel.template_busy());
+        panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        panel.editing = Some(("round".into(), 6.));
+        panel.pending = Some(("round".into(), requested.clone()));
+        panel.grid_draft = Some(requested);
+        // History restore now discards the entire old-scene size state.
+        panel.discard_scene_work();
+        assert!(!panel.template_busy());
+        assert!(panel.editing.is_none() && panel.pending.is_none() && panel.grid_draft.is_none());
+        let before = restored.history_depth();
+        let (meshes, error) = panel.poll_template(&mut restored);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(radius(&restored), 2.);
+        assert_eq!(restored.history_depth(), before);
+        assert_eq!(restored.body_info(id).name, "Restored version");
     }
 
     #[test]

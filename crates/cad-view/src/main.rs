@@ -1622,6 +1622,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
                             scene_generation = scene_generation.wrapping_add(1);
+                            outliner.version_restored();
+                            template_motion.reset();
+                            template_meshes.clear();
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
