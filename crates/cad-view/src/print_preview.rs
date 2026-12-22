@@ -4,7 +4,9 @@
 //!   playback, plus print time, filament and cost;
 //! - a quick warning for overhangs steeper than 45°.
 use crate::camera::{Line, View};
-use cad_model::{BodyId, Document, Tessellator};
+use cad_model::{BodyId, Document};
+#[cfg(test)]
+use cad_model::Tessellator;
 use cad_occt::OcctKernel;
 
 /// What a stretch of extrusion is, from Cura's `;TYPE:` comments.
@@ -249,18 +251,25 @@ pub fn align(model: Option<([f64; 3], [f64; 3])>, path: &Toolpath) -> [f64; 3] {
 }
 
 /// Every triangle of the bodies being printed, in model space.
-fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Vec<[[f64; 3]; 3]> {
+fn triangles(doc: &Document, kernel: &OcctKernel, ids: &[BodyId]) -> Result<Vec<[[f64; 3]; 3]>, String> {
     let mut out = Vec::new();
     for &id in ids {
-        let Some(index) = doc.index_of(id) else {
-            continue;
-        };
-        let mesh = kernel.shared_mesh(&doc.bodies()[index]);
-        for t in &mesh.triangles {
-            out.push(t.map(|i| mesh.vertices[i as usize]));
+        let index = doc.index_of(id).ok_or("A selected body is unavailable.")?;
+        let result = kernel.evaluate(&doc.bodies()[index]);
+        let actual = result.as_ref().as_ref().map_err(Clone::clone)?;
+        if !actual.facts.valid || !actual.mesh.manifold || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+            return Err("Every selected body must be a valid closed solid or printable closed mesh.".into());
         }
+        let mesh = &actual.mesh.mesh;
+        if mesh.vertices.is_empty() || mesh.triangles.is_empty()
+            || !mesh.vertices.iter().flatten().all(|v| v.is_finite())
+            || mesh.triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+            return Err("A selected body has no usable print mesh.".into());
+        }
+        out.extend(mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])));
     }
-    out
+    if out.is_empty() { return Err("Show or select a solid body first.".into()); }
+    Ok(out)
 }
 
 fn bounds_of(tris: &[[[f64; 3]; 3]]) -> Option<([f64; 3], [f64; 3])> {
@@ -329,15 +338,32 @@ pub fn layer_lines(tris: &[[[f64; 3]; 3]], layer_mm: f64, max_layers: usize) -> 
     (out, every)
 }
 
+/// A geometry-only estimate, never a slicing result.
+pub struct GeometryEstimate {
+    pub support_mm3: f64,
+    pub overhang_mm2: f64,
+    pillars: Vec<[[f64; 3]; 2]>,
+    segments: Vec<([[f64; 3]; 2], bool)>,
+}
+
+struct GeometryCache {
+    parts: Vec<(BodyId, Option<cad_model::Body>)>,
+    engine: cad_plop::Engine,
+    tolerance: cad_occt::Tolerance,
+    layer_mm: f64,
+    result: Result<GeometryEstimate, String>,
+}
+
+fn part_inputs<'a>(doc: &'a Document, ids: &'a [BodyId]) -> impl Iterator<Item = (BodyId, Option<&'a cad_model::Body>)> {
+    ids.iter().map(|&id| (id, doc.index_of(id).map(|i| &doc.bodies()[i])))
+}
+
 /// The preview's state, kept by the Slice & Export panel.
 #[derive(Default)]
 pub struct Preview {
     pub layer_lines: bool,
     /// Show where supports would go, as pillars under the overhangs.
     pub supports: bool,
-    /// Rough support plastic for the shown bodies as they sit now (mm³).
-    pub support_mm3: f64,
-    pillars: Vec<[[f64; 3]; 2]>,
     pub toolpath: Option<Toolpath>,
     /// Bodies the toolpath was sliced from; hidden while it shows.
     pub bodies: Vec<BodyId>,
@@ -348,9 +374,8 @@ pub struct Preview {
     pub playing: bool,
     /// Kinds switched off in the legend.
     pub hidden: Vec<Kind>,
-    /// Cached layer-line segments, for the bodies and layer height they're from.
-    cache: Option<(Vec<BodyId>, u64, Vec<([[f64; 3]; 2], bool)>)>,
-    pub overhang_mm2: f64,
+    /// Cached actual geometry (including failures) for these exact inputs.
+    cache: Option<GeometryCache>,
 }
 
 impl Preview {
@@ -373,6 +398,32 @@ impl Preview {
         self.toolpath.is_some() && self.bodies.contains(&id)
     }
 
+    /// Refresh only when actual geometry or the meshing/layer settings changed.
+    /// Called before the panel reads numbers, not only after painting the model.
+    pub fn refresh_estimate(&mut self, doc: &Document, kernel: &OcctKernel, ids: &[BodyId], layer_mm: f64) {
+        if self.toolpath.is_some() || !(self.supports || self.layer_lines) { return; }
+        let fresh = self.cache.as_ref().is_some_and(|cache|
+            cache.engine == kernel.engine() && cache.tolerance == kernel.tolerance()
+                && cache.layer_mm == layer_mm
+                && cache.parts.iter().map(|(id, body)| (*id, body.as_ref())).eq(part_inputs(doc, ids)));
+        if fresh { return; }
+        let result = triangles(doc, kernel, ids).map(|tris| {
+            let overhang_mm2 = overhang_area(&tris);
+            let support_mm3 = crate::orient::measure(&tris).1;
+            let pillars = crate::orient::pillars(&tris, 400);
+            let (segments, _) = layer_lines(&tris, layer_mm, 600);
+            GeometryEstimate { overhang_mm2, support_mm3, pillars, segments }
+        });
+        self.cache = Some(GeometryCache {
+            parts: part_inputs(doc, ids).map(|(id, body)| (id, body.cloned())).collect(),
+            engine: kernel.engine(), tolerance: kernel.tolerance(), layer_mm, result,
+        });
+    }
+
+    pub fn estimate(&self) -> Option<Result<&GeometryEstimate, &str>> {
+        self.cache.as_ref().map(|cache| cache.result.as_ref().map_err(String::as_str))
+    }
+
     /// The lines to draw this frame.
     pub fn lines(&mut self, doc: &Document, kernel: &OcctKernel, ids: &[BodyId], layer_mm: f64, view: View) -> Vec<Line> {
         if let Some(path) = &self.toolpath {
@@ -381,19 +432,10 @@ impl Preview {
         if !(self.layer_lines || self.supports) || ids.is_empty() {
             return Vec::new();
         }
-        let key = (layer_mm * 1e6) as u64;
-        let fresh = self.cache.as_ref().is_some_and(|(cached, k, _)| cached == ids && *k == key);
-        if !fresh {
-            let tris = triangles(doc, kernel, ids);
-            self.overhang_mm2 = overhang_area(&tris);
-            self.support_mm3 = crate::orient::measure(&tris).1;
-            self.pillars = crate::orient::pillars(&tris, 400);
-            let (segments, _) = layer_lines(&tris, layer_mm, 600);
-            self.cache = Some((ids.to_vec(), key, segments));
-        }
-        let (_, _, segments) = self.cache.as_ref().unwrap();
+        self.refresh_estimate(doc, kernel, ids, layer_mm);
+        let Some(Ok(estimate)) = self.estimate() else { return Vec::new(); };
         let mut lines: Vec<Line> = if self.layer_lines {
-            segments
+            estimate.segments
                 .iter()
                 .map(|(s, over)| Line {
                     a: view.project(s[0]),
@@ -407,7 +449,7 @@ impl Preview {
             Vec::new()
         };
         if self.supports {
-            lines.extend(self.pillars.iter().map(|p| Line {
+            lines.extend(estimate.pillars.iter().map(|p| Line {
                 a: view.project(p[0]),
                 b: view.project(p[1]),
                 color: [0.98, 0.72, 0.30],
@@ -576,6 +618,47 @@ G1 X110 Y105 E5
         assert!((grams(1000., 1240.) - 2.982).abs() < 0.01);
         assert_eq!(duration(754), "13 min");
         assert_eq!(duration(4980), "1 h 23 min");
+    }
+
+    #[test]
+    fn estimate_cache_matches_geometry_engine_tolerance_and_layer_and_accepts_closed_stl() {
+        let kernel = OcctKernel::default();
+        let other = OcctKernel::with_engine(cad_plop::Engine::Plop);
+        let tolerance = OcctKernel::with_tolerance(cad_occt::Tolerance { linear: 0.02, angular: 0.2 });
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [20., 20., 4.]).unwrap()]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut preview = Preview { supports: true, layer_lines: true, ..Preview::default() };
+        preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+        let segments = |p: &Preview| p.estimate().unwrap().unwrap().segments.as_ptr();
+        let initial = segments(&preview);
+        preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+        assert_eq!(initial, segments(&preview));
+        doc.resize(ids[0], [20., 20., 10.]).unwrap();
+        preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+        assert_ne!(initial, segments(&preview));
+        assert!(preview.estimate().unwrap().unwrap().segments.iter().any(|(p, _)| p[0][2] > 8.));
+        for (k, layer) in [(&other, 0.2), (&tolerance, 0.2), (&tolerance, 0.3)] {
+            let previous = segments(&preview);
+            preview.refresh_estimate(&doc, k, &ids, layer);
+            assert_ne!(previous, segments(&preview));
+        }
+        let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+        let closed = Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap();
+        let closed_doc = Document::from_bodies(vec![closed]);
+        let closed_ids: Vec<_> = closed_doc.ids().collect();
+        let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+        let open_doc = Document::from_bodies(vec![open]);
+        let open_ids: Vec<_> = open_doc.ids().collect();
+        for k in [&kernel, &other] {
+            preview.refresh_estimate(&closed_doc, k, &closed_ids, 0.2);
+            let actual = preview.estimate().unwrap().unwrap();
+            assert!(!actual.segments.is_empty());
+            assert_eq!(actual.overhang_mm2, 0.);
+            preview.refresh_estimate(&open_doc, k, &open_ids, 0.2);
+            let error = preview.estimate().unwrap().err().unwrap().as_ptr();
+            preview.refresh_estimate(&open_doc, k, &open_ids, 0.2);
+            assert_eq!(error, preview.estimate().unwrap().err().unwrap().as_ptr());
+        }
     }
 
     #[test]

@@ -903,7 +903,7 @@ impl Panel {
                             Step::Prepare => {
                                 self.prepare_ui(ui, doc, kernel, selected, count);
                             }
-                            Step::Preview => self.preview_ui(ui, count, &mut preview_now),
+                            Step::Preview => self.preview_ui(ui, doc, kernel, selected, count, &mut preview_now),
                             Step::Export => self.export_ui(ui, doc, kernel, selected, count, busy, &mut start),
                         }
                         if let Some(next) = self.step.next() {
@@ -926,7 +926,7 @@ impl Panel {
                     ui.separator();
                     self.export_ui(ui, doc, kernel, selected, count, busy, &mut start);
                     ui.separator();
-                    self.preview_ui(ui, count, &mut preview_now);
+                    self.preview_ui(ui, doc, kernel, selected, count, &mut preview_now);
                 });
         }
         self.open = open;
@@ -1341,7 +1341,7 @@ impl Panel {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, count: usize, preview_now: &mut bool) {
+    fn preview_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], count: usize, preview_now: &mut bool) {
         use crate::print_preview::{duration, grams, Kind};
         ui.strong("Before slicing");
         ui.weak("Geometry estimates, not the printer’s toolpaths.");
@@ -1349,25 +1349,39 @@ impl Panel {
             .on_hover_text("Every layer at this quality's height. Red lines are overhangs past 45°, before slicing.");
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
             .on_hover_text("Orange pillars from each overhang down to the bed");
-        if self.preview.supports {
-            let g = crate::orient::support_grams(self.preview.support_mm3, self.profile.material().density_kg_m3);
-            if g < 0.05 {
-                ui.weak("Little estimated support volume. Check the sliced layers; this is not a printability guarantee.");
+        if self.preview.supports || self.preview.layer_lines {
+            if self.preview.toolpath.is_some() {
+                ui.weak("Hide toolpaths to see geometry estimates.");
             } else {
-                ui.weak(format!(
-                    "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
-                    g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
-                ));
+                if self.refresh_prep(doc, selected) {
+                    let prep = self.prep.as_ref().unwrap();
+                    let ids: Vec<_> = prep.set.ids().collect();
+                    self.preview.refresh_estimate(&prep.set, kernel, &ids, self.profile.quality().layer_mm);
+                }
+                match self.preview.estimate() {
+                    Some(Ok(estimate)) => {
+                        if self.preview.supports {
+                            let g = crate::orient::support_grams(estimate.support_mm3, self.profile.material().density_kg_m3);
+                            if g < 0.05 {
+                                ui.weak("Little estimated support volume. Check the sliced layers; this is not a printability guarantee.");
+                            } else {
+                                ui.weak(format!(
+                                    "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
+                                    g / 1000. * if self.spool_sgd > 0. { self.spool_sgd } else { 25. }
+                                ));
+                            }
+                        }
+                        if self.preview.layer_lines && estimate.overhang_mm2 > 0.5 {
+                            ui.colored_label(egui::Color32::from_rgb(250, 120, 110),
+                                format!("{:.0} mm² of overhang past 45° (in red). Try turning the part or adding supports.", estimate.overhang_mm2));
+                        }
+                    }
+                    unavailable => {
+                        let reason = unavailable.and_then(Result::err).unwrap_or("Show or select a solid body first.");
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("Geometry estimate unavailable: {reason}"));
+                    }
+                }
             }
-        }
-        if self.preview.layer_lines && self.preview.overhang_mm2 > 0.5 {
-            ui.colored_label(
-                egui::Color32::from_rgb(250, 120, 110),
-                format!(
-                    "{:.0} mm² of overhang past 45° (in red). Try turning the part or adding supports.",
-                    self.preview.overhang_mm2
-                ),
-            );
         }
         ui.separator();
         ui.strong("Sliced toolpaths");
@@ -2756,6 +2770,79 @@ mod tests {
             }
             assert!(!text.iter().any(|t| t.contains("Best geometry estimate") || t.contains("Turn it this way")));
             assert!(text.iter().any(|t| t.contains("Could not estimate orientation")), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn preview_estimates_do_not_show_stale_or_placeholder_support_guidance() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let doc = block_doc();
+            let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+            panel.preview.supports = true;
+            panel.preview.layer_lines = true;
+            let ctx = egui::Context::default();
+            let camera = crate::camera::Camera::default();
+            let view = crate::camera::View::new(doc.bodies(), &camera, 1.);
+            let lines = panel.preview_lines(&doc, &kernel, &[], view);
+            assert!(!lines.is_empty());
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &[]); });
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Little estimated support volume")));
+
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+            let invalid = Document::from_bodies(vec![bad]);
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &invalid, &kernel, &[]); });
+            let text = orientation_text(&out);
+            let invalid_lines = panel.preview_lines(&invalid, &kernel, &[], view);
+            println!("{engine:?}: invalid preview text={text:?}; lines={}", invalid_lines.len());
+            assert!(invalid_lines.is_empty(), "unbuildable solid displayed placeholder layer lines");
+            assert!(!text.iter().any(|t| t.contains("Little estimated support volume") || t.contains("Supports would add")));
+            assert!(text.iter().any(|t| t.contains("Geometry estimate unavailable")), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn support_preview_updates_before_drawing_and_keeps_toolpaths_separate() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [20., 20., 2.]).unwrap(),
+                Body::new([40., 0., 20.], [20., 20., 4.]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+            panel.preview.supports = true;
+            panel.preview.layer_lines = true;
+            let ctx = egui::Context::default();
+            let camera = crate::camera::Camera::default();
+            let view = crate::camera::View::new(doc.bodies(), &camera, 1.);
+            let history = doc.history_depth();
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &[]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Supports would add")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("400 mm² of overhang")), "{text:?}");
+            assert!(panel.preview_lines(&doc, &kernel, &[], view).iter().any(|l| l.color == [0.98, 0.72, 0.30]));
+            // Switch to the grounded body; stale old support warning should
+            // disappear before the first geometry render on that selection.
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &ids[..1]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Little estimated support volume")), "{text:?}");
+            assert!(!text.iter().any(|t| t.contains("Supports would add") || t.contains("mm² of overhang")));
+            assert!(panel.preview_lines(&doc, &kernel, &ids[..1], view).iter().all(|l| l.color != [0.98, 0.72, 0.30]));
+            assert_eq!(doc.history_depth(), history);
+            let (send, _) = running_preview(&mut panel, &doc, &ids[..1]);
+            send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &ids[..1]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Hide toolpaths to see geometry estimates")), "{text:?}");
+            assert!(!text.iter().any(|t| t.contains("Little estimated support volume") || t.contains("Supports would add")));
+            assert_eq!(panel.preview.toolpath.as_ref().unwrap().layers.len(), 1);
+            assert!(panel.preview_lines(&doc, &kernel, &ids[..1], view).iter().any(|l| l.color == crate::print_preview::Kind::OuterWall.colour()));
         }
     }
 
