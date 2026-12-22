@@ -22,6 +22,7 @@ mod input;
 mod insert_ui;
 mod panel;
 mod quick;
+mod split_pin;
 #[cfg(test)]
 mod tests;
 
@@ -274,7 +275,7 @@ impl Rectangle {
 }
 
 /// The low and high pieces of a body split by a plane.
-type SplitPieces = Result<(Body, Body), String>;
+type SplitPieces = Result<split_pin::Plan, String>;
 
 /// What a finished extrusion does. Auto keeps the usual rule: on a body's face,
 /// out joins and in cuts; anywhere else it makes a new body.
@@ -688,6 +689,7 @@ pub struct Modeling {
     outline_preview: Option<(f64, Result<Vec<Curve>, String>)>,
     split_axis: usize,
     split_at: f64,
+    split_pin: split_pin::Settings,
     draft_angle: f64,
     draft_axis: usize,
     /// Draft pivots at the top of the body instead of the bottom.
@@ -770,6 +772,7 @@ impl Default for Modeling {
             outline_preview: None,
             split_axis: 2,
             split_at: 0.,
+            split_pin: split_pin::Settings::default(),
             draft_angle: 5.,
             draft_axis: 2,
             draft_top: false,
@@ -896,6 +899,7 @@ impl Modeling {
     pub fn split_tool(&mut self, doc: &Document, selected: Option<BodyId>) {
         self.cancel();
         self.tool = Tool::SplitPick;
+        self.split_pin = split_pin::Settings::default();
         if let Some(id) = selected {
             self.choose_split_body(doc, id);
         }
@@ -906,6 +910,7 @@ impl Modeling {
         };
         let (low, high) = doc.bodies()[index].bounds();
         self.split_at = round(0.5 * (low[self.split_axis] + high[self.split_axis]));
+        self.split_pin.centre_on((low, high));
         self.tool = Tool::Split { id };
     }
 
@@ -915,6 +920,12 @@ impl Modeling {
             return None;
         };
         let body = &doc.bodies()[doc.index_of(id)?];
+        if body.is_mesh() {
+            return Some((id, Err("Split needs a CAD solid. Imported STL splitting and pin sockets are not supported; use a slicer's mesh Cut tool.".into())));
+        }
+        if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+            return Some((id, Err("Choose a visible, unlocked solid to split.".into())));
+        }
         let bounds = body.bounds();
         let piece = |remove_high: bool| {
             let cut = half_space(bounds, self.split_axis, self.split_at, remove_high)
@@ -926,7 +937,9 @@ impl Modeling {
                 })
                 .map_err(str::to_owned)
         };
-        Some((id, piece(true).and_then(|low| Ok((low, piece(false)?)))))
+        Some((id, piece(true).and_then(|low| {
+            self.split_pin.plan(low, piece(false)?, bounds, self.split_axis, self.split_at)
+        })))
     }
 
     /// Start dragging a handle of the selected sketch curve if `pos` is on one.
@@ -1285,7 +1298,7 @@ impl Modeling {
             return Some((id, drafted.map_err(str::to_owned)));
         }
         if let Some((id, pieces)) = self.split_pieces(doc) {
-            return Some((id, pieces.map(|(low, _)| low)));
+            return Some((id, pieces.map(|plan| plan.low)));
         }
         if let Some(joined) = self.pattern_joined(doc) {
             return Some(joined);
@@ -1566,13 +1579,18 @@ impl Modeling {
                 bodies.push((doc.next_body_id(), body));
             }
         }
-        if let Some((_, Ok((_, high)))) = self.split_pieces(doc) {
+        if let Some((_, Ok(plan))) = self.split_pieces(doc) {
             // Shown a little apart so the cut is visible.
             let mut gap = [0.; 3];
             gap[self.split_axis] = 1.5;
-            if let Ok(apart) = high.moved(&Motion::translation(gap)) {
+            if let Ok(apart) = plan.high.moved(&Motion::translation(gap)) {
                 if kernel.evaluate(&apart).is_ok() {
                     bodies.push((doc.next_body_id(), apart));
+                }
+            }
+            if let Some(pin) = plan.pin {
+                if kernel.evaluate(&pin).is_ok() {
+                    bodies.push((doc.later_body_id(1), pin));
                 }
             }
         }

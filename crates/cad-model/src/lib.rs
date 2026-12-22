@@ -1293,6 +1293,24 @@ impl Document {
         Ok(new)
     }
 
+    /// Replace a CAD solid with two halves and a separate pin as one edit.
+    /// The original ID stays with the first half; the other two receive new IDs.
+    pub fn split_with_pin(&mut self, id: BodyId, first: Body, second: Body, pin: Body) -> Result<(BodyId, BodyId), &'static str> {
+        let index = self.index_of(id).ok_or("body no longer exists")?;
+        if self.bodies[index].is_mesh() || [&first, &second, &pin].into_iter().any(Body::is_mesh) {
+            return Err("Split with a separate pin needs CAD solids.");
+        }
+        let other = BodyId(self.next_id);
+        let pin_id = BodyId(self.next_id + 1);
+        self.next_id += 2;
+        self.commit(Edit::Group(vec![
+            Edit::Resize(id, self.bodies[index].clone(), first),
+            Edit::Add(other, second),
+            Edit::Add(pin_id, pin),
+        ]));
+        Ok((other, pin_id))
+    }
+
     /// Delete sketch curves by index as one undoable step.
     pub fn remove_curves(&mut self, indices: &[usize]) -> Result<(), &'static str> {
         let mut indices = indices.to_vec();

@@ -82,6 +82,119 @@ fn pipe_clicks_choose_an_open_sketch_without_editing_until_apply() {
 }
 
 #[test]
+fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_pin() {
+    let original = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        for axis in [0, 2] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![original.clone()]);
+            let id = doc.id_at(0).unwrap();
+            let mut info = doc.body_info(id);
+            info.name = "Housing".into();
+            doc.set_body_info(id, info.clone());
+            let mut model = Modeling::default();
+            model.split_axis = axis;
+            model.split_tool(&doc, Some(id));
+            model.split_pin.enabled = true;
+            model.split_pin.clearance = if axis == 0 { -0.1 } else { 0.2 };
+            let radius = (model.split_pin.diameter + model.split_pin.clearance) / 2.;
+            let depth = model.split_pin.length / 2. + model.split_pin.extra_depth;
+            let removed = std::f64::consts::PI * radius.powi(2) * depth;
+            let preview = model.preview(&doc, &kernel);
+            assert_eq!(preview.len(), 3, "{engine:?} axis {axis}");
+            assert_eq!(doc.bodies(), &[original.clone()]);
+            assert_eq!(doc.history_depth(), 0);
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.is_none(), "{engine:?} axis {axis}: {:?}", model.error);
+            assert_eq!(doc.history_depth(), 1);
+            assert_eq!(doc.bodies().len(), 3);
+            assert_eq!(doc.body_info(id), info);
+            let ids: Vec<_> = doc.ids().collect();
+            assert!(doc.body_info(ids[1]).name.contains("other half"));
+            assert!(doc.body_info(ids[2]).name.contains("alignment pin"));
+            assert!(doc.bodies()[2].bounds().0[0] > original.bounds().1[0]);
+            for (k, body) in doc.bodies().iter().enumerate() {
+                let evaluated = kernel.evaluate(body);
+                let solid = evaluated.as_ref().as_ref().unwrap();
+                assert!(solid.mesh.manifold && solid.facts.valid && solid.facts.solids == 1);
+                let expected = if k == 2 { 40. * std::f64::consts::PI } else { 12000. - removed };
+                assert!((solid.facts.volume - expected).abs() < 1e-5, "{engine:?} axis {axis} piece {k}: {}", solid.facts.volume);
+                let diameter = if k == 2 { 4. } else { 2. * radius };
+                let mesh = cad_plop::Plop::mesh(&kernel, body).unwrap();
+                assert!(mesh.faces.iter().any(|s| matches!(s, cad_model::Surface::Cylinder { radius } if (2. * radius - diameter).abs() < 1e-7)));
+            }
+            let file = cad_io::write_3mf(&doc, &kernel).unwrap();
+            assert_eq!(file.objects, 3);
+            let bytes = String::from_utf8_lossy(&file.bytes);
+            assert!(bytes.contains("alignment pin"));
+            let after = doc.bodies().to_vec();
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), &[original.clone()]);
+            assert_eq!(doc.body_info(id), info);
+            assert!(doc.redo());
+            assert_eq!(doc.bodies(), after.as_slice());
+            assert!(doc.body_info(ids[2]).name.contains("alignment pin"));
+        }
+    }
+}
+
+#[test]
+fn split_pin_rejects_through_breakout_edge_breakout_hollows_and_stl_without_editing() {
+    let kernel = OcctKernel::default();
+    let solid = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn();
+    let hollow = solid.with_feature(Feature::Hole {
+        centre: [20., 15., 20.], direction: [0., 0., -1.], diameter: 2.,
+    }).unwrap();
+    let thin = Body::new([0.; 3], [40., 30., 10.5]).unwrap().drawn();
+    for (i, original) in [thin, solid.clone(), hollow, solid.clone()].into_iter().enumerate() {
+        let mut doc = Document::from_bodies(vec![original.clone()]);
+        let mut model = Modeling::default();
+        model.split_tool(&doc, doc.id_at(0));
+        model.split_pin.enabled = true;
+        if i == 0 { model.split_at = 5.25; } // actual socket depth exactly meets both outer faces.
+        if i == 1 { model.split_pin.centre[0] = 2.1; } // actual socket is tangent to outside.
+        if i == 3 { model.split_pin.clearance = f64::NAN; }
+        model.commit(&mut doc, &kernel);
+        let error = model.error.as_deref().unwrap_or("");
+        if i < 3 {
+            assert!(error.contains("Not enough material"), "case {i}: {error}");
+        } else {
+            assert!(error.contains("finite positive"), "case {i}: {error}");
+        }
+        assert_eq!(doc.bodies(), &[original]);
+        assert_eq!(doc.history_depth(), 0);
+    }
+    let mut raw = Vec::new();
+    cad_io::write_stl(&Document::from_bodies(vec![solid]), &cad_model::BoxKernel, &mut raw).unwrap();
+    let imported = Body::imported_mesh(cad_io::read_stl(&raw).unwrap()).unwrap();
+    let mut doc = Document::from_bodies(vec![imported.clone()]);
+    let mut model = Modeling::default();
+    model.split_tool(&doc, doc.id_at(0));
+    model.split_pin.enabled = true;
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.as_deref().unwrap().contains("Imported STL"));
+    assert_eq!(doc.history_depth(), 0);
+    assert_eq!(doc.bodies(), &[imported]);
+}
+
+#[test]
+fn regular_split_remains_two_parts_without_a_pin_by_default() {
+    let kernel = OcctKernel::default();
+    let original = Body::new([0.; 3], [20., 12., 10.]).unwrap().drawn();
+    let mut doc = Document::from_bodies(vec![original.clone()]);
+    let mut model = Modeling::default();
+    model.split_pin.enabled = true;
+    model.split_tool(&doc, doc.id_at(0));
+    assert!(!model.split_pin.enabled, "a new split starts without a pin");
+    model.commit(&mut doc, &kernel);
+    assert!(model.error.is_none(), "{:?}", model.error);
+    assert_eq!(doc.bodies().len(), 2);
+    assert_eq!(doc.history_depth(), 1);
+    assert!(doc.undo());
+    assert_eq!(doc.bodies(), &[original]);
+}
+
+#[test]
 fn draw_pull_drag_and_reopen() {
     let mut doc = Document::default();
     let kernel = OcctKernel::default();

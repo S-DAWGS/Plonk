@@ -873,21 +873,30 @@ impl Modeling {
             return;
         }
         if let Some((id, pieces)) = self.split_pieces(doc) {
-            let result = pieces.and_then(|(low, high)| {
-                for piece in [&low, &high] {
-                    kernel
-                        .evaluate(piece)
-                        .as_ref()
-                        .as_ref()
-                        .map_err(|_| "The plane must cut through the body".to_string())?;
+            let result = pieces.and_then(|plan| {
+                plan.validate(kernel)?;
+                if let Some(pin) = plan.pin {
+                    let source = doc.body_info(id);
+                    let (other, pin_id) = doc.split_with_pin(id, plan.low, plan.high, pin).map_err(str::to_owned)?;
+                    // Keep the original half's name unchanged, so Undo also
+                    // restores the original live body's existing metadata.
+                    for (new_id, suffix) in [(other, "other half"), (pin_id, "alignment pin")] {
+                        let mut info = doc.body_info(new_id);
+                        info.name = format!("{} · {suffix}", source.name);
+                        info.layer = source.layer;
+                        doc.set_body_info(new_id, info);
+                    }
+                    Ok("Split into two socketed bodies and a separate pin")
+                } else {
+                    doc.split(id, plan.low, plan.high).map_err(str::to_owned)?;
+                    Ok("Split into two bodies")
                 }
-                doc.split(id, low, high).map_err(str::to_owned)
             });
             match result {
-                Ok(_) => {
+                Ok(message) => {
                     self.cancel();
                     self.committed = Some(id);
-                    self.status = Some("Split into two bodies".into());
+                    self.status = Some(message.into());
                 }
                 Err(e) => self.error = Some(e),
             }

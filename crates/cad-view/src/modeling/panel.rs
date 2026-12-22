@@ -582,6 +582,7 @@ impl Modeling {
                     let axis = self.split_axis;
                     if axis != before {
                         self.split_at = round(0.5 * (low[axis] + high[axis]));
+                        self.split_pin.centre_on((low, high));
                     }
                     numeric(
                         ui,
@@ -595,10 +596,28 @@ impl Modeling {
                         round(high[axis])
                     ));
                 }
-                if let Some((_, Ok(_))) = self.split_pieces(doc) {
-                    if ui.button("Split").clicked() || enter {
-                        self.commit(doc, kernel);
+                ui.checkbox(&mut self.split_pin.enabled, "Separate alignment pin");
+                if self.split_pin.enabled {
+                    numeric(ui, "Pin Ø", &mut self.split_pin.diameter, true);
+                    numeric(ui, "Pin length", &mut self.split_pin.length, true);
+                    numeric(ui, "Socket Ø minus pin Ø", &mut self.split_pin.clearance, false);
+                    numeric(ui, "Extra depth per end", &mut self.split_pin.extra_depth, true);
+                    numeric(ui, "Minimum material around socket", &mut self.split_pin.wall, true);
+                    for axis in 0..3 {
+                        if axis != self.split_axis {
+                            numeric(ui, &format!("Pin centre {}", AXES[axis]), &mut self.split_pin.centre[axis], false);
+                        }
                     }
+                    ui.weak("One blind round socket in each half and a separate upright pin beside the source. Arrange it in the slicer. Clearance is diametral; negative means interference. Print a fit sample first. Geometry is checked when applied, not strength or actual fit.");
+                }
+                match self.split_pieces(doc) {
+                    Some((_, Ok(_))) => {
+                        if ui.button("Split").clicked() || enter {
+                            self.commit(doc, kernel);
+                        }
+                    }
+                    Some((_, Err(error))) => { ui.colored_label(Color32::LIGHT_RED, error); }
+                    None => {}
                 }
             }
             Tool::DraftPick => {
