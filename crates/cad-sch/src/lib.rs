@@ -262,6 +262,11 @@ impl Connected<'_> {
 }
 
 impl Group<'_> {
+    /// A real netlist entry, as opposed to an isolated unwired pin.
+    fn is_net(&self) -> bool {
+        self.wired || !self.names.is_empty() || self.pins.len() > 1
+    }
+
     /// The net's name, if it has a label or a pin to name it after.
     fn try_name(&self) -> Option<String> {
         (!self.names.is_empty() || !self.pins.is_empty()).then(|| self.name())
@@ -402,7 +407,7 @@ impl Schematic {
         let mut nets: Vec<_> = self
             .groups()
             .into_iter()
-            .filter(|g| g.wired || !g.names.is_empty() || g.pins.len() > 1)
+            .filter(Group::is_net)
             .map(|g| {
                 (
                     g.name(),
@@ -419,7 +424,8 @@ impl Schematic {
 
     pub fn erc(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
-        for group in self.groups() {
+        let groups = self.groups();
+        for group in &groups {
             let first = &group.pins[0];
             let mut add = |rule, detail| {
                 issues.push(Issue {
@@ -470,9 +476,27 @@ impl Schematic {
                     Rule::ConflictingNetNames,
                     format!(
                         "Conflicting net names: {}",
-                        group.names.into_iter().collect::<Vec<_>>().join(", ")
+                        group.names.iter().copied().collect::<Vec<_>>().join(", ")
                     ),
                 );
+            }
+        }
+        // The connection solver joins equal explicit labels, but a user
+        // label can also equal an *unlabeled* group's generated name. Those
+        // are separate schematic groups. The PCB and circuit solver both
+        // use names as identities, so refuse to silently merge them.
+        let mut effective = BTreeMap::new();
+        for group in groups.iter().filter(|group| group.is_net()) {
+            let name = group.name();
+            if let Some(previous) = effective.insert(name.clone(), group) {
+                // Locate the labeled group so the user knows where to rename
+                // it, rather than pointing at a generated/uneditable name.
+                let target = if group.names.is_empty() { previous } else { group };
+                issues.push(Issue {
+                    rule: Rule::ConflictingNetNames,
+                    at: target.pins[0].at,
+                    detail: format!("Separate connections share net name {name}; rename the matching label."),
+                });
             }
         }
         issues
@@ -642,6 +666,12 @@ impl Schematic {
     /// Used when a board undo may have restored pre-synchronization copper.
     pub fn matches_board(&self, pcb: &Pcb) -> bool {
         let netlist = self.netlist();
+        // A legacy PCB may already contain the merged net. Equal pad name
+        // strings don't prove that distinct schematic groups were preserved.
+        let mut names = BTreeSet::new();
+        if !netlist.nets.iter().all(|(name, _)| names.insert(name)) {
+            return false;
+        }
         let expected: BTreeMap<_, _> = netlist
             .nets
             .iter()
@@ -852,6 +882,95 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn distinct_schematic_groups_with_the_same_effective_name_cannot_short_at_sync() {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = "12V".into();
+        for (at, value) in [([30, 0], "1k"), ([60, 0], "3k"), ([90, 0], "3k"), ([120, 0], "1k")] {
+            s.place("R_0805", at).unwrap();
+            s.symbols.last_mut().unwrap().value = value.into();
+        }
+        // Two separate voltage-divider midpoints, one unnamed and one
+        // explicitly labeled at both pins. They should be 9 V and 3 V.
+        s.wire(pin(&s, "R1", "2"), pin(&s, "R2", "1"));
+        for (reference, number, name) in [
+            ("J1", "1", "VCC"), ("J1", "2", "GND"),
+            ("R1", "1", "VCC"), ("R2", "2", "GND"),
+            ("R3", "1", "VCC"), ("R4", "2", "GND"),
+            ("R3", "2", "SECOND"), ("R4", "1", "SECOND"),
+        ] {
+            s.labels.insert(pin(&s, reference, number), name.into());
+        }
+        let named = s.netlist();
+        let auto = named.nets.iter().find(|(name, _)| name.starts_with("N$")).unwrap().0.clone();
+        assert_eq!(auto, "N$R1.2");
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        let safe_report = sim::test(&s, &BTreeSet::new()).unwrap();
+        assert!((safe_report.volts[&auto] - 9.).abs() < 1e-3);
+        assert!((safe_report.volts["SECOND"] - 3.).abs() < 1e-3);
+        let prior = s.clone();
+        let mut board = Pcb::rectangle(70., 55.);
+        s.update_board(&mut board).unwrap();
+        let net_at = |pcb: &Pcb, reference: &str, number: &str| {
+            pcb.footprint(reference).unwrap().pads.iter().find(|pad| pad.number == number).unwrap().net
+        };
+        let a = net_at(&board, "R1", "2");
+        let b = net_at(&board, "R3", "2");
+        assert_ne!(a, b);
+        board.tracks.push(cad_pcb::Track { side: cad_pcb::Side::Top, start: [10., 10.], end: [15., 10.], width: 0.25, net: a });
+        board.vias.push(cad_pcb::Via { at: [15., 10.], diameter: 0.6, drill: 0.3, net: a });
+        let before = board.clone();
+
+        // Explicitly labeling the other branch with the first branch's
+        // generated name does not connect them in the schematic.
+        for name in s.labels.values_mut() {
+            if name == "SECOND" { *name = auto.clone(); }
+        }
+        let groups = s.netlist();
+        let collisions: Vec<_> = groups.nets.iter().filter(|(name, _)| name == &auto).collect();
+        assert_eq!(collisions.len(), 2);
+        assert_ne!(collisions[0].1, collisions[1].1);
+        let merged = s.update_board_from(&mut board, Some(&prior));
+        let simulation = sim::test(&s, &BTreeSet::new());
+        if merged.is_ok() {
+            println!("Bad sync maps separate divider midpoints to {:?} and {:?}",
+                net_at(&board, "R1", "2"), net_at(&board, "R3", "2"));
+        }
+        if let Ok(report) = &simulation {
+            println!("Bad simulation combines expected 9 V and 3 V into {:.3} V", report.volts[&auto]);
+        }
+        assert!(merged.is_err(), "must refuse ambiguous net names rather than assigning both to one PCB net");
+        assert_eq!(board, before);
+        assert!(simulation.unwrap_err().contains("net name"));
+        let issue = s.erc().into_iter().find(|i| i.rule == Rule::ConflictingNetNames).expect("actionable ERC");
+        assert!(issue.detail.contains(&auto) && issue.detail.contains("rename"));
+        assert!([pin(&s, "R3", "2"), pin(&s, "R4", "1")].contains(&issue.at));
+
+        // A legacy PCB accidentally built with aliased names must not be
+        // treated as in sync even if all its pad name strings match.
+        let mut legacy = before.clone();
+        assert!(legacy.apply_netlist(&groups).is_empty());
+        assert_eq!(net_at(&legacy, "R1", "2"), net_at(&legacy, "R3", "2"));
+        assert!(!s.matches_board(&legacy));
+
+        // Renaming the conflicting explicit label restores both distinct
+        // physical nets and valid independent simulated readings.
+        for name in s.labels.values_mut() {
+            if name == &auto { *name = "RENAMED".into(); }
+        }
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        s.update_board_from(&mut board, Some(&prior)).unwrap();
+        assert_ne!(net_at(&board, "R1", "2"), net_at(&board, "R3", "2"));
+        assert_eq!(net_at(&board, "R3", "2"), net_at(&board, "R4", "1"));
+        assert_eq!(board.tracks, before.tracks);
+        assert_eq!(board.vias, before.vias);
+        assert!(s.matches_board(&board));
+        let report = sim::test(&s, &BTreeSet::new()).unwrap();
+        assert!((report.volts[&auto] - 9.).abs() < 1e-3);
+        assert!((report.volts["RENAMED"] - 3.).abs() < 1e-3);
     }
 
     #[test]

@@ -160,12 +160,15 @@ pub fn test(schematic: &Schematic, pressed: &BTreeSet<String>) -> Result<Report,
     if let Some(issue) = schematic
         .erc()
         .into_iter()
-        .find(|i| i.rule == Rule::ShortedOutputs)
+        .find(|i| matches!(i.rule, Rule::ShortedOutputs | Rule::ConflictingNetNames))
     {
-        return Err(format!(
-            "{}. Two supplies wired straight together fight each other, so the test can't run.",
-            issue.detail
-        ));
+        return Err(match issue.rule {
+            Rule::ShortedOutputs => format!(
+                "{}. Two supplies wired straight together fight each other, so the test can't run.",
+                issue.detail
+            ),
+            _ => format!("{} Resolve conflicting net names before testing.", issue.detail),
+        });
     }
     let (circuit, ground, pins) = build(schematic, pressed)?;
     let solution = solve(&circuit, ground)?;
