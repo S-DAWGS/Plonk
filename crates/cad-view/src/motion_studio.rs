@@ -105,11 +105,23 @@ impl MotionStudio {
         kernel: &OcctKernel,
     ) {
         ui.heading("Motion Studio");
-        study.joints.retain(|(id, _)| doc.index_of(*id).is_some());
         let name = |id: BodyId| doc.body_info(id).name;
+        // A deleted part can return with Undo. Keep its saved joint intact,
+        // but never run a sweep or playback against a missing body.
+        if self.chosen.is_some_and(|id| doc.index_of(id).is_none()) {
+            self.chosen = None;
+            self.playing = false;
+            self.last_clock = None;
+            self.sweep = None;
+            self.now = None;
+        }
 
         // Joints in the scene; click one to work on it.
         for (id, joint) in study.joints.clone() {
+            if doc.index_of(id).is_none() {
+                ui.weak(format!("{} · part deleted (Undo to restore)", name(id)));
+                continue;
+            }
             ui.horizontal(|ui| {
                 let kind = match joint {
                     Joint::Hinge { .. } => "hinge",
@@ -143,7 +155,7 @@ impl MotionStudio {
         }
 
         // Adding a joint to the selected body.
-        match selected.filter(|id| study.joint(*id).is_none()) {
+        match selected.filter(|id| doc.index_of(*id).is_some() && study.joint(*id).is_none()) {
             Some(id) => {
                 let body = &doc.bodies()[doc.index_of(id).expect("selected body exists")];
                 ui.horizontal(|ui| {
@@ -608,6 +620,59 @@ mod tests {
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| studio.ui(ui, doc, study, studio.chosen, kernel));
         });
+    }
+
+    #[test]
+    fn deleted_joint_part_preserves_study_until_undo() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [2.; 3]).unwrap(),
+            Body::new([12., -5., -5.], [2., 12., 12.]).unwrap(),
+        ]);
+        let id = doc.id_at(0).unwrap();
+        let joint = Joint::Slider { direction: [1., 0., 0.], from: 0., to: 20. };
+        let mut study = Study::default();
+        study.joints.push((id, joint));
+        let original = study.encode();
+        doc.set_study(original.clone());
+        let mut studio = MotionStudio { open: true, chosen: Some(id), ..MotionStudio::default() };
+        draw_studio(&mut studio, &doc, &mut study, &kernel);
+        assert!(studio.sweep.is_some());
+        studio.playing = true;
+        assert!(doc.delete(id));
+        draw_studio(&mut studio, &doc, &mut study, &kernel);
+        doc.change_study(study.encode());
+        assert_eq!(doc.study(), original, "render must not silently delete a joint");
+        assert_eq!(doc.history_depth(), 1, "only the body delete is an edit");
+        assert!(studio.chosen.is_none());
+        assert!(!studio.animating());
+        assert!(studio.sweep.is_none());
+        assert!(studio.now.is_none());
+        assert!(doc.undo());
+        study = Study::decode(doc.study(), |n| doc.body_numbered(n)).unwrap();
+        studio.chosen = Some(id);
+        draw_studio(&mut studio, &doc, &mut study, &kernel);
+        assert_eq!(study.joints, vec![(id, joint)]);
+        assert!(studio.sweep.is_some());
+        assert_eq!(doc.history_depth(), 0);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(Study::decode(reopened.study(), |n| reopened.body_numbered(n)).unwrap().joints, study.joints);
+        assert!(doc.redo());
+        study = Study::decode(doc.study(), |n| doc.body_numbered(n)).unwrap();
+        draw_studio(&mut studio, &doc, &mut study, &kernel);
+        assert!(study.joints.is_empty());
+        assert_eq!(study.encode(), original);
+        assert!(studio.chosen.is_none());
+        assert_eq!(doc.history_depth(), 1);
+        // Existing file format omits references to deleted parts on save.
+        // Reopening must not revive them using a different body position.
+        bytes.clear();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert!(reopened.study().is_empty());
+        assert_eq!(reopened.bodies().len(), 1);
     }
 
     #[test]

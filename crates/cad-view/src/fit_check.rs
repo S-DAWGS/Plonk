@@ -353,7 +353,10 @@ impl FitCheckPanel {
             }
             ui.label(describe(&self.second));
         });
-        if let (Some(a), Some(b)) = (self.first, self.second) {
+        if let (Some(a), Some(b)) = (
+            self.first.filter(|feature| doc.index_of(feature.body).is_some()),
+            self.second.filter(|feature| doc.index_of(feature.body).is_some()),
+        ) {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut self.name);
@@ -370,10 +373,9 @@ impl FitCheckPanel {
             }
         }
 
-        // Saved checks.
-        study
-            .fits
-            .retain(|f| f.features.iter().all(|r| doc.index_of(r.body).is_some()));
+        // Preserve checks whose parts were deleted until Undo can restore
+        // them. Refresh reports missing parts as unavailable; rendering the
+        // panel must never rewrite the saved study or create a history edit.
         self.refresh(doc, study, kernel);
         let mut remove = None;
         for (index, fit) in study.fits.iter_mut().enumerate() {
@@ -730,6 +732,66 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
 mod measured_tests {
     use super::*;
     use cad_model::Tessellator;
+
+    #[test]
+    fn deleted_fit_part_preserves_study_until_undo() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![
+            cad_model::Body::new([0.; 3], [10.; 3]).unwrap(),
+            cad_model::Body::new([12., 0., 0.], [10.; 3]).unwrap(),
+        ]);
+        let a = doc.id_at(0).unwrap();
+        let b = doc.id_at(1).unwrap();
+        let mut fit = FitCheck::new("Saved measured fit",
+            FeatureRef { body: a, point: [10., 5., 5.] },
+            FeatureRef { body: b, point: [12., 5., 5.] });
+        fit.measured_gap = Some(0.23);
+        let mut study = Study::default();
+        study.fits.push(fit.clone());
+        let original = study.encode();
+        doc.set_study(original.clone());
+        let ctx = egui::Context::default();
+        let mut panel = FitCheckPanel::default();
+        let frame = |panel: &mut FitCheckPanel, doc: &mut Document, study: &mut Study| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.ui(
+                    ui, doc, study, None, &kernel, Allowance::default(), "PETG"));
+            });
+            // Same settled-UI commit path as main.
+            doc.change_study(study.encode());
+        };
+        frame(&mut panel, &mut doc, &mut study);
+        assert!(panel.reports[0].2.is_ok());
+        assert!(doc.delete(b));
+        frame(&mut panel, &mut doc, &mut study);
+        assert_eq!(doc.study(), original, "render must not silently delete a fit");
+        assert_eq!(doc.history_depth(), 1, "only the body delete is an edit");
+        assert!(panel.reports[0].2.is_err());
+        assert!(panel.current_report_record(0, &fit, &doc, &kernel, Allowance::default(), "PETG").is_none());
+        assert!(doc.undo());
+        study = Study::decode(doc.study(), |n| doc.body_numbered(n)).unwrap();
+        frame(&mut panel, &mut doc, &mut study);
+        assert_eq!(study.fits, vec![fit]);
+        assert!(panel.reports[0].2.is_ok());
+        assert_eq!(doc.history_depth(), 0);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(Study::decode(reopened.study(), |n| reopened.body_numbered(n)).unwrap().fits, study.fits);
+        assert!(doc.redo());
+        study = Study::decode(doc.study(), |n| doc.body_numbered(n)).unwrap();
+        frame(&mut panel, &mut doc, &mut study);
+        assert_eq!(doc.study(), original);
+        assert!(study.fits.is_empty());
+        assert_eq!(doc.history_depth(), 1);
+        // Existing file format omits references to deleted parts on save.
+        // Reopening must not revive them using a different body position.
+        bytes.clear();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert!(reopened.study().is_empty());
+        assert_eq!(reopened.bodies().len(), 1);
+    }
 
     #[test]
     fn invalid_fit_coupon_leaves_document_untouched_and_valid_coupon_is_one_step() {
