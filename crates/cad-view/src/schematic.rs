@@ -1530,8 +1530,16 @@ impl Editor {
                     }
                 }
                 Tool::Label if response.clicked() && !self.label.trim().is_empty() => {
-                    self.checkpoint();
-                    self.design.labels.insert(at, self.label.trim().into());
+                    if self.design.unjoined_crossing_at(at) {
+                        self.status = "Add a junction at the crossing before labeling it.".into();
+                    } else {
+                        let label = self.label.trim().to_owned();
+                        if self.design.labels.get(&at) != Some(&label) {
+                            self.checkpoint();
+                            self.design.labels.insert(at, label);
+                        }
+                        self.status.clear();
+                    }
                 }
                 Tool::Junction if response.clicked() => {
                     self.checkpoint();
@@ -2277,6 +2285,44 @@ mod tests {
             }],
         );
         assert_eq!(editor.tool, Tool::Inspect);
+    }
+
+    #[test]
+    fn labeling_an_unjoined_crossing_requires_an_explicit_undoable_junction() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { tool: Tool::Label, label: "SUPPLY".into(), ..Editor::default() };
+        editor.design.wire([-10, 0], [10, 0]);
+        editor.design.wire([0, -10], [0, 10]);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, Vec::new());
+        assert_ne!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("junction"));
+        editor.tool = Tool::Junction;
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        assert!(editor.design.crossings().is_empty());
+        assert!(editor.design.connection_dots().contains(&[0, 0]));
+        editor.tool = Tool::Label;
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design.labels.get(&[0, 0]).map(String::as_str), Some("SUPPLY"));
+        assert_eq!(editor.undo.len(), 2);
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.undo.len(), 2, "reapplying an unchanged label is a no-op");
+        editor.undo();
+        assert!(editor.design.labels.is_empty());
+        assert_eq!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        editor.undo();
+        assert_eq!(editor.design, before);
+        assert!(!editor.dirty());
+        editor.redo();
+        editor.redo();
+        assert!(editor.design.labels.contains_key(&[0, 0]));
     }
 
     #[test]
