@@ -11,6 +11,28 @@ fn recovery_copy_age(at: std::time::Instant) -> String {
     }
 }
 
+/// A clipboard record of the picked points, not the changing hover preview.
+fn measurement_record(first: Option<Point>, second: Option<Point>) -> Option<String> {
+    let (a, b) = (first?, second?);
+    let length = distance(a, b);
+    let delta = [0, 1, 2].map(|k| (b[k] - a[k]).abs());
+    if !length.is_finite()
+        || !delta.iter().all(|v| v.is_finite())
+        || !a.iter().chain(&b).all(|&v| round(v).is_finite())
+    {
+        return None;
+    }
+    Some(format!(
+        "Distance: {} mm\nΔX: {} mm\nΔY: {} mm\nΔZ: {} mm\nFrom: {} mm\nTo: {} mm",
+        millimetres(length),
+        millimetres(delta[0]),
+        millimetres(delta[1]),
+        millimetres(delta[2]),
+        format_point(a),
+        format_point(b),
+    ))
+}
+
 impl Modeling {
     /// The extrusion's operation picker, and for Join, Cut or Intersect the body
     /// it works on. The preview and Apply below the tool cover the result.
@@ -927,6 +949,11 @@ impl Modeling {
                         ui.label("Click the first point");
                     }
                 }
+                if let Some(record) = measurement_record(*first, *second) {
+                    if ui.button("Copy measurement").clicked() {
+                        ui.output_mut(|output| output.copied_text = record);
+                    }
+                }
                 if first.is_some() && ui.button("Clear").clicked() {
                     *first = None;
                     *second = None;
@@ -1079,3 +1106,96 @@ impl Modeling {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(
+        ctx: &egui::Context,
+        model: &mut Modeling,
+        doc: &mut Document,
+        kernel: &OcctKernel,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO, egui::vec2(800., 600.),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    model.controls(ui, doc, kernel);
+                });
+            },
+        )
+    }
+
+    fn copy_button(output: &egui::FullOutput) -> Option<Pos2> {
+        fn find(shape: &egui::Shape) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Copy measurement" => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| find(&s.shape))
+    }
+
+    #[test]
+    fn copy_measurement_requires_two_picked_points_and_explicit_click() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let original = doc.bodies().to_vec();
+        let kernel = OcctKernel::default();
+        let mut model = Modeling::default();
+        let a = [10., 2.123456, -5.];
+        let b = [7., 6.123456, -5.];
+        model.tool = Tool::Measure { first: Some(a), second: None };
+        model.measure_hover = Some((b, None));
+        for time in [0., 0.02] {
+            let output = frame(&ctx, &mut model, &mut doc, &kernel, time, vec![]);
+            assert!(copy_button(&output).is_none(), "hover measurement cannot be copied");
+            assert!(output.platform_output.copied_text.is_empty());
+        }
+        model.tool = Tool::Measure { first: Some(a), second: Some(b) };
+        // A later hover position must not change the copied committed measurement.
+        model.measure_hover = Some(([100.; 3], None));
+        let output = frame(&ctx, &mut model, &mut doc, &kernel, 0.04, vec![]);
+        let pos = copy_button(&output).expect("copy button after commitment");
+        assert!(output.platform_output.copied_text.is_empty());
+        let press = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let down = frame(&ctx, &mut model, &mut doc, &kernel, 0.06,
+                         vec![egui::Event::PointerMoved(pos), press(true)]);
+        assert!(down.platform_output.copied_text.is_empty());
+        let up = frame(&ctx, &mut model, &mut doc, &kernel, 0.08, vec![press(false)]);
+        assert_eq!(
+            up.platform_output.copied_text,
+            "Distance: 5 mm\nΔX: 3 mm\nΔY: 4 mm\nΔZ: 0 mm\nFrom: (10, 2.123456, -5) mm\nTo: (7, 6.123456, -5) mm"
+        );
+        assert!(frame(&ctx, &mut model, &mut doc, &kernel, 0.1, vec![]).platform_output.copied_text.is_empty());
+        assert_eq!(doc.bodies(), original);
+        assert!(!doc.undo());
+    }
+
+    #[test]
+    fn measurement_record_rejects_nonfinite_unrepresentable_or_missing_values() {
+        assert!(measurement_record(None, Some([0.; 3])).is_none());
+        assert!(measurement_record(Some([0.; 3]), None).is_none());
+        assert!(measurement_record(Some([0.; 3]), Some([f64::NAN; 3])).is_none());
+        assert!(measurement_record(Some([f64::MAX; 3]), Some([f64::MAX; 3])).is_none());
+        assert!(measurement_record(Some([1e200; 3]), Some([0.; 3])).is_none());
+        assert_eq!(
+            measurement_record(Some([0.; 3]), Some([0.1234567, 0., 0.])).unwrap(),
+            "Distance: 0.123 mm\nΔX: 0.123 mm\nΔY: 0 mm\nΔZ: 0 mm\nFrom: (0, 0, 0) mm\nTo: (0.123457, 0, 0) mm"
+        );
+    }
+}
