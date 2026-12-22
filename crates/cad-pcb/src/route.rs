@@ -702,6 +702,25 @@ pub fn ratsnest(pcb: &Pcb) -> Vec<Airwire> {
     validate(pcb).map_or_else(|_| Vec::new(), |()| mst(&items(pcb)))
 }
 
+/// A physical drill crosses the entire board, independent of its copper net.
+fn drills(pcb: &Pcb) -> impl Iterator<Item = (Xy, f64, String)> + '_ {
+    pcb.footprints
+        .iter()
+        .flat_map(|f| {
+            f.pads.iter().filter_map(move |p| {
+                let drill = p.drill?;
+                Some((f.pad_position(p), drill, format!("{} pad {}", f.reference, p.number)))
+            })
+        })
+        .chain(pcb.vias.iter().enumerate().map(|(i, v)| {
+            (v.at, v.drill, format!("via {}", i + 1))
+        }))
+}
+
+fn drills_overlap(a: Xy, a_diameter: f64, b: Xy, b_diameter: f64) -> bool {
+    distance(a, b) + EPS < (a_diameter + b_diameter) * 0.5
+}
+
 pub fn drc(pcb: &Pcb) -> Vec<Issue> {
     let region = match Region::new(pcb) {
         Ok(region) => region,
@@ -739,6 +758,22 @@ pub fn drc(pcb: &Pcb) -> Vec<Issue> {
                 side: None,
                 detail: "Via diameter, drill, or annular ring is below the routing rules".into(),
             });
+        }
+    }
+    // Copper on the same net is allowed to overlap, but physical drill hits
+    // cannot overlap merely because they share a net. Check imported boards
+    // and moved footprints too, not only holes created by the via tool.
+    let holes: Vec<_> = drills(pcb).collect();
+    for (i, (a, a_diameter, a_name)) in holes.iter().enumerate() {
+        for (b, b_diameter, b_name) in &holes[..i] {
+            if drills_overlap(*a, *a_diameter, *b, *b_diameter) {
+                result.push(Issue {
+                    rule: Rule::Geometry,
+                    at: mid(*a, *b),
+                    side: None,
+                    detail: format!("Overlapping drill holes: {a_name} and {b_name}"),
+                });
+            }
         }
     }
     for (i, a) in region.copper.iter().enumerate() {
@@ -856,17 +891,7 @@ pub fn via(pcb: &Pcb, net: NetId, at: Xy) -> Result<Via, String> {
     if !region.clear(&disk(at, diameter / 2.), net, 3) {
         return Err("Via violates clearance on at least one layer.".into());
     }
-    if pcb
-        .vias
-        .iter()
-        .any(|v| distance(v.at, at) < (v.drill + drill) / 2.)
-        || pcb.footprints.iter().any(|f| {
-            f.pads.iter().any(|p| {
-                p.drill
-                    .is_some_and(|d| distance(f.pad_position(p), at) < (d + drill) / 2.)
-            })
-        })
-    {
+    if drills(pcb).any(|(other, diameter, _)| drills_overlap(at, drill, other, diameter)) {
         return Err("Via drill overlaps an existing hole.".into());
     }
     Ok(Via {
@@ -1083,6 +1108,53 @@ mod tests {
         assert!(drc(&board)
             .iter()
             .any(|i| i.rule == Rule::Clearance && i.detail.contains("0.100")));
+    }
+
+    #[test]
+    fn fabrication_geometry_rejects_overlapping_drills_even_on_one_net() {
+        let mut board = Pcb::rectangle(20., 20.);
+        let net = board.net("GND");
+        let mut first = terminal("J1", [10., 10.], Side::Top, net);
+        first.pads[0].kind = PadKind::ThroughHole;
+        first.pads[0].drill = Some(0.5);
+        let mut second = first.clone();
+        second.reference = "J2".into();
+        second.side = Side::Bottom;
+        second.at = [10.3, 10.];
+
+        let issue = |board: &Pcb| {
+            let issues = drc(board);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].rule, Rule::Geometry);
+            assert_eq!(issues[0].side, None);
+            assert!(issues[0].detail.contains("Overlapping drill holes"));
+            let error = crate::fab::files(board, &BTreeMap::new()).unwrap_err();
+            assert!(error.contains("Overlapping drill holes"), "{error}");
+        };
+
+        // Two pads on the same net can share copper, but not physical drills.
+        board.footprints.extend([first, second]);
+        issue(&board);
+        board.footprints[1].at = [10.7, 10.];
+        assert!(drc(&board).is_empty());
+        assert!(crate::fab::files(&board, &BTreeMap::new()).is_ok());
+
+        // A via accidentally left under a moved plated pad.
+        board.footprints.pop();
+        let v = Via { at: [10.2, 10.], diameter: 0.6, drill: 0.3, net };
+        assert!(via(&board, net, v.at).is_err());
+        board.vias.push(v);
+        issue(&board);
+        board.vias[0].at = [10.6, 10.];
+        assert!(drc(&board).is_empty());
+
+        // Imported overlapping vias are checked, even without footprints.
+        board.footprints.clear();
+        board.vias.push(Via { at: [10.7, 10.], ..v });
+        issue(&board);
+        board.vias[1].at = [11., 10.];
+        assert!(drc(&board).is_empty());
+        assert!(crate::fab::files(&board, &BTreeMap::new()).is_ok());
     }
 
     #[test]
