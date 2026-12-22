@@ -2694,7 +2694,7 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
         for fast in [true, false] {
             let (shown, translation) = model.viewport_preview(&doc, &kernel, fast);
             assert_eq!(translation.is_some(), fast);
-            let shared = model.move_depth_view(view, &shown, translation, &kernel);
+            let shared = model.move_depth_view(view, &doc, &shown, translation, &kernel);
             let moved = Modeling::move_mesh_view(id, shared, translation);
             let stationary = Modeling::move_mesh_view(still, shared, translation);
             assert_eq!(shared.ray([0.2, -0.1]), view.ray([0.2, -0.1]));
@@ -2749,7 +2749,7 @@ fn long_move_depth_contains_actual_extrusion_beyond_the_base_recipe() {
                 let (shown, translation) = model.viewport_preview(&doc, &kernel, fast);
                 assert_eq!(translation.is_some(), fast);
                 let cached = kernel.cached_shapes();
-                let shared = model.move_depth_view(view, &shown, translation, &kernel);
+                let shared = model.move_depth_view(view, &doc, &shown, translation, &kernel);
                 assert_eq!(kernel.cached_shapes(), cached, "depth calculation must reuse existing evaluated geometry");
                 let preview = Modeling::move_mesh_view(id, shared, translation);
                 for point in &evaluated.mesh.mesh.vertices {
@@ -2815,5 +2815,85 @@ fn moving_or_turning_one_board_piece_takes_the_whole_board_along() {
     assert!(doc.undo() && doc.undo());
     for (low, after) in before.iter().zip(lows(&doc)) {
         assert!((0..3).all(|i| (after[i] - low[i]).abs() < 1e-6));
+    }
+}
+
+#[test]
+fn long_move_depth_contains_all_visible_board_pieces() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::from_bodies(vec![Body::new([0., 35., 0.], [3.; 3]).unwrap()]);
+        let still = doc.id_at(0).unwrap();
+        let mut pcb = cad_pcb::Pcb::rectangle(40., 30.);
+        pcb.footprints.push(cad_pcb::library::part("R_0805", "R1", [10., 10.], 0.).unwrap());
+        pcb.footprints.push(cad_pcb::library::part("LED_0805", "D1", [25., 15.], 0.).unwrap());
+        crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
+        let pieces = crate::board::pieces(&doc);
+        assert_eq!(pieces.len(), 3);
+        let resistor = pieces[1].0;
+        let hidden = pieces[2].0;
+        let mut info = doc.body_info(hidden);
+        info.visible = false;
+        doc.set_body_info(hidden, info);
+        let initial = doc.bodies().to_vec();
+        let depth = doc.history_depth();
+        // Both sides of the board are in frame before a long move down
+        // the side-view depth axis.
+        for (perspective, yaw, x) in [
+            (false, std::f32::consts::FRAC_PI_2, 400.),
+            (false, std::f32::consts::FRAC_PI_2, -400.),
+            (true, std::f32::consts::FRAC_PI_2, 400.),
+        ] {
+            let camera = Camera {
+                pitch: 0., yaw, perspective, focus: Some(([0.; 3], 40.)), ..Camera::default()
+            };
+            let view = View::new(doc.bodies(), &camera, 1.);
+            let offset = [x, 0., 0.];
+            let mut model = Modeling::default();
+            model.tool = Tool::Move { id: resistor, offset };
+            model.grip_drag = Some(GripDrag::Arrow {
+                axis: 0, anchor: [0.; 2], per_mm: [0.125, 0.], start: 0.,
+            });
+            for fast in [true, false] {
+                let (mut shown, translation) = model.viewport_preview(&doc, &kernel, fast);
+                assert!(translation.is_none(), "board move always previews exact recipes");
+                shown.retain(|(id, _)| doc.is_body_shown(*id));
+                assert!(!shown.iter().any(|(id, _)| *id == hidden));
+                let geometry: Vec<_> = shown.iter().map(|(id, body)| (*id, kernel.evaluate(body))).collect();
+                let cached = kernel.cached_shapes();
+                let shared = model.move_depth_view(view, &doc, &shown, translation, &kernel);
+                assert_eq!(kernel.cached_shapes(), cached, "use same cached geometry as rendering");
+                assert_eq!(shared.ray([0.2, -0.1]), view.ray([0.2, -0.1]));
+                // An unrelated displayed recipe is not evaluated or included
+                // in the Move range, even when its bounds are far away.
+                let mut unrelated = shown.clone();
+                unrelated.iter_mut().find(|(id, _)| *id == still).unwrap().1 =
+                    Body::new([900., 0., 0.], [5.; 3]).unwrap();
+                let unaffected = model.move_depth_view(view, &doc, &unrelated, translation, &kernel);
+                assert_eq!(kernel.cached_shapes(), cached);
+                assert_eq!(unaffected.uniform().depth, shared.uniform().depth);
+                // A hidden substrate is absent from the rendered list, so
+                // only the visible resistor should extend the range.
+                let mut resistor_only = shown.clone();
+                resistor_only.retain(|(id, _)| *id != pieces[0].0);
+                let selected = geometry.iter().find(|(id, _)| *id == resistor).unwrap().1.as_ref().as_ref().unwrap();
+                let expected = view.including_depth_bounds(selected.facts.lower, selected.facts.upper);
+                let actual = model.move_depth_view(view, &doc, &resistor_only, translation, &kernel);
+                assert_eq!(actual.uniform().depth, expected.uniform().depth);
+                for (id, evaluated) in &geometry {
+                    let result = evaluated.as_ref().as_ref().unwrap();
+                    assert!(result.facts.valid);
+                    for point in &result.mesh.mesh.vertices {
+                        let original = if *id == still { *point } else { [point[0] - x, point[1], point[2]] };
+                        assert!((0. ..1.).contains(&view.project(original)[2]));
+                        let clip = shared.project(*point);
+                        assert_eq!(clip[..2], view.project(*point)[..2]);
+                        assert!((0. ..1.).contains(&clip[2]), "{engine:?} perspective={perspective} fast={fast} body={id:?}, vertex {point:?}, projected depth {}", clip[2]);
+                    }
+                }
+            }
+        }
+        assert_eq!(doc.bodies(), initial);
+        assert_eq!(doc.history_depth(), depth);
     }
 }

@@ -1548,6 +1548,7 @@ impl Modeling {
     pub fn move_depth_view(
         &self,
         view: View,
+        doc: &Document,
         shown: &[(BodyId, Body)],
         translation: Option<(BodyId, Point)>,
         kernel: &OcctKernel,
@@ -1558,26 +1559,30 @@ impl Modeling {
         if offset == [0.; 3] {
             return view;
         }
-        let Some((_, body)) = shown.iter().find(|(body, _)| *body == id) else {
-            return view;
-        };
-        // Recipe bounds can omit material grown by an Extrude, Push, or
-        // OffsetFace. Use the same evaluated geometry as the visible solid;
-        // a rigid cached drag reuses the original recipe's cache entry.
-        let evaluated = kernel.evaluate(body);
-        let (low, high) = match evaluated.as_ref() {
-            Ok(result) => (result.facts.lower, result.facts.upper),
-            // Preserve framing of the analytic stand-in if evaluation fails.
-            Err(_) => body.bounds(),
-        };
-        match translation {
-            Some((moved, shift)) if moved == id => view.including_depth_bounds(
-                std::array::from_fn(|i| low[i] + shift[i]),
-                std::array::from_fn(|i| high[i] + shift[i]),
-            ),
-            // The exact preview is already in its translated position.
-            _ => view.including_depth_bounds(low, high),
-        }
+        // Moving a board piece also moves the substrate and its siblings.
+        // Extend depth for all their shown geometry, not only the picked
+        // component. The hidden parts have already been removed from shown.
+        let board = crate::board::is_board_piece(doc, id);
+        shown.iter()
+            .filter(|(other, _)| *other == id || board && crate::board::is_board_piece(doc, *other))
+            .fold(view, |view, (other, body)| {
+                // Recipe bounds can omit material grown by an Extrude, Push,
+                // or OffsetFace. Use the same cached evaluated geometry as
+                // the rendered body, or the analytic stand-in on failure.
+                let evaluated = kernel.evaluate(body);
+                let (low, high) = match evaluated.as_ref() {
+                    Ok(result) => (result.facts.lower, result.facts.upper),
+                    Err(_) => body.bounds(),
+                };
+                match translation {
+                    Some((moved, shift)) if moved == *other => view.including_depth_bounds(
+                        std::array::from_fn(|i| low[i] + shift[i]),
+                        std::array::from_fn(|i| high[i] + shift[i]),
+                    ),
+                    // Exact previews are already in their translated positions.
+                    _ => view.including_depth_bounds(low, high),
+                }
+            })
     }
 
     pub fn move_mesh_view(body: BodyId, view: View, translation: Option<(BodyId, Point)>) -> View {
