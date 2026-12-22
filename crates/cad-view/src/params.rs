@@ -275,6 +275,21 @@ impl Params {
                 _ => p.other.push(line.clone()),
             }
         }
+        // Older saved GRIDHAUS cells did not have stack ports. Supply the
+        // default control in the in-memory parameter view only; opening or
+        // reading the scene neither edits its geometry nor creates history.
+        if crate::gridhaus::is_gridhaus(doc) {
+            if p.value("stack_ports").is_none() {
+                p.values.push(("stack_ports".into(), 0.));
+            }
+            if p.ui_param("stack_ports").is_none() {
+                p.ui.push(UiParam {
+                    name: "stack_ports".into(), min: 0., max: 1., step: 1., unit: Unit::Count, default: 0.,
+                    label: "Stack magnet ports".into(),
+                    help: "Blind top and bottom sockets, 6.3 mm diameter and 4.2 mm deep".into(),
+                });
+            }
+        }
         p
     }
 
@@ -638,6 +653,14 @@ impl Panel {
         let mut submit = false;
         ui.add_enabled_ui(!self.template_busy(), |ui| {
             for item in &params.ui {
+                if item.name == "stack_ports" {
+                    let mut enabled = draft.ui_value("stack_ports").unwrap_or(0.) == 1.;
+                    if ui.checkbox(&mut enabled, &item.label).on_hover_text(&item.help).changed() {
+                        draft.set_ui("stack_ports", if enabled { 1. } else { 0. });
+                        submit = true;
+                    }
+                    continue;
+                }
                 ui.label(&item.label).on_hover_text(&item.help);
                 if item.name == "pull" {
                     let mut value = draft.ui_value("pull").unwrap_or(0.) as usize;
@@ -937,6 +960,96 @@ mod tests {
         let long_sum = format!("{}1", "1+".repeat(MAX_EXPRESSION_TOKENS));
         assert_eq!(eval(&long_sum, &[]), None);
         assert_eq!(eval("2 + (3 * -(4 - 5))", &[]), Some(5.));
+    }
+
+    #[test]
+    fn legacy_gridhaus_stack_checkbox_builds_same_geometry_as_sync_and_is_one_undo() {
+        use std::time::{Duration, Instant};
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = crate::gridhaus::template();
+            let raw_params: Vec<_> = doc.params().iter().filter(|line| !line.contains("stack_ports")).cloned().collect();
+            doc.set_params(raw_params.clone());
+            let extra = doc.add_all(vec![Body::new([150., 0., 0.], [2.; 3]).unwrap()])[0];
+            let mut info = doc.body_info(extra);
+            info.name = "GRIDHAUS drawer prototype".into();
+            info.visible = false;
+            doc.set_body_info(extra, info.clone());
+            let old = doc.bodies().to_vec();
+            let ids: Vec<_> = doc.ids().collect();
+            let old_anim = doc.animation().clone();
+            let history = doc.history_depth();
+            let current = Params::read(&doc);
+            assert_eq!(current.ui_value("stack_ports"), Some(0.));
+            assert_eq!(doc.params(), raw_params);
+            assert_eq!(doc.history_depth(), history);
+            assert_eq!(doc.bodies(), old);
+            let mut bytes = Vec::new();
+            cad_io::encode(&doc, &mut bytes).unwrap();
+            let mut sync = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(sync.params(), raw_params);
+            let mut desired = Params::read(&sync);
+            desired.set_ui("stack_ports", 1.);
+            desired.commit(&mut sync, &kernel, "Stack ports").unwrap();
+            let mut cache = crate::template_meshes::TemplateMeshes::default();
+            cache.install(old.iter().map(|body| {
+                let exact = kernel.evaluate(body);
+                (body.clone(), (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone())
+            }).collect());
+            let ctx = egui::Context::default();
+            let mut panel = Panel::default();
+            let frame = |panel: &mut Panel, doc: &Document, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.gridhaus_ui(ui, doc, &kernel, &Params::read(doc), &cache)).inner);
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Stack magnet ports" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let output = frame(&mut panel, &doc, vec![]);
+            let pos = output.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut panel, &doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(&mut panel, &doc, vec![press(false)]);
+            assert!(panel.template_busy());
+            assert_eq!(doc.bodies(), old);
+            assert_eq!(doc.params(), raw_params);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let prepared = loop {
+                let (prepared, error) = panel.poll_template(&mut doc);
+                assert!(error.is_none(), "{error:?}");
+                if let Some(prepared) = prepared { break prepared; }
+                assert!(Instant::now() < deadline, "worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(prepared.len(), 1, "only carcass changes");
+            assert_eq!(prepared[0].0, doc.bodies()[0]);
+            assert!(!panel.template_busy());
+            assert_eq!(doc.bodies(), sync.bodies());
+            assert_eq!(doc.params(), sync.params());
+            assert_eq!(doc.animation(), &old_anim);
+            assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+            assert_eq!(doc.body_info(extra), info);
+            assert_eq!(doc.bodies()[1..], old[1..]);
+            assert_eq!(doc.history_depth(), history + 1);
+            let changed = doc.bodies().to_vec();
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), old);
+            assert_eq!(doc.params(), raw_params);
+            assert_eq!(Params::read(&doc).ui_value("stack_ports"), Some(0.));
+            assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+            assert_eq!(doc.body_info(extra), info);
+            assert!(doc.redo());
+            assert_eq!(doc.bodies(), changed);
+            assert_eq!(Params::read(&doc).ui_value("stack_ports"), Some(1.));
+            let mut bytes = Vec::new();
+            cad_io::encode(&doc, &mut bytes).unwrap();
+            let roundtrip = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(roundtrip.bodies(), doc.bodies());
+            assert_eq!(roundtrip.params(), doc.params());
+        }
     }
 
     #[test]

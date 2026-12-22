@@ -124,6 +124,8 @@ pub struct Sizes {
     /// 0 scoop, 1 bar, 2 none.
     pub pull: usize,
     pub open: f64,
+    /// Matching blind ports on the top and bottom for stacked cells.
+    pub stack_ports: bool,
 }
 
 pub fn is_gridhaus(doc: &Document) -> bool {
@@ -148,6 +150,7 @@ pub fn parts(s: Sizes) -> Vec<Part> {
         count,
         pull,
         open,
+        stack_ports,
     } = s;
     let slot = (h - 12.) / count as f64;
     let mut carcass = xz([0., 0., 0.], w, h, 3., d);
@@ -195,6 +198,19 @@ pub fn parts(s: Sizes) -> Vec<Part> {
                     BooleanOp::Subtract,
                     circle([x, y, z], normal, 3.15, 4.3),
                 );
+            }
+        }
+    }
+    // Optional top/bottom ports share the existing diameter, depth and
+    // front/back pitch. One column per 120 mm cell, centered away from
+    // side walls and rails; 4.2 mm blind cuts leave 1.8 mm of the 6 mm wall.
+    if stack_ports {
+        for column in 0..(w / 120.).round() as usize {
+            let x = column as f64 * 120. + 60.;
+            for y in [24., d - 24.] {
+                for (z, normal) in [(-0.1, [0., 0., 1.]), (h + 0.1, [0., 0., -1.])] {
+                    carcass = combine(carcass, BooleanOp::Subtract, circle([x, y, z], normal, 3.15, 4.3));
+                }
             }
         }
     }
@@ -322,6 +338,7 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
             .value(name)
             .ok_or_else(|| format!("Missing GRIDHAUS parameter {name}"))
     };
+    let stack_ports = params.value("stack_ports").unwrap_or(0.);
     let s = Sizes {
         w: value("width")?,
         h: value("height")?,
@@ -329,6 +346,7 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
         count: value("drawers")? as usize,
         pull: value("pull")? as usize,
         open: value("open")?,
+        stack_ports: stack_ports == 1.,
     };
     if ![120., 240., 360., 480.].contains(&s.w)
         || ![80., 160., 240.].contains(&s.h)
@@ -338,6 +356,7 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
         || params.value("pull") != Some(s.pull as f64)
         || s.pull > 2
         || !(0. ..=1.).contains(&s.open)
+        || ![0., 1.].contains(&stack_ports)
     {
         return Err("GRIDHAUS sizes are outside the supported range".into());
     }
@@ -487,6 +506,7 @@ pub fn template() -> Document {
         count: 1,
         pull: 0,
         open: 0.,
+        stack_ports: false,
     });
     let mut doc = Document::from_bodies(p.iter().map(|(_, body, _)| body.clone()).collect());
     let ids: Vec<_> = doc.ids().collect();
@@ -502,12 +522,14 @@ pub fn template() -> Document {
         "template | GRIDHAUS drawer cell | Modular PETG cell with sliding drawers. Click a drawer or use Open all to preview its slide.".into(),
         "value width 120".into(), "value height 80".into(), "value depth 200".into(),
         "value drawers 1".into(), "value pull 0".into(), "value open 0".into(),
+        "value stack_ports 0".into(),
         "ui width 120 480 120 mm 120 | Width | Cell width in 120 mm units".into(),
         "ui height 80 240 80 mm 80 | Height | Cell height in 80 mm units".into(),
         "ui depth 100 400 1 mm 200 | Depth | Overall carcass depth".into(),
         "ui drawers 1 3 1 x 1 | Drawer count | Number of stacked drawers".into(),
         "ui pull 0 2 1 x 0 | Pull type | 0 scoop, 1 bar, 2 none".into(),
         "ui open 0 1 0.01 x 0 | Open amount | Fraction of the 67 percent travel".into(),
+        "ui stack_ports 0 1 1 x 0 | Stack magnet ports | Blind top and bottom sockets, 6.3 mm diameter and 4.2 mm deep".into(),
         MARKER.into(),
     ]);
     doc
@@ -572,6 +594,68 @@ mod tests {
     }
 
     #[test]
+    fn stack_magnet_ports_are_actual_blind_matching_top_bottom_holes() {
+        use cad_model::Surface;
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = cad_occt::OcctKernel::with_engine(engine);
+            for width in [120., 240.] {
+                let off = Sizes { w: width, h: 80., d: 200., count: 1, pull: 0, open: 0., stack_ports: false };
+                let without = parts(off);
+                let with = parts(Sizes { stack_ports: true, ..off });
+                assert_eq!(without[1], with[1], "drawer and animation must not change");
+                let old = kernel.evaluate(&without[0].1);
+                let new = kernel.evaluate(&with[0].1);
+                let old = old.as_ref().as_ref().unwrap();
+                let new = new.as_ref().as_ref().unwrap();
+                let old_doc = Document::from_bodies(vec![without[0].1.clone()]);
+                let carcass = Document::from_bodies(vec![with[0].1.clone()]);
+                let old_stl = cad_io::prepare_stl(&old_doc, &kernel).map(|(_, check)| check.triangles);
+                let old_3mf = cad_io::write_3mf(&old_doc, &kernel).map(|file| file.triangles);
+                let new_stl = cad_io::prepare_stl(&carcass, &kernel).map(|(_, check)| check.triangles);
+                let new_3mf = cad_io::write_3mf(&carcass, &kernel).map(|file| file.triangles);
+                eprintln!("{engine:?} width={width} old manifold={} edges={}/{}/{} STL={old_stl:?} 3MF={old_3mf:?}; new manifold={} edges={}/{}/{} STL={new_stl:?} 3MF={new_3mf:?}", old.mesh.manifold, old.mesh.unmatched_edges, old.mesh.overused_edges, old.mesh.collapsed_edges, new.mesh.manifold, new.mesh.unmatched_edges, new.mesh.overused_edges, new.mesh.collapsed_edges);
+                assert!(old.facts.valid && new.facts.valid);
+                // This fixture already has four collapsed tessellation seam
+                // edges in both engines. The option may not introduce more;
+                // independent checked serialization must succeed for both.
+                assert_eq!((new.mesh.manifold, new.mesh.unmatched_edges, new.mesh.overused_edges, new.mesh.collapsed_edges),
+                    (old.mesh.manifold, old.mesh.unmatched_edges, old.mesh.overused_edges, old.mesh.collapsed_edges));
+                assert!(old_stl.is_ok() && old_3mf.is_ok());
+                assert!(new_stl.is_ok() && new_3mf.is_ok(), "{engine:?} width={width} actual export failed: {new_stl:?} {new_3mf:?}");
+                assert_eq!(new.facts.lower, old.facts.lower);
+                assert_eq!(new.facts.upper, old.facts.upper);
+                let count = (width / 120.) as usize * 4;
+                let expected = count as f64 * std::f64::consts::PI * 3.15f64.powi(2) * 4.2;
+                assert!((old.facts.volume - new.facts.volume - expected).abs() < 1e-5, "{engine:?} width={width} removed={}", old.facts.volume - new.facts.volume);
+                let mut cylinders = new.facts.cylinders.iter().filter(|c| (c.radius - 3.15).abs() < 1e-6 && c.dz.abs() > 0.99).collect::<Vec<_>>();
+                assert_eq!(cylinders.len(), count);
+                for column in 0..(width / 120.) as usize {
+                    let x = column as f64 * 120. + 60.;
+                    for y in [24., 176.] {
+                        let matching = cylinders.iter().filter(|c| (c.x - x).abs() < 1e-6 && (c.y - y).abs() < 1e-6).count();
+                        assert_eq!(matching, 2);
+                        cylinders.retain(|c| (c.x - x).abs() >= 1e-6 || (c.y - y).abs() >= 1e-6);
+                    }
+                }
+                assert!(cylinders.is_empty());
+                // Measure the actual face tessellation. Each top/bottom
+                // cylindrical wall ends within the solid, not at the cavity.
+                let mesh = &new.mesh.mesh;
+                let mut bottom = 0; let mut top = 0;
+                for (face, surface) in mesh.faces.iter().enumerate() {
+                    if !matches!(surface, Surface::Cylinder { radius } if (radius - 3.15).abs() < 1e-6) { continue; }
+                    let z = mesh.triangles.iter().zip(&mesh.triangle_faces).filter(|(_, f)| f.0 == face)
+                        .flat_map(|(t, _)| t.iter().map(|&i| mesh.vertices[i][2]));
+                    let (low, high) = z.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)));
+                    if low.abs() < 1e-6 && (high - 4.2).abs() < 1e-6 { bottom += 1; }
+                    if (low - 75.8).abs() < 1e-6 && (high - 80.).abs() < 1e-6 { top += 1; }
+                }
+                assert_eq!((bottom, top), (count / 2, count / 2), "{engine:?} depth of real holes");
+            }
+        }
+    }
+
+    #[test]
     fn opening_reuses_solids_and_preserves_export_bounds() {
         let kernel = cad_occt::OcctKernel::default();
         let mut doc = template();
@@ -603,6 +687,7 @@ mod tests {
                 count: 3,
                 pull: 0,
                 open: 1.,
+                stack_ports: false,
             },
             Sizes {
                 w: 120.,
@@ -611,6 +696,7 @@ mod tests {
                 count: 3,
                 pull: 1,
                 open: 0.,
+                stack_ports: false,
             },
             Sizes {
                 w: 480.,
@@ -619,6 +705,7 @@ mod tests {
                 count: 3,
                 pull: 2,
                 open: 1.,
+                stack_ports: false,
             },
         ] {
             let assembly = parts(sizes);
