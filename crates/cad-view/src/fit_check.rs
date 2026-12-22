@@ -428,6 +428,13 @@ impl FitCheckPanel {
                         if ui.small_button("Delete").clicked() {
                             remove = Some(index);
                         }
+                        let record = self.current_report_record(index, fit, doc, kernel, allowance, material);
+                        if ui.add_enabled(record.is_some(), egui::Button::new("Copy fit report").small())
+                            .on_hover_text("Copy the current measured and modelled fit data with millimetre units")
+                            .clicked()
+                        {
+                            if let Some(record) = record { ui.output_mut(|output| output.copied_text = record); }
+                        }
                         if matches!(&report, Some(Ok(_)))
                             && ui
                                 .small_button("Make fit coupon")
@@ -461,6 +468,19 @@ impl FitCheckPanel {
         if let Some(index) = coupon_for {
             self.make_coupon(doc_mut, study, index, kernel);
         }
+    }
+
+    /// Measurements may change later in a frame than `refresh`. Copy only
+    /// an actual report for the current fit parameters, allowance, and meshes.
+    fn current_report_record(&self, index: usize, fit: &FitCheck, doc: &Document,
+        kernel: &OcctKernel, allowance: Allowance, material: &str) -> Option<String> {
+        let (previous, Some(identities), Ok(report)) = self.reports.get(index)? else { return None; };
+        if previous != fit || self.judged_by != Some(allowance) { return None; }
+        for (feature, identity) in fit.features.iter().zip(identities) {
+            let mesh = checked_fit_mesh(doc, kernel, feature.body).ok()?;
+            if !identity.ptr_eq(&Rc::downgrade(&mesh)) { return None; }
+        }
+        fit_record(fit, report, fit.features.map(|f| doc.body_info(f.body).name), allowance, material)
     }
 
     /// Add the coupon for check `index` beside the model, as one undo step.
@@ -595,6 +615,52 @@ impl FitCheckPanel {
     }
 }
 
+/// Plain-text report, using only modeled geometry and measurements actually
+/// used by the selected fit. The allowance is a guide, not a guarantee.
+fn fit_record(fit: &FitCheck, report: &FitReport, names: [String; 2], allowance: Allowance, material: &str) -> Option<String> {
+    if ![report.design.mm, report.predicted_mm, allowance.tight_below, allowance.loose_above].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    let single_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = vec![format!("Fit report: {}", single_line(&fit.name))];
+    let mut measured_diameters = false;
+    for (side, name) in names.iter().enumerate() {
+        let (kind, diameter) = match report.kinds[side] {
+            FeatureKind::Boss { diameter } => ("boss", Some(diameter)),
+            FeatureKind::Hole { diameter } => ("hole", Some(diameter)),
+            FeatureKind::Flat => ("flat face", None),
+            FeatureKind::Other => ("curved face", None),
+        };
+        let mut line = format!("{}: {} · {kind}", ["First", "Second"][side], single_line(name));
+        if let Some(diameter) = diameter {
+            if !diameter.is_finite() || diameter <= 0. { return None; }
+            line.push_str(&format!(" Ø{diameter:.3} mm"));
+            if let Some(measured) = fit.measured[side] {
+                if !measured.is_finite() || measured <= 0. { return None; }
+                line.push_str(&format!("; measured Ø{measured:.3} mm"));
+                measured_diameters = true;
+            }
+        }
+        lines.push(line);
+    }
+    lines.push(format!("As modelled gap: {:.3} mm", report.design.mm));
+    lines.push(format!("Modelled faces overlap: {}", if report.overlapping { "yes" } else { "no" }));
+    if let Some(measured) = fit.measured_gap {
+        if !measured.is_finite() { return None; }
+        lines.push(format!("Measured gap: {measured:.3} mm (used directly)"));
+    } else if measured_diameters {
+        lines.push("Estimate uses entered diameters; unmeasured diameters use the modelled sizes.".into());
+    } else {
+        lines.push("No measured inputs; design-only estimate.".into());
+    }
+    lines.push(format!("Expected gap: {:.3} mm", report.predicted_mm));
+    lines.push(format!("Verdict: {}", report.verdict.label()));
+    lines.push(format!("Material setting: {}", single_line(material)));
+    lines.push(format!("Allowance guide: tight below {:.3} mm; loose above {:.3} mm", allowance.tight_below, allowance.loose_above));
+    lines.push("Verify the physical fit; this is a guide, not a guarantee.".into());
+    Some(lines.join("\n"))
+}
+
 /// A point inside face `face`: the middle of its largest triangle.
 fn point_on_face(mesh: &cad_model::Mesh, face: FaceId) -> Option<Point> {
     mesh.triangles
@@ -702,6 +768,105 @@ mod measured_tests {
         }
         assert!(doc.undo());
         assert_eq!(doc.bodies(), before.as_slice());
+    }
+
+    #[test]
+    fn copy_fit_report_requires_current_valid_geometry_and_explicit_click() {
+        use cad_model::{Body, Curve, Feature, Profile};
+        fn frame(ctx: &egui::Context, panel: &mut FitCheckPanel, doc: &mut Document,
+            study: &mut Study, kernel: &OcctKernel, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.ui(ui, doc, study, None, kernel, Allowance::default(), "PETG");
+                });
+            })
+        }
+        fn find(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+            fn in_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle => Some(text.pos + text.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| in_shape(shape, needle)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| in_shape(&s.shape, needle))
+        }
+        let ctx = egui::Context::default();
+        let kernel = OcctKernel::default();
+        let first = Body::new([0.; 3], [10.; 3]).unwrap();
+        let second = Body::new([12., 0., 0.], [10.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![first.clone(), second]);
+        let ids = doc.ids().collect::<Vec<_>>();
+        for (id, name) in ids.iter().zip(["Plate A", "Plate B"]) {
+            let mut info = doc.body_info(*id);
+            info.name = name.into();
+            doc.set_body_info(*id, info);
+        }
+        let mut study = Study::default();
+        let mut fit = FitCheck::new("Face gap", FeatureRef { body: ids[0], point: [10., 5., 5.] }, FeatureRef { body: ids[1], point: [12., 5., 5.] });
+        fit.measured_gap = Some(0.2);
+        study.fits.push(fit.clone());
+        let original = doc.bodies().to_vec();
+        let mut panel = FitCheckPanel::default();
+        let initial = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0., vec![]);
+        assert!(initial.platform_output.copied_text.is_empty());
+        let header = find(&initial, "Face gap · Good fit (0.200 mm)").expect("saved fit header");
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.02, vec![egui::Event::PointerMoved(header), click(header, true)]);
+        frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.04, vec![click(header, false)]);
+        let opened = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.4, vec![]);
+        let button = find(&opened, "Copy fit report").expect("open fit report button");
+        assert!(opened.platform_output.copied_text.is_empty());
+        let down = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.42, vec![egui::Event::PointerMoved(button), click(button, true)]);
+        assert!(down.platform_output.copied_text.is_empty());
+        let up = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.44, vec![click(button, false)]);
+        let copied = &up.platform_output.copied_text;
+        assert_eq!(copied, "Fit report: Face gap\nFirst: Plate A · flat face\nSecond: Plate B · flat face\nAs modelled gap: 2.000 mm\nModelled faces overlap: no\nMeasured gap: 0.200 mm (used directly)\nExpected gap: 0.200 mm\nVerdict: Good fit\nMaterial setting: PETG\nAllowance guide: tight below 0.100 mm; loose above 0.500 mm\nVerify the physical fit; this is a guide, not a guarantee.");
+        assert!(frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.46, vec![]).platform_output.copied_text.is_empty());
+        assert_eq!(doc.bodies(), original.as_slice());
+        assert_eq!(doc.history_depth(), 0);
+        assert_eq!(study.fits, vec![fit]);
+
+        study.fits[0].measured_gap = None;
+        assert!(panel.current_report_record(0, &study.fits[0], &doc, &kernel, Allowance::default(), "PETG").is_none());
+        frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.48, vec![]);
+        let current = panel.current_report_record(0, &study.fits[0], &doc, &kernel, Allowance::default(), "PETG").unwrap();
+        assert!(current.contains("No measured inputs; design-only estimate.") && !current.contains("Measured gap:"));
+        let normal = [0., 0., 1.];
+        let invalid = first.drawn().with_feature(Feature::Extrude { profile: Profile {
+            normal, curves: vec![Curve::Circle { centre: [100., 100., 20.], normal, radius: 2. }],
+        }, distance: 5. }).unwrap();
+        doc.modify(ids[0], invalid).unwrap();
+        assert!(panel.current_report_record(0, &study.fits[0], &doc, &kernel, Allowance::default(), "PETG").is_none());
+        let output = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.5, vec![]);
+        let disabled = find(&output, "Copy fit report").unwrap();
+        frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.52, vec![egui::Event::PointerMoved(disabled), click(disabled, true)]);
+        let up = frame(&ctx, &mut panel, &mut doc, &mut study, &kernel, 0.54, vec![click(disabled, false)]);
+        assert!(up.platform_output.copied_text.is_empty());
+    }
+
+    #[test]
+    fn fit_report_records_only_relevant_measurements_and_refuses_nonfinite_data() {
+        let doc = Document::from_bodies(vec![cad_model::Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        let feature = FeatureRef { body: id, point: [0.; 3] };
+        let mut fit = FitCheck::new("Diameter fit", feature, feature);
+        fit.measured = [Some(5.9), None];
+        let report = FitReport { design: cad_fit::Clearance { mm: 0.3, points: [[0.; 3]; 2], parts: [id; 2] },
+            overlapping: false, kinds: [FeatureKind::Boss { diameter: 5.8 }, FeatureKind::Hole { diameter: 6.4 }],
+            predicted_mm: 0.25, verdict: cad_fit::Verdict::Good };
+        let make = |fit: &FitCheck| fit_record(fit, &report, ["Peg".into(), "Socket".into()], Allowance::default(), "PP");
+        let text = make(&fit).unwrap();
+        assert!(text.contains("First: Peg · boss Ø5.800 mm; measured Ø5.900 mm"));
+        assert!(text.contains("Second: Socket · hole Ø6.400 mm\n"));
+        assert!(text.contains("unmeasured diameters use the modelled sizes"));
+        fit.measured[0] = Some(f64::NAN);
+        assert!(make(&fit).is_none());
     }
 
     #[test]
