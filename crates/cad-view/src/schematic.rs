@@ -1193,9 +1193,11 @@ impl Editor {
                 let step = if shift { 5 } else { 1 };
                 if let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) {
                     let before = self.design.clone();
-                    match self.design.move_symbol(i, [dx * step, dy * step]) {
-                        Ok(()) if self.design != before => self.remember(before),
-                        Ok(()) => {}
+                    match self.design.move_symbol_preserving(i, [dx * step, dy * step]) {
+                        Ok(()) => {
+                            if self.design != before { self.remember(before); }
+                            self.status.clear();
+                        }
                         Err(error) => self.status = error,
                     }
                 } else {
@@ -1426,8 +1428,17 @@ impl Editor {
         if let Some((i, start, before)) = &self.drag {
             if let Some(now) = response.interact_pointer_pos().map(raw) {
                 let mut moved = before.clone();
-                if moved.move_symbol(*i, [now[0] - start[0], now[1] - start[1]]).is_ok() {
-                    self.design = moved;
+                match moved.move_symbol_preserving(*i, [now[0] - start[0], now[1] - start[1]]) {
+                    Ok(()) => {
+                        self.design = moved;
+                        self.status.clear();
+                    }
+                    Err(error) => {
+                        // An invalid drop restores the start of this drag,
+                        // rather than committing an earlier preview position.
+                        self.design = before.clone();
+                        self.status = error;
+                    }
                 }
             }
             if !response.dragged() {
@@ -2168,6 +2179,31 @@ mod tests {
         assert_eq!(editor.design.symbols.len(), 2);
         editor.edit_command(8);
         assert_eq!(editor.design.symbols.len(), 1);
+    }
+
+    #[test]
+    fn nudge_cannot_accidentally_join_pins_or_add_an_undo_step() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        let a = pin_of(&editor, 0, "2");
+        let b = pin_of(&editor, 0, "1");
+        editor.design.place("R_0805", [a[0] - b[0] + 1, a[1] - b[1]]).unwrap();
+        editor.selected = Some(0);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("connections"), "{}", editor.status);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowLeft)]);
+        assert_ne!(editor.design, before);
+        assert_eq!(editor.design.netlist(), before.netlist());
+        assert_eq!(editor.undo.len(), 1);
+        editor.undo();
+        assert_eq!(editor.design, before);
     }
 
     #[test]
