@@ -842,13 +842,27 @@ impl Editor {
             ui.weak("No connected or named nets yet. Draw a wire or label a pin.");
             return;
         }
+        let busy = self.wire.is_some() || self.drag.is_some() || self.quick.is_some();
+        if ui.add_enabled(!busy, egui::Button::new("Copy wiring table"))
+            .on_hover_text("All netlist pins (not just search results), tab-separated for a spreadsheet.")
+            .on_disabled_hover_text("Finish or cancel the current wire, drag or Add part search first.")
+            .clicked()
+        {
+            match self.design.wiring_text() {
+                Ok(table) => {
+                    ui.output_mut(|out| out.copied_text = table);
+                    self.status = "Copied the schematic wiring table.".into();
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        ui.weak("Current schematic netlist, including named one-pin nets. Pins without a net appear in ERC. This is not an electrical check.");
         let rows = net_rows(&self.design, nets, &self.net_search);
         ui.weak(format!("{} of {} nets · click a pin to locate", rows.len(), nets.nets.len()));
         if rows.is_empty() {
             ui.weak("No matching nets.");
             return;
         }
-        let busy = self.wire.is_some() || self.drag.is_some() || self.quick.is_some();
         egui::ScrollArea::vertical().id_source("net-navigator").max_height(340.).show(ui, |ui| {
             for row in rows {
                 let n = row.group.members.len();
@@ -2359,6 +2373,71 @@ mod tests {
         assert!(focus.still_connected(&nets));
         let only_other = cad_pcb::Netlist { nets: vec![(rows[1].group.name.clone(), rows[1].group.members.clone())] };
         assert!(!focus.still_connected(&only_other));
+    }
+
+    #[test]
+    fn nets_copy_wiring_table_uses_all_real_members_without_editing() {
+        let ctx = egui::Context::default();
+        let mut editor = net_fixture();
+        editor.design.symbols[0].purpose = "Pump control".into();
+        editor.design.symbols[1].value = "=1+2".into();
+        editor.design.symbols[1].purpose = "filter\tline\n\"quoted\"".into();
+        editor.design.labels.insert(pin_of(&editor, 1, "2"), "LONELY".into());
+        editor.saved = editor.design.clone();
+        editor.selected = Some(0);
+        editor.shelf = Shelf::Nets;
+        editor.fit_view();
+        editor.zoom = 2.;
+        editor.net_search = "IO21".into();
+        let before = editor.design.clone();
+        let pan = editor.pan;
+        let frame = |editor: &mut Editor, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 1200.))),
+                events, ..Default::default()
+            }, |ctx| { editor.show(ctx, None); })
+        };
+        let click = |editor: &mut Editor, label: &str| {
+            let output = frame(editor, vec![]);
+            assert!(output.platform_output.copied_text.is_empty());
+            let pos = toolbar_label(&output, label);
+            frame(editor, vec![egui::Event::PointerMoved(pos), primary_button(pos, true)]);
+            frame(editor, vec![primary_button(pos, false)])
+        };
+        frame(&mut editor, vec![]);
+        let copied = click(&mut editor, "Copy wiring table").platform_output.copied_text;
+        println!("Actual wiring table:\n{copied}");
+        assert_eq!(copied.lines().count(), 6);
+        assert!(copied.contains("PUMP_ENABLE\tU1\t25\tIO21"));
+        assert!(copied.contains("PUMP_ENABLE\tR1\t1\t\t'=1+2"));
+        assert!(copied.contains("LONELY\tR1\t2"));
+        assert!(copied.contains("N$R2.2\tR2\t2"));
+        assert!(copied.contains("N$R2.2\tR3\t1"));
+        assert!(!copied.contains("IO36"));
+        assert_eq!(editor.net_search, "IO21");
+        assert_eq!(editor.selected, Some(0));
+        assert_eq!(editor.zoom, 2.);
+        assert_eq!(editor.pan, pan);
+        assert_eq!(editor.design, before);
+        assert!(!editor.dirty() && editor.undo.is_empty() && editor.redo.is_empty());
+        assert!(editor.focused_net_pin.is_none() && editor.focused_issue.is_none());
+        // The entire table is independent even of a search matching nothing.
+        editor.net_search = "no such net".into();
+        assert_eq!(click(&mut editor, "Copy wiring table").platform_output.copied_text, copied);
+        // A live route is not a completed schematic change.
+        editor.tool = Tool::Wire;
+        editor.wire = Some(WirePath::start(pin_of(&editor, 0, "25")));
+        assert!(click(&mut editor, "Copy wiring table").platform_output.copied_text.is_empty());
+        assert!(editor.wire.is_some());
+        assert_eq!(editor.design, before);
+        editor.wire = None;
+        // Same effective name on disconnected groups must not silently merge.
+        editor.design.labels.insert(pin_of(&editor, 1, "2"), "N$R2.2".into());
+        let collision = editor.design.clone();
+        assert!(click(&mut editor, "Copy wiring table").platform_output.copied_text.is_empty());
+        assert!(editor.status.contains("net name"));
+        assert_eq!(editor.design, collision);
+        assert!(editor.undo.is_empty() && editor.redo.is_empty());
     }
 
     #[test]

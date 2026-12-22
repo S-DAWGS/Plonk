@@ -801,6 +801,7 @@ mod format;
 mod layout;
 pub mod sim;
 mod wires;
+mod wiring;
 pub use edit::{search, BomLine, PartMatch};
 pub use layout::{tidy_board, Spacing, Tidied};
 pub use wires::{elbow, Crossing, Paint, WireColour};
