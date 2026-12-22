@@ -1550,6 +1550,7 @@ impl Modeling {
         view: View,
         shown: &[(BodyId, Body)],
         translation: Option<(BodyId, Point)>,
+        kernel: &OcctKernel,
     ) -> View {
         let Tool::Move { id, offset } = self.tool else {
             return view;
@@ -1560,7 +1561,15 @@ impl Modeling {
         let Some((_, body)) = shown.iter().find(|(body, _)| *body == id) else {
             return view;
         };
-        let (low, high) = body.bounds();
+        // Recipe bounds can omit material grown by an Extrude, Push, or
+        // OffsetFace. Use the same evaluated geometry as the visible solid;
+        // a rigid cached drag reuses the original recipe's cache entry.
+        let evaluated = kernel.evaluate(body);
+        let (low, high) = match evaluated.as_ref() {
+            Ok(result) => (result.facts.lower, result.facts.upper),
+            // Preserve framing of the analytic stand-in if evaluation fails.
+            Err(_) => body.bounds(),
+        };
         match translation {
             Some((moved, shift)) if moved == id => view.including_depth_bounds(
                 std::array::from_fn(|i| low[i] + shift[i]),

@@ -2569,7 +2569,7 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
         for fast in [true, false] {
             let (shown, translation) = model.viewport_preview(&doc, &kernel, fast);
             assert_eq!(translation.is_some(), fast);
-            let shared = model.move_depth_view(view, &shown, translation);
+            let shared = model.move_depth_view(view, &shown, translation, &kernel);
             let moved = Modeling::move_mesh_view(id, shared, translation);
             let stationary = Modeling::move_mesh_view(still, shared, translation);
             assert_eq!(shared.ray([0.2, -0.1]), view.ray([0.2, -0.1]));
@@ -2587,6 +2587,60 @@ fn long_move_previews_share_depth_without_shifting_the_camera() {
         }
     }
     assert_eq!(doc.history_depth(), 0);
+}
+
+#[test]
+fn long_move_depth_contains_actual_extrusion_beyond_the_base_recipe() {
+    let points = [[0., 0., 20.], [20., 0., 20.], [20., 20., 20.], [0., 20., 20.]];
+    let moving = Body::new([0.; 3], [20.; 3]).unwrap().drawn()
+        .with_feature(Feature::Extrude {
+            profile: Profile { normal: [0., 0., 1.], curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i+1)%4] }).collect() },
+            distance: 100.,
+        }).unwrap();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let doc = Document::from_bodies(vec![moving.clone(), Body::new([30., 0., 0.], [10.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        let still = doc.id_at(1).unwrap();
+        let source = kernel.evaluate(&moving);
+        let evaluated = source.as_ref().as_ref().unwrap();
+        assert!(evaluated.facts.valid);
+        assert!((evaluated.facts.upper[2] - 120.).abs() < 1e-6);
+        assert_eq!(moving.bounds().1[2], 20.);
+        // A correctly focused source fits at rest, so isolate clipping caused
+        // by moving it along the view axis rather than initial framing.
+        // Top orthographic moves towards the eye; bottom perspective moves
+        // away from it. The latter must not alter the perspective near limit.
+        for (perspective, pitch) in [(false, std::f32::consts::FRAC_PI_2), (true, -std::f32::consts::FRAC_PI_2)] {
+            let camera = Camera {
+                yaw: 0., pitch, perspective, focus: Some(([10., 10., 60.], 60.)), ..Camera::default()
+            };
+            let view = View::new(doc.bodies(), &camera, 1.);
+            let offset = [0., 0., 400.];
+            let mut model = Modeling::default();
+            model.tool = Tool::Move { id, offset };
+            model.grip_drag = Some(GripDrag::Arrow { axis: 2, anchor: [0.; 2], per_mm: [0.125, 0.], start: 0. });
+            for fast in [true, false] {
+                let (shown, translation) = model.viewport_preview(&doc, &kernel, fast);
+                assert_eq!(translation.is_some(), fast);
+                let cached = kernel.cached_shapes();
+                let shared = model.move_depth_view(view, &shown, translation, &kernel);
+                assert_eq!(kernel.cached_shapes(), cached, "depth calculation must reuse existing evaluated geometry");
+                let preview = Modeling::move_mesh_view(id, shared, translation);
+                for point in &evaluated.mesh.mesh.vertices {
+                    let world: [f64; 3] = std::array::from_fn(|i| point[i] + offset[i]);
+                    let clip = preview.project(if fast { *point } else { world });
+                    assert_eq!(clip[..2], view.project(world)[..2]);
+                    assert!((0.0..1.0).contains(&clip[2]), "{engine:?} fast={fast} world={world:?}, projected depth {}", clip[2]);
+                }
+                assert_eq!(shared.ray([0.2, -0.1]), view.ray([0.2, -0.1]));
+                let unchanged = Modeling::move_mesh_view(still, shared, translation);
+                assert!((0.0..1.0).contains(&unchanged.project([30., 0., 0.])[2]));
+                assert_eq!(preview.uniform().depth, unchanged.uniform().depth);
+            }
+            assert_eq!(doc.history_depth(), 0);
+        }
+    }
 }
 
 #[test]
