@@ -184,9 +184,22 @@ pub(crate) fn open<T>(
     }
 }
 
+/// Release the writer's advisory lock even when a forked child inherited the
+/// file descriptor. Closing only our descriptor does not release such a lock.
+#[derive(Debug)]
+pub(crate) struct WriterGuard(File);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        // The handle was exclusively acquired by `lock`. No other writer can
+        // hold this lock until we release it; do not retry contention elsewhere.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold this across the comparison, replacement, and optional archive write.
 /// Keep the lock file in place: removing it can let a writer lock another inode.
-pub(crate) fn lock(path: &Path) -> io::Result<File> {
+pub(crate) fn lock(path: &Path) -> io::Result<WriterGuard> {
     let mut name = OsString::from(".");
     name.push(path.file_name().ok_or_else(conflict)?);
     name.push(".plonk-lock");
@@ -199,7 +212,7 @@ pub(crate) fn lock(path: &Path) -> io::Result<File> {
         .mode(0o600)
         .open(lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(WriterGuard(file)),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "Another Plonk window is saving this file. Try again or use Save As.",
@@ -226,6 +239,59 @@ pub(crate) fn conflict() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writer_release_is_not_delayed_by_a_forked_child_inheriting_the_fd() {
+        // This child holds the inherited descriptor until the parent signals.
+        // Call only low-level async-signal-safe operations in the child, with a
+        // bounded wait; no Rust allocation/locking or application work after fork.
+        #[repr(C)]
+        struct PollFd { fd: i32, events: i16, revents: i16 }
+        unsafe extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn fork() -> i32;
+            fn poll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+            fn write(fd: i32, data: *const u8, count: usize) -> isize;
+            fn close(fd: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Forked.cadscene");
+        fs::write(&path, b"original").unwrap();
+        let writer = lock(&path).unwrap();
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            unsafe {
+                close(fds[1]);
+                let mut ready = PollFd { fd: fds[0], events: 1, revents: 0 }; // POLLIN
+                let result = poll(&mut ready, 1, 10_000);
+                _exit(if result > 0 { 0 } else { 1 });
+            }
+        }
+        if pid < 0 {
+            unsafe { close(fds[0]); close(fds[1]); }
+            panic!("fork failed");
+        }
+        let blocked = lock(&path).err().map(|error| error.kind());
+        drop(writer);
+        // The child is still alive here, retaining its copy of the old FD.
+        let released = lock(&path);
+        let mut status = 0;
+        unsafe {
+            write(fds[1], [1u8].as_ptr(), 1);
+            close(fds[0]);
+            close(fds[1]);
+            waitpid(pid, &mut status, 0);
+        }
+        assert_eq!(status, 0, "child did not complete its bounded wait");
+        assert_eq!(blocked, Some(io::ErrorKind::WouldBlock));
+        assert!(released.is_ok(), "old owner release should unlock: {released:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
