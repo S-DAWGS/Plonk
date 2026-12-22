@@ -556,6 +556,7 @@ impl Panel {
         self.confirmed = false;
         self.prep = None;
         self.orient = None;
+        self.z_fit_notice = None;
         self.orient_needs_refresh = false;
         self.preview_job = None;
         self.preview_input = None;
@@ -3088,8 +3089,9 @@ mod tests {
             info.name = "Long beam".into();
             doc.set_body_info(ids[0], info);
             let before = (doc.bodies().to_vec(), doc.history_depth());
-            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+            let mut panel = Panel { workspace: true, bed: Bed::KobraS1,
                 tilt: [90., 0., 0.], ..Panel::default() };
+            assert!(!panel.direct_slicing_available());
             let selected = &ids[..1];
             assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed).1, ["width"]);
             let ctx = egui::Context::default();
@@ -3146,6 +3148,19 @@ mod tests {
             let out = click(&mut panel, &doc);
             assert!(orientation_text(&out).iter().any(|t| t.contains("No sampled 5° Z angle fits")), "{:?}", orientation_text(&out));
             assert_eq!(panel.tilt, angle);
+            // A replacement with identical IDs, geometry, bed and neutral
+            // tilt must not inherit the prior scene's transient fit notice.
+            doc.resize(ids[0], [30., 30., 10.]).unwrap();
+            panel.tilt = [0.; 3];
+            let out = click(&mut panel, &doc);
+            assert!(panel.z_fit_notice.is_some());
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            panel.reset_scene();
+            assert!(panel.z_fit_notice.is_none());
+            assert_eq!(panel.bed, Bed::KobraS1);
+            assert_eq!(panel.tilt, [0.; 3]);
+            let out = frame(&mut panel, &doc, vec![]);
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
         }
     }
 
