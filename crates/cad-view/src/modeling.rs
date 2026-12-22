@@ -1087,7 +1087,14 @@ impl Modeling {
         let Tool::Pattern { id } = self.tool else {
             return None;
         };
-        let body = &doc.bodies()[doc.index_of(id)?];
+        let Some(body) = doc.index_of(id).and_then(|i| doc.bodies().get(i)) else {
+            return Some((id, Err("That pattern source is no longer in the scene.".into())));
+        };
+        // The source was editable when picked, but may have been hidden,
+        // locked or removed while this tool remained active.
+        if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+            return Some((id, Err("Pick a visible, unlocked pattern source.".into())));
+        }
         let p = self.pattern;
         if body.is_mesh() {
             if p.join {
@@ -1162,10 +1169,11 @@ impl Modeling {
             return None;
         }
         let (id, copies) = self.pattern_result(doc, None)?;
-        let body = &doc.bodies()[doc.index_of(id)?];
         Some((
             id,
             copies.and_then(|copies| {
+                let body = doc.index_of(id).and_then(|i| doc.bodies().get(i))
+                    .ok_or("That pattern source is no longer in the scene.")?;
                 copies
                     .into_iter()
                     .try_fold(body.drawn(), |joined, copy| {

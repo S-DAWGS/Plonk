@@ -3471,6 +3471,119 @@ fn pattern_axis_controls_use_actual_extents_and_keep_manual_spacing() {
 }
 
 #[test]
+fn pattern_refuses_source_hidden_or_locked_after_it_was_picked() {
+    let source = Body::extrude_rectangle([0.; 3], 30., 20., 8.).unwrap();
+    let mut observations = Vec::new();
+    fn has_text(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.job.text == text,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, text)),
+            _ => false,
+        }
+    }
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        for join in [false, true] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![source.clone()]);
+            let id = doc.id_at(0).unwrap();
+            let layer = doc.add_layer("Protected parts");
+            let mut info = doc.body_info(id);
+            info.layer = layer;
+            doc.set_body_info(id, info.clone());
+            let mut model = Modeling::default();
+            model.pattern(&doc, Some(id), &kernel);
+            model.pattern.kind = PatternKind::Row;
+            model.pattern.count = 2;
+            model.pattern.spacing = 10.;
+            model.pattern.join = join;
+            if join {
+                // Source is locked only after the Pattern picked it.
+                doc.layer_mut(layer).unwrap().locked = true;
+            } else {
+                // A hidden source must not produce a visible duplicate.
+                info.visible = false;
+                doc.set_body_info(id, info.clone());
+            }
+            let before = doc.history_depth();
+            let preview = model.preview(&doc, &kernel);
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 800.))),
+                ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); }); });
+            assert!(output.shapes.iter().all(|s| !has_text(&s.shape, "Apply") && !has_text(&s.shape, "Make 1 copy")));
+            model.commit(&mut doc, &kernel);
+            let actual = kernel.evaluate(&doc.bodies()[0]);
+            let volume = actual.as_ref().as_ref().unwrap().facts.volume;
+            println!("{engine:?} join={join}: preview bodies {}, final bodies {}, source volume {volume:.3}, history {}→{}, error {:?}",
+                preview.len(), doc.bodies().len(), before, doc.history_depth(), model.error);
+            let unchanged = doc.bodies() == &[source.clone()] && doc.history_depth() == before;
+            let preview_unchanged = preview.len() == 1 && preview[0].1 == source;
+            observations.push((engine, join, unchanged, preview_unchanged, model.error.clone()));
+            // Restoring access resumes the same pending transform without
+            // editing any other source or resetting the chosen pitch.
+            if join {
+                doc.layer_mut(layer).unwrap().locked = false;
+            } else {
+                info.visible = true;
+                doc.set_body_info(id, info);
+            }
+            assert_eq!(model.pattern.spacing, 10.);
+            assert_eq!(model.pattern.join, join);
+            let restored = model.preview(&doc, &kernel);
+            if join {
+                let combined = kernel.evaluate(&restored[0].1);
+                assert!((combined.as_ref().as_ref().unwrap().facts.volume - 6400.).abs() < 1e-6);
+            } else {
+                assert_eq!(restored.len(), 2);
+                assert_eq!(restored[1].1, source.moved(&Motion::translation([10.,0.,0.])).unwrap());
+            }
+            assert_eq!(doc.history_depth(), before);
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.is_none());
+            assert_eq!(doc.history_depth(), before + 1);
+        }
+    }
+    for (engine, join, unchanged, preview_unchanged, error) in observations {
+        assert!(unchanged && preview_unchanged && error.as_deref().is_some_and(|e| e.contains("visible, unlocked")),
+            "{engine:?} join={join}: protected source was not refused");
+    }
+}
+
+#[test]
+fn pattern_refuses_deleted_source_and_resumes_restored_selection() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        for join in [false, true] {
+            let kernel = OcctKernel::with_engine(engine);
+            let source = Body::extrude_rectangle([0.; 3], 30., 20., 8.).unwrap();
+            let mut doc = Document::from_bodies(vec![source.clone()]);
+            let id = doc.id_at(0).unwrap();
+            let mut model = Modeling::default();
+            model.pattern(&doc, Some(id), &kernel);
+            model.pattern.kind = PatternKind::Row;
+            model.pattern.count = 2;
+            model.pattern.spacing = 10.;
+            model.pattern.join = join;
+            assert!(doc.delete(id));
+            let before = doc.history_depth();
+            assert!(model.preview(&doc, &kernel).is_empty());
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.as_deref().unwrap().contains("no longer in the scene"));
+            assert!(doc.bodies().is_empty());
+            assert_eq!(doc.history_depth(), before);
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), &[source]);
+            assert_eq!(model.pattern.spacing, 10.);
+            let shown = model.preview(&doc, &kernel);
+            assert_eq!(shown.len(), if join {1} else {2});
+            model.commit(&mut doc, &kernel);
+            assert!(model.error.is_none(), "{:?}", model.error);
+            assert_eq!(doc.history_depth(), before);
+        }
+    }
+}
+
+#[test]
 fn pattern_copies_preserve_source_names_layers_history_and_independent_visibility() {
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
         let kernel = OcctKernel::with_engine(engine);
