@@ -896,26 +896,26 @@ impl Modeling {
         self.tool = Tool::DraftPick;
     }
     /// Split a body by a plane; starts on `selected` when given.
-    pub fn split_tool(&mut self, doc: &Document, selected: Option<BodyId>) {
+    pub fn split_tool(&mut self, doc: &Document, selected: Option<BodyId>, kernel: &OcctKernel) {
         self.cancel();
         self.tool = Tool::SplitPick;
         self.split_pin = split_pin::Settings::default();
         if let Some(id) = selected {
-            self.choose_split_body(doc, id);
+            self.choose_split_body(doc, id, kernel);
         }
     }
-    fn choose_split_body(&mut self, doc: &Document, id: BodyId) {
+    fn choose_split_body(&mut self, doc: &Document, id: BodyId, kernel: &OcctKernel) {
         let Some(index) = doc.index_of(id) else {
             return;
         };
-        let (low, high) = doc.bodies()[index].bounds();
+        let (low, high) = split_pin::source_bounds(kernel, &doc.bodies()[index]).unwrap_or_else(|_| doc.bodies()[index].bounds());
         self.split_at = round(0.5 * (low[self.split_axis] + high[self.split_axis]));
         self.split_pin.centre_on((low, high));
         self.tool = Tool::Split { id };
     }
 
     /// The two pieces of the body being split: the low side, then the high side.
-    fn split_pieces(&self, doc: &Document) -> Option<(BodyId, SplitPieces)> {
+    fn split_pieces(&self, doc: &Document, kernel: &OcctKernel) -> Option<(BodyId, SplitPieces)> {
         let Tool::Split { id } = self.tool else {
             return None;
         };
@@ -926,7 +926,14 @@ impl Modeling {
         if !doc.is_body_shown(id) || doc.is_body_locked(id) {
             return Some((id, Err("Choose a visible, unlocked solid to split.".into())));
         }
-        let bounds = body.bounds();
+        let bounds = match split_pin::source_bounds(kernel, body) {
+            Ok(bounds) => bounds,
+            Err(error) => return Some((id, Err(error))),
+        };
+        let source_volume = kernel.evaluate(body).as_ref().as_ref().ok()?.facts.volume;
+        if self.split_axis >= 3 || !self.split_at.is_finite() {
+            return Some((id, Err("Choose a finite split plane.".into())));
+        }
         let piece = |remove_high: bool| {
             let cut = half_space(bounds, self.split_axis, self.split_at, remove_high)
                 .ok_or("The plane must cross the body")?;
@@ -938,7 +945,7 @@ impl Modeling {
                 .map_err(str::to_owned)
         };
         Some((id, piece(true).and_then(|low| {
-            self.split_pin.plan(low, piece(false)?, bounds, self.split_axis, self.split_at)
+            self.split_pin.plan(low, piece(false)?, bounds, self.split_axis, self.split_at, source_volume)
         })))
     }
 
@@ -1297,9 +1304,6 @@ impl Modeling {
             });
             return Some((id, drafted.map_err(str::to_owned)));
         }
-        if let Some((id, pieces)) = self.split_pieces(doc) {
-            return Some((id, pieces.map(|plan| plan.low)));
-        }
         if let Some(joined) = self.pattern_joined(doc) {
             return Some(joined);
         }
@@ -1579,7 +1583,11 @@ impl Modeling {
                 bodies.push((doc.next_body_id(), body));
             }
         }
-        if let Some((_, Ok(plan))) = self.split_pieces(doc) {
+        if let Some((id, Ok(plan))) = self.split_pieces(doc, kernel) {
+            if !kernel.evaluate(&plan.low).is_ok() || !kernel.evaluate(&plan.high).is_ok() {
+                return bodies;
+            }
+            bodies[doc.index_of(id).unwrap()].1 = plan.low;
             // Shown a little apart so the cut is visible.
             let mut gap = [0.; 3];
             gap[self.split_axis] = 1.5;

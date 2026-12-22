@@ -2802,7 +2802,7 @@ fn execute_action(
             modeling.face_tool(true);
         }
         Action::Corner => modeling.corner_tool(),
-        Action::Split => modeling.split_tool(doc, movable(doc, inspector)),
+        Action::Split => modeling.split_tool(doc, movable(doc, inspector), kernel),
         Action::Draft => {
             inspector.select(doc, None);
             modeling.draft_tool();

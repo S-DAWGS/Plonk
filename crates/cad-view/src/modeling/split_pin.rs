@@ -36,10 +36,11 @@ impl Settings {
     }
 
     pub fn plan(
-        &self, low: Body, high: Body, bounds: (Point, Point), axis: usize, at: f64,
+        &self, low: Body, high: Body, bounds: (Point, Point), axis: usize, at: f64, source_volume: f64,
     ) -> Result<Plan, String> {
+        let partition = Partition { bounds, axis, at, volume: source_volume };
         if !self.enabled {
-            return Ok(Plan { low, high, pin: None, verification: None });
+            return Ok(Plan { low, high, pin: None, verification: None, partition });
         }
         let radius = (self.diameter + self.clearance) / 2.;
         let depth = self.length / 2. + self.extra_depth;
@@ -65,6 +66,7 @@ impl Settings {
             low: cut_low,
             high: cut_high,
             pin: Some(pin),
+            partition,
             verification: Some(Verification {
                 plain: [low, high], centre, axis, radius, depth, wall: self.wall,
                 pin_radius, pin_length: self.length,
@@ -78,6 +80,14 @@ pub(super) struct Plan {
     pub high: Body,
     pub pin: Option<Body>,
     verification: Option<Verification>,
+    partition: Partition,
+}
+
+struct Partition {
+    bounds: (Point, Point),
+    axis: usize,
+    at: f64,
+    volume: f64,
 }
 
 struct Verification {
@@ -112,6 +122,18 @@ fn cut(body: &Body, cutter: &Body) -> Result<Body, String> {
     }).map_err(str::to_owned)
 }
 
+pub(super) fn source_bounds(kernel: &OcctKernel, body: &Body) -> Result<(Point, Point), String> {
+    let evaluated = kernel.evaluate(body);
+    let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+    let facts = &solid.facts;
+    if !facts.valid || facts.solids == 0 || !facts.volume.is_finite() || facts.volume <= 0.
+        || (0..3).any(|i| !facts.lower[i].is_finite() || !facts.upper[i].is_finite() || facts.lower[i] >= facts.upper[i])
+    {
+        return Err("The source does not have valid solid bounds.".into());
+    }
+    Ok((facts.lower, facts.upper))
+}
+
 fn solid_volume(kernel: &OcctKernel, body: &Body) -> Result<f64, String> {
     let evaluated = kernel.evaluate(body);
     let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
@@ -129,14 +151,32 @@ fn near_volume(got: f64, want: f64) -> bool {
 
 impl Plan {
     pub fn validate(&self, kernel: &OcctKernel) -> Result<(), String> {
-        let Some(check) = &self.verification else {
-            // Preserve the regular CAD split's existing evaluation contract.
-            for piece in [&self.low, &self.high] {
-                kernel.evaluate(piece).as_ref().as_ref()
-                    .map_err(|_| "The plane must cut through the body".to_owned())?;
-            }
-            return Ok(());
+        let partition = &self.partition;
+        let plain = match &self.verification {
+            Some(check) => [&check.plain[0], &check.plain[1]],
+            None => [&self.low, &self.high],
         };
+        let mut total = 0.;
+        // OCCT bounds may include a small modeling tolerance. The actual
+        // pieces must still lie on opposite sides of the cutting plane.
+        let epsilon = 1e-6 + (0..3).map(|i| partition.bounds.1[i] - partition.bounds.0[i])
+            .fold(0., f64::max) * 1e-8;
+        for (side, piece) in plain.into_iter().enumerate() {
+            let bounds = source_bounds(kernel, piece).map_err(|_| "The plane must cut through the body".to_owned())?;
+            let evaluated = kernel.evaluate(piece);
+            let facts = &evaluated.as_ref().as_ref().map_err(Clone::clone)?.facts;
+            let axis = partition.axis;
+            if (side == 0 && bounds.1[axis] > partition.at + epsilon)
+                || (side == 1 && bounds.0[axis] < partition.at - epsilon)
+            {
+                return Err("The cut did not separate the source at the selected plane.".into());
+            }
+            total += facts.volume;
+        }
+        if !near_volume(total, partition.volume) {
+            return Err("The split did not conserve the source volume.".into());
+        }
+        let Some(check) = &self.verification else { return Ok(()); };
         let guard_r = check.radius + check.wall;
         let guard_depth = check.depth + check.wall;
         let guard = socket(check.centre, check.axis, guard_r, guard_depth)?;
@@ -164,6 +204,9 @@ impl Plan {
         }
         let pin = self.pin.as_ref().ok_or("The separate pin did not build.")?;
         let volume = solid_volume(kernel, pin)?;
+        if source_bounds(kernel, pin)?.0[0] <= partition.bounds.1[0] + epsilon {
+            return Err("The separate pin overlaps the source bounds.".into());
+        }
         if !near_volume(volume, std::f64::consts::PI * check.pin_radius.powi(2) * check.pin_length) {
             return Err("The separate pin did not build at the specified dimensions.".into());
         }

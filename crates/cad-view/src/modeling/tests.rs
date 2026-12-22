@@ -94,7 +94,7 @@ fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_
             doc.set_body_info(id, info.clone());
             let mut model = Modeling::default();
             model.split_axis = axis;
-            model.split_tool(&doc, Some(id));
+            model.split_tool(&doc, Some(id), &kernel);
             model.split_pin.enabled = true;
             model.split_pin.clearance = if axis == 0 { -0.1 } else { 0.2 };
             let radius = (model.split_pin.diameter + model.split_pin.clearance) / 2.;
@@ -139,6 +139,70 @@ fn split_with_alignment_pin_creates_two_blind_sockets_and_one_separate_undoable_
 }
 
 #[test]
+fn split_uses_evaluated_bounds_and_conserves_extended_solid() {
+    let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+    let normal = [1., 0., 0.];
+    let original = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+        .with_feature(Feature::Extrude {
+            profile: Profile {
+                normal,
+                curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i + 1) % 4] }).collect(),
+            },
+            distance: 100.,
+        }).unwrap();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let evaluated = kernel.evaluate(&original);
+        let source = &evaluated.as_ref().as_ref().unwrap().facts;
+        assert!((source.upper[0] - 140.).abs() < 1e-6);
+        assert!((source.volume - 84000.).abs() < 1e-5);
+        assert!(original.bounds().1[0] < 140.);
+        for (axis, pinned) in [(0, false), (2, false), (2, true)] {
+            let mut doc = Document::from_bodies(vec![original.clone()]);
+            let mut model = Modeling::default();
+            model.split_axis = axis;
+            model.split_tool(&doc, doc.id_at(0), &kernel);
+            assert!((model.split_at - if axis == 0 { 70. } else { 10. }).abs() < 1e-6);
+            assert!((model.split_pin.centre[0] - 70.).abs() < 1e-6);
+            model.split_pin.enabled = pinned;
+            let preview = model.preview(&doc, &kernel);
+            assert_eq!(preview.len(), if pinned { 3 } else { 2 });
+            assert_eq!(doc.bodies(), &[original.clone()]);
+            // Exercise the actual keyboard Apply path on ordinary and pinned splits.
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))),
+                events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    model.controls(ui, &mut doc, &kernel);
+                });
+            });
+            assert!(model.error.is_none(), "{engine:?} axis {axis} pinned {pinned}: {:?}", model.error);
+            assert_eq!(doc.history_depth(), 1);
+            assert_eq!(doc.bodies().len(), if pinned { 3 } else { 2 });
+            let volumes: Vec<_> = doc.bodies().iter().map(|body| {
+                let evaluated = kernel.evaluate(body);
+                let facts = &evaluated.as_ref().as_ref().unwrap().facts;
+                assert!(facts.valid);
+                facts.volume
+            }).collect();
+            let socket_volume = std::f64::consts::PI * 2.1_f64.powi(2) * 5.25;
+            let removed = if pinned { 2. * socket_volume } else { 0. };
+            assert!((volumes[0] + volumes[1] + removed - 84000.).abs() < 1e-5);
+            if pinned {
+                let pin = kernel.evaluate(&doc.bodies()[2]);
+                assert!(pin.as_ref().as_ref().unwrap().facts.lower[0] > 140.);
+            }
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), &[original.clone()]);
+        }
+    }
+}
+
+#[test]
 fn split_pin_rejects_through_breakout_edge_breakout_hollows_and_stl_without_editing() {
     let kernel = OcctKernel::default();
     let solid = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn();
@@ -149,7 +213,7 @@ fn split_pin_rejects_through_breakout_edge_breakout_hollows_and_stl_without_edit
     for (i, original) in [thin, solid.clone(), hollow, solid.clone()].into_iter().enumerate() {
         let mut doc = Document::from_bodies(vec![original.clone()]);
         let mut model = Modeling::default();
-        model.split_tool(&doc, doc.id_at(0));
+        model.split_tool(&doc, doc.id_at(0), &kernel);
         model.split_pin.enabled = true;
         if i == 0 { model.split_at = 5.25; } // actual socket depth exactly meets both outer faces.
         if i == 1 { model.split_pin.centre[0] = 2.1; } // actual socket is tangent to outside.
@@ -169,7 +233,7 @@ fn split_pin_rejects_through_breakout_edge_breakout_hollows_and_stl_without_edit
     let imported = Body::imported_mesh(cad_io::read_stl(&raw).unwrap()).unwrap();
     let mut doc = Document::from_bodies(vec![imported.clone()]);
     let mut model = Modeling::default();
-    model.split_tool(&doc, doc.id_at(0));
+    model.split_tool(&doc, doc.id_at(0), &kernel);
     model.split_pin.enabled = true;
     model.commit(&mut doc, &kernel);
     assert!(model.error.as_deref().unwrap().contains("Imported STL"));
@@ -184,7 +248,7 @@ fn regular_split_remains_two_parts_without_a_pin_by_default() {
     let mut doc = Document::from_bodies(vec![original.clone()]);
     let mut model = Modeling::default();
     model.split_pin.enabled = true;
-    model.split_tool(&doc, doc.id_at(0));
+    model.split_tool(&doc, doc.id_at(0), &kernel);
     assert!(!model.split_pin.enabled, "a new split starts without a pin");
     model.commit(&mut doc, &kernel);
     assert!(model.error.is_none(), "{:?}", model.error);

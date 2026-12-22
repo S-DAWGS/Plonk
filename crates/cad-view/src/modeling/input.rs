@@ -677,7 +677,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_split_body(doc, id);
+                self.choose_split_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::DraftPick | Tool::Draft { .. } => {
@@ -872,7 +872,7 @@ impl Modeling {
             self.selected_curve = Some(index);
             return;
         }
-        if let Some((id, pieces)) = self.split_pieces(doc) {
+        if let Some((id, pieces)) = self.split_pieces(doc, kernel) {
             let result = pieces.and_then(|plan| {
                 plan.validate(kernel)?;
                 if let Some(pin) = plan.pin {

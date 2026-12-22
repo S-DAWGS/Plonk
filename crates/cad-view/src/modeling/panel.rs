@@ -577,7 +577,7 @@ impl Modeling {
                         ui.selectable_value(&mut self.split_axis, k, *name);
                     }
                 });
-                let bounds = doc.index_of(id).map(|i| doc.bodies()[i].bounds());
+                let bounds = doc.index_of(id).and_then(|i| split_pin::source_bounds(kernel, &doc.bodies()[i]).ok());
                 if let Some((low, high)) = bounds {
                     let axis = self.split_axis;
                     if axis != before {
@@ -610,7 +610,7 @@ impl Modeling {
                     }
                     ui.weak("One blind round socket in each half and a separate upright pin beside the source. Arrange it in the slicer. Clearance is diametral; negative means interference. Print a fit sample first. Geometry is checked when applied, not strength or actual fit.");
                 }
-                match self.split_pieces(doc) {
+                match self.split_pieces(doc, kernel) {
                     Some((_, Ok(_))) => {
                         if ui.button("Split").clicked() || enter {
                             self.commit(doc, kernel);
