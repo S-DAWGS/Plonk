@@ -147,6 +147,17 @@ impl Panel {
                     None => {}
                 }
                 ui.weak("Goes into STL, 3MF and slicing. STEP stays smooth.");
+                if ui
+                    .button("Add test pieces")
+                    .on_hover_text("Five small upright plates from shallow to deep, to print and compare")
+                    .clicked()
+                {
+                    self.commit(doc);
+                    message = Some(match test_pieces(doc, &texture) {
+                        Ok(()) => "Added five test pieces beside the model. Export them to print.".into(),
+                        Err(error) => format!("Couldn't add test pieces: {error}"),
+                    });
+                }
                 let remove = ui.button("Remove texture").clicked();
                 if remove {
                     self.draft = None;
@@ -171,6 +182,40 @@ impl Panel {
             }
         }
     }
+}
+
+/// Five plates beside the model with the same texture at rising depths, named
+/// by depth, as one undo step.
+fn test_pieces(doc: &mut Document, texture: &Texture) -> Result<(), &'static str> {
+    let right = doc
+        .bodies()
+        .iter()
+        .map(|b| b.bounds().1[0])
+        .fold(0., f64::max);
+    // Wide and tall enough to show a few repeats.
+    let side = (texture.size * 4.).clamp(15., 40.);
+    let depths = [0.5, 0.75, 1., 1.35, 1.75].map(|f| (texture.depth * f * 100.).round() / 100.);
+    let plates = depths
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let x = right + 10. + i as f64 * (side + 6.);
+            Body::new([x, 0., 0.], [side, 4., side])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, depth) in doc.add_all(plates).into_iter().zip(depths) {
+        let mut info = doc.body_info(id);
+        info.name = format!("Test {depth} mm");
+        doc.set_body_info(id, info);
+        let texture = Texture {
+            depth: depth.clamp(0.02, 5.),
+            faces: Faces::Sides,
+            ..texture.clone()
+        };
+        // Set without a step of its own: undoing the plates takes it along.
+        doc.set_texture(id, Some(texture));
+    }
+    Ok(())
 }
 
 fn build(
@@ -268,7 +313,7 @@ fn faces(
     egui::ComboBox::from_label("Where")
         .selected_text(choice.label())
         .show_ui(ui, |ui| {
-            for f in [Faces::Sides, Faces::NotBottom, Faces::All, Faces::Top] {
+            for f in [Faces::Sides, Faces::Outside, Faces::NotBottom, Faces::All, Faces::Top] {
                 let label = f.label();
                 ui.selectable_value(&mut choice, f, label);
             }
@@ -374,6 +419,18 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{pattern:?}: {error}"));
             assert!(check.closed && check.oriented, "{pattern:?}");
         }
+    }
+
+    #[test]
+    fn test_pieces_step_up_in_depth_and_undo_together() {
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        test_pieces(&mut doc, &Texture::default()).unwrap();
+        assert_eq!(doc.bodies().len(), 6);
+        let depths: Vec<f64> = doc.ids().skip(1).map(|id| doc.texture(id).unwrap().depth).collect();
+        assert!(depths.windows(2).all(|d| d[0] < d[1]), "{depths:?}");
+        assert!(doc.bodies()[1].bounds().0[0] >= 20.);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies().len(), 1);
     }
 
     #[test]
