@@ -25,7 +25,7 @@ pub struct FitCheckPanel {
     /// The print profile's allowance the reports were judged by.
     judged_by: Option<Allowance>,
     /// What the last "Make fit coupon" did.
-    message: Option<String>,
+    message: Option<Result<String, String>>,
     measured_test: MeasuredTest,
 }
 
@@ -434,8 +434,10 @@ impl FitCheckPanel {
             study.fits.remove(index);
             self.shown = None;
         }
-        if let Some(message) = &self.message {
-            ui.label(RichText::new(message).color(Color32::from_rgb(140, 220, 150)));
+        match &self.message {
+            Some(Ok(message)) => { ui.label(RichText::new(message).color(Color32::from_rgb(140, 220, 150))); }
+            Some(Err(problem)) => { ui.colored_label(Color32::LIGHT_RED, problem); }
+            None => {}
         }
         ui.label(
             RichText::new(format!(
@@ -446,15 +448,16 @@ impl FitCheckPanel {
             .small(),
         );
         if let Some(index) = coupon_for {
-            self.make_coupon(doc_mut, study, index);
+            self.make_coupon(doc_mut, study, index, kernel);
         }
     }
 
     /// Add the coupon for check `index` beside the model, as one undo step.
-    fn make_coupon(&mut self, doc: &mut Document, study: &Study, index: usize) {
+    fn make_coupon(&mut self, doc: &mut Document, study: &Study, index: usize, kernel: &OcctKernel) {
         let Some((_, _, Ok(report))) = self.reports.get(index) else {
             return;
         };
+        let Some(fit) = study.fits.get(index) else { return };
         let right = doc
             .bodies()
             .iter()
@@ -466,18 +469,31 @@ impl FitCheckPanel {
             .map(|b| b.bounds().0[1])
             .fold(f64::INFINITY, f64::min);
         let corner = [right + 10., if front.is_finite() { front } else { 0. }, 0.];
-        match cad_fit::coupon::coupon(report, corner) {
+        let prepared = cad_fit::coupon::coupon(report, corner).and_then(|coupon| {
+            // Evaluate both recipes before touching the document. A kernel
+            // failure or invalid solid must not leave half a coupon behind.
+            for (part, body) in ["hole plate", "peg bar"].into_iter().zip(&coupon.bodies) {
+                let evaluated = kernel.evaluate(body);
+                let solid = evaluated.as_ref().as_ref()
+                    .map_err(|error| format!("Fit coupon {part} could not build: {error}"))?;
+                if !solid.facts.valid || solid.facts.solids != 1 || !solid.facts.volume.is_finite() || solid.facts.volume <= 0. {
+                    return Err(format!("Fit coupon {part} is not a valid solid. No changes made."));
+                }
+            }
+            Ok(coupon)
+        });
+        match prepared {
             Ok(coupon) => {
-                let name = &study.fits[index].name;
+                let name = &fit.name;
                 let ids = doc.add_all(coupon.bodies);
                 for (id, part) in ids.into_iter().zip(["holes", "pegs"]) {
                     let mut info = doc.body_info(id);
                     info.name = format!("Coupon {part} · {name}");
                     doc.set_body_info(id, info);
                 }
-                self.message = Some(format!("Added a fit coupon. {}", coupon.description));
+                self.message = Some(Ok(format!("Added a fit coupon. {}", coupon.description)));
             }
-            Err(problem) => self.message = Some(problem),
+            Err(problem) => self.message = Some(Err(problem)),
         }
     }
 
@@ -611,6 +627,45 @@ fn optional_mm(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, start: f
 #[cfg(test)]
 mod measured_tests {
     use super::*;
+
+    #[test]
+    fn invalid_fit_coupon_leaves_document_untouched_and_valid_coupon_is_one_step() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![cad_model::Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        let mut study = Study::default();
+        let feature = FeatureRef { body: id, point: [0.; 3] };
+        let fit = FitCheck::new("Small peg", feature, feature);
+        study.fits.push(fit.clone());
+        let before = doc.bodies().to_vec();
+        let report = FitReport {
+            design: cad_fit::Clearance { mm: 3., points: [[0.; 3]; 2], parts: [id; 2] },
+            overlapping: false,
+            kinds: [FeatureKind::Boss { diameter: 5.8 }, FeatureKind::Hole { diameter: 6.2 }],
+            predicted_mm: 3.,
+            verdict: cad_fit::Verdict::Loose,
+        };
+        let mut panel = FitCheckPanel::default();
+        panel.reports.push((fit.clone(), [0; 2], Ok(report.clone())));
+        panel.make_coupon(&mut doc, &study, 0, &kernel);
+        assert!(panel.message.as_ref().unwrap().as_ref().unwrap_err().contains("peg zero or negative"));
+        assert_eq!(doc.bodies(), before.as_slice());
+        assert_eq!(doc.history_depth(), 0);
+        let mut valid = report;
+        valid.design.mm = 0.2;
+        panel.reports[0] = (fit, [0; 2], Ok(valid));
+        panel.make_coupon(&mut doc, &study, 0, &kernel);
+        assert!(panel.message.as_ref().unwrap().is_ok());
+        assert_eq!(doc.bodies().len(), 3);
+        assert_eq!(doc.history_depth(), 1);
+        for body in &doc.bodies()[1..] {
+            let evaluated = kernel.evaluate(body);
+            let facts = &evaluated.as_ref().as_ref().unwrap().facts;
+            assert!(facts.valid && facts.solids == 1 && facts.volume > 0.);
+        }
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before.as_slice());
+    }
 
     #[test]
     fn measured_part_samples_export_as_closed_stl_and_three_named_3mf_objects() {
