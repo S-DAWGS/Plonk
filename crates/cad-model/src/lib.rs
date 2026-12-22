@@ -17,6 +17,8 @@ pub use profile_solid::{sweep_start, ProfileSolid};
 pub use sketch_area::{curve_length, measure_sketch, profile_area, profile_perimeter, readout as sketch_readout, SketchMeasure};
 pub use sketch::{closed_loop_perimeter, closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
 pub use thread::Thread;
+pub mod texture;
+pub use texture::Texture;
 pub use workplane::{PlaneAxis, Workplane};
 
 pub type Point = [f64; 3];
@@ -645,7 +647,7 @@ impl Body {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(usize);
 
 impl BodyId {
@@ -664,6 +666,11 @@ enum Edit {
         id: BodyId,
         body: Body,
         next: Option<BodyId>,
+    },
+    Texture {
+        id: BodyId,
+        before: Option<Texture>,
+        after: Option<Texture>,
     },
     /// Sketch curves appended together, e.g. one polyline, forming one sketch.
     Sketch(SketchId, Vec<Curve>),
@@ -787,6 +794,11 @@ pub struct Document {
     /// them (bodies as `#n`). Saved with the scene; part of undo.
     params: Vec<String>,
     animation: Animation,
+    /// Print textures by body. Part of undo, saved with the scene.
+    textures: std::collections::BTreeMap<BodyId, Texture>,
+    /// In a set made for printing: how its bodies were turned from the model,
+    /// so textures are laid out as they were on screen. Not saved.
+    print_frame: Option<Motion>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     /// What each undo and redo step was, for the History panel (same order
@@ -815,6 +827,8 @@ impl Default for Document {
             schematic: Vec::new(),
             params: Vec::new(),
             animation: Animation::default(),
+            textures: Default::default(),
+            print_frame: None,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_names: Vec::new(),
@@ -904,6 +918,72 @@ impl Document {
                 before,
                 after: lines,
             });
+        }
+    }
+
+    /// The print texture of a body, if it has one.
+    pub fn texture(&self, id: BodyId) -> Option<&Texture> {
+        self.textures.get(&id)
+    }
+
+    /// Whether any body has a print texture.
+    pub fn has_textures(&self) -> bool {
+        self.ids.iter().any(|id| self.textures.contains_key(id))
+    }
+
+    /// Set it without an undo step (loading a scene, building an export set).
+    pub fn set_texture(&mut self, id: BodyId, texture: Option<Texture>) {
+        match texture {
+            Some(texture) => self.textures.insert(id, texture),
+            None => self.textures.remove(&id),
+        };
+        self.revision = Revision(fresh_revision());
+    }
+
+    /// Change it as one undo step. Nothing happens if it's the same.
+    pub fn change_texture(&mut self, id: BodyId, texture: Option<Texture>) {
+        if self.index_of(id).is_some() && self.textures.get(&id) != texture.as_ref() {
+            let before = self.textures.get(&id).cloned();
+            self.commit(Edit::Texture {
+                id,
+                before,
+                after: texture,
+            });
+        }
+    }
+
+    /// Say that the bodies of this set were turned from where they were textured.
+    pub fn set_print_frame(&mut self, turned: Option<Motion>) {
+        self.print_frame = turned;
+    }
+
+    /// A body on its own, keeping its name, texture and print frame.
+    pub fn single(&self, id: BodyId) -> Option<Self> {
+        let mut set = Self::from_bodies(vec![self.bodies[self.index_of(id)?].clone()]);
+        let only = BodyId(0);
+        set.body_info.insert(only, self.body_info(id));
+        set.set_texture(only, self.textures.get(&id).cloned());
+        set.print_frame = self.print_frame;
+        Some(set)
+    }
+
+    /// A body's mesh as it is shown and printed: `mesh` with the body's texture.
+    pub fn print_mesh(&self, id: BodyId, mesh: Mesh) -> Result<Mesh, String> {
+        match self.textures.get(&id) {
+            Some(texture) => {
+                let mut mesh = mesh;
+                if let Some(turned) = &self.print_frame {
+                    mesh.vertices.iter_mut().for_each(|p| *p = turned.unmoved(*p));
+                }
+                let mut out = texture::apply(&mesh, texture)
+                    .map_err(|e| format!("{}: {e}", self.body_info(id).name))?
+                    .mesh;
+                if let Some(turned) = &self.print_frame {
+                    out.vertices.iter_mut().for_each(|p| *p = turned.point(*p));
+                }
+                Ok(out)
+            }
+            None => Ok(mesh),
         }
     }
 
@@ -1459,6 +1539,10 @@ impl Document {
             Edit::RemoveCurves(removed) => format!("Delete {} sketch curves", removed.len()),
             Edit::ReplaceCurve { .. } => "Edit sketch".into(),
             Edit::Study { .. } => "Motion and fit setup".into(),
+            Edit::Texture { id, after, .. } => match after {
+                Some(_) => format!("Texture {}", name(*id)),
+                None => format!("Remove texture from {}", name(*id)),
+            },
             Edit::Params { .. } => "Parameters".into(),
             Edit::Pcb { .. } => "Circuit board".into(),
             Edit::Layer { bodies, sketches } => {
@@ -1528,6 +1612,7 @@ impl Document {
                 }
             }
             Edit::Study { after, .. } => self.study = after.clone(),
+            Edit::Texture { id, after, .. } => self.set_texture(*id, after.clone()),
             Edit::Params { after, .. } => self.params = after.clone(),
             Edit::Pcb { after, .. } => self.pcb = after.clone(),
             Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(_, to)| to),
@@ -1579,6 +1664,7 @@ impl Document {
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
             Edit::Study { before, .. } => self.study = before.clone(),
+            Edit::Texture { id, before, .. } => self.set_texture(*id, before.clone()),
             Edit::Params { before, .. } => self.params = before.clone(),
             Edit::Pcb { before, .. } => self.pcb = before.clone(),
             Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(from, _)| from),

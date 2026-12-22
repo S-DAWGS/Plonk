@@ -1240,6 +1240,7 @@ fn prepare_visible_stl(
         let mut info = set.body_info(id);
         info.name = doc.body_info(source_id).name;
         set.set_body_info(id, info);
+        set.set_texture(id, doc.texture(source_id).cloned());
     }
     let (bytes, check) = cad_io::prepare_stl_checked(&set, kernel).map_err(|error| match error {
         cad_io::StlPrepareError::CombinedSurface if visible.len() > 1 => {

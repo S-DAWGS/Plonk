@@ -14,17 +14,17 @@ pub fn write_stl(
     mut out: impl Write,
 ) -> io::Result<u32> {
     let meshes: Vec<_> = doc
-        .bodies()
-        .iter()
-        .map(|body| {
+        .ids()
+        .zip(doc.bodies())
+        .map(|(id, body)| {
             let mut mesh = kernel.tessellate(body);
             // The kernel can leave a repeated vertex at a curved seam.
             // This triangle has no area; discarding it adds no new surface.
             mesh.triangles
                 .retain(|&[a, b, c]| a != b && b != c && c != a);
-            mesh
+            doc.print_mesh(id, mesh).map_err(io::Error::other)
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
     let count = meshes.iter().map(|m| m.triangles.len()).sum::<usize>();
     let count = u32::try_from(count).map_err(|_| io::Error::other("too many triangles for STL"))?;
     let mut header = [0u8; 80];

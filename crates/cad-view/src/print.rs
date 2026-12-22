@@ -221,10 +221,18 @@ pub fn tilted(bodies: &[Body], tilt: Tilt) -> Result<Vec<Body>, String> {
     if tilt.iter().all(|t| t.abs() < 1e-9) {
         return Ok(bodies.to_vec());
     }
-    let (low, high) = span(bodies).ok_or("Nothing to print")?;
-    let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
-    let motion = cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot));
+    let motion = tilt_motion(bodies, tilt).ok_or("Nothing to print")?;
     bodies.iter().map(|b| b.moved(&motion).map_err(str::to_owned)).collect()
+}
+
+/// The turn a print tilt makes, about the middle of the parts.
+fn tilt_motion(bodies: &[Body], tilt: Tilt) -> Option<cad_model::Motion> {
+    if tilt.iter().all(|t| t.abs() < 1e-9) {
+        return None;
+    }
+    let (low, high) = span(bodies)?;
+    let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
+    Some(cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot)))
 }
 
 fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
@@ -503,7 +511,9 @@ impl Panel {
             let mut info = set.body_info(export_id);
             info.name = doc.body_info(source_id).name;
             set.set_body_info(export_id, info);
+            set.set_texture(export_id, doc.texture(source_id).cloned());
         }
+        set.set_print_frame(tilt_motion(&bodies(doc, selected)?, self.active_tilt()));
         Ok(set)
     }
 
@@ -547,7 +557,7 @@ impl Panel {
     ) -> Result<String, String> {
         let app = cura_app()?;
         let set = self.sliceable_set(doc, selected)?;
-        let (stl, _) = prepared(set.bodies().to_vec(), kernel)?;
+        let (stl, _) = prepared(&set, kernel)?;
         let dir = Scratch::new(&std::env::temp_dir()).map_err(show)?;
         let path = dir.path().join("Plonk model.stl");
         fs::write(&path, stl).map_err(show)?;
@@ -566,7 +576,7 @@ impl Panel {
             return Err(format!("The previous preview is still {state}. Try again in a moment."));
         }
         self.preview_worker = None;
-        let bodies = self.sliceable_set(doc, selected)?.bodies().to_vec();
+        let set = self.sliceable_set(doc, selected)?;
         let app = cura_app()?;
         let profile = self.profile;
         // Only one preview slices at a time: an older one stops here.
@@ -581,7 +591,7 @@ impl Panel {
             .name("cura-preview".into())
             .spawn(move || {
                 // Read and line up the toolpath here, not on the UI thread.
-                let result = slice_gcode_until(&app, bodies, profile, &stopped)
+                let result = slice_gcode_until(&app, set, profile, &stopped)
                     .and_then(|sliced| {
                         check_cancelled(&stopped)?;
                         Ok(crate::print_preview::prepare(&sliced.gcode, Some(sliced.model)))
@@ -1077,9 +1087,10 @@ impl Panel {
     fn export_each_body(&self, doc: &Document, kernel: &OcctKernel, selected: &[BodyId], folder: &Path) -> Result<usize, String> {
         let set = self.print_set(doc, selected)?;
         let files = set.ids().zip(set.bodies()).filter(|(_, body)| printable_body(body))
-            .map(|(id, body)| {
+            .map(|(id, _)| {
                 let name = set.body_info(id).name;
-                let (bytes, _) = prepared(vec![body.clone()], kernel)
+                let part = set.single(id).ok_or("A part went missing.")?;
+                let (bytes, _) = prepared(&part, kernel)
                     .map_err(|error| format!("‘{name}’: {error}"))?;
                 Ok((name, bytes))
             })
@@ -1502,7 +1513,7 @@ impl Panel {
         if !self.direct_slicing_available() {
             return Err("Plonk only makes G-code for the tested Ender-3. Export a 3MF or STL for this printer.".into());
         }
-        let bodies = self.sliceable_set(doc, selected)?.bodies().to_vec();
+        let set = self.sliceable_set(doc, selected)?;
         let app = cura_app()?;
         let profile = self.profile;
         let (send, receive) = mpsc::channel();
@@ -1512,7 +1523,7 @@ impl Panel {
         std::thread::Builder::new()
             .name("cura-slice".into())
             .spawn(move || {
-                let result = slice(&app, bodies, &path, profile).map(|stats| (path, stats));
+                let result = slice(&app, set, &path, profile).map(|stats| (path, stats));
                 diagnostics.record(Event::new(Operation::CuraSlice, if result.is_ok() { Outcome::Ok } else { Outcome::Error })
                     .elapsed(started.elapsed()).operation_id(op));
                 let _ = send.send(result);
@@ -1588,15 +1599,15 @@ fn bodies(doc: &Document, selected: &[BodyId]) -> Result<Vec<Body>, String> {
     Ok(bodies)
 }
 
-fn prepared(bodies: Vec<Body>, kernel: &OcctKernel) -> Result<(Vec<u8>, cad_io::StlCheck), String> {
-    for body in &bodies {
+fn prepared(set: &Document, kernel: &OcctKernel) -> Result<(Vec<u8>, cad_io::StlCheck), String> {
+    for body in set.bodies() {
         kernel
             .evaluate(body)
             .as_ref()
             .as_ref()
             .map_err(Clone::clone)?;
     }
-    cad_io::prepare_stl(&Document::from_bodies(bodies), kernel)
+    cad_io::prepare_stl(set, kernel)
 }
 
 fn cura_app() -> Result<PathBuf, String> {
@@ -1645,11 +1656,11 @@ struct SliceStats {
 
 fn slice(
     app: &Path,
-    bodies: Vec<Body>,
+    set: Document,
     path: &Path,
     profile: PrintProfile,
 ) -> Result<SliceStats, String> {
-    let (gcode, mut stats) = slice_gcode(app, bodies, profile)?;
+    let (gcode, mut stats) = slice_gcode(app, set, profile)?;
     (stats.part_g, stats.support_g, stats.total_g) =
         crate::print_preview::weights(&gcode, profile.material().density_kg_m3);
     let parent = path
@@ -1666,10 +1677,10 @@ fn slice(
 /// Slice with the installed CuraEngine and return the checked G-code.
 fn slice_gcode(
     app: &Path,
-    bodies: Vec<Body>,
+    set: Document,
     profile: PrintProfile,
 ) -> Result<(String, SliceStats), String> {
-    slice_gcode_until(app, bodies, profile, &AtomicBool::new(false))
+    slice_gcode_until(app, set, profile, &AtomicBool::new(false))
         .map(|sliced| (sliced.gcode, sliced.stats))
 }
 
@@ -1690,7 +1701,7 @@ fn check_cancelled(stop: &AtomicBool) -> Result<(), String> {
 /// [`slice_gcode`], giving up (and ending CuraEngine) once `stop` is set.
 fn slice_gcode_until(
     app: &Path,
-    bodies: Vec<Body>,
+    set: Document,
     profile: PrintProfile,
     stop: &AtomicBool,
 ) -> Result<Sliced, String> {
@@ -1712,7 +1723,7 @@ fn slice_gcode_until(
         return Err("The installed Cura is missing the Ender-3 definitions.".into());
     }
     stopped()?;
-    let (mesh, check) = prepared(bodies, &OcctKernel::default())?;
+    let (mesh, check) = prepared(&set, &OcctKernel::default())?;
     stopped()?;
     let size = [0, 1, 2].map(|i| check.high[i] - check.low[i]);
     // Keep a margin for the skirt and end-code lift, inside the physical bed.
@@ -2614,7 +2625,7 @@ mod tests {
         let app = cura_app().unwrap();
         let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
-        let (gcode, _) = slice_gcode(&app, set.bodies().to_vec(), PrintProfile::default()).unwrap();
+        let (gcode, _) = slice_gcode(&app, set, PrintProfile::default()).unwrap();
         let path = crate::print_preview::parse(&gcode);
         // 20 mm tall at 0.2 mm layers: about 100 layers, not the flat 25.
         assert!((95..=105).contains(&path.layers.len()), "{} layers", path.layers.len());
@@ -2704,7 +2715,7 @@ mod tests {
         for supports in Supports::ALL {
             let (code, _) = slice_gcode(
                 &app,
-                vec![body.clone()],
+                Document::from_bodies(vec![body.clone()]),
                 PrintProfile {
                     supports,
                     ..Default::default()
@@ -2748,7 +2759,7 @@ mod tests {
         let path = folder.path().join("coupon.gcode");
         let stats = slice(
             &cura_app().unwrap(),
-            coupon.bodies,
+            Document::from_bodies(coupon.bodies),
             &path,
             PrintProfile::default(),
         )
@@ -2770,7 +2781,7 @@ mod tests {
         let folder = Scratch::new(&std::env::temp_dir()).unwrap();
         let path = folder.path().join("drilled block.gcode");
         let app = cura_app().unwrap();
-        let stats = slice(&app, doc.bodies().to_vec(), &path, PrintProfile::default()).unwrap();
+        let stats = slice(&app, Document::from_bodies(doc.bodies().to_vec()), &path, PrintProfile::default()).unwrap();
         let gcode = fs::read_to_string(&path).unwrap();
         assert_eq!(stats.layers, 40);
         assert!(gcode.contains(";MAXZ:8"));
@@ -2788,7 +2799,7 @@ mod tests {
 
         let id = doc.ids().next().unwrap();
         doc.resize(id, [20., 10., 10.]).unwrap();
-        let revised = slice(&app, doc.bodies().to_vec(), &path, PrintProfile::default()).unwrap();
+        let revised = slice(&app, Document::from_bodies(doc.bodies().to_vec()), &path, PrintProfile::default()).unwrap();
         let revised_gcode = fs::read_to_string(&path).unwrap();
         assert_eq!(revised.layers, 50);
         assert!(revised_gcode.contains(";MAXZ:10"));
@@ -2802,7 +2813,7 @@ mod tests {
             quality: 0,
             ..Default::default()
         };
-        let fine = slice(&app, doc.bodies().to_vec(), &path, petg).unwrap();
+        let fine = slice(&app, Document::from_bodies(doc.bodies().to_vec()), &path, petg).unwrap();
         let fine_gcode = fs::read_to_string(&path).unwrap();
         assert!(fine_gcode.contains("M109 S235") && fine_gcode.contains("M190 S80"));
         assert_eq!(fine.layers, 1 + ((10. - 0.2) / 0.12_f64).round() as usize);

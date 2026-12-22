@@ -114,6 +114,12 @@ impl Motion {
         [0, 1, 2].map(|i| 0. + r[i][0] * v[0] + r[i][1] * v[1] + r[i][2] * v[2])
     }
 
+    /// Where a moved point came from (the rotation is never a shear).
+    pub fn unmoved(&self, p: Point) -> Point {
+        let d: Point = std::array::from_fn(|i| p[i] - self.shift[i] - self.pivot[i]);
+        std::array::from_fn(|i| (0..3).map(|j| self.rotation[j][i] * d[j]).sum::<f64>() + self.pivot[i])
+    }
+
     pub fn point(&self, p: Point) -> Point {
         let d = [0, 1, 2].map(|i| p[i] - self.pivot[i]);
         let r = self.vector(d);

@@ -136,6 +136,7 @@ const V18: &str = "cadscene 18 mm";
 const V19: &str = "cadscene 19 mm";
 /// Version 20 adds `sch |…` lines: the schematic's `.cassch` file, verbatim.
 const V20: &str = "cadscene 20 mm";
+const V21: &str = "cadscene 21 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -188,9 +189,10 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         Some(V18) => 18,
         Some(V19) => 19,
         Some(V20) => 20,
+        Some(V21) => 21,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18}, {V19} or {V20}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18}, {V19}, {V20} or {V21}"
             ));
         }
     };
@@ -211,6 +213,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     let mut schematic: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
     let mut keyframes = Vec::new();
+    let mut textures = Vec::new();
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
         // Board lines keep their own spacing: they are a file inside the file.
@@ -240,6 +243,12 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if version >= 21 && importing.is_none() {
+            if let Some(rest) = line.strip_prefix("texture ") {
+                textures.push((index + 2, rest));
+                continue;
+            }
         }
         if version >= 18 && importing.is_none() {
             if let Some(rest) = line.strip_prefix("param ") {
@@ -738,6 +747,18 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     doc.set_params(params);
     doc.set_pcb(pcb);
     doc.set_schematic(schematic);
+    for (lineno, line) in textures {
+        let (body, settings) = line
+            .split_once(' ')
+            .ok_or_else(|| format!("line {lineno}: expected texture, body number and settings"))?;
+        let id = body
+            .parse()
+            .ok()
+            .and_then(|n| doc.id_at(n))
+            .ok_or_else(|| format!("line {lineno}: texture for a body that isn't there"))?;
+        let texture = cad_model::Texture::parse(settings).map_err(|e| format!("line {lineno}: {e}"))?;
+        doc.set_texture(id, Some(texture));
+    }
     for (line, record) in keyframes {
         let error = || format!("line {line}: expected keyframe BODY TIME_MS X Y Z RX RY RZ");
         let mut fields = record.split_whitespace();
@@ -1095,7 +1116,9 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if !doc.schematic().is_empty() {
+    let header = if doc.has_textures() {
+        V21
+    } else if !doc.schematic().is_empty() {
         V20
     } else if doc.bodies().iter().any(Body::is_mesh) {
         V19
@@ -1196,6 +1219,11 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
                 flag(info.visible),
                 info.name
             )?;
+        }
+    }
+    for (index, id) in doc.ids().enumerate() {
+        if let Some(texture) = doc.texture(id) {
+            writeln!(out, "texture {index} {}", texture.encode())?;
         }
     }
     if outline {
@@ -1356,7 +1384,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 21 mm").is_err());
+        assert!(decode("cadscene 22 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -1495,6 +1523,28 @@ mod tests {
         // Tabs, trailing spaces and CRLF survive inside an LF scene.
         assert_eq!(back.pcb(), board);
         assert_eq!(back.bodies().len(), 1);
+    }
+
+    #[test]
+    fn textures_ride_along_in_version_21() {
+        let mut doc = decode("cadscene\n").unwrap_or_default();
+        doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
+        doc.add(Body::new([20., 0., 0.], [10.; 3]).unwrap());
+        let id = doc.id_at(1).unwrap();
+        let texture = cad_model::Texture::preset(cad_model::texture::Pattern::Knurl);
+        doc.change_texture(id, Some(texture.clone()));
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with(V21), "{text}");
+        let back = decode(&text).unwrap();
+        assert_eq!(back.texture(back.id_at(1).unwrap()), Some(&texture));
+        assert_eq!(back.texture(back.id_at(0).unwrap()), None);
+        assert!(doc.undo());
+        assert_eq!(doc.texture(id), None);
+        assert!(doc.redo());
+        assert_eq!(doc.texture(id), Some(&texture));
+        assert!(decode("cadscene 21 mm\nbox 0 0 0 1 1 1\ntexture 4 fuzzy\n").is_err());
     }
 
     #[test]
