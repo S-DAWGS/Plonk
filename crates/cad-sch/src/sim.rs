@@ -136,6 +136,22 @@ impl Circuit {
         self.names.len() - 1
     }
 
+    /// An unwired pin needs a private solver node, never a connection to a
+    /// public net with the same spelling. Keep the familiar diagnostic name
+    /// when free; otherwise use a deterministic unused internal suffix.
+    fn private_node(&mut self, base: &str, reserved: &BTreeSet<&str>) -> Node {
+        if !self.index.contains_key(base) && !reserved.contains(base) {
+            return self.node(base);
+        }
+        for n in 2.. {
+            let name = format!("{base}#{n}");
+            if !self.index.contains_key(&name) && !reserved.contains(name.as_str()) {
+                return self.node(&name);
+            }
+        }
+        unreachable!("finite schematic has a free private node name")
+    }
+
     fn add(&mut self, owner: Option<usize>, kind: Kind) {
         self.elements.push(Element { owner, kind });
     }
@@ -187,12 +203,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
             pins.insert(pin, n);
         }
     }
+    // Even a label without any current terminals belongs to the sheet,
+    // not to an internal solver node created for an unwired pin.
+    let reserved: BTreeSet<_> = s.labels.values().map(String::as_str).collect();
     let mut pin = |c: &mut Circuit, reference: &str, number: &str| -> Node {
         let key = (reference.to_owned(), number.to_owned());
         if let Some(&n) = pins.get(&key) {
             return n;
         }
-        let n = c.node(&format!("N${reference}.{number}"));
+        let n = c.private_node(&format!("N${reference}.{number}"), &reserved);
         pins.insert(key, n);
         n
     };
@@ -1607,6 +1626,49 @@ mod tests {
             label(&mut s, &r, "2", "GND");
         }
         s
+    }
+
+    #[test]
+    fn isolated_solver_pins_never_alias_an_explicit_net_name() {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = "12V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.place("R_0805", [60, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        s.symbols[2].value = "1k".into();
+        for (r, n, net) in [
+            ("J1", "1", "VCC"), ("J1", "2", "GND"),
+            ("R1", "1", "VCC"), ("R2", "1", "N$R1.2"), ("R2", "2", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        // R1.2 has no wire or label. The literal label on R2.1 is a
+        // legitimate separate single-pin net, not a connection to R1.
+        // Reserve the first fallback suffix with an otherwise isolated
+        // sheet annotation, which has no solver terminal of its own.
+        s.labels.insert([200, 0], "N$R1.2#2".into());
+        let before = s.clone();
+        let nets = s.netlist();
+        assert!(s.erc().iter().any(|i| i.rule == Rule::UnconnectedPin && i.at == pin(&s, "R1", "2")));
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        assert_eq!(nets.nets.iter().find(|(name, _)| name == "N$R1.2").unwrap().1, vec![("R2".into(), "1".into())]);
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        println!("named net {:.3} V, R1 {:.6} A, R2 {:.6} A", report.volts["N$R1.2"], report.part("R1").unwrap().amps, report.part("R2").unwrap().amps);
+        assert!(report.volts["N$R1.2"].abs() < 1e-6, "isolated R2 must not be fed by R1");
+        assert!(report.part("R1").unwrap().amps.abs() < 1e-6);
+        assert!(report.part("R2").unwrap().amps.abs() < 1e-6);
+        let (circuit, _, pins) = build(&s, &BTreeSet::new()).unwrap();
+        let isolated = pins[&("R1".into(), "2".into())];
+        let named = pins[&("R2".into(), "1".into())];
+        assert_ne!(isolated, named);
+        assert_eq!(circuit.names[isolated], "N$R1.2#3");
+        assert_eq!(circuit.names[named], "N$R1.2");
+        assert!(!circuit.index.contains_key("N$R1.2#2"));
+        assert!((report.volts["N$R1.2#3"] - 12.).abs() < 1e-3);
+        assert_eq!(circuit.names[pins[&("J1".into(), "3".into())]], "N$J1.3");
+        assert_eq!(s, before);
+        assert_eq!(s.netlist(), nets);
     }
 
     #[test]
