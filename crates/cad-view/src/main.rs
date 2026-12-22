@@ -353,6 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut panning: Option<(f64, f64)> = None;
     let mut boxing: Option<(f64, f64)> = None;
     let mut displayed = camera::Projection::default();
+    let mut displayed_generation = None;
     let mut workspace = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
     let mut preview_error = None;
     // The pick under the pointer in the current selection mode.
@@ -758,6 +759,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | WindowEvent::TouchpadMagnify { .. }
             )
         {
+            window.request_redraw();
+            return;
+        }
+        // A failed presentation after opening another scene can leave the old
+        // pixels on screen. Do not apply pointer picks or gestures to new BodyIds
+        // until a frame from this document has actually been presented. Egui has
+        // already received the event, so menus and recovery controls still work.
+        if !viewport_frame_current(displayed_generation, scene_generation)
+            && matches!(&event, WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. })
+        {
+            if let WindowEvent::CursorMoved { position, .. } = &event {
+                cursor = Some((position.x, position.y));
+            }
             window.request_redraw();
             return;
         }
@@ -2135,6 +2149,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     title = new_title;
                     window.set_title(&title);
                 }
+                if !viewport_frame_current(displayed_generation, scene_generation) {
+                    // Reset old-document picks and gestures even when the very
+                    // first new frame succeeds. A button release must never
+                    // finish a gesture that started on the previous document.
+                    displayed = camera::Projection::default();
+                    displayed_view = None;
+                    gesture = None;
+                    boxing = None;
+                    panning = None;
+                    modeling.box_rect = None;
+                    modeling.clear_placement_hover();
+                    hovered = None;
+                    hovered_edge = None;
+                    animator.end_drag();
+                }
                 // A new body being extruded has no id in the document yet; the
                 // preview gives it the next one.
                 let (mut shown, move_mesh) = if modeling.active() {
@@ -2378,6 +2407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => {
                         displayed = points;
                         displayed_view = Some((render_view, workspace));
+                        displayed_generation = Some(scene_generation);
                     }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         renderer.resize(size.width, size.height);
@@ -2860,6 +2890,10 @@ fn should_reset_exploded(
     other_preview || print_workspace || print_panel || motion
 }
 
+fn viewport_frame_current(displayed: Option<u64>, scene: u64) -> bool {
+    displayed == Some(scene)
+}
+
 fn allow_cached_move(section: bool, print_workspace: bool, exploded: bool, motion: bool) -> bool {
     !section && !print_workspace && !exploded && !motion
 }
@@ -2874,6 +2908,36 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_frame_guard_rejects_reused_ids_until_new_scene_is_presented() {
+        let kernel = cad_occt::OcctKernel::default();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let new = Document::from_bodies(vec![Body::new([20., 0., 0.], [8.; 3]).unwrap()]);
+        let id = old.id_at(0).unwrap();
+        assert_eq!(new.id_at(0), Some(id), "scene-local IDs can be reused");
+        let camera = Camera {
+            pitch: std::f32::consts::FRAC_PI_2,
+            yaw: 0.,
+            focus: Some(([0.; 3], 50.)),
+            ..Camera::default()
+        };
+        let view = camera::View::new(old.bodies(), &camera, 1.);
+        let old_frame = camera::project_bodies(old.ids().zip(old.bodies()), &kernel, view, None);
+        let new_frame = camera::project_bodies(new.ids().zip(new.bodies()), &kernel, view, None);
+        let clip = |world| { let [x, y, _] = view.project(world); [x, y] };
+        let old_cursor = clip([4., 4., 8.]);
+        let new_cursor = clip([24., 4., 8.]);
+        assert_eq!(camera::pick(&old_frame, old_cursor).map(|hit| hit.0), Some(id));
+        assert!(camera::pick(&new_frame, old_cursor).is_none());
+        assert!(!viewport_frame_current(None, 0));
+        assert!(viewport_frame_current(Some(0), 0));
+        // Scene 1 loaded, but presentation has not succeeded: the old pick is
+        // valid numerically in the new document yet must not be accepted.
+        assert!(!viewport_frame_current(Some(0), 1));
+        assert!(viewport_frame_current(Some(1), 1));
+        assert_eq!(camera::pick(&new_frame, new_cursor).map(|hit| hit.0), Some(id));
+    }
 
     #[test]
     fn viewport_preview_guards_exploded_yields_to_standalone_print() {
