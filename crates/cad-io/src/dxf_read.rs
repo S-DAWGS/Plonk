@@ -93,12 +93,14 @@ fn polyline(vertices: &[(f64, f64, f64)], closed: bool, scale: f64, mirror: bool
         let left = [-(b[1] - a[1]) / chord, (b[0] - a[0]) / chord];
         let h = chord / 2. * (1. - bulge * bulge) / (2. * bulge);
         let centre = [mid[0] + left[0] * h, mid[1] + left[1] * h, 0.];
-        let (start, end) = if bulge > 0. { (a, b) } else { (b, a) };
+        // Keep vertex order for a sweepable chain. A clockwise bulge is
+        // counter-clockwise about -Z; swapping endpoints would draw the same
+        // arc but disconnect the ordered sketch from its neighbours.
         curves.push(Curve::Arc {
             centre,
-            normal: UP,
-            start,
-            end,
+            normal: if bulge > 0. { UP } else { [0., 0., -1.] },
+            start: a,
+            end: b,
         });
     }
     curves
@@ -322,6 +324,63 @@ mod tests {
         let got = area(&read.curves)[0];
         assert!((got - expected).abs() / expected < 1e-3, "{got} {expected}");
         assert!(read.curves.iter().all(|c| c.validate().is_ok()));
+    }
+
+    #[test]
+    fn clockwise_bulges_preserve_open_tangent_paths_and_mirrored_direction() {
+        let bulge = -(std::f64::consts::PI / 8.).tan();
+        let points = [(-5., 0., 0.), (0., 0., bulge), (5., -5., 0.), (5., -10., 0.)];
+        for old in [false, true] {
+            for mirror in [false, true] {
+                let normal = if mirror { -1 } else { 1 };
+                let mut text = "0\nSECTION\n2\nENTITIES\n".to_owned();
+                text.push_str(&format!("0\n{}\n70\n0\n230\n{normal}\n", if old { "POLYLINE" } else { "LWPOLYLINE" }));
+                if !old {
+                    text.push_str("90\n4\n");
+                }
+                for (x, y, b) in points {
+                    if old {
+                        text.push_str("0\nVERTEX\n");
+                    }
+                    text.push_str(&format!("10\n{x}\n20\n{y}\n42\n{b}\n"));
+                }
+                if old {
+                    text.push_str("0\nSEQEND\n");
+                }
+                text.push_str("0\nENDSEC\n0\nEOF\n");
+                let got = read_dxf(&text).unwrap();
+                assert!(got.skipped.is_empty());
+                assert_eq!(got.curves.len(), 3);
+                for adjacent in got.curves.windows(2) {
+                    assert_eq!(adjacent[0].ends().unwrap().1, adjacent[1].ends().unwrap().0);
+                }
+                let sign = if mirror { -1. } else { 1. };
+                let (start, tangent) = cad_model::sweep_start(&got.curves).unwrap();
+                assert_eq!(start, [-5. * sign, 0., 0.]);
+                assert_eq!(tangent, [sign, 0., 0.]);
+                assert_eq!(got.curves[1].ends(), Some(([0., 0., 0.], [5. * sign, -5., 0.])));
+                assert!((got.curves[1].sweep().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+                let midpoint = got.curves[1].at(0.5);
+                assert!((midpoint[0] - sign * 5. / 2_f64.sqrt()).abs() < 1e-9);
+                assert!((midpoint[1] - (5. / 2_f64.sqrt() - 5.)).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn clockwise_closed_slots_still_close_with_correct_area() {
+        let vertices = [(0., 0., 0.), (2., 0., -1.), (2., -1., 0.), (0., -1., -1.)];
+        for mirror in [false, true] {
+            let curves = polyline(&vertices, true, 1., mirror);
+            assert_eq!(curves.len(), 4);
+            for (a, b) in curves.iter().zip(curves.iter().cycle().skip(1)) {
+                assert_eq!(a.ends().unwrap().1, b.ends().unwrap().0);
+            }
+            let loops = area(&curves);
+            assert_eq!(loops.len(), 1);
+            let expected = 2. + std::f64::consts::PI / 4.;
+            assert!((loops[0] - expected).abs() / expected < 1e-3, "{loops:?}");
+        }
     }
 
     #[test]

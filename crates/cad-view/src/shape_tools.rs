@@ -504,6 +504,42 @@ mod pipe_tests {
     }
 
     #[test]
+    fn imported_clockwise_dxf_elbow_makes_a_pipe_and_preserves_scene_geometry() {
+        let text = concat!(
+            "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n4\n70\n0\n",
+            "10\n-5\n20\n0\n",
+            "10\n0\n20\n0\n42\n-0.41421356237309503\n",
+            "10\n5\n20\n-5\n",
+            "10\n5\n20\n-10\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let imported = cad_io::read_dxf(text).unwrap();
+        let mut doc = Document::default();
+        doc.sketch(imported.curves.clone()).unwrap();
+        let mut tool = ShapeTool::new(ShapeKind::Pipe);
+        tool.select_pipe_path(&doc, 0).unwrap();
+        tool.diameter = 2.;
+        tool.wall = 0.25;
+        let body = tool.candidate(&doc).unwrap().unwrap();
+        doc.add(body);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(reopened.curves(), imported.curves);
+        assert_eq!(reopened.bodies(), doc.bodies());
+        let area = std::f64::consts::PI * (1_f64.powi(2) - 0.75_f64.powi(2));
+        let length = 10. + 5. * std::f64::consts::FRAC_PI_2;
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let solid = kernel.evaluate(&reopened.bodies()[0]);
+            let facts = &solid.as_ref().as_ref().unwrap().facts;
+            assert!(facts.valid && facts.solids == 1);
+            assert!((facts.volume - area * length).abs() < 0.02, "{engine:?}: {}", facts.volume);
+            assert!(cad_plop::Plop::mesh(&kernel, &reopened.bodies()[0]).is_ok());
+        }
+    }
+
+    #[test]
     fn pipe_rejects_overlapping_bend_allowance_and_doubling_back() {
         let short = path(&[[0., 0., 0.], [20., 0., 0.], [20., 6., 0.], [40., 6., 0.]]);
         assert!(pipe_path(short, 4.)
