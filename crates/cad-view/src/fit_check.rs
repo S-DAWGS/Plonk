@@ -458,18 +458,34 @@ impl FitCheckPanel {
             return;
         };
         let Some(fit) = study.fits.get(index) else { return };
-        let right = doc
-            .bodies()
-            .iter()
-            .map(|b| b.bounds().1[0])
-            .fold(0., f64::max);
-        let front = doc
-            .bodies()
-            .iter()
-            .map(|b| b.bounds().0[1])
-            .fold(f64::INFINITY, f64::min);
-        let corner = [right + 10., if front.is_finite() { front } else { 0. }, 0.];
-        let prepared = cad_fit::coupon::coupon(report, corner).and_then(|coupon| {
+        // A base recipe's bounds can omit a later additive feature. Include
+        // hidden parts as they might be shown again after adding the coupon.
+        let corner = (|| -> Result<[f64; 3], String> {
+            let mut right: f64 = 0.;
+            let mut front = f64::INFINITY;
+            for (id, body) in doc.ids().zip(doc.bodies()) {
+                let name = doc.body_info(id).name;
+                let unknown = || format!("Couldn't place fit coupons beside {name}: its actual geometry bounds are unknown or invalid.");
+                let evaluated = kernel.evaluate(body);
+                let solid = evaluated.as_ref().as_ref().map_err(|_| unknown())?;
+                let facts = &solid.facts;
+                if !facts.valid || (0..3).any(|axis| {
+                    !facts.lower[axis].is_finite() || !facts.upper[axis].is_finite()
+                        || facts.lower[axis] > facts.upper[axis]
+                }) {
+                    return Err(unknown());
+                }
+                right = right.max(facts.upper[0]);
+                front = front.min(facts.lower[1]);
+            }
+            let x = right + 10.;
+            if !x.is_finite() || x <= right {
+                return Err("The model is too large to place a fit coupon beside it.".into());
+            }
+            Ok([x, if front.is_finite() { front } else { 0. }, 0.])
+        })();
+        let prepared = corner.and_then(|corner| {
+            let coupon = cad_fit::coupon::coupon(report, corner)?;
             // Evaluate both recipes before touching the document. A kernel
             // failure or invalid solid must not leave half a coupon behind.
             for (part, body) in ["hole plate", "peg bar"].into_iter().zip(&coupon.bodies) {
@@ -478,6 +494,9 @@ impl FitCheckPanel {
                     .map_err(|error| format!("Fit coupon {part} could not build: {error}"))?;
                 if !solid.facts.valid || solid.facts.solids != 1 || !solid.facts.volume.is_finite() || solid.facts.volume <= 0. {
                     return Err(format!("Fit coupon {part} is not a valid solid. No changes made."));
+                }
+                if !solid.facts.lower[0].is_finite() || solid.facts.lower[0] < corner[0] - 1e-6 {
+                    return Err(format!("Fit coupon {part} did not stay beside the model. No changes made."));
                 }
             }
             Ok(coupon)
@@ -665,6 +684,73 @@ mod measured_tests {
         }
         assert!(doc.undo());
         assert_eq!(doc.bodies(), before.as_slice());
+    }
+
+    #[test]
+    fn fit_coupon_placement_clears_evaluated_hidden_extended_solid() {
+        use cad_model::{Body, Curve, Feature, Profile};
+        let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+        let hidden = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+            .with_feature(Feature::Extrude { profile: Profile {
+                normal: [1., 0., 0.],
+                curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i + 1) % 4] }).collect(),
+            }, distance: 100. }).unwrap();
+        assert_eq!(hidden.bounds().1[0], 40.);
+        let visible = Body::new([0., 50., 0.], [10.; 3]).unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let actual = kernel.evaluate(&hidden);
+            let actual_right = actual.as_ref().as_ref().unwrap().facts.upper[0];
+            assert!((actual_right - 140.).abs() < 1e-6);
+            let before = vec![visible.clone(), hidden.clone()];
+            let mut doc = Document::from_bodies(before.clone());
+            let id = doc.id_at(0).unwrap();
+            let hidden_id = doc.id_at(1).unwrap();
+            let mut info = doc.body_info(hidden_id);
+            info.visible = false;
+            doc.set_body_info(hidden_id, info.clone());
+            let feature = FeatureRef { body: id, point: [0.; 3] };
+            let fit = FitCheck::new("Extended-model fit", feature, feature);
+            let mut study = Study::default();
+            study.fits.push(fit.clone());
+            let report = FitReport {
+                design: cad_fit::Clearance { mm: 0.2, points: [[0.; 3]; 2], parts: [id; 2] },
+                overlapping: false,
+                kinds: [FeatureKind::Boss { diameter: 5.8 }, FeatureKind::Hole { diameter: 6.2 }],
+                predicted_mm: 0.2,
+                verdict: cad_fit::Verdict::Loose,
+            };
+            let mut panel = FitCheckPanel::default();
+            panel.reports.push((fit, [0; 2], Ok(report)));
+            panel.make_coupon(&mut doc, &study, 0, &kernel);
+            assert!(panel.message.as_ref().unwrap().is_ok());
+            assert_eq!(doc.history_depth(), 1);
+            assert_eq!(doc.bodies().len(), 4);
+            for body in &doc.bodies()[2..] {
+                let evaluated = kernel.evaluate(body);
+                let facts = &evaluated.as_ref().as_ref().unwrap().facts;
+                assert!(facts.valid && facts.solids == 1);
+                assert!(facts.lower[0] >= actual_right + 10. - 1e-6, "coupon starts at {}, hidden model ends at {actual_right}", facts.lower[0]);
+            }
+            assert_eq!(doc.body_info(hidden_id), info);
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), before.as_slice());
+
+            // A disjoint additive feature cannot supply a checked actual
+            // solid. Even if hidden, refuse rather than guessing its bounds.
+            let normal = [0., 0., 1.];
+            let invalid = visible.drawn().with_feature(Feature::Extrude { profile: Profile {
+                normal, curves: vec![Curve::Circle { centre: [500., 40., 20.], normal, radius: 2. }],
+            }, distance: 5. }).unwrap();
+            doc.modify(hidden_id, invalid).unwrap();
+            let before = doc.bodies().to_vec();
+            let depth = doc.history_depth();
+            panel.make_coupon(&mut doc, &study, 0, &kernel);
+            let message = panel.message.as_ref().unwrap().as_ref().unwrap_err();
+            assert!(message.contains(&info.name) && message.contains("bounds"), "{message}");
+            assert_eq!(doc.bodies(), before.as_slice());
+            assert_eq!(doc.history_depth(), depth);
+        }
     }
 
     #[test]
