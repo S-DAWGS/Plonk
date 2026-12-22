@@ -5,11 +5,11 @@
 //! and the checks run on its mesh moved into place (see `cad_fit`).
 use crate::camera::{Line, View};
 use cad_fit::{check_against, sweep, Joint, Part, Pose, Report, Study, Sweep};
-use cad_model::{Body, BodyId, Document, Tessellator};
+use cad_model::{Body, BodyId, Document, Mesh, Tessellator};
 use cad_occt::OcctKernel;
 use egui::{Color32, RichText};
 use glam::DVec3;
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::{Rc, Weak}};
 
 /// Steps in a range check. The first collision is then narrowed down further.
 const SWEEP_STEPS: usize = 120;
@@ -35,13 +35,31 @@ pub struct MotionStudio {
     note: Option<String>,
 }
 
+/// Keep allocation identity without retaining an evicted mesh or relying on
+/// integer pointer addresses that could be reused by another allocation.
+#[derive(Clone)]
+struct MeshIdentity(Weak<Mesh>);
+
+impl MeshIdentity {
+    fn of(mesh: &Rc<Mesh>) -> Self {
+        Self(Rc::downgrade(mesh))
+    }
+}
+
+impl PartialEq for MeshIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// What a range check depends on: rerun it when any of these change.
 #[derive(Clone, PartialEq)]
 struct SweepInputs {
     body: BodyId,
+    moving_mesh: MeshIdentity,
     joint: Joint,
-    /// Every other part: its mesh (by pointer) and where it's posed.
-    others: Vec<(BodyId, usize, [u64; 12])>,
+    /// Every other shown part: its mesh identity and where it's posed.
+    others: Vec<(BodyId, MeshIdentity, [u64; 12])>,
 }
 
 impl MotionStudio {
@@ -340,12 +358,14 @@ impl MotionStudio {
             .zip(doc.bodies())
             .filter(|(other, _)| *other != id && doc.is_body_shown(*other))
             .map(|(other, body)| {
-                let mesh = Rc::as_ptr(&kernel.shared_mesh(body)) as usize;
+                let mesh = MeshIdentity::of(&kernel.shared_mesh(body));
                 (other, mesh, pose_bits(self.pose(study, other)))
             })
             .collect();
+        let body = &doc.bodies()[doc.index_of(id).expect("chosen body exists")];
         SweepInputs {
             body: id,
+            moving_mesh: MeshIdentity::of(&kernel.shared_mesh(body)),
             joint: *study.joint(id).expect("chosen joint exists"),
             others,
         }
@@ -526,15 +546,15 @@ fn pose_bits(pose: Option<Pose>) -> [u64; 12] {
 /// Parts by body, rebuilt only when the mesh or the pose changes.
 #[derive(Default)]
 struct PartCache {
-    kept: HashMap<BodyId, (usize, [u64; 12], Part)>,
+    kept: HashMap<BodyId, (MeshIdentity, [u64; 12], Part)>,
 }
 
 impl PartCache {
     fn get(&mut self, id: BodyId, body: &Body, pose: Option<Pose>, kernel: &OcctKernel) -> Part {
         let mesh = kernel.shared_mesh(body);
-        let key = (Rc::as_ptr(&mesh) as usize, pose_bits(pose));
+        let key = (MeshIdentity::of(&mesh), pose_bits(pose));
         match self.kept.get(&id) {
-            Some((m, p, part)) if (*m, *p) == key => part.clone(),
+            Some((m, p, part)) if *m == key.0 && *p == key.1 => part.clone(),
             _ => {
                 let part = Part::posed(id, &mesh, &pose.unwrap_or(Pose::IDENTITY));
                 self.kept.insert(id, (key.0, key.1, part.clone()));
@@ -574,6 +594,76 @@ mod tests {
     #[ignore = "writes examples/switch-enclosure.cadscene"]
     fn write_switch_enclosure_example() {
         std::fs::write(EXAMPLE, demo_scene()).unwrap();
+    }
+
+    fn draw_studio(studio: &mut MotionStudio, doc: &Document, study: &mut Study, kernel: &OcctKernel) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 900.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.ui(ui, doc, study, studio.chosen, kernel));
+        });
+    }
+
+    #[test]
+    fn range_sweep_reacts_to_editing_the_moving_body_without_changing_its_id() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [2.; 3]).unwrap(),
+                Body::new([12., -5., -5.], [2., 12., 12.]).unwrap(),
+            ]);
+            let id = doc.id_at(0).unwrap();
+            let mut study = Study::default();
+            study.joints.push((id, Joint::Slider { direction: [1., 0., 0.], from: 0., to: 20. }));
+            let mut studio = MotionStudio { open: true, chosen: Some(id), ..MotionStudio::default() };
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            let first = studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value;
+            assert!((first - 10.).abs() < 1e-3, "{engine:?} initial first collision: {first}");
+            let before = studio.sweep.as_ref().unwrap().0.clone();
+            let samples = studio.sweep.as_ref().unwrap().1.samples.as_ptr();
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            assert!(studio.sweep.as_ref().unwrap().0 == before);
+            assert_eq!(studio.sweep.as_ref().unwrap().1.samples.as_ptr(), samples);
+            doc.modify(id, Body::new([0.; 3], [5., 2., 2.]).unwrap()).unwrap();
+            assert_eq!(doc.id_at(0), Some(id));
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            let second = studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value;
+            assert!((second - 7.).abs() < 1e-3, "{engine:?} resized moving body first collision: {second}");
+            assert!(studio.sweep.as_ref().unwrap().0 != before);
+            // Posing the other wall also changes the sweep. A hidden wall
+            // leaves no collision candidates until shown again.
+            let wall = doc.id_at(1).unwrap();
+            study.joints.push((wall, Joint::Slider { direction: [1., 0., 0.], from: 0., to: 5. }));
+            studio.positions.insert(wall, 3.);
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            let posed = studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value;
+            assert!((posed - 10.).abs() < 1e-3, "{engine:?} posed wall: {posed}");
+            let mut info = doc.body_info(wall);
+            info.visible = false;
+            doc.set_body_info(wall, info.clone());
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            assert!(studio.sweep.as_ref().unwrap().1.first_collision.is_none());
+            info.visible = true;
+            doc.set_body_info(wall, info);
+            draw_studio(&mut studio, &doc, &mut study, &kernel);
+            assert!((studio.sweep.as_ref().unwrap().1.first_collision.as_ref().unwrap().value - 10.).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn cached_mesh_identity_does_not_keep_evicted_geometry_or_alias_new_allocations() {
+        let kernel = OcctKernel::default();
+        let mesh = Rc::new((*kernel.shared_mesh(&Body::new([0.; 3], [2.; 3]).unwrap())).clone());
+        let a = MeshIdentity::of(&mesh);
+        let b = MeshIdentity::of(&mesh);
+        assert!(a == b);
+        let fresh = Rc::new((*mesh).clone());
+        drop(mesh);
+        assert!(a.0.upgrade().is_none());
+        assert!(a != MeshIdentity::of(&fresh));
     }
 
     #[test]
