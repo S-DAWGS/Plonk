@@ -249,7 +249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_menu = None;
     let mut recent_to_open = None;
     let mut gallery = templates::Gallery::default();
-    let mut template_to_open: Option<(PathBuf, Document, template_meshes::Prepared)> = None;
+    let mut template_to_open: Option<template_meshes::ReadyScene> = None;
     let mut template_ticket = 0u64;
     let mut template_meshes = template_meshes::TemplateMeshes::default();
     let mut template_motion = template_motion::Player::default();
@@ -584,12 +584,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         if let Event::UserEvent(AppEvent::TemplateReady(ticket, scene, path, result)) = event {
-            if ticket == template_ticket && scene == scene_generation {
-                match result {
-                    Ok((doc, meshes)) => {
-                        template_to_open = Some((path, doc, meshes));
+            let blocked = !recovery.is_empty() || electronics.tab.is_some()
+                || electronics.pcb_recovery_contents().is_some();
+            match template_meshes::check_open(ticket, scene, template_ticket, scene_generation, blocked) {
+                Ok(()) => match result {
+                    Ok(prepared) => {
+                        template_to_open = Some(template_meshes::ReadyScene { ticket, scene, path, prepared });
                     }
                     Err(error) => modeling.status = Some(format!("Couldn't prepare template: {error}")),
+                },
+                Err(template_meshes::OpenRejected::Superseded) => {}
+                Err(template_meshes::OpenRejected::WorkspaceChanged) => {
+                    let status = "Template opening cancelled because recovery or the electronics workspace is active. Return to 3D Design and try again.".to_owned();
+                    if electronics.tab.is_some() { electronics.set_status(status); }
+                    else { modeling.status = Some(status); }
                 }
             }
             window.request_redraw();
@@ -1732,15 +1740,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                     false
-                } else if let Some((path, prepared, meshes)) = template_to_open.take() {
-                    let (opened, status) = files.open_prepared_copy(&mut doc, &path, prepared);
-                    if opened { template_meshes.install(meshes); }
-                    if status.is_some() {
-                        modeling.status = status;
+                } else if let Some(ready) = template_to_open.take() {
+                    let blocked = !recovery.is_empty() || electronics.tab.is_some()
+                        || electronics.pcb_recovery_contents().is_some();
+                    match ready.into_current(template_ticket, scene_generation, blocked) {
+                        Ok((path, prepared, meshes)) => {
+                            let (opened, status) = files.open_prepared_copy(&mut doc, &path, prepared);
+                            if opened {
+                                template_meshes.install(meshes);
+                                show_template_sizes = true;
+                            }
+                            if status.is_some() { modeling.status = status; }
+                            opened
+                        }
+                        Err(template_meshes::OpenRejected::Superseded) => false,
+                        Err(template_meshes::OpenRejected::WorkspaceChanged) => {
+                            let status = "Template opening cancelled because recovery or the electronics workspace is active. Return to 3D Design and try again.".to_owned();
+                            if electronics.tab.is_some() { electronics.set_status(status); }
+                            else { modeling.status = Some(status); }
+                            false
+                        }
                     }
-                    show_template_sizes = opened;
-                    if !opened { template_meshes.clear(); }
-                    opened
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
                     if status.is_some() {

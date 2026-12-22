@@ -8,6 +8,40 @@ pub type Prepared = Vec<(Body, Mesh)>;
 
 pub type PreparedScene = (Document, Prepared);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenRejected {
+    Superseded,
+    WorkspaceChanged,
+}
+
+/// Check both when a worker delivers and when its result is about to open.
+/// Another scene or request may have won in the intervening UI frame.
+pub fn check_open(ticket: u64, scene: u64, latest_ticket: u64, current_scene: u64,
+    workspace_blocked: bool) -> Result<(), OpenRejected> {
+    if ticket != latest_ticket || scene != current_scene {
+        Err(OpenRejected::Superseded)
+    } else if workspace_blocked {
+        Err(OpenRejected::WorkspaceChanged)
+    } else {
+        Ok(())
+    }
+}
+
+pub struct ReadyScene {
+    pub ticket: u64,
+    pub scene: u64,
+    pub path: std::path::PathBuf,
+    pub prepared: PreparedScene,
+}
+
+impl ReadyScene {
+    pub fn into_current(self, latest_ticket: u64, current_scene: u64, workspace_blocked: bool)
+        -> Result<(std::path::PathBuf, Document, Prepared), OpenRejected> {
+        check_open(self.ticket, self.scene, latest_ticket, current_scene, workspace_blocked)?;
+        Ok((self.path, self.prepared.0, self.prepared.1))
+    }
+}
+
 pub fn prepare_scene(path: &std::path::Path, engine: Engine) -> Result<PreparedScene, String> {
     let (doc, _) = crate::document_save::open_scene(path)?;
     let kernel = cad_occt::OcctKernel::with_engine(engine);
@@ -93,6 +127,35 @@ mod tests {
         eprintln!("dispatch_ms={:.3} ready_ms={:.3} cached_lookup_ms={:.4}",
             dispatch.as_secs_f64()*1000., complete.as_secs_f64()*1000.,
             start.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn prepared_result_is_checked_again_before_opening() {
+        let mut current = Document::default();
+        current.add(Body::new([40.; 3], [2.; 3]).unwrap());
+        let original = current.bodies().to_vec();
+        let ready = || {
+            let mut doc = Document::default();
+            doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
+            ReadyScene { ticket: 7, scene: 3, path: "template.cadscene".into(),
+                prepared: (doc, Vec::new()) }
+        };
+        // Worker receipt was valid, but recovery/restore, a new template,
+        // or entering electronics before consumption must block replacement.
+        assert_eq!(check_open(7, 3, 7, 3, false), Ok(()));
+        let cases = [(8, 3, false, OpenRejected::Superseded),
+            (7, 4, false, OpenRejected::Superseded),
+            (7, 3, true, OpenRejected::WorkspaceChanged)];
+        for (ticket, scene, blocked, expected) in cases {
+            assert_eq!(check_open(7, 3, ticket, scene, blocked), Err(expected));
+            if let Ok((_, replacement, _)) = ready().into_current(ticket, scene, blocked) {
+                current = replacement;
+            }
+            assert_eq!(current.bodies(), original);
+        }
+        let (path, replacement, _) = ready().into_current(7, 3, false).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("template.cadscene"));
+        assert_ne!(replacement.bodies(), original);
     }
 
     #[test]
