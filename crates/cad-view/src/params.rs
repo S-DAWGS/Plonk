@@ -692,6 +692,12 @@ impl Panel {
                 draft.reset();
                 submit = true;
             }
+            if ui.button("Copy current magnet pocket spec").clicked() {
+                match crate::gridhaus::magnet_report(doc) {
+                    Ok(report) => { ui.output_mut(|out| out.copied_text = report); self.error = None; }
+                    Err(error) => self.error = Some(error),
+                }
+            }
         });
         if submit && draft.lines() != params.lines() {
             match crate::template_jobs::Job::start_with_cached(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine(), cache) {
@@ -961,6 +967,60 @@ mod tests {
         let long_sum = format!("{}1", "1+".repeat(MAX_EXPRESSION_TOKENS));
         assert_eq!(eval(&long_sum, &[]), None);
         assert_eq!(eval("2 + (3 * -(4 - 5))", &[]), Some(5.));
+    }
+
+    #[test]
+    fn gridhaus_magnet_spec_copy_matches_current_carcass_or_refuses_modified_recipe() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = crate::gridhaus::template();
+            let old_params: Vec<_> = doc.params().iter().filter(|line| !["stack_ports","magnet_diameter","magnet_depth"].iter().any(|name| line.contains(name))).cloned().collect();
+            doc.set_params(old_params.clone());
+            let history = doc.history_depth();
+            let old = doc.bodies().to_vec();
+            let legacy = crate::gridhaus::magnet_report(&doc).unwrap();
+            assert!(legacy.contains("Side sockets: 4\nTop/bottom sockets: 0\nTotal sockets: 4"));
+            assert!(legacy.contains("Pocket diameter: 6.3 mm\nBlind depth: 4.2 mm"));
+            assert_eq!(doc.params(),old_params); assert_eq!(doc.bodies(),old); assert_eq!(doc.history_depth(),history);
+            let mut params = Params::read(&doc);
+            params.set_ui("width",240.); params.set_ui("height",160.); params.set_ui("stack_ports",1.);
+            params.set_ui("magnet_diameter",6.1); params.set_ui("magnet_depth",3.2);
+            params.commit(&mut doc,&kernel,"Configure pockets").unwrap();
+            let actual = kernel.evaluate(&doc.bodies()[0]);
+            let actual = actual.as_ref().as_ref().unwrap();
+            let cylinders = actual.facts.cylinders.iter().filter(|c| (c.radius-3.05).abs()<1e-6);
+            assert_eq!(cylinders.clone().filter(|c| c.dx.abs()>0.99).count(),8);
+            assert_eq!(cylinders.filter(|c| c.dz.abs()>0.99).count(),8);
+            let report = crate::gridhaus::magnet_report(&doc).unwrap();
+            assert!(report.contains("Side sockets: 8\nTop/bottom sockets: 8\nTotal sockets: 16"));
+            assert!(report.contains("Pocket diameter: 6.1 mm\nBlind depth: 3.2 mm\nMagnets if filling one per socket: 16"));
+            let cache = crate::template_meshes::TemplateMeshes::default();
+            let mut panel = Panel::default(); let ctx = egui::Context::default();
+            let frame = |panel:&mut Panel,doc:&Document,events| ctx.run(egui::RawInput {
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.,700.))), events,..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx,|ui| panel.gridhaus_ui(ui,doc,&kernel,&Params::read(doc),&cache)).inner);
+            fn find(shape:&egui::Shape)->Option<egui::Pos2> {match shape {
+                egui::Shape::Text(t) if t.galley.job.text=="Copy current magnet pocket spec" => Some(t.pos+t.galley.size()/2.),
+                egui::Shape::Vec(s)=>s.iter().find_map(find),_=>None,
+            }}
+            let click = |panel:&mut Panel,doc:&Document| {
+                let out=frame(panel,doc,vec![]); let pos=out.shapes.iter().find_map(|s|find(&s.shape)).unwrap();
+                let press=|pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                frame(panel,doc,vec![egui::Event::PointerMoved(pos),press(true)]);
+                frame(panel,doc,vec![press(false)]).platform_output.copied_text
+            };
+            let count=kernel.cached_shapes(); let history=doc.history_depth(); let before=doc.bodies().to_vec(); let lines=doc.params().to_vec();
+            assert_eq!(click(&mut panel,&doc),report);
+            assert_eq!(kernel.cached_shapes(),count); assert_eq!(doc.history_depth(),history); assert_eq!(doc.bodies(),before); assert_eq!(doc.params(),lines);
+            let id=doc.id_at(0).unwrap();
+            doc.modify(id,before[0].moved(&cad_model::Motion::translation([1.,0.,0.])).unwrap()).unwrap();
+            let changed=doc.history_depth();
+            assert!(click(&mut panel,&doc).is_empty()); assert!(panel.error.as_deref().unwrap().contains("changed outside"));
+            assert_eq!(doc.history_depth(),changed);
+            assert!(doc.undo()); assert_eq!(click(&mut panel,&doc),report);
+            let mut info=doc.body_info(id); info.name="Renamed carcass".into(); doc.set_body_info(id,info);
+            assert!(click(&mut panel,&doc).is_empty()); assert!(panel.error.as_deref().unwrap().contains("missing, renamed, or duplicated"));
+        }
     }
 
     #[test]

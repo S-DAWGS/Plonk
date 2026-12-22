@@ -392,6 +392,25 @@ pub(crate) fn template_ids(doc: &Document) -> Result<Vec<cad_model::BodyId>, Str
     slots[..=count].iter().copied().collect::<Option<Vec<_>>>().ok_or_else(missing)
 }
 
+/// Hardware report for the current canonical carcass, only when its actual
+/// stored recipe is the one these committed parameters generate. No geometry
+/// rebuild, and no promise about press-fit, polarity or magnet strength.
+pub fn magnet_report(doc: &Document) -> Result<String, String> {
+    let params = crate::params::Params::read(doc);
+    let s = sizes(&params)?;
+    let ids = template_ids(doc)?;
+    let carcass = &doc.bodies()[doc.index_of(ids[0]).ok_or("Missing GRIDHAUS carcass.")?];
+    let expected = parts(s);
+    if carcass != &expected[0].1 {
+        return Err("The carcass has changed outside the template. Its current pocket layout cannot be verified from these parameters.".into());
+    }
+    let side = (s.h / 80.).round() as usize * 4;
+    let stack = if s.stack_ports { (s.w / 120.).round() as usize * 4 } else { 0 };
+    let total = side + stack;
+    Ok(format!("GRIDHAUS carcass magnet pockets\nCell: {} × {} × {} mm\nSide sockets: {side}\nTop/bottom sockets: {stack}\nTotal sockets: {total}\nPocket diameter: {:.1} mm\nBlind depth: {:.1} mm\nMagnets if filling one per socket: {total}\nVerify printed fit and magnet polarity separately.",
+        s.w, s.h, s.d, s.magnet_diameter, s.magnet_depth))
+}
+
 fn opening_delta(params: &crate::params::Params, current: &crate::params::Params, s: Sizes) -> Option<f64> {
     let mut same = current.clone();
     same.set_ui("open", s.open);
