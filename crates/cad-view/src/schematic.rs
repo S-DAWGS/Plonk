@@ -167,6 +167,9 @@ pub(crate) struct Editor {
     quick: Option<Quick>,
     /// A pin to ring on the sheet (symbol, pin number), from the pin list.
     hover_pin: Option<(usize, String)>,
+    /// The reported electrical check location explicitly chosen by the user.
+    focused_issue: Option<cad_sch::Issue>,
+    locate_pending: bool,
     /// Where the pointer is on the sheet, so A adds a part there.
     last_cursor: Option<(Point, Pos2)>,
     /// The middle of the visible sheet, for the Add part button.
@@ -231,6 +234,8 @@ impl Default for Editor {
             drag: None,
             quick: None,
             hover_pin: None,
+            focused_issue: None,
+            locate_pending: false,
             last_cursor: None,
             view_centre: ([0, 0], Pos2::ZERO),
             parts_list: false,
@@ -343,6 +348,8 @@ impl Editor {
         self.wire = None;
         self.drag = None;
         self.hover_pin = None;
+        self.focused_issue = None;
+        self.locate_pending = false;
     }
 
     fn undo(&mut self) {
@@ -894,6 +901,24 @@ impl Editor {
         }
     }
 
+    fn erc_issue_button(&mut self, ui: &mut egui::Ui, issue: &cad_sch::Issue, busy: bool) {
+        let text = if issue.rule == cad_sch::Rule::UnconnectedPin {
+            egui::RichText::new(&issue.detail).weak()
+        } else {
+            egui::RichText::new(&issue.detail).color(AMBER)
+        };
+        if ui.add_enabled(
+            !busy,
+            egui::SelectableLabel::new(self.focused_issue.as_ref() == Some(issue), text),
+        )
+        .on_hover_text("Click to locate the reported pin on the sheet.")
+        .on_disabled_hover_text("Finish or cancel the current wire, drag or Add part search first.")
+        .clicked() {
+            self.focused_issue = Some(issue.clone());
+            self.locate_pending = true;
+        }
+    }
+
     pub(crate) fn show(&mut self, ctx: &egui::Context, scene: Option<&Path>) -> Request {
         let mut request = Request::Nothing;
         egui::TopBottomPanel::top("schematic-tools").show(ctx, |ui| {
@@ -1017,6 +1042,10 @@ impl Editor {
             });
         });
         let issues = self.design.erc();
+        if self.focused_issue.as_ref().is_some_and(|issue| !issues.contains(issue)) {
+            self.focused_issue = None;
+            self.locate_pending = false;
+        }
         egui::SidePanel::right("schematic-library")
             .resizable(true)
             .default_width(300.)
@@ -1072,27 +1101,39 @@ impl Editor {
                         self.test_panel(ui);
                     }
                     ui.separator();
-                    // Unwired pins are normal while drawing: one line per part.
-                    let mut unwired = std::collections::BTreeMap::<String, usize>::new();
+                    // Unwired pins are normal while drawing: keep one
+                    // summary per part, expandable to locate each actual pin.
+                    let mut unwired = std::collections::BTreeMap::<&str, Vec<&cad_sch::Issue>>::new();
                     let mut problems = Vec::new();
                     for issue in &issues {
                         if issue.rule == cad_sch::Rule::UnconnectedPin {
-                            let part = issue.detail.split(' ').next().unwrap_or("").to_owned();
-                            *unwired.entry(part).or_default() += 1;
+                            let part = issue.detail.split(' ').next().unwrap_or("");
+                            unwired.entry(part).or_default().push(issue);
                         } else {
-                            problems.push(&issue.detail);
+                            problems.push(issue);
                         }
                     }
                     ui.strong(format!("Electrical checks · {}", problems.len()));
+                    if !issues.is_empty() {
+                        ui.weak("Click a check to locate its pin.");
+                    }
+                    let busy = self.wire.is_some() || self.drag.is_some() || self.quick.is_some();
                     egui::ScrollArea::vertical().id_source("erc").max_height(200.).show(ui, |ui| {
-                        for detail in problems {
-                            ui.colored_label(AMBER, detail);
+                        for issue in problems {
+                            self.erc_issue_button(ui, issue, busy);
                         }
-                        for (part, n) in &unwired {
-                            ui.weak(format!(
+                        for (part, pins) in &unwired {
+                            let n = pins.len();
+                            egui::CollapsingHeader::new(egui::RichText::new(format!(
                                 "{part}: {n} pin{} not wired yet",
-                                if *n == 1 { "" } else { "s" }
-                            ));
+                                if n == 1 { "" } else { "s" }
+                            )).weak())
+                            .id_source(("erc-unwired", part))
+                            .show(ui, |ui| {
+                                for issue in pins {
+                                    self.erc_issue_button(ui, issue, busy);
+                                }
+                            });
                         }
                     });
                 });
@@ -1392,7 +1433,7 @@ impl Editor {
         if self.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary) {
             self.pan += ui.input(|i| i.pointer.delta());
         }
-        let canvas = Canvas::with_min_scale(
+        let mut canvas = Canvas::with_min_scale(
             ui,
             &response,
             self.frame_bounds,
@@ -1400,6 +1441,11 @@ impl Editor {
             &mut self.pan,
             0.00001,
         );
+        if std::mem::take(&mut self.locate_pending) {
+            if let Some(issue) = &self.focused_issue {
+                canvas.centre_on(response.rect, issue.at.map(f64::from), &mut self.pan);
+            }
+        }
         canvas.grid(&painter, response.rect);
         #[cfg(test)]
         {
@@ -1627,7 +1673,12 @@ impl Editor {
             painter.circle_filled(pos(j), 3.4, colour);
         }
         for marker in issues {
-            painter.circle_stroke(pos(marker.at), 6., Stroke::new(1.25, AMBER));
+            let selected = self.focused_issue.as_ref() == Some(marker);
+            painter.circle_stroke(
+                pos(marker.at),
+                if selected { 10. } else { 6. },
+                Stroke::new(if selected { 2.5 } else { 1.25 }, AMBER),
+            );
         }
         if let Some((i, number)) = &self.hover_pin {
             if let Some(s) = self.design.symbols.get(*i) {
@@ -2009,6 +2060,114 @@ mod tests {
             }
         }
         output.shapes.iter().find_map(|shape| find(&shape.shape, label)).unwrap()
+    }
+
+    #[test]
+    fn electrical_checks_locate_actual_pins_without_editing_the_sheet() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { parts_list: true, ..Editor::default() };
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.place("R_0805", [35, 20]).unwrap();
+        let labelled = pin_of(&editor, 0, "1");
+        editor.design.labels.insert(labelled, "LONELY".into());
+        editor.saved = editor.design.clone();
+        editor.fit_view();
+        editor.zoom = 2.5;
+        editor.pan = Vec2::new(120., -70.);
+        editor.selected = Some(0);
+        let before = editor.design.clone();
+        let issues = before.erc();
+        let warning = issues.iter().find(|i| i.rule == cad_sch::Rule::SinglePinNet).unwrap().clone();
+        assert_eq!(warning.at, labelled);
+        let mut pins: Vec<_> = issues.iter().filter(|i| {
+            i.rule == cad_sch::Rule::UnconnectedPin && i.detail.starts_with("R2 pin ")
+        }).cloned().collect();
+        pins.sort_by_key(|i| i.detail.clone());
+        assert_eq!(pins.len(), 2);
+        assert_ne!(pins[0].at, pins[1].at);
+
+        let frame = |editor: &mut Editor, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 1100.))),
+                    events, ..Default::default()
+                },
+                |ctx| { editor.show(ctx, None); },
+            )
+        };
+        let click = |editor: &mut Editor, label: &str| {
+            let output = frame(editor, vec![]);
+            let pos = toolbar_label(&output, label);
+            frame(editor, vec![egui::Event::PointerMoved(pos), primary_button(pos, true)]);
+            frame(editor, vec![primary_button(pos, false)])
+        };
+        fn marker(output: &egui::FullOutput) -> Option<Pos2> {
+            fn find(shape: &egui::Shape) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Circle(c) if c.radius == 10. && c.stroke.color == AMBER => Some(c.center),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| find(&s.shape))
+        }
+        frame(&mut editor, vec![]);
+        let initial = frame(&mut editor, vec![]);
+        assert!(marker(&initial).is_none());
+
+        // Clicking a report during an active wire is disabled, and the
+        // draft, selection, sheet and current tool stay intact.
+        editor.tool = Tool::Wire;
+        editor.wire = Some(WirePath::start(labelled));
+        let busy = click(&mut editor, &warning.detail);
+        assert!(marker(&busy).is_none());
+        assert!(editor.wire.is_some() && editor.tool == Tool::Wire);
+        assert_eq!(editor.design, before);
+        assert_eq!(editor.selected, Some(0));
+        editor.wire = None;
+
+        // The Add part popup has its ordinary click-away behavior, but
+        // clicking a check during the popup must not relocate the canvas.
+        editor.open_quick([0, 0], Pos2::new(10., 100.));
+        let pan = editor.pan;
+        let busy = click(&mut editor, &warning.detail);
+        assert!(marker(&busy).is_none() && editor.focused_issue.is_none());
+        assert_eq!(editor.pan, pan);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        editor.quick = None;
+        editor.tool = Tool::Wire;
+
+        let located = click(&mut editor, &warning.detail);
+        assert_eq!(editor.focused_issue.as_ref(), Some(&warning));
+        assert!(marker(&located).unwrap().distance(canvas_rect(&located).center()) < 0.01);
+        assert!(on_screen(&editor, warning.at).distance(canvas_rect(&located).center()) < 0.01);
+        assert_eq!(editor.zoom, 2.5);
+        assert!(editor.tool == Tool::Wire && editor.wire.is_none());
+
+        // The two unwired R2 pins remain grouped, but each is individually
+        // reachable and centers its own known pin location.
+        click(&mut editor, "R2: 2 pins not wired yet");
+        for pin in &pins {
+            let located = click(&mut editor, &pin.detail);
+            assert_eq!(editor.focused_issue.as_ref(), Some(pin));
+            assert!(marker(&located).unwrap().distance(canvas_rect(&located).center()) < 0.01);
+            assert!(on_screen(&editor, pin.at).distance(canvas_rect(&located).center()) < 0.01);
+            assert_eq!(editor.zoom, 2.5);
+            assert_eq!(editor.selected, Some(0));
+            assert!(editor.tool == Tool::Wire && editor.wire.is_none());
+            assert_eq!(editor.design, before);
+            assert!(editor.undo.is_empty() && editor.redo.is_empty() && !editor.dirty());
+        }
+
+        // Adding a label resolves the last unconnected-pin check. The
+        // now-stale focus clears on recompute without changing the camera.
+        let last = pins.last().unwrap();
+        editor.design.labels.insert(last.at, "FIXED".into());
+        let pan = editor.pan;
+        let refreshed = frame(&mut editor, vec![]);
+        assert!(editor.focused_issue.is_none() && marker(&refreshed).is_none());
+        assert_eq!(editor.pan, pan);
     }
 
     #[test]
