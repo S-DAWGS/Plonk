@@ -1618,7 +1618,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(version) = outliner.restore.take() {
                         template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
-                        let restored = restore_version(&mut doc, files.path.as_deref(), &version);
+                        let restored = restore_version_and_reset_previews(
+                            &mut doc, files.path.as_deref(), &version,
+                            &mut exploded, &mut animator, &mut motion, &mut fits,
+                        );
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
                             scene_generation = scene_generation.wrapping_add(1);
@@ -2130,10 +2133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // (not an undo step: nothing changed for the user).
                     doc.set_study(study.encode());
                     if new_scene {
-                        exploded = exploded::Preview::default();
-                        animator.reset();
-                        motion.reset();
-                        fits.reset();
+                        reset_scene_previews(&mut exploded, &mut animator, &mut motion, &mut fits);
                         new_scene = false;
                     }
                     reload_study = false;
@@ -2504,6 +2504,35 @@ fn restore_version(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
     ))
+}
+
+/// Forget document-local preview poses, picks and results just as on File Open.
+fn reset_scene_previews(
+    exploded: &mut exploded::Preview,
+    animator: &mut animation::Editor,
+    motion: &mut motion_studio::MotionStudio,
+    fits: &mut fit_check::FitCheckPanel,
+) {
+    *exploded = exploded::Preview::default();
+    animator.reset();
+    motion.reset();
+    fits.reset();
+}
+
+/// Restore is another document replacement. A failed load must not discard
+/// the previews from the scene the user is still looking at.
+fn restore_version_and_reset_previews(
+    doc: &mut Document,
+    scene: Option<&std::path::Path>,
+    version: &versions::Version,
+    exploded: &mut exploded::Preview,
+    animator: &mut animation::Editor,
+    motion: &mut motion_studio::MotionStudio,
+    fits: &mut fit_check::FitCheckPanel,
+) -> Result<String, String> {
+    let status = restore_version(doc, scene, version)?;
+    reset_scene_previews(exploded, animator, motion, fits);
+    Ok(status)
 }
 
 /// Select every body that is shown and not locked.
@@ -3102,6 +3131,61 @@ mod tests {
 
         assert!(restore_version(&mut doc, None, &version(path)).is_ok());
         assert_eq!(doc.bodies(), saved.bodies());
+    }
+
+    #[test]
+    fn version_restore_clears_reused_id_animation_draft_only_on_success() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let saved = Document::from_bodies(vec![Body::new([20., 0., 0.], [4.; 3]).unwrap()]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        let path = scratch.path().join("Earlier.cadscene");
+        std::fs::write(&path, bytes).unwrap();
+        let version = |path| versions::Version {
+            path, name: "Earlier".into(), auto: false, saved: std::time::SystemTime::now(),
+        };
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        assert_eq!(saved.id_at(0), Some(id));
+        let view = camera::View::new(doc.bodies(), &Camera {
+            yaw: 0., pitch: std::f32::consts::FRAC_PI_2,
+            focus: Some(([0.; 3], 50.)), ..Camera::default()
+        }, 1.);
+        let mut animator = animation::Editor::default();
+        animator.open = true;
+        let [x, y, _] = view.project([4., 4., 4.]);
+        assert!(animator.begin_drag(&doc, id, view, [x, y]));
+        assert!(animator.drag(view, [x + 0.1, y]));
+        assert!(animator.end_drag());
+        let point = [20., 0., 0.];
+        let original = view.project(point);
+        let draft = animator.model_view(view, &doc, id).project(point);
+        assert_ne!(draft, original);
+        // Without a scene reset, the old draft also overrides the reused ID
+        // in the saved version. The geometry itself was not changed by the drag.
+        assert_eq!(animator.model_view(view, &saved, id).project(point), draft);
+        assert!(doc.animation().keys(id).is_empty());
+
+        let mut exploded = exploded::Preview::default();
+        exploded.toggle();
+        let mut motion = motion_studio::MotionStudio::default();
+        let mut fits = fit_check::FitCheckPanel::default();
+        assert!(restore_version_and_reset_previews(
+            &mut doc, None, &version(scratch.path().join("missing.cadscene")),
+            &mut exploded, &mut animator, &mut motion, &mut fits,
+        ).is_err());
+        assert!(exploded.open);
+        assert_eq!(animator.model_view(view, &doc, id).project(point), draft);
+
+        assert!(restore_version_and_reset_previews(
+            &mut doc, None, &version(path), &mut exploded, &mut animator, &mut motion, &mut fits,
+        ).is_ok());
+        assert_eq!(doc.id_at(0), Some(id));
+        assert_eq!(doc.bodies(), saved.bodies());
+        assert!(animator.open, "reset retains the open panel just like File Open");
+        assert!(!exploded.open);
+        assert_eq!(animator.model_view(view, &doc, id).project(point), original);
+        assert!(doc.animation().keys(id).is_empty());
     }
 
     #[test]
