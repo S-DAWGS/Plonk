@@ -2815,7 +2815,7 @@ fn execute_action(
             }
             modeling.use_selected_edges(doc, kernel, &edges);
         }
-        Action::Pattern => modeling.pattern(doc, movable(doc, inspector)),
+        Action::Pattern => modeling.pattern(doc, movable(doc, inspector), kernel),
         Action::Move => modeling.move_body(movable(doc, inspector)),
         Action::Center => {
             let selected = movable(doc, inspector);

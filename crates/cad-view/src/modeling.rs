@@ -516,6 +516,26 @@ enum PatternKind {
     Circle,
 }
 
+/// Pattern defaults and the mirror guide refer to the actual current world
+/// extent. Open imported meshes may still be copied, so use their evaluated
+/// bounds without requiring solid validity; never guess from a failed CAD build.
+fn pattern_bounds(doc: &Document, kernel: &OcctKernel, id: BodyId) -> Option<(Point, Point)> {
+    if !doc.is_body_shown(id) || doc.is_body_locked(id) { return None; }
+    let body = &doc.bodies()[doc.index_of(id)?];
+    let evaluated = kernel.evaluate(body);
+    let actual = evaluated.as_ref().as_ref().ok()?;
+    let f = &actual.facts;
+    if !body.is_mesh() && (!f.valid || f.solids == 0) { return None; }
+    (0..3).all(|i| {
+        f.lower[i].is_finite() && f.upper[i].is_finite() && f.upper[i] >= f.lower[i]
+            && (f.upper[i] - f.lower[i] + 5.).is_finite()
+    }).then_some((f.lower, f.upper))
+}
+
+fn default_pattern_spacing((low, high): (Point, Point), axis: usize) -> f64 {
+    high[axis] - low[axis] + 5.
+}
+
 /// Settings of the pattern tool, kept between uses.
 #[derive(Clone, Copy, Debug)]
 struct PatternSettings {
@@ -1040,22 +1060,25 @@ impl Modeling {
         };
     }
     /// Mirror or repeat a body; starts on `selected` when given.
-    pub fn pattern(&mut self, doc: &Document, selected: Option<BodyId>) {
+    pub fn pattern(&mut self, doc: &Document, selected: Option<BodyId>, kernel: &OcctKernel) {
         self.cancel();
         self.status = None;
         self.tool = Tool::PatternPick;
         if let Some(id) = selected {
-            self.choose_pattern_body(doc, id);
+            self.choose_pattern_body(doc, id, kernel);
         }
     }
-    fn choose_pattern_body(&mut self, doc: &Document, id: BodyId) {
-        let Some(index) = doc.index_of(id) else {
+    fn choose_pattern_body(&mut self, doc: &Document, id: BodyId, kernel: &OcctKernel) {
+        let Some(bounds) = pattern_bounds(doc, kernel, id) else {
+            self.error = Some("Could not read the actual bounds of that body. Pick a valid visible unlocked body.".into());
             return;
         };
-        let (low, high) = doc.bodies()[index].bounds();
         let p = &mut self.pattern;
-        p.at = high[p.axis];
-        p.spacing = round(high[p.axis] - low[p.axis] + 5.);
+        p.at = bounds.1[p.axis];
+        p.spacing = default_pattern_spacing(bounds, p.axis);
+        if p.axis2 == p.axis { p.axis2 = (p.axis + 1) % 3; }
+        p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+        self.error = None;
         self.tool = Tool::Pattern { id };
     }
 

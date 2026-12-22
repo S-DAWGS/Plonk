@@ -1626,7 +1626,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     doc.add(plate);
     let id = doc.ids().next().unwrap();
     model.cancel();
-    model.pattern(&doc, Some(id));
+    model.pattern(&doc, Some(id), &kernel);
     model.pattern.kind = PatternKind::Row;
     model.pattern.count = 3;
     model.pattern.spacing = 25.;
@@ -1636,7 +1636,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     doc.undo();
     assert_eq!(doc.bodies().len(), 1);
     // A 3 × 2 grid: 5 copies, the last one across and up.
-    model.pattern(&doc, Some(id));
+    model.pattern(&doc, Some(id), &kernel);
     model.pattern.kind = PatternKind::Grid;
     model.pattern.axis = 0;
     model.pattern.count = 3;
@@ -1652,7 +1652,7 @@ fn sketch_rectangles_polygons_washers_and_patterns() {
     doc.undo();
     assert_eq!(doc.bodies().len(), 1);
     // Mirrored and joined across its own high X side: one body twice as long.
-    model.pattern(&doc, Some(id));
+    model.pattern(&doc, Some(id), &kernel);
     model.pattern.kind = PatternKind::Mirror;
     model.pattern.join = true;
     model.commit(&mut doc, &kernel);
@@ -2741,7 +2741,7 @@ fn mesh_pattern_budget_counts_copies_before_creating_them() {
     let doc = Document::from_bodies(vec![mesh; 2]);
     let id = doc.id_at(0).unwrap();
     let mut model = Modeling::default();
-    model.pattern(&doc, Some(id));
+    model.pattern(&doc, Some(id), &kernel);
     model.pattern.kind = PatternKind::Row;
     model.pattern.count = 4;
     assert_eq!(model.pattern_copies(&doc, &kernel).unwrap().unwrap().len(), 3);
@@ -3341,6 +3341,136 @@ fn benchmark_exact_move_preview_with_twenty_holes() {
 }
 
 #[test]
+fn pattern_defaults_use_actual_extended_bounds_for_both_pitches_and_mirror_plane() {
+    let points = [[40.,0.,0.], [40.,80.,0.], [40.,80.,20.], [40.,0.,20.]];
+    let source = Body::new([0.; 3], [40.,80.,20.]).unwrap().drawn()
+        .with_feature(Feature::Extrude {
+            profile: Profile { normal: [1.,0.,0.], curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i+1)%4] }).collect() },
+            distance: 100.,
+        }).unwrap();
+    let mut observations = Vec::new();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let doc = Document::from_bodies(vec![source.clone()]);
+        let id = doc.id_at(0).unwrap();
+        let evaluated = kernel.evaluate(&source);
+        let facts = &evaluated.as_ref().as_ref().unwrap().facts;
+        assert!(facts.valid);
+        assert!((facts.upper[0] - 140.).abs() < 1e-6);
+        assert_eq!(source.bounds().1[0], 40.);
+        let mut model = Modeling::default();
+        model.pattern(&doc, Some(id), &kernel);
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 2;
+        let row = model.preview(&doc, &kernel);
+        assert_eq!(row.len(), 2);
+        let a = kernel.evaluate(&row[1].1);
+        let row_gap = a.as_ref().as_ref().unwrap().facts.lower[0] - facts.upper[0];
+
+        model.pattern.kind = PatternKind::Grid;
+        model.pattern.count = 2;
+        model.pattern.count2 = 2;
+        let grid = model.preview(&doc, &kernel);
+        assert_eq!(grid.len(), 4);
+        let b = kernel.evaluate(&grid[1].1);
+        let grid_gap = b.as_ref().as_ref().unwrap().facts.lower[1] - facts.upper[1];
+
+        model.pattern.kind = PatternKind::Mirror;
+        let mirror = model.preview(&doc, &kernel);
+        assert_eq!(mirror.len(), 2);
+        let c = kernel.evaluate(&mirror[1].1);
+        let mirror_gap = c.as_ref().as_ref().unwrap().facts.lower[0] - facts.upper[0];
+        println!("{engine:?}: pitch X {:.3}, Y {:.3}, mirror X {:.3}; actual gaps X {row_gap:.3}, Y {grid_gap:.3}, mirror {mirror_gap:.3}",
+            model.pattern.spacing, model.pattern.spacing2, model.pattern.at);
+        observations.push((engine, model.pattern.spacing, model.pattern.spacing2, model.pattern.at, row_gap, grid_gap, mirror_gap));
+        assert_eq!(doc.bodies(), &[source.clone()]);
+        assert_eq!(doc.history_depth(), 0);
+    }
+    for (engine, dx, dy, plane, row, grid, mirror) in observations {
+        assert!((dx - 145.).abs() < 1e-6 && (dy - 85.).abs() < 1e-6
+            && (plane - 140.).abs() < 1e-6 && (row - 5.).abs() < 1e-6
+            && (grid - 5.).abs() < 1e-6 && mirror.abs() < 1e-6,
+            "{engine:?}: defaults must use actual evaluated bounds, not base size");
+    }
+}
+
+#[test]
+fn pattern_axis_controls_use_actual_extents_and_keep_manual_spacing() {
+    let points = [[40.,0.,0.], [40.,80.,0.], [40.,80.,20.], [40.,0.,20.]];
+    let source = Body::new([0.; 3], [40.,80.,20.]).unwrap().drawn()
+        .with_feature(Feature::Extrude {
+            profile: Profile { normal: [1.,0.,0.], curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i+1)%4] }).collect() },
+            distance: 100.,
+        }).unwrap();
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let mut doc = Document::from_bodies(vec![source.clone()]);
+        let id = doc.id_at(0).unwrap();
+        let mut model = Modeling::default();
+        model.pattern(&doc, Some(id), &kernel);
+        model.pattern.kind = PatternKind::Row;
+        model.pattern.count = 2;
+        let ctx = egui::Context::default();
+        let frame = |model: &mut Modeling, doc: &mut Document, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 800.))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, doc, &kernel); }); })
+        };
+        fn collect(shape: &egui::Shape, label: &str, positions: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => positions.push(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => for shape in shapes { collect(shape, label, positions); },
+                _ => {}
+            }
+        }
+        let click = |model: &mut Modeling, doc: &mut Document, label: &str, index: usize| {
+            let out = frame(model, doc, vec![]);
+            let mut positions = Vec::new();
+            for s in &out.shapes { collect(&s.shape, label, &mut positions); }
+            positions.sort_by(|a, b| a.y.total_cmp(&b.y));
+            let pos = *positions.get(index).unwrap_or_else(|| panic!("Missing control: {label} #{index}"));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(model, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(model, doc, vec![press(false)]);
+        };
+        model.pattern.spacing = 160.5;
+        frame(&mut model, &mut doc, vec![]);
+        assert_eq!(model.pattern.spacing, 160.5);
+        click(&mut model, &mut doc, "Y", 0);
+        assert_eq!(model.pattern.axis, 1);
+        assert!((model.pattern.spacing - 85.).abs() < 1e-6);
+        assert_eq!(model.pattern.axis2, 2);
+        assert!((model.pattern.spacing2 - 25.).abs() < 1e-6);
+        click(&mut model, &mut doc, "Grid", 0);
+        assert_eq!(model.pattern.kind, PatternKind::Grid);
+        click(&mut model, &mut doc, "X", 1);
+        assert_eq!(model.pattern.axis2, 0);
+        assert!((model.pattern.spacing2 - 145.).abs() < 1e-6);
+        model.pattern.spacing2 = 199.25;
+        frame(&mut model, &mut doc, vec![]);
+        assert_eq!(model.pattern.spacing2, 199.25);
+        click(&mut model, &mut doc, "Mirror", 0);
+        assert_eq!(model.pattern.kind, PatternKind::Mirror);
+        click(&mut model, &mut doc, "X", 0);
+        assert!((model.pattern.at - 140.).abs() < 1e-6);
+        for (label, at) in [("Low side", 0.), ("Middle", 70.), ("High side", 140.)] {
+            click(&mut model, &mut doc, label, 0);
+            assert!((model.pattern.at - at).abs() < 1e-6, "{engine:?} {label}");
+        }
+        assert_eq!(doc.history_depth(), 0);
+        assert_eq!(doc.bodies(), &[source.clone()]);
+        let shown = model.preview(&doc, &kernel);
+        model.commit(&mut doc, &kernel);
+        assert_eq!(doc.bodies().len(), 2);
+        assert_eq!(doc.bodies()[1], shown[1].1);
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), &[source.clone()]);
+    }
+}
+
+#[test]
 fn separate_row_and_grid_pattern_reuse_checked_rigid_geometry_and_export() {
     let source = Body::new([0.; 3], [30., 20., 8.]).unwrap().drawn()
         .with_feature(Feature::Hole { centre: [10., 10., 8.], direction: [0., 0., -1.], diameter: 4. }).unwrap()
@@ -3357,7 +3487,7 @@ fn separate_row_and_grid_pattern_reuse_checked_rigid_geometry_and_export() {
             let evaluated = kernel.evaluate(&source);
             let original = evaluated.as_ref().as_ref().unwrap();
             let mut model = Modeling::default();
-            model.pattern(&doc, Some(id));
+            model.pattern(&doc, Some(id), &kernel);
             model.pattern.kind = kind;
             model.pattern.count = if kind == PatternKind::Row {4} else {2};
             model.pattern.count2 = 3;
@@ -3433,7 +3563,7 @@ fn separate_pattern_preserves_invalid_source_refusal_and_mesh_copy_path() {
         assert!(kernel.evaluate(&invalid).as_ref().is_err());
         let mut doc = Document::from_bodies(vec![invalid.clone()]);
         let mut model = Modeling::default();
-        model.pattern(&doc, doc.id_at(0));
+        model.pattern(&doc, doc.id_at(0), &kernel);
         model.pattern.kind = PatternKind::Row;
         model.pattern.count = 2;
         model.pattern.spacing = 30.;
@@ -3444,7 +3574,7 @@ fn separate_pattern_preserves_invalid_source_refusal_and_mesh_copy_path() {
         assert_eq!(doc.history_depth(), 0);
         let mesh = Body::imported_mesh(vec![[[0.,0.,0.], [1.,0.,0.], [0.,1.,0.]]]).unwrap();
         let doc = Document::from_bodies(vec![mesh.clone()]);
-        model.pattern(&doc, doc.id_at(0));
+        model.pattern(&doc, doc.id_at(0), &kernel);
         model.pattern.kind = PatternKind::Row;
         model.pattern.count = 2;
         model.pattern.spacing = 20.;
@@ -3472,7 +3602,7 @@ fn benchmark_exact_pattern_preview_with_twenty_holes() {
                 assert!(source.facts.valid && source.mesh.manifold);
                 triangles = source.mesh.mesh.triangles.len();
                 let mut model = Modeling::default();
-                model.pattern(&doc, doc.id_at(0));
+                model.pattern(&doc, doc.id_at(0), &kernel);
                 model.pattern.kind = kind;
                 model.pattern.count = if kind == PatternKind::Row { 6 } else { 3 };
                 model.pattern.count2 = 2;

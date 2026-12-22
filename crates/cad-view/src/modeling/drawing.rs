@@ -128,8 +128,7 @@ impl Modeling {
             ));
         }
         if let (Tool::Pattern { id }, PatternKind::Mirror) = (self.tool, self.pattern.kind) {
-            if let Some(index) = doc.index_of(id) {
-                let (mut low, mut high) = doc.bodies()[index].bounds();
+            if let Some((mut low, mut high)) = pattern_bounds(doc, kernel, id) {
                 let axis = self.pattern.axis;
                 for i in 0..3 {
                     low[i] -= 5.;

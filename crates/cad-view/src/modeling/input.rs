@@ -733,7 +733,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_pattern_body(doc, id);
+                self.choose_pattern_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::ShellPick | Tool::Shell { .. } => {

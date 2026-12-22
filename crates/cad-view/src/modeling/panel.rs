@@ -707,11 +707,17 @@ impl Modeling {
                         ui.selectable_value(&mut p.axis, k, *name);
                     }
                 });
-                let bounds = doc.index_of(id).map(|i| doc.bodies()[i].bounds());
+                let bounds = pattern_bounds(doc, kernel, id);
                 if p.axis != before {
-                    if let Some((low, high)) = bounds {
-                        p.at = high[p.axis];
-                        p.spacing = round(high[p.axis] - low[p.axis] + 5.);
+                    if let Some(bounds) = bounds {
+                        p.at = bounds.1[p.axis];
+                        p.spacing = default_pattern_spacing(bounds, p.axis);
+                    }
+                    if p.axis2 == p.axis {
+                        p.axis2 = (p.axis + 1) % 3;
+                        if let Some(bounds) = bounds {
+                            p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                        }
                     }
                 }
                 match p.kind {
@@ -723,7 +729,7 @@ impl Modeling {
                                     p.at = low[p.axis];
                                 }
                                 if ui.small_button("Middle").clicked() {
-                                    p.at = 0.5 * (low[p.axis] + high[p.axis]);
+                                    p.at = 0.5 * low[p.axis] + 0.5 * high[p.axis];
                                 }
                                 if ui.small_button("High side").clicked() {
                                     p.at = high[p.axis];
@@ -734,12 +740,16 @@ impl Modeling {
                     PatternKind::Grid => {
                         if p.axis2 == p.axis {
                             p.axis2 = (p.axis + 1) % 3;
+                            if let Some(bounds) = bounds {
+                                p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                            }
                         }
                         ui.horizontal(|ui| {
                             ui.label("Count");
                             ui.add(egui::DragValue::new(&mut p.count).clamp_range(1..=50));
                         });
                         numeric(ui, "Spacing", &mut p.spacing, false);
+                        let before2 = p.axis2;
                         ui.horizontal(|ui| {
                             ui.label("And along");
                             for (k, name) in AXES.iter().enumerate() {
@@ -748,6 +758,11 @@ impl Modeling {
                                 }
                             }
                         });
+                        if p.axis2 != before2 {
+                            if let Some(bounds) = bounds {
+                                p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Count");
                             ui.add(egui::DragValue::new(&mut p.count2).clamp_range(1..=50));
@@ -772,6 +787,9 @@ impl Modeling {
                             numeric(ui, name, &mut p.centre[k], false);
                         }
                     }
+                }
+                if matches!(p.kind, PatternKind::Row | PatternKind::Grid) {
+                    ui.weak("Initial spacing uses this body's overall size + 5 mm. Other parts are not checked.");
                 }
                 ui.checkbox(&mut p.join, "Join into one body")
                     .on_hover_text("Union the copies with the original (they must touch)");
