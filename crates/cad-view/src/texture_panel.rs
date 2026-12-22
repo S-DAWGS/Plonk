@@ -10,6 +10,8 @@ use std::{collections::HashMap, rc::Rc};
 /// Above this the preview is skipped, so dragging a slider stays smooth. The
 /// export still gets the texture.
 const PREVIEW_TRIANGLES: usize = 600_000;
+/// Above this, a slider being dragged shows its result when it is let go.
+const LIVE_TRIANGLES: usize = 100_000;
 
 struct Preview {
     base: Rc<cad_model::Mesh>,
@@ -62,7 +64,11 @@ impl Panel {
                 .previews
                 .get(&id)
                 .is_none_or(|p| !Rc::ptr_eq(&p.base, &base) || p.texture != texture);
-            if stale {
+            let dragging = matches!(&self.draft, Some((body, _)) if *body == id);
+            let heavy = self.previews.get(&id).is_some_and(|p| {
+                p.result.as_ref().is_ok_and(|(_, triangles, _)| *triangles > LIVE_TRIANGLES)
+            });
+            if stale && !(dragging && heavy) {
                 let result = build(&base, &texture, turn);
                 self.previews.insert(
                     id,
