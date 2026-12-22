@@ -896,6 +896,10 @@ impl Modeling {
             return;
         }
         if let Some(copies) = self.pattern_copies(doc) {
+            let source = match self.tool {
+                Tool::Pattern { id } => Some(id),
+                _ => None,
+            };
             let result = copies.and_then(|copies| {
                 for copy in &copies {
                     kernel.check(copy)?;
@@ -904,6 +908,11 @@ impl Modeling {
             });
             match result {
                 Ok(ids) => {
+                    for &copy in &ids {
+                        if let Some(source) = source {
+                            doc.copy_texture(source, copy);
+                        }
+                    }
                     self.status = Some(format!(
                         "Made {} cop{}",
                         ids.len(),

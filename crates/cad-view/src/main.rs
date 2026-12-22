@@ -2663,6 +2663,7 @@ fn duplicate(
         }
     }
     let copy = doc.add_all(vec![body.clone()])[0];
+    doc.copy_texture(id, copy);
     let mut info = doc.body_info(id);
     let name = info.name.clone();
     info.name = format!("{name} copy");
@@ -3230,11 +3231,28 @@ mod tests {
         assert_eq!(doc.bodies()[0], doc.bodies()[1]);
         let copy = doc.id_at(1).unwrap();
         assert_eq!(doc.body_info(copy).name, "Bracket copy");
+        assert_eq!(doc.texture(copy), None);
         assert_eq!(inspector.selected(), Some(copy));
         assert!(modeling.active());
         // One Undo takes the copy away again.
         doc.undo();
         assert_eq!(doc.bodies().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_keeps_the_print_texture_through_undo_and_redo() {
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        doc.set_texture(id, Some(cad_model::Texture::default()));
+        let mut inspector = inspector::Inspector::default();
+        let mut modeling = modeling::Modeling::default();
+        inspector.select_body(&doc, id);
+        duplicate(&mut doc, &mut inspector, &mut modeling);
+        let copy = doc.id_at(1).unwrap();
+        assert_eq!(doc.texture(copy), doc.texture(id));
+        assert!(doc.undo());
+        assert!(doc.redo());
+        assert_eq!(doc.texture(copy), doc.texture(id));
     }
 
     #[test]

@@ -926,6 +926,14 @@ impl Document {
         self.textures.get(&id)
     }
 
+    /// Give a newly added copy the texture of its source. Not a step of its
+    /// own: undoing the copy takes the body away, texture and all.
+    pub fn copy_texture(&mut self, from: BodyId, to: BodyId) {
+        if let Some(texture) = self.textures.get(&from).cloned() {
+            self.set_texture(to, Some(texture));
+        }
+    }
+
     /// Whether any body has a print texture.
     pub fn has_textures(&self) -> bool {
         self.ids.iter().any(|id| self.textures.contains_key(id))
