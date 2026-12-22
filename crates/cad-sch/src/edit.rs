@@ -1,6 +1,6 @@
 //! Editing helpers: moving, turning and copying symbols with their wires,
 //! the parts list, and the part search.
-use super::{check_point, on_segment, rail, Point, Schematic, Symbol};
+use super::{check_point, on_segment, rail, Connected, Point, Schematic, Symbol};
 use cad_pcb::library::{self, Category};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,14 +14,41 @@ enum ReshapeSafety {
 /// Capture named connections even when a label or power rail has no pins.
 /// Ignore new names that simply make an old anonymous net explicit after
 /// rerouting, but preserve each existing name's grouping and pin membership.
-fn named_connections(s: &Schematic, known: &BTreeSet<String>) -> BTreeSet<(Vec<String>, Vec<(String, String)>)> {
-    s.connect().groups.into_values().filter_map(|group| {
-        let names: Vec<_> = group.names.into_iter().filter(|name| known.contains(*name)).map(str::to_owned).collect();
+fn named_connections(graph: &Connected<'_>, known: &BTreeSet<String>) -> BTreeSet<(Vec<String>, Vec<(String, String)>)> {
+    graph.groups.values().filter_map(|group| {
+        let names: Vec<_> = group.names.iter().copied().filter(|name| known.contains(*name)).map(str::to_owned).collect();
         if names.is_empty() { return None; }
-        let mut pins: Vec<_> = group.pins.into_iter().map(|t| (t.symbol.reference.clone(), t.pin.number)).collect();
+        let mut pins: Vec<_> = group.pins.iter().map(|t| (t.symbol.reference.clone(), t.pin.number.clone())).collect();
         pins.sort();
         Some((names, pins))
     }).collect()
+}
+
+/// Preserve membership of existing electrical anchors, including anonymous
+/// wire-only nets omitted by the pin netlist. Anchor coordinates can follow
+/// the moved symbol. Compare component partitions, not the rerouted lines.
+fn same_anchor_connections(
+    before: &mut Connected<'_>,
+    after: &mut Connected<'_>,
+    moved: impl Fn(Point) -> Point,
+) -> bool {
+    let anchors: Vec<_> = before.points.keys().copied().collect();
+    let mut forward = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
+    for old in anchors {
+        let (Some(a), Some(b)) = (before.net_of(old), after.net_of(moved(old))) else {
+            return false;
+        };
+        // Every original component maps to exactly one new component, and
+        // vice versa. A many-to-one mapping is an unintended short; a
+        // one-to-many mapping is an unintended disconnection.
+        if forward.insert(a, b).is_some_and(|previous| previous != b)
+            || reverse.insert(b, a).is_some_and(|previous| previous != a)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl Schematic {
@@ -166,7 +193,14 @@ impl Schematic {
         if safety == ReshapeSafety::KeepConnections {
             let known: BTreeSet<_> = original.labels.values().filter(|v| !v.is_empty()).cloned()
                 .chain(original.symbols.iter().filter(|s| rail(&s.part)).map(|s| s.part.clone())).collect();
-            if self.netlist() != nets_before || named_connections(self, &known) != named_connections(&original, &known) {
+            let preserved = {
+                let mut before = original.connect();
+                let mut after = self.connect();
+                self.netlist() == nets_before
+                    && named_connections(&after, &known) == named_connections(&before, &known)
+                    && same_anchor_connections(&mut before, &mut after, moved)
+            };
+            if !preserved {
                 let reference = self.symbols[i].reference.clone();
                 *self = original;
                 return Err(format!("Moving {reference} here would change circuit connections. Use Wire to join nets deliberately."));
@@ -507,6 +541,33 @@ mod tests {
         let before = s.clone();
         assert!(s.move_symbol(0, [200_000, 0]).is_err());
         assert_eq!(s, before);
+    }
+
+    #[test]
+    fn move_cannot_join_anonymous_stationary_wire_to_a_wired_pin() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        let a = pin(&s, 0, "2");
+        s.wire(a, [a[0] + 10, a[1]]);
+        s.wire([a[0], a[1] + 4], [a[0], a[1] + 8]);
+        let before = s.clone();
+        assert_ne!(s.wire_nets()[0], s.wire_nets()[1]);
+
+        // The two old wire networks merge, despite identical pin netlists.
+        let mut unsafe_move = s.clone();
+        unsafe_move.move_symbol(0, [0, 6]).unwrap();
+        assert_eq!(unsafe_move.netlist(), before.netlist());
+        assert!(unsafe_move.wire_nets().windows(2).all(|nets| nets[0] == nets[1]));
+
+        assert!(s.move_symbol_preserving(0, [0, 6]).is_err());
+        assert_eq!(s, before);
+        s.move_symbol_preserving(0, [0, -6]).unwrap();
+        assert_eq!(s.netlist(), before.netlist());
+        assert_eq!(s.symbols[0].at, [0, -6]);
+        // Deliberate wiring remains available.
+        let mut deliberate = before.clone();
+        deliberate.wire(a, [a[0], a[1] + 4]);
+        assert!(deliberate.wire_nets().windows(2).all(|nets| nets[0] == nets[1]));
     }
 
     #[test]

@@ -2207,6 +2207,32 @@ mod tests {
     }
 
     #[test]
+    fn nudge_cannot_join_anonymous_wire_or_dirty_the_sheet() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        let a = pin_of(&editor, 0, "2");
+        editor.design.wire(a, [a[0] + 10, a[1]]);
+        editor.design.wire([a[0] + 1, a[1] - 4], [a[0] + 1, a[1] + 4]);
+        assert_ne!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        editor.selected = Some(0);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("connections"), "{}", editor.status);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowLeft)]);
+        assert_ne!(editor.design, before);
+        assert_eq!(editor.design.netlist(), before.netlist());
+        assert_eq!(editor.undo.len(), 1);
+        editor.undo();
+        assert_eq!(editor.design, before);
+    }
+
+    #[test]
     fn clicking_a_wire_selects_it_and_backspace_removes_it() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
