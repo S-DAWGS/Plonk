@@ -199,17 +199,43 @@ pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'s
     fit_bounds(solid_bounds(bodies, kernel), bed)
 }
 
-/// The real solids' extent, not the recipe box (a turned body's box is loose).
-fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<([f64; 3], [f64; 3])> {
+type PrintBounds = ([f64; 3], [f64; 3]);
+
+/// Measure the actual print mesh, not the viewport's stand-in box if the
+/// geometry engine cannot build the body. A missing part means unknown size.
+fn solid_part_bounds(body: &Body, kernel: &OcctKernel) -> Option<PrintBounds> {
+    let mesh = cad_plop::Plop::mesh(kernel, body).ok()?;
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty() {
+        return None;
+    }
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for b in bodies {
-        let (l, h) = crate::mold::bounds(kernel, b).ok()?;
+    for p in &mesh.vertices {
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for k in 0..3 {
+            low[k] = low[k].min(p[k]);
+            high[k] = high[k].max(p[k]);
+        }
+    }
+    Some((low, high))
+}
+
+fn combined_bounds(parts: &[Option<PrintBounds>]) -> Option<PrintBounds> {
+    let (mut low, mut high) = (*parts.first()?)?;
+    for part in &parts[1..] {
+        let (l, h) = (*part)?;
         for k in 0..3 {
             low[k] = low[k].min(l[k]);
             high[k] = high[k].max(h[k]);
         }
     }
-    low[0].is_finite().then_some((low, high))
+    Some((low, high))
+}
+
+#[cfg(test)]
+fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<PrintBounds> {
+    combined_bounds(&bodies.iter().map(|body| solid_part_bounds(body, kernel)).collect::<Vec<_>>())
 }
 
 /// Check a calculated extent against the printer bed.
@@ -298,14 +324,41 @@ struct PrintPrep {
     parts: Vec<(BodyId, Body)>,
     tilt: Tilt,
     set: Document,
-    /// The set's extent, for the bed. Worked out when first needed.
-    bounds: Option<Option<([f64; 3], [f64; 3])>>,
+    /// The exact print mesh's individual and combined extents, cached together.
+    layout: Option<LayoutBounds>,
+}
+
+struct LayoutBounds {
+    engine: cad_plop::Engine,
+    tolerance: cad_occt::Tolerance,
+    parts: Vec<Option<PrintBounds>>,
+    combined: Option<PrintBounds>,
+}
+
+#[derive(Debug)]
+struct PartLayout {
+    id: BodyId,
+    size: Option<[f64; 3]>,
+    over: Vec<&'static str>,
+    /// Gap above the lowest mesh point of this layout, when all bounds are known.
+    raised: Option<f64>,
 }
 
 impl PrintPrep {
     fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
         self.tilt == tilt
             && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+    }
+
+    fn layout_bounds(&mut self, kernel: &OcctKernel) -> &LayoutBounds {
+        if self.layout.as_ref().is_none_or(|layout| {
+            layout.engine != kernel.engine() || layout.tolerance != kernel.tolerance()
+        }) {
+            let parts: Vec<_> = self.set.bodies().iter().map(|body| solid_part_bounds(body, kernel)).collect();
+            let combined = combined_bounds(&parts);
+            self.layout = Some(LayoutBounds { engine: kernel.engine(), tolerance: kernel.tolerance(), parts, combined });
+        }
+        self.layout.as_ref().unwrap()
     }
 }
 
@@ -596,7 +649,7 @@ impl Panel {
             parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
             tilt,
             set,
-            bounds: None,
+            layout: None,
         });
         self.prep.is_some()
     }
@@ -606,8 +659,26 @@ impl Panel {
         if !self.refresh_prep(doc, selected) {
             return None;
         }
-        let PrintPrep { set, bounds, .. } = self.prep.as_mut()?;
-        *bounds.get_or_insert_with(|| solid_bounds(set.bodies(), kernel))
+        self.prep.as_mut()?.layout_bounds(kernel).combined
+    }
+
+    fn part_layout(&mut self, doc: &Document, selected: &[BodyId], kernel: &OcctKernel) -> Vec<PartLayout> {
+        if !self.refresh_prep(doc, selected) {
+            return Vec::new();
+        }
+        let prep = self.prep.as_mut().unwrap();
+        prep.layout_bounds(kernel);
+        let layout = prep.layout.as_ref().unwrap();
+        let base = layout.combined.map(|bounds| bounds.0[2]);
+        prep.parts.iter().zip(&layout.parts).map(|((id, _), bounds)| {
+            let (size, over) = fit_bounds(*bounds, self.bed);
+            PartLayout {
+                id: *id,
+                size: bounds.map(|_| size),
+                over,
+                raised: base.zip(*bounds).map(|(z, (low, _))| (low[2] - z).max(0.)),
+            }
+        }).collect()
     }
 
     pub fn draw(
@@ -870,20 +941,59 @@ impl Panel {
             self.orient = None;
         }
         ui.weak("For printing only: your model isn't turned or changed.");
+        let mut group_too_large = false;
         if let Some(bounds) = self.print_bounds(doc, selected, kernel) {
             let (size, over) = fit_bounds(Some(bounds), self.bed);
+            group_too_large = !over.is_empty();
             let room = self.bed.envelope();
             let text = format!(
                 "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0})",
                 size[0], size[1], size[2], room[0], room[1], room[2]
             );
             if over.is_empty() {
-                ui.label(egui::RichText::new(format!("{text} ✓")).weak());
+                ui.label(egui::RichText::new(format!("{text} · fits by size ✓")).weak());
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 110, 100), format!("Too big in {}: {text}", over.join(" and ")));
             }
         } else if body_count(doc, selected) > 0 {
             ui.weak("Couldn’t check print size. Check the selected bodies before exporting.");
+        }
+        if body_count(doc, selected) > 1 {
+            let layout = self.part_layout(doc, selected, kernel);
+            let fits = layout.iter().filter(|p| p.size.is_some() && p.over.is_empty()).count();
+            let unknown = layout.iter().filter(|p| p.size.is_none()).count();
+            let raised = layout.iter().filter(|p| p.raised.is_some_and(|z| z > 0.05)).count();
+            if group_too_large && fits == layout.len() {
+                ui.weak("Every part fits individually by size at this tilt. Rearrange in the slicer or export separately.");
+            }
+            if raised > 0 {
+                ui.colored_label(egui::Color32::from_rgb(240, 190, 100), format!("{raised} part(s) start above the layout's lowest point. Check placement in the slicer."));
+            }
+            ui.collapsing(format!("Parts · {fits}/{} fit by size", layout.len()), |ui| {
+                ui.weak("Current tilt, mesh bounds only. Supports, collisions and bed adhesion are not checked.");
+                if unknown > 0 {
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("{unknown} part(s) could not be measured."));
+                }
+                egui::ScrollArea::vertical().id_source("print-part-layout").max_height(150.).show(ui, |ui| {
+                    for part in &layout {
+                        let name = doc.body_info(part.id).name;
+                        match part.size {
+                            Some(size) => {
+                                let mut text = format!("{name}: {:.1} × {:.1} × {:.1} mm", size[0], size[1], size[2]);
+                                if let Some(z) = part.raised.filter(|z| *z > 0.05) {
+                                    text.push_str(&format!(" · raised {z:.1} mm"));
+                                }
+                                if part.over.is_empty() {
+                                    ui.label(text);
+                                } else {
+                                    ui.colored_label(egui::Color32::LIGHT_RED, format!("{text} · too big in {}", part.over.join(" and ")));
+                                }
+                            }
+                            None => { ui.colored_label(egui::Color32::LIGHT_RED, format!("{name}: size unknown")); }
+                        }
+                    }
+                });
+            });
         }
     }
 
@@ -1932,6 +2042,61 @@ mod tests {
         check(&mut panel, &doc, &[], "hidden part");
         panel.workspace = false;
         check(&mut panel, &doc, &[], "left the workspace (no tilt)");
+    }
+
+    #[test]
+    fn part_layout_distinguishes_individual_fit_group_size_and_unknown_geometry() {
+        let kernel = OcctKernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [150., 80., 10.]).unwrap(),
+            Body::new([180., 0., 15.], [140., 70., 10.]).unwrap(),
+            Body::new([0., 200., 0.], [260., 10., 20.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        let selected = &ids[..2];
+        let rows = panel.part_layout(&doc, selected, &kernel);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].size, Some([150., 80., 10.]));
+        assert_eq!(rows[1].size, Some([140., 70., 10.]));
+        assert!(rows.iter().all(|row| row.over.is_empty()));
+        assert_eq!((rows[0].raised, rows[1].raised), (Some(0.), Some(15.)));
+        assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed).1, vec!["width"]);
+        let cached = panel.prep.as_ref().unwrap().layout.as_ref().unwrap().parts.as_ptr();
+        assert_eq!(panel.part_layout(&doc, selected, &kernel).len(), 2);
+        assert_eq!(cached, panel.prep.as_ref().unwrap().layout.as_ref().unwrap().parts.as_ptr());
+        // An oversized unselected part doesn't affect the selected layout.
+        let over = panel.part_layout(&doc, &ids[2..], &kernel);
+        assert_eq!(over[0].id, ids[2]);
+        assert_eq!(over[0].over, ["width"]);
+        panel.tilt = [0., 90.];
+        let tilted = panel.part_layout(&doc, &ids[2..], &kernel);
+        assert_eq!(tilted[0].over, ["height"]);
+        assert!((tilted[0].size.unwrap()[2] - 260.).abs() < 1e-6);
+        doc.resize(ids[2], [240., 10., 20.]).unwrap();
+        assert!(panel.part_layout(&doc, &ids[2..], &kernel)[0].over.is_empty());
+        let mut info = doc.body_info(ids[2]);
+        info.visible = false;
+        doc.set_body_info(ids[2], info);
+        assert!(panel.part_layout(&doc, &ids[2..], &kernel).is_empty());
+        assert!(panel.prep.is_none());
+
+        let z = [0., 0., 1.];
+        let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+            profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+            distance: 5.,
+        }).unwrap();
+        assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+        doc.add(bad);
+        panel.tilt = [0.; 2];
+        let rows = panel.part_layout(&doc, &[], &kernel);
+        assert_eq!(rows.len(), 3); // two good, one invalid; hidden third excluded.
+        assert_eq!(rows[2].size, None);
+        assert!(rows.iter().all(|row| row.raised.is_none()));
+        assert!(panel.print_bounds(&doc, &[], &kernel).is_none());
+        let plop = OcctKernel::with_engine(cad_plop::Engine::Plop);
+        let _ = panel.part_layout(&doc, &[], &plop);
+        assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().engine, cad_plop::Engine::Plop);
     }
 
     #[test]
