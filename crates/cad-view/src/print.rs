@@ -158,9 +158,9 @@ impl Bed {
     }
 }
 
-/// How the parts are tilted for printing: degrees about X, then about Y,
-/// turning about their middle. Only for printing: the model isn't changed.
-pub type Tilt = [f64; 2];
+/// Print orientation in degrees about X, then Y, then Z (on the plate),
+/// turning about their common middle. The model isn't changed.
+pub type Tilt = [f64; 3];
 
 /// The parts as they'll print: `bodies` turned by `tilt` about the middle of
 /// them all. Returns the originals when there's no tilt.
@@ -177,7 +177,9 @@ pub fn tilted(bodies: &[Body], tilt: Tilt) -> Result<Vec<Body>, String> {
 fn tilt_motion<'a>(bodies: impl Iterator<Item = &'a Body>, tilt: Tilt) -> Result<cad_model::Motion, String> {
     let (low, high) = span(bodies).ok_or("Nothing to print")?;
     let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
-    Ok(cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot)))
+    Ok(cad_model::Motion::rotation(0, tilt[0], pivot)
+        .then(&cad_model::Motion::rotation(1, tilt[1], pivot))
+        .then(&cad_model::Motion::rotation(2, tilt[2], pivot)))
 }
 
 fn span<'a>(bodies: impl Iterator<Item = &'a Body>) -> Option<([f64; 3], [f64; 3])> {
@@ -428,7 +430,7 @@ impl Panel {
 
     /// The tilt in use: only inside the 3D Print workspace.
     fn active_tilt(&self) -> Tilt {
-        if self.workspace { self.tilt } else { [0.; 2] }
+        if self.workspace { self.tilt } else { [0.; 3] }
     }
 
     /// The parts as they'll print (shown or selected ones, tilted in the
@@ -707,14 +709,14 @@ impl Panel {
         let (_, over) = fit_bounds(combined, self.bed);
         let group_status = size_fit_status(combined.is_some(), &over);
         let [w, d, h] = self.bed.envelope();
-        let [tx, ty] = self.active_tilt();
-        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg\r\n");
+        let [tx, ty, tz] = self.active_tilt();
+        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg,tilt_z_deg\r\n");
         for row in rows {
             let name = csv_part_name(&doc.body_info(row.id).name);
             let sizes = row.size.map(|[x,y,z]| format!("{x:.6},{y:.6},{z:.6}")).unwrap_or_else(|| ",,".into());
             let raised = row.raised.map(|z| format!("{z:.6}")).unwrap_or_default();
             let fit = size_fit_status(row.size.is_some(), &row.over);
-            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6}\r\n", row.id.number()));
+            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6},{tz:.6}\r\n", row.id.number()));
         }
         csv
     }
@@ -957,14 +959,14 @@ impl Panel {
             ui.weak("Nominal build volume only. Check skirt, supports and restricted areas in your slicer.");
         }
         ui.add_space(4.);
-        ui.strong("Tilt for printing");
+        ui.strong("Orientation for printing");
         let before = self.tilt;
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.tilt == [0., 0.], "Flat").clicked() {
-                self.tilt = [0., 0.];
+            if ui.selectable_label(self.tilt[..2] == [0., 0.], "Flat").clicked() {
+                [self.tilt[0], self.tilt[1]] = [0., 0.];
             }
-            if ui.selectable_label(self.tilt == [90., 0.], "On its side").on_hover_text("Turned 90° about X").clicked() {
-                self.tilt = [90., 0.];
+            if ui.selectable_label(self.tilt[..2] == [90., 0.], "On its side").on_hover_text("Turned 90° about X").clicked() {
+                [self.tilt[0], self.tilt[1]] = [90., 0.];
             }
         });
         ui.horizontal(|ui| {
@@ -973,12 +975,22 @@ impl Panel {
             ui.label("Y");
             ui.add(egui::DragValue::new(&mut self.tilt[1]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Z (on plate)");
+            ui.add(egui::DragValue::new(&mut self.tilt[2]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
+            for (angle, label) in [(0., "Z 0°"), (45., "Z 45°"), (90., "Z 90°")] {
+                if ui.selectable_label(self.tilt[2] == angle, label).clicked() {
+                    self.tilt[2] = angle;
+                }
+            }
+        });
         if self.tilt != before {
             // The old toolpath was sliced the other way up.
             self.preview.toolpath = None;
             self.orient = None;
+            self.confirmed = false;
         }
-        ui.weak("For printing only: your model isn't turned or changed.");
+        ui.weak("X and Y tip the part, then Z turns it on the plate. For printing only: your model isn't changed.");
         let mut group_too_large = false;
         if let Some(bounds) = self.print_bounds(doc, selected, kernel) {
             let (size, over) = fit_bounds(Some(bounds), self.bed);
@@ -1070,7 +1082,7 @@ impl Panel {
             };
             fs::write(&path, bytes).map_err(show)?;
             let tilt = self.active_tilt();
-            let turned = if tilt == [0., 0.] { String::new() } else { format!(", tilted X {}° Y {}°", tilt[0], tilt[1]) };
+            let turned = if tilt == [0.; 3] { String::new() } else { format!(", turned X {}° Y {}° Z {}°", tilt[0], tilt[1], tilt[2]) };
             Ok(Some(format!("Saved {} ({what}{turned})", path.display())))
         })();
         match result {
@@ -1134,8 +1146,8 @@ impl Panel {
             if direct { ui.separator(); }
             ui.strong("Export to another slicer");
             ui.weak("For multiple filaments, use 3MF to keep bodies separate. Assign body and support filaments in your printer’s slicer.");
-            if self.tilt != [0., 0.] {
-                ui.weak(format!("These export the parts tilted X {}° Y {}°, as on the bed.", self.tilt[0], self.tilt[1]));
+            if self.tilt != [0.; 3] {
+                ui.weak(format!("These export the parts turned X {}° Y {}° Z {}°, as on the bed.", self.tilt[0], self.tilt[1], self.tilt[2]));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(count > 0, egui::Button::new("Export 3MF…")).on_hover_text("Each part as its own object, in mm: Cura, PrusaSlicer, Bambu Studio").clicked() {
@@ -1233,13 +1245,14 @@ impl Panel {
         }
         if let (Some(c), true) = (&chosen, self.workspace) {
             // In 3D Print: tilt for printing; the model stays as it is.
-            self.tilt = match c.axis {
+            [self.tilt[0], self.tilt[1]] = match c.axis {
                 0 => [c.degrees, 0.],
                 1 => [0., c.degrees],
                 _ => [0., 0.],
             };
             self.preview.toolpath = None;
             self.orient = None;
+            self.confirmed = false;
             return;
         }
         if let (Some(c), Some(pivot)) = (chosen, crate::orient::pivot(doc, id)) {
@@ -1970,7 +1983,7 @@ mod tests {
         let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
         let (send, stop) = running_preview(&mut panel, &doc, &[]);
         send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
-        panel.tilt = [90., 0.];
+        panel.tilt = [90., 0., 0.];
         draw_once(&mut panel, &doc, &kernel);
         assert!(panel.preview.toolpath.is_none());
         assert!(panel.preview_job.is_none());
@@ -2075,7 +2088,7 @@ mod tests {
             assert_eq!(cached, fresh, "{what}");
             assert_eq!(panel.prep.as_ref().unwrap().set.bodies(), panel.print_set(doc, selected).unwrap().bodies(), "{what}");
         };
-        panel.tilt = [90., 0.];
+        panel.tilt = [90., 0., 0.];
         check(&mut panel, &doc, &[], "tilt");
         check(&mut panel, &doc, &ids[1..], "selection");
         doc.resize(ids[1], [8.; 3]).unwrap();
@@ -2116,7 +2129,7 @@ mod tests {
         let over = panel.part_layout(&doc, &ids[2..], &kernel);
         assert_eq!(over[0].id, ids[2]);
         assert_eq!(over[0].over, ["width"]);
-        panel.tilt = [0., 90.];
+        panel.tilt = [0., 90., 0.];
         let tilted = panel.part_layout(&doc, &ids[2..], &kernel);
         assert_eq!(tilted[0].over, ["height"]);
         assert!((tilted[0].size.unwrap()[2] - 260.).abs() < 1e-6);
@@ -2135,7 +2148,7 @@ mod tests {
         }).unwrap();
         assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
         doc.add(bad);
-        panel.tilt = [0.; 2];
+        panel.tilt = [0.; 3];
         let rows = panel.part_layout(&doc, &[], &kernel);
         assert_eq!(rows.len(), 3); // two good, one invalid; hidden third excluded.
         assert_eq!(rows[2].size, None);
@@ -2170,7 +2183,7 @@ mod tests {
         info.name = "Renamed".into();
         doc.set_body_info(ids[0], info);
         assert!(panel.part_list_csv(&doc, &ids[..2], &kernel).contains("\"Renamed\""));
-        panel.tilt = [0., 90.];
+        panel.tilt = [0., 90., 0.];
         let csv = panel.part_list_csv(&doc, &ids[2..], &kernel);
         assert!(csv.contains("20.000000,10.000000,260.000000,0.000000,too big in height,too big in height,250.000000,250.000000,250.000000,0.000000,90.000000"));
         let mut info = doc.body_info(ids[2]);
@@ -2187,7 +2200,7 @@ mod tests {
         let mut info = doc.body_info(id);
         info.name = "Invalid".into();
         doc.set_body_info(id, info);
-        panel.tilt = [0.; 2];
+        panel.tilt = [0.; 3];
         let csv = panel.part_list_csv(&doc, &[], &kernel);
         assert_eq!(csv.lines().count(), 4);
         assert!(csv.contains("\"Invalid\",,,,,unknown,unknown"));
@@ -2203,10 +2216,10 @@ mod tests {
         let ids: Vec<_> = doc.ids().collect();
         let chosen = &ids[..1];
         let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
-        for change in 0..7 {
+        for change in 0..8 {
             panel.workspace = true;
             panel.bed = Bed::Ender3;
-            panel.tilt = [0.; 2];
+            panel.tilt = [0.; 3];
             panel.profile = PrintProfile::default();
             panel.preview_input = Some(panel.preview_input(&doc, chosen));
             panel.preview.toolpath = Some(Default::default());
@@ -2214,12 +2227,13 @@ mod tests {
             assert!(panel.preview.toolpath.is_some(), "unchanged setup must keep the preview");
             let mut selection = chosen;
             match change {
-                0 => panel.tilt = [90., 0.],
+                0 => panel.tilt = [90., 0., 0.],
                 1 => panel.bed = Bed::Custom { width: 200., depth: 200., height: 200. },
                 2 => panel.profile.material = 1,
                 3 => panel.profile.quality = 0,
                 4 => selection = &ids[1..],
                 5 => doc.resize(ids[0], [20., 20., 20.]).unwrap(),
+                6 => panel.tilt = [0., 0., 45.],
                 _ => panel.workspace = false,
             }
             panel.check_preview(&doc, selection);
@@ -2264,7 +2278,7 @@ mod tests {
             info.visible = i != 2;
             doc.set_body_info(id, info);
         }
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let kernel = OcctKernel::default();
         let folder = Scratch::new(&std::env::temp_dir()).unwrap();
         fs::write(folder.path().join("BRACKET.STL"), b"existing").unwrap();
@@ -2298,7 +2312,7 @@ mod tests {
         ]);
         let kernel = OcctKernel::default();
         let ids: Vec<_> = doc.ids().collect();
-        let mut panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let folder = Scratch::new(&std::env::temp_dir()).unwrap();
         let expected = cad_io::write_3mf(&panel.print_set(&doc, &ids[1..]).unwrap(), &kernel).unwrap();
         let mut handed = None;
@@ -2362,7 +2376,7 @@ mod tests {
             info.name = name.into();
             doc.set_body_info(id, info);
         }
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let output = cad_io::write_3mf(&set, &OcctKernel::default()).unwrap();
         assert_eq!(output.objects, 2);
@@ -2388,11 +2402,141 @@ mod tests {
     }
 
     #[test]
+    fn turn_on_plate_fits_a_long_part_diagonally_and_exports_the_same_geometry() {
+        let bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [300., 30., 10.]).unwrap(),
+                Body::new([0., 100., 0.], [20.; 3]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut info = doc.body_info(ids[0]);
+            info.name = "Long beam".into();
+            doc.set_body_info(ids[0], info);
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let selected = &ids[..1];
+            let mut panel = Panel { workspace: true, bed, ..Panel::default() };
+            assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), bed).1, ["width"]);
+            let original = panel.print_bounds(&doc, selected, &kernel).unwrap();
+            assert_eq!(original, ([0.; 3], [300., 30., 10.]));
+            panel.tilt = [0., 0., 45.];
+            let set = panel.print_set(&doc, selected).unwrap();
+            let (size, over) = fit_bounds(panel.print_bounds(&doc, selected, &kernel), bed);
+            let diagonal = 330. / 2_f64.sqrt();
+            assert!(over.is_empty());
+            assert!((size[0] - diagonal).abs() < 1e-6 && (size[1] - diagonal).abs() < 1e-6);
+            assert!((size[2] - 10.).abs() < 1e-6);
+            assert_eq!(panel.prep.as_ref().unwrap().tilt, [0., 0., 45.]);
+            assert_eq!(panel.prep.as_ref().unwrap().set.bodies(), set.bodies());
+            let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+            let displayed = panel.displayed(shown.clone(), &doc, selected);
+            assert_eq!(displayed[0].0, ids[0]);
+            assert_eq!(&displayed[0].1, &set.bodies()[0]);
+            assert_eq!(displayed[1], shown[1]);
+            assert_eq!(set.body_info(set.id_at(0).unwrap()).name, "Long beam");
+            assert!(!panel.direct_slicing_available(), "custom printer must still hand off only");
+
+            let csv = panel.part_list_csv(&doc, selected, &kernel);
+            assert!(csv.lines().next().unwrap().ends_with("tilt_x_deg,tilt_y_deg,tilt_z_deg"));
+            assert!(csv.lines().nth(1).unwrap().ends_with("0.000000,0.000000,45.000000"));
+            assert!(csv.contains("fits by size,fits by size"));
+
+            // Actual local named STL export retains the orientation and is
+            // still a closed part. No file dialog or slicer is launched.
+            let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+            assert_eq!(panel.export_each_body(&doc, &kernel, selected, folder.path()).unwrap(), 1);
+            let bytes = fs::read(folder.path().join("Long beam.stl")).unwrap();
+            let stl = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
+            assert!(stl.closed && stl.oriented && (stl.volume - 90_000.).abs() < 0.2);
+            let stl_size: [f64; 3] = std::array::from_fn(|i| f64::from(stl.high[i]) - f64::from(stl.low[i]));
+            assert!(stl_size.iter().zip(size).all(|(a,b)| (*a-b).abs() < 0.001));
+            let expected = cad_io::write_3mf(&set, &kernel).unwrap();
+            panel.external_handoff(&doc, selected, &kernel, folder.path(), |path| {
+                assert_eq!(fs::read(path).unwrap(), expected.bytes);
+                let xml = String::from_utf8_lossy(&expected.bytes);
+                assert!(xml.contains("name=\"Long beam\"") && !xml.contains("name=\"Body 2\""));
+                // The 3MF uses stored XML: independently read the exported
+                // vertex coordinates, not just the same writer's byte result.
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                let mut vertices = 0;
+                for tag in xml.split("<vertex ").skip(1) {
+                    let attr = tag.split_once("/>").unwrap().0;
+                    for (i, key) in ["x=\"", "y=\"", "z=\""].iter().enumerate() {
+                        let value: f64 = attr.split_once(key).unwrap().1.split('"').next().unwrap().parse().unwrap();
+                        lo[i] = lo[i].min(value);
+                        hi[i] = hi[i].max(value);
+                    }
+                    vertices += 1;
+                }
+                assert!(vertices >= 8);
+                assert!((0..3).all(|i| (hi[i] - lo[i] - size[i]).abs() < 0.0001));
+                Ok(())
+            }).unwrap();
+            // X, then Y, then Z use the same original common pivot. This is
+            // not a separate model operation and has no history entry.
+            panel.tilt = [30., -20., 45.];
+            let pivot = [150., 15., 5.];
+            let motion = cad_model::Motion::rotation(0, 30., pivot)
+                .then(&cad_model::Motion::rotation(1, -20., pivot))
+                .then(&cad_model::Motion::rotation(2, 45., pivot));
+            assert_eq!(panel.print_set(&doc, selected).unwrap().bodies()[0], doc.bodies()[0].moved(&motion).unwrap());
+            panel.workspace = false;
+            assert_eq!(panel.displayed(shown.clone(), &doc, selected), shown);
+            assert_eq!(panel.print_set(&doc, selected).unwrap().bodies(), &doc.bodies()[..1]);
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+        }
+    }
+
+    #[test]
+    fn z_turn_controls_keep_tip_and_invalidate_prepared_print_confirmation() {
+        let kernel = OcctKernel::default();
+        let doc = block_doc();
+        let before = (doc.bodies().to_vec(), doc.history_depth());
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.setup_ui(ui, &doc, &kernel, &[])); },
+            )
+        };
+        let click = |panel: &mut Panel, label: &str| {
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            let output = frame(panel, vec![]);
+            let pos = output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(panel, vec![press(false)]);
+        };
+        frame(&mut panel, vec![]);
+        panel.confirmed = true;
+        panel.preview.toolpath = Some(Default::default());
+        click(&mut panel, "Z 45°");
+        assert_eq!(panel.tilt, [90., 0., 45.]);
+        assert!(!panel.confirmed && panel.preview.toolpath.is_none());
+        assert_eq!(panel.prep.as_ref().unwrap().tilt, panel.tilt);
+        click(&mut panel, "Z 90°");
+        assert_eq!(panel.tilt, [90., 0., 90.]);
+        click(&mut panel, "Flat");
+        assert_eq!(panel.tilt, [0., 0., 90.]);
+        click(&mut panel, "Z 0°");
+        assert_eq!(panel.tilt, [0.; 3]);
+        assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    #[test]
     fn tilt_is_for_printing_only_and_never_changes_the_model() {
         let kernel = OcctKernel::default();
         let doc = block_doc();
         let before = (doc.bodies().to_vec(), doc.history_depth());
-        let mut panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         // On its side: 30 wide, 5 deep, 20 tall.
         let (size, over) = fit(set.bodies(), &kernel, Bed::Ender3);
@@ -2419,7 +2563,7 @@ mod tests {
         ]);
         let ids: Vec<_> = doc.ids().collect();
         let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let selected = &ids[1..];
         let set = panel.print_set(&doc, selected).unwrap();
         let drawn = panel.displayed(shown.clone(), &doc, selected);
@@ -2444,7 +2588,7 @@ mod tests {
     fn exported_mesh_is_the_tilted_part() {
         let kernel = OcctKernel::default();
         let doc = block_doc();
-        let panel = Panel { workspace: true, tilt: [0., 90.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [0., 90., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let (bytes, _) = cad_io::prepare_stl(&set, &kernel).unwrap();
         let mesh = cad_io::read_stl(&bytes).unwrap();
@@ -2517,7 +2661,7 @@ mod tests {
     fn a_tilted_part_slices_the_way_it_shows() {
         let doc = block_doc();
         let app = cura_app().unwrap();
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let (gcode, _) = slice_gcode(&app, set.bodies().to_vec(), PrintProfile::default()).unwrap();
         let path = crate::print_preview::parse(&gcode);
