@@ -3719,6 +3719,72 @@ fn pattern_copies_of_board_pieces_are_named_plain_parts_not_live_board_members()
 }
 
 #[test]
+fn gridhaus_seam_certified_separate_patterns_keep_rigid_cached_geometry() {
+    let body=crate::gridhaus::template().bodies()[0].clone();
+    let mut failures=Vec::new();
+    for engine in [cad_plop::Engine::Occt,cad_plop::Engine::Plop] {
+        for kind in [PatternKind::Row,PatternKind::Grid] {
+            let kernel=OcctKernel::with_engine(engine);
+            let mut doc=Document::from_bodies(vec![body.clone()]);
+            let id=doc.id_at(0).unwrap(); let mut info=doc.body_info(id); info.name="GRIDHAUS carcass".into(); doc.set_body_info(id,info.clone());
+            let original=kernel.evaluate(&body); let original=original.as_ref().as_ref().unwrap();
+            assert!(original.facts.valid && !original.mesh.manifold && original.mesh.checked_print_triangles().is_some());
+            let mut model=Modeling::default(); model.pattern(&doc,Some(id),&kernel);
+            model.pattern.kind=kind; model.pattern.count=if kind==PatternKind::Row {4} else {2}; model.pattern.count2=2;
+            model.pattern.spacing=125.; model.pattern.spacing2=205.;
+            let before=kernel.booleans(); let start=std::time::Instant::now();
+            let preview=model.preview(&doc,&kernel); assert_eq!(preview.len(),4);
+            for (_,copy) in &preview { assert!(kernel.evaluate(copy).as_ref().as_ref().unwrap().mesh.checked_print_triangles().is_some()); }
+            let time=start.elapsed().as_secs_f64()*1000.; let cuts=kernel.booleans()-before;
+            eprintln!("{engine:?} {kind:?}: actual GRIDHAUS {} triangles, three cold copies {time:.3}ms and {cuts} Boolean operations",original.mesh.mesh.triangles.len());
+            if cuts !=0 { failures.push(format!("{engine:?} {kind:?}: {cuts} repeated Boolean operations")); }
+            let seam=original.mesh.checked_print_triangles().unwrap();
+            let shifts=if kind==PatternKind::Row {vec![[125.,0.,0.],[250.,0.,0.],[375.,0.,0.]]} else {vec![[0.,205.,0.],[125.,0.,0.],[125.,205.,0.]]};
+            for ((_,copy),shift) in preview.iter().skip(1).zip(shifts) {
+                let result=kernel.evaluate(copy); let result=result.as_ref().as_ref().unwrap();
+                assert!(result.facts.valid && !result.mesh.manifold);
+                assert_eq!((result.mesh.unmatched_edges,result.mesh.overused_edges,result.mesh.collapsed_edges),(original.mesh.unmatched_edges,original.mesh.overused_edges,original.mesh.collapsed_edges));
+                assert!((result.facts.volume-original.facts.volume).abs()<1e-5);
+                for i in 0..3 { assert!((result.facts.lower[i]-original.facts.lower[i]-shift[i]).abs()<1e-6); assert!((result.facts.upper[i]-original.facts.upper[i]-shift[i]).abs()<1e-6); }
+                if cuts==0 { assert_eq!(result.mesh.checked_print_triangles().unwrap().as_ptr(),seam.as_ptr()); }
+                let part=Document::from_bodies(vec![copy.clone()]);
+                assert!(cad_io::prepare_stl(&part,&kernel).is_ok() && cad_io::write_3mf(&part,&kernel).is_ok());
+            }
+            let history=doc.history_depth(); model.commit(&mut doc,&kernel);
+            assert!(model.error.is_none(), "{engine:?} {kind:?}: {:?}",model.error);
+            assert_eq!(doc.history_depth(),history+1); assert_eq!(doc.bodies().len(),4);
+            assert_eq!(doc.body_info(id),info);
+            assert!(doc.ids().skip(1).all(|id|doc.body_info(id).name.contains("copy")));
+            assert!(cad_io::prepare_stl(&doc,&kernel).is_ok() && cad_io::write_3mf(&doc,&kernel).is_ok());
+            assert!(doc.undo()); assert_eq!(doc.bodies(),&[body.clone()]);
+        }
+    }
+    assert!(failures.is_empty(),"{failures:?}");
+}
+
+#[test]
+#[ignore = "actual CPU benchmark: cold copies with warm GRIDHAUS source"]
+fn benchmark_gridhaus_seam_safe_pattern_copies() {
+    let body=crate::gridhaus::template().bodies()[0].clone();
+    let doc=Document::from_bodies(vec![body.clone()]);
+    for engine in [cad_plop::Engine::Occt,cad_plop::Engine::Plop] {
+        for kind in [PatternKind::Row,PatternKind::Grid] {
+            let mut times=Vec::new();
+            for _ in 0..3 {
+                let kernel=OcctKernel::with_engine(engine); let source=kernel.evaluate(&body); let source=source.as_ref().as_ref().unwrap();
+                assert!(!source.mesh.manifold && source.mesh.checked_print_triangles().is_some());
+                let mut model=Modeling::default(); model.pattern(&doc,doc.id_at(0),&kernel); model.pattern.kind=kind;
+                model.pattern.count=if kind==PatternKind::Row {4} else {2}; model.pattern.count2=2; model.pattern.spacing=125.; model.pattern.spacing2=205.;
+                let start=std::time::Instant::now(); let preview=model.preview(&doc,&kernel); assert_eq!(preview.len(),4);
+                for (_,body) in &preview { assert!(kernel.evaluate(body).as_ref().as_ref().unwrap().facts.valid); }
+                times.push(start.elapsed().as_secs_f64()*1000.);
+            }
+            times.sort_by(f64::total_cmp); println!("{engine:?} {kind:?} real GRIDHAUS three cold copies CPU median {:.3}ms",times[1]);
+        }
+    }
+}
+
+#[test]
 fn separate_row_and_grid_pattern_reuse_checked_rigid_geometry_and_export() {
     let source = Body::new([0.; 3], [30., 20., 8.]).unwrap().drawn()
         .with_feature(Feature::Hole { centre: [10., 10., 8.], direction: [0., 0., -1.], diameter: 4. }).unwrap()

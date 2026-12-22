@@ -1145,7 +1145,7 @@ impl Modeling {
             !p.join && matches!(p.kind, PatternKind::Row | PatternKind::Grid)
                 && !body.is_mesh() && !crate::board::is_board_piece(doc, id)
                 && kernel.evaluate(body).as_ref().as_ref().is_ok_and(|solid| {
-                    solid.facts.valid && solid.facts.solids > 0 && solid.mesh.manifold
+                    solid.facts.valid && solid.facts.solids > 0 && solid.mesh.checked_print_triangles().is_some()
                     && solid.facts.volume.is_finite() && solid.facts.volume > 0.
                 })
         });
