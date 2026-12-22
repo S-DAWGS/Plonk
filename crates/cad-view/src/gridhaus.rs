@@ -344,27 +344,25 @@ pub fn sizes(params: &crate::params::Params) -> Result<Sizes, String> {
     Ok(s)
 }
 
-fn template_ids(doc: &Document) -> Result<Vec<cad_model::BodyId>, String> {
-    let ids: Vec<_> = doc
-        .ids()
-        .filter(|&id| {
-            let n = doc.body_info(id).name;
-            n == "GRIDHAUS carcass" || (1..=3).any(|i| n == format!("GRIDHAUS drawer {i}"))
-        })
-        .collect();
-    if ids.is_empty()
-        || doc.body_info(ids[0]).name != "GRIDHAUS carcass"
-        || ids.len()
-            != doc
-                .params()
-                .iter()
-                .find_map(|l| l.strip_prefix("value drawers ")?.parse::<usize>().ok())
-                .unwrap_or(0)
-                + 1
-    {
-        return Err("A GRIDHAUS part is missing or renamed. Restore its original name to resize the template.".into());
+/// The same exact, ordered slots must be used by the synchronous generator,
+/// background worker and the application of its result. Prefix-like names are
+/// user bodies, not template members; duplicate or missing slots are unsafe.
+pub(crate) fn template_ids(doc: &Document) -> Result<Vec<cad_model::BodyId>, String> {
+    const NAMES: [&str; 4] = ["GRIDHAUS carcass", "GRIDHAUS drawer 1", "GRIDHAUS drawer 2", "GRIDHAUS drawer 3"];
+    let missing = || "A GRIDHAUS part is missing, renamed, or duplicated. Restore one of each original part name before resizing.".to_owned();
+    let count = crate::params::Params::read(doc).value("drawers")
+        .filter(|count| [1., 2., 3.].contains(count))
+        .ok_or_else(missing)? as usize;
+    let mut slots = [None; 4];
+    for id in doc.ids() {
+        let name = doc.body_info(id).name;
+        if let Some(slot) = NAMES.iter().position(|expected| *expected == name) {
+            if slot > count || slots[slot].replace(id).is_some() {
+                return Err(missing());
+            }
+        }
     }
-    Ok(ids)
+    slots[..=count].iter().copied().collect::<Option<Vec<_>>>().ok_or_else(missing)
 }
 
 fn opening_delta(params: &crate::params::Params, current: &crate::params::Params, s: Sizes) -> Option<f64> {

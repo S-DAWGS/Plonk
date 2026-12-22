@@ -23,6 +23,7 @@ impl Job {
     fn start_verified(
         doc: &Document, params: Params, name: String, engine: Engine, verified: Vec<Body>,
     ) -> Result<Self, String> {
+        gridhaus::template_ids(doc)?;
         let mut bytes = Vec::new();
         cad_io::encode(doc, &mut bytes).map_err(|e| e.to_string())?;
         let values = params.values.clone();
@@ -38,16 +39,14 @@ impl Job {
                 gridhaus::rebuild_with_verified(&requested, &mut copy, &kernel, "Build drawer cell", &verified)?;
                 let mut parts = Vec::new();
                 let mut meshes = Vec::new();
-                for (id, body) in copy.ids().zip(copy.bodies()) {
-                    let name = copy.body_info(id).name;
-                    if name == "GRIDHAUS carcass" || name.starts_with("GRIDHAUS drawer ") {
-                        if !originals.contains(body) {
-                            let shape = kernel.evaluate(body);
-                            let shape = shape.as_ref().as_ref().map_err(Clone::clone)?;
-                            meshes.push((body.clone(), (*shape.mesh.mesh).clone()));
-                        }
-                        parts.push((name, body.clone(), copy.animation().keys(id).to_vec()));
+                for id in gridhaus::template_ids(&copy)? {
+                    let body = &copy.bodies()[copy.index_of(id).ok_or("A template body no longer exists")?];
+                    if !originals.contains(body) {
+                        let shape = kernel.evaluate(body);
+                        let shape = shape.as_ref().as_ref().map_err(Clone::clone)?;
+                        meshes.push((body.clone(), (*shape.mesh.mesh).clone()));
                     }
+                    parts.push((copy.body_info(id).name, body.clone(), copy.animation().keys(id).to_vec()));
                 }
                 Ok((parts, meshes))
             })();
@@ -60,6 +59,7 @@ impl Job {
         doc: &Document, params: Params, name: String, engine: Engine,
         cache: &crate::template_meshes::TemplateMeshes,
     ) -> Result<Self, String> {
+        gridhaus::template_ids(doc)?;
         if let Some(result) = gridhaus::cached_open(&params, doc, cache) {
             let (send, receive) = mpsc::channel();
             let _ = send.send(Ok(result));
@@ -98,10 +98,7 @@ impl Job {
             || !doc.ids().eq(self.before_ids.iter().copied()) {
             return Err("The scene changed while the template was building. Try the change again.".into());
         }
-        let ids: Vec<_> = doc.ids().filter(|&id| {
-            let name = doc.body_info(id).name;
-            name == "GRIDHAUS carcass" || name.starts_with("GRIDHAUS drawer ")
-        }).collect();
+        let ids = gridhaus::template_ids(doc)?;
         doc.change_template_assembly(self.params.lines(), &ids, parts).map_err(str::to_owned)?;
         doc.name_last_step(&self.name);
         Ok(())
@@ -312,6 +309,81 @@ mod tests {
         assert_ne!(doc.bodies(), old);
         assert!(doc.undo());
         assert_eq!(doc.bodies(), old);
+    }
+
+    #[test]
+    fn resizing_drawer_count_preserves_unrelated_drawer_prefix_body() {
+        let mut doc = gridhaus::template();
+        let kernel = cad_occt::OcctKernel::default();
+        let mut two = Params::read(&doc);
+        two.set_ui("height", 160.);
+        two.set_ui("drawers", 2.);
+        two.commit(&mut doc, &kernel, "Two drawers").unwrap();
+        let second_drawer = doc.id_at(2).unwrap();
+        let unrelated_body = Body::new([500., 0., 0.], [7.; 3]).unwrap();
+        doc.add(unrelated_body.clone());
+        let unrelated = doc.ids().last().unwrap();
+        let mut info = doc.body_info(unrelated);
+        info.name = "GRIDHAUS drawer prototype".into();
+        info.layer = doc.add_layer("Unrelated prototypes");
+        info.visible = false;
+        doc.set_body_info(unrelated, info.clone());
+        let key = cad_model::AnimationKey { time_ms: 1000, pose: cad_model::AnimationPose {
+            offset: [1., 2., 3.], angles: [0.; 3],
+        }};
+        doc.animation_mut().set(unrelated, key).unwrap();
+        let reference = format!("motion #{} slide 1 0 0 10", unrelated.number());
+        let mut lines = doc.params().to_vec();
+        lines.push(reference.clone());
+        doc.set_params(lines);
+        let before = doc.history_depth();
+        let old_ids = doc.ids().collect::<Vec<_>>();
+        let mut one = Params::read(&doc);
+        one.set_ui("drawers", 1.);
+        let job = Job::start(&doc, one, "One drawer".into(), Engine::default()).unwrap();
+        let (parts, _) = finish(&job).unwrap();
+        job.apply(&mut doc, parts).unwrap();
+        let index = doc.index_of(unrelated).expect("independent named body must retain its own ID");
+        assert_eq!(doc.bodies()[index], unrelated_body);
+        assert_eq!(doc.body_info(unrelated), info);
+        assert_eq!(doc.animation().keys(unrelated), &[key]);
+        assert!(doc.params().contains(&reference));
+        assert!(doc.index_of(second_drawer).is_none());
+        assert_eq!(doc.history_depth(), before + 1);
+        assert!(doc.undo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), old_ids);
+        assert_eq!(doc.body_info(unrelated), info);
+        assert_eq!(doc.animation().keys(unrelated), &[key]);
+    }
+
+    #[test]
+    fn missing_or_duplicate_canonical_slots_refuse_resize_without_edits() {
+        let mut doc = gridhaus::template();
+        let kernel = cad_occt::OcctKernel::default();
+        let mut requested = Params::read(&doc);
+        requested.set_ui("open", 0.5);
+        let initial = doc.bodies().to_vec();
+        let drawer = doc.id_at(1).unwrap();
+        let original_info = doc.body_info(drawer);
+        let mut renamed = original_info.clone();
+        renamed.name = "My drawer".into();
+        doc.set_body_info(drawer, renamed);
+        let before = doc.history_depth();
+        assert!(Job::start(&doc, requested.clone(), "Open".into(), Engine::default()).is_err());
+        assert!(requested.commit(&mut doc, &kernel, "Open").unwrap_err().contains("renamed"));
+        assert_eq!(doc.bodies(), initial.as_slice());
+        assert_eq!(doc.history_depth(), before);
+        doc.set_body_info(drawer, original_info.clone());
+        doc.add(Body::new([500.; 3], [5.; 3]).unwrap());
+        let duplicate = doc.ids().last().unwrap();
+        doc.set_body_info(duplicate, original_info);
+        let before = doc.history_depth();
+        let initial = doc.bodies().to_vec();
+        assert!(Job::start(&doc, requested.clone(), "Open".into(), Engine::default()).is_err());
+        assert!(Job::start_with_cached(&doc, requested.clone(), "Open".into(), Engine::default(), &crate::template_meshes::TemplateMeshes::default()).is_err());
+        assert!(requested.commit(&mut doc, &kernel, "Open").unwrap_err().contains("duplicated"));
+        assert_eq!(doc.bodies(), initial.as_slice());
+        assert_eq!(doc.history_depth(), before);
     }
 
     #[test]
