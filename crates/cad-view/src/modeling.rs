@@ -570,6 +570,7 @@ pub enum Request {
     Animate,
     /// Turn the 3D Print workspace on or off.
     PrintWorkspace,
+    SurfaceTexture,
     ImportStep,
     ImportStl,
     ImportObj,

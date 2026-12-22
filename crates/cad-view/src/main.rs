@@ -18,6 +18,7 @@ mod exploded;
 mod engine_setting;
 mod settings_panel;
 mod whats_new;
+mod texture_panel;
 mod files;
 mod fit_check;
 mod flow;
@@ -347,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut touch_bar = touch::Bar::default();
     let mut show_roadmap = false;
     let mut whats_new = whats_new::Window::default();
+    let mut texture_panel = texture_panel::Panel::default();
     whats_new.open_if_new(&recovery::application_data());
     let mut whats_new_pick: Option<commands::Action> = None;
     let mut show_layers = true;
@@ -549,6 +551,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::SaveVersion => Some(Request::SaveVersion),
                 Menu::SelectAll => Some(Request::SelectAll),
                 Menu::ShowPrint => Some(Request::PrintWorkspace),
+                Menu::SurfaceTexture => Some(Request::SurfaceTexture),
                 _ => None,
             };
             if let Some(request) = request {
@@ -1463,6 +1466,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
+                    let chosen_bodies = inspector.all(&doc);
+                    if let Some(message) = texture_panel.ui(ctx, &mut doc, &cad_plop::Shown(&kernel), &chosen_bodies, inspector.selected_face()) {
+                        modeling.status = Some(message);
+                    }
                     shortcut_panel.ui(ctx);
                     if let Some(action) = whats_new.ui(ctx) {
                         whats_new_pick = Some(action);
@@ -2136,6 +2143,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             exploded = exploded::Preview::default();
                             None
                         }
+                        Request::SurfaceTexture => {
+                            texture_panel.open = true;
+                            None
+                        }
                         Request::PrintWorkspace => {
                             print_panel.workspace = !print_panel.workspace;
                             print_panel.open = print_panel.workspace;
@@ -2346,6 +2357,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     display_mode == DisplayMode::Clay,
                 );
+                let turn = print_panel.turn(&doc, &inspector.all(&doc));
+                texture_panel.preview(&mut points, &shown, &doc, &cad_plop::Shown(&kernel), turn.as_ref());
                 if modeling.grid {
                     let active = doc
                         .active_workplane()

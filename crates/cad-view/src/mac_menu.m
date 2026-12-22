@@ -114,6 +114,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuRoadmap = 83,
     PlonkMenuShowPrint = 85,
     PlonkMenuWhatsNew = 86,
+    PlonkMenuSurfaceTexture = 87,
     PlonkMenuQuit = 90,
 };
 
@@ -224,6 +225,7 @@ void cascade_install_menu(void) {
     [view addItem:NSMenuItem.separatorItem];
     command(view, @"Animate", @"", 0, PlonkMenuAnimate);
     command(view, @"3D Print", @"", 0, PlonkMenuShowPrint);
+    command(view, @"Surface Texture…", @"", 0, PlonkMenuSurfaceTexture);
     command(view, @"Motion Studio", @"", 0, PlonkMenuMotionStudio);
     command(view, @"Fit Check", @"", 0, PlonkMenuFitCheck);
     command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);

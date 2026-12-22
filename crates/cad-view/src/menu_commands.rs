@@ -87,6 +87,7 @@ menu_commands! {
     Roadmap = 83,
     ShowPrint = 85,
     WhatsNew = 86,
+    SurfaceTexture = 87,
     Quit = 90,
 }
 

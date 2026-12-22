@@ -527,6 +527,11 @@ impl Panel {
         }
     }
 
+    /// How the print workspace has turned the parts from the model.
+    pub fn turn(&self, doc: &Document, selected: &[BodyId]) -> Option<cad_model::Motion> {
+        tilt_motion(&bodies(doc, selected).ok()?, self.active_tilt())
+    }
+
     /// What the viewport draws in the 3D Print workspace: the shown parts
     /// tilted as they'll print. Outside it, unchanged.
     pub fn displayed(&self, shown: Vec<(BodyId, Body)>) -> Vec<(BodyId, Body)> {
@@ -1181,6 +1186,9 @@ impl Panel {
                 }
                 if ui.add_enabled(count > 0, egui::Button::new("Open in Cura")).on_hover_text("Choose any printer and preset there").clicked() {
                     self.request = Some(crate::modeling::Request::OpenCura);
+                }
+                if ui.button("Surface texture…").on_hover_text("Fuzzy skin, knurling and more, baked into the exported mesh").clicked() {
+                    self.request = Some(crate::modeling::Request::SurfaceTexture);
                 }
             });
         }
