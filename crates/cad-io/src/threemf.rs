@@ -96,6 +96,68 @@ pub struct ThreeMf {
     pub triangles: usize,
 }
 
+/// Validate the mesh that will actually be serialized, at 3MF's existing
+/// five-decimal coordinate precision. STL's f32 check is not appropriate:
+/// it can merge distinct vertices that this XML representation preserves.
+fn printable_mesh(mesh: &cad_model::Mesh) -> Result<(Vec<cad_model::Point>, Vec<[usize; 3]>), &'static str> {
+    let mut index = HashMap::new();
+    let mut vertices = Vec::new();
+    let mut welded = Vec::with_capacity(mesh.vertices.len());
+    for p in &mesh.vertices {
+        let scaled = p.map(|v| (v * 1e5).round());
+        if scaled.iter().any(|v| !v.is_finite() || v.abs() >= (1u64 << 53) as f64) {
+            return Err("mesh coordinates cannot be represented at 3MF precision");
+        }
+        let key = scaled.map(|v| v as i64);
+        let id = *index.entry(key).or_insert_with(|| {
+            // XML and vertex welding use the same rounded coordinates.
+            vertices.push(key.map(|v| v as f64 / 1e5));
+            vertices.len() - 1
+        });
+        welded.push(id);
+    }
+    let mut triangles = Vec::with_capacity(mesh.triangles.len());
+    let mut edges = HashMap::<(usize, usize), (u8, i8)>::new();
+    let mut volume = 0.;
+    let origin = vertices.first().copied().unwrap_or([0.; 3]);
+    let sub = |p: cad_model::Point| -> cad_model::Point { std::array::from_fn(|k| p[k] - origin[k]) };
+    for &[i, j, k] in &mesh.triangles {
+        let (Some(&a), Some(&b), Some(&c)) = (welded.get(i), welded.get(j), welded.get(k)) else {
+            return Err("triangle references a missing vertex");
+        };
+        // As before, discard repeated corners with no surface area.
+        if a == b || b == c || a == c {
+            continue;
+        }
+        triangles.push([a, b, c]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let edge = edges.entry((u.min(v), u.max(v))).or_default();
+            if edge.0 == 2 {
+                return Err("mesh has an edge shared by more than two triangles");
+            }
+            edge.0 += 1;
+            edge.1 += if u < v { 1 } else { -1 };
+        }
+        let [a, b, c] = [a, b, c].map(|i| sub(vertices[i]));
+        volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.;
+    }
+    if triangles.is_empty() {
+        return Err("mesh has no usable triangles");
+    }
+    if edges.values().any(|&(count, _)| count != 2) {
+        return Err("mesh has an open boundary");
+    }
+    if edges.values().any(|&(_, direction)| direction != 0) {
+        return Err("mesh has inconsistent triangle orientation");
+    }
+    if !volume.is_finite() || volume <= 0. {
+        return Err("mesh does not have positive volume");
+    }
+    Ok((vertices, triangles))
+}
+
 /// Every shown body as its own named object, in mm.
 pub fn write_3mf(doc: &Document, kernel: &impl Tessellator) -> Result<ThreeMf, String> {
     let mut objects = String::new();
@@ -109,36 +171,18 @@ pub fn write_3mf(doc: &Document, kernel: &impl Tessellator) -> Result<ThreeMf, S
         if matches!(body, cad_model::Body::ImportedMesh { facets, .. } if !facets.printable()) {
             return Err(crate::stl::repair_stl_message(&doc.body_info(id).name));
         }
+        let name = doc.body_info(id).name;
         let mesh = kernel.tessellate(body);
-        if mesh.triangles.is_empty() {
-            continue;
-        }
-        // Weld the corners faces share, so the object is one closed skin.
-        let mut index = HashMap::new();
-        let mut vertices = Vec::new();
-        let welded: Vec<usize> = mesh
-            .vertices
-            .iter()
-            .map(|p| {
-                let key = p.map(|v| (v * 1e5).round() as i64);
-                *index.entry(key).or_insert_with(|| {
-                    vertices.push(*p);
-                    vertices.len() - 1
-                })
-            })
-            .collect();
+        let (vertices, welded) = printable_mesh(&mesh)
+            .map_err(|why| format!("Cannot export ‘{name}’ to 3MF: {why}. Hide or repair the body and try again."))?;
         count += 1;
-        let name = escape(&doc.body_info(id).name);
+        let name = escape(&name);
         let _ = write!(objects, "  <object id=\"{count}\" type=\"model\" name=\"{name}\">\n   <mesh>\n    <vertices>\n");
         for p in &vertices {
             let _ = writeln!(objects, "     <vertex x=\"{:.5}\" y=\"{:.5}\" z=\"{:.5}\"/>", p[0], p[1], p[2]);
         }
         objects.push_str("    </vertices>\n    <triangles>\n");
-        for tri in &mesh.triangles {
-            let [a, b, c] = tri.map(|i| welded[i]);
-            if a == b || b == c || a == c {
-                continue;
-            }
+        for [a, b, c] in welded {
             triangles += 1;
             let _ = writeln!(objects, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>");
         }
@@ -188,6 +232,53 @@ mod tests {
         assert_eq!(text.matches("<vertex ").count(), 16);
         // The archive's directory lists all three files.
         assert_eq!(text.matches("3D/3dmodel.model").count(), 3);
+    }
+
+    #[test]
+    fn every_shown_body_must_have_a_valid_printable_mesh() {
+        #[derive(Clone, Copy)]
+        enum Damage { Empty, Collapsed, Open, Reversed, InsideOut, MissingVertex, Nonfinite }
+        impl Tessellator for Damage {
+            fn tessellate(&self, body: &Body) -> cad_model::Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                // Damage only the second body; a valid first body must not
+                // mask a failed object or emit a partial file.
+                if body.origin()[0] < 10. {
+                    return mesh;
+                }
+                match self {
+                    Self::Empty => mesh.triangles.clear(),
+                    Self::Collapsed => mesh.triangles.push([0, 0, 1]),
+                    Self::Open => { mesh.triangles.remove(0); }
+                    Self::Reversed => mesh.triangles[0].swap(1, 2),
+                    Self::InsideOut => mesh.triangles.iter_mut().for_each(|t| t.swap(1, 2)),
+                    Self::MissingVertex => mesh.triangles[0][0] = mesh.vertices.len(),
+                    Self::Nonfinite => mesh.vertices[0][0] = f64::NAN,
+                }
+                mesh
+            }
+        }
+        let doc = Document::from_bodies(vec![
+            Body::new([1., 2., 3.], [2., 3., 4.]).unwrap(),
+            Body::new([20., 2., 3.], [2., 3., 4.]).unwrap(),
+        ]);
+        let clean = write_3mf(&doc, &BoxKernel).unwrap();
+        assert_eq!((clean.objects, clean.triangles), (2, 24));
+        assert_eq!(write_3mf(&doc, &Damage::Collapsed).unwrap(), clean);
+        for damage in [Damage::Empty, Damage::Open, Damage::Reversed, Damage::InsideOut,
+            Damage::MissingVertex, Damage::Nonfinite] {
+            let err = write_3mf(&doc, &damage).unwrap_err();
+            assert!(err.contains("Body 2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn precision_welding_does_not_overreject_translated_mesh() {
+        let near = Document::from_bodies(vec![Body::new([1., 2., 3.], [2., 3., 4.]).unwrap()]);
+        let far = Document::from_bodies(vec![Body::new([10000000., 10000000., 10000000.],
+            [2., 3., 4.]).unwrap()]);
+        assert_eq!(write_3mf(&near, &BoxKernel).unwrap().triangles, 12);
+        assert_eq!(write_3mf(&far, &BoxKernel).unwrap().triangles, 12);
     }
 
     #[test]
