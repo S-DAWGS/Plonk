@@ -90,6 +90,22 @@ impl Workspace {
         self.replace_board(pcb);
     }
 
+    /// A CAD version is a new scene snapshot even if it carries exactly the
+    /// same PCB. Copper undo from the previous scene must not cross that
+    /// boundary. Keep independent board navigation and controls when the
+    /// geometry is unchanged, and leave the separately saved schematic alone.
+    pub(crate) fn restore_scene_board(&mut self, doc: &cad_model::Document) {
+        let pcb = crate::board::scene_board(doc).unwrap_or_else(|| Pcb::rectangle(70., 55.));
+        if self.pcb == pcb && self.scene_board_snapshot == pcb {
+            self.board.undo.clear();
+            self.board.invalidate();
+            self.board.status.clear();
+            self.synced = None;
+        } else {
+            self.replace_board(pcb);
+        }
+    }
+
     fn replace_board(&mut self, pcb: Pcb) {
         self.pcb = pcb.clone();
         self.scene_board_snapshot = pcb;
@@ -1014,6 +1030,103 @@ fn copper_at(pcb: &Pcb, side: Side, p: Xy, tolerance: f64, assigned_only: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_version_restore_isolates_old_board_undo_even_for_identical_copper() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let kernel = cad_occt::OcctKernel::default();
+        let mut doc = cad_model::Document::default();
+        let mut workspace = Workspace::default();
+        workspace.schematic.design_mut().place("R_0805", [0, 0]).unwrap();
+        let schematic = workspace.schematic.design().clone();
+        let net = workspace.pcb.net("signal");
+        workspace.board.checkpoint(workspace.pcb.clone());
+        workspace.pcb.tracks.push(cad_pcb::Track {
+            side: Side::Top, start: [10., 10.], end: [20., 10.], width: 0.3, net,
+        });
+        assert!(workspace.sync_board(&mut doc, &kernel).unwrap().is_some());
+        assert!(!workspace.board_dirty());
+        assert_eq!(workspace.board.undo.len(), 1);
+        workspace.board.side = Side::Bottom;
+        workspace.board.camera_zoom = 1.4;
+        workspace.board.pan = Vec2::new(12., -8.);
+        workspace.synced = Some(schematic.clone());
+        let pcb = crate::board::scene_board(&doc).unwrap();
+        assert_eq!(pcb, workspace.pcb);
+        assert_eq!(pcb.tracks.len(), 1);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let path = scratch.path().join("Version.cadscene");
+        std::fs::write(&path, bytes).unwrap();
+        let version = |path| crate::versions::Version {
+            path, name: "Before CAD edit".into(), auto: false, saved: std::time::SystemTime::now(),
+        };
+        doc.add(cad_model::Body::new([100., 0., 0.], [5.; 3]).unwrap());
+        let before = doc.bodies().to_vec();
+        let mut exploded = crate::exploded::Preview::default();
+        let mut animator = crate::animation::Editor::default();
+        let mut motion = crate::motion_studio::MotionStudio::default();
+        let mut fits = crate::fit_check::FitCheckPanel::default();
+        assert!(crate::restore_version_and_reset_previews(&mut doc, None,
+            &version(scratch.path().join("missing.cadscene")),
+            &mut exploded, &mut animator, &mut motion, &mut fits, &mut workspace).is_err());
+        assert_eq!(workspace.board.undo.len(), 1);
+        assert_eq!(workspace.pcb, pcb);
+        assert_eq!(workspace.schematic.design(), &schematic);
+        assert_eq!(doc.bodies(), before);
+
+        // A dirty board must not be discarded simply because a valid CAD
+        // version can be loaded. Keep the current board and scene intact.
+        workspace.pcb.thickness_mm = 2.;
+        assert!(workspace.board_dirty());
+        let blocked = crate::restore_version_and_reset_previews(&mut doc, None, &version(path.clone()),
+            &mut exploded, &mut animator, &mut motion, &mut fits, &mut workspace).unwrap_err();
+        assert!(blocked.contains("Save the current board"));
+        assert_eq!(workspace.pcb.thickness_mm, 2.);
+        assert_eq!(workspace.board.undo.len(), 1);
+        assert_eq!(doc.bodies(), before);
+        workspace.pcb = pcb.clone();
+
+        assert!(crate::restore_version_and_reset_previews(&mut doc, None, &version(path),
+            &mut exploded, &mut animator, &mut motion, &mut fits, &mut workspace).is_ok());
+        assert_eq!(crate::board::scene_board(&doc).unwrap(), pcb);
+        assert_eq!(workspace.pcb, pcb);
+        // Entering Electronics only replaces the editor if the PCB differs.
+        // This identical PCB therefore used to retain the old undo history.
+        workspace.use_scene_board(&doc);
+        workspace.tab = Some(Tab::Board);
+        let ctx = egui::Context::default();
+        let frame = |workspace: &mut Workspace, events| ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400., 900.))),
+                events, ..Default::default()
+            }, |ctx| workspace.show(ctx, None));
+        fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Undo" => Some(text.pos + text.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let output = frame(&mut workspace, vec![]);
+        let undo = output.shapes.iter().find_map(|s| find(&s.shape)).expect("visible board Undo");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: undo, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut workspace, vec![egui::Event::PointerMoved(undo), press(true)]);
+        frame(&mut workspace, vec![press(false)]);
+        let update = workspace.sync_board(&mut doc, &kernel).unwrap();
+        assert_eq!(crate::board::scene_board(&doc).unwrap(), pcb,
+            "an old copper Undo changed the restored version's identical PCB");
+        assert!(update.is_none(), "restored PCB must not gain an old edit");
+        assert_eq!(doc.history_depth(), 0);
+        assert!(workspace.board.undo.is_empty());
+        assert_eq!(workspace.board.side, Side::Bottom);
+        assert_eq!(workspace.board.camera_zoom, 1.4);
+        assert_eq!(workspace.board.pan, Vec2::new(12., -8.));
+        assert!(workspace.synced.is_none(), "old schematic-to-board sync provenance is no longer authoritative");
+        assert_eq!(workspace.schematic.design(), &schematic);
+    }
 
     #[test]
     fn opening_a_scene_resets_board_undo_even_for_an_identical_board() {

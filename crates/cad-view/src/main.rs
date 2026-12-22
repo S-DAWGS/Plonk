@@ -1625,6 +1625,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let restored = restore_version_and_reset_previews(
                             &mut doc, files.path.as_deref(), &version,
                             &mut exploded, &mut animator, &mut motion, &mut fits,
+                            &mut electronics,
                         );
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
@@ -2633,9 +2634,14 @@ fn restore_version_and_reset_previews(
     animator: &mut animation::Editor,
     motion: &mut motion_studio::MotionStudio,
     fits: &mut fit_check::FitCheckPanel,
+    electronics: &mut board_editor::Workspace,
 ) -> Result<String, String> {
+    if electronics.pcb_recovery_contents().is_some() {
+        return Err("Save the current board before restoring a scene version.".into());
+    }
     let status = restore_version(doc, scene, version)?;
     reset_scene_previews(exploded, animator, motion, fits);
+    electronics.restore_scene_board(doc);
     Ok(status)
 }
 
@@ -3473,15 +3479,16 @@ mod tests {
         exploded.toggle();
         let mut motion = motion_studio::MotionStudio::default();
         let mut fits = fit_check::FitCheckPanel::default();
+        let mut electronics = board_editor::Workspace::default();
         assert!(restore_version_and_reset_previews(
             &mut doc, None, &version(scratch.path().join("missing.cadscene")),
-            &mut exploded, &mut animator, &mut motion, &mut fits,
+            &mut exploded, &mut animator, &mut motion, &mut fits, &mut electronics,
         ).is_err());
         assert!(exploded.open);
         assert_eq!(animator.model_view(view, &doc, id).project(point), draft);
 
         assert!(restore_version_and_reset_previews(
-            &mut doc, None, &version(path), &mut exploded, &mut animator, &mut motion, &mut fits,
+            &mut doc, None, &version(path), &mut exploded, &mut animator, &mut motion, &mut fits, &mut electronics,
         ).is_ok());
         assert_eq!(doc.id_at(0), Some(id));
         assert_eq!(doc.bodies(), saved.bodies());
