@@ -1,0 +1,12 @@
+cadscene 18 mm
+layer 1 0 Parts
+layer 1 0 Sketches
+extrude-rect 0 0 0 120 12 80
+begin subtract
+extrude-rect 6 -1 6 108 14 68
+end
+meta 0 1 Door frame
+extrude-rect 6.3 0 6.3 107.4 6 67.4
+meta 0 1 Hinged door
+param template | Hinged door | Click the door or use Open all to preview its swing.
+param motion #1 hinge 0 0 1 6.3 0 40 -100

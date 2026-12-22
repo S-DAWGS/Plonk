@@ -20,6 +20,11 @@ mod settings_panel;
 mod whats_new;
 mod texture_panel;
 mod files;
+mod templates;
+mod template_meshes;
+mod template_jobs;
+mod template_motion;
+mod gridhaus;
 mod fit_check;
 mod flow;
 mod history;
@@ -40,6 +45,8 @@ mod toolbox;
 mod units;
 mod constraints;
 mod params;
+#[cfg(test)]
+mod starter_templates;
 mod calibration;
 mod orient;
 mod measured_scale;
@@ -118,6 +125,7 @@ enum AppEvent {
     #[cfg(target_os = "macos")]
     FinderOpen(PathBuf),
     StlLoaded(u64, mesh_import::LoadedBatch),
+    TemplateReady(u64, u64, PathBuf, Result<template_meshes::PreparedScene, String>),
 }
 
 #[cfg(target_os = "macos")]
@@ -268,6 +276,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
+    let mut gallery = templates::Gallery::default();
+    let mut template_to_open: Option<(PathBuf, Document, template_meshes::Prepared)> = None;
+    let mut template_ticket = 0u64;
+    let mut template_meshes = template_meshes::TemplateMeshes::default();
+    let mut template_motion = template_motion::Player::default();
+    let mut show_template_sizes = false;
     // Where each File → Open Autosave item points, in menu order.
     #[cfg(target_os = "macos")]
     let mut autosave_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -641,6 +655,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window.request_redraw();
             return;
         }
+        if let Event::UserEvent(AppEvent::TemplateReady(ticket, scene, path, result)) = event {
+            if ticket == template_ticket && scene == scene_generation {
+                match result {
+                    Ok((doc, meshes)) => {
+                        template_to_open = Some((path, doc, meshes));
+                    }
+                    Err(error) => modeling.status = Some(format!("Couldn't prepare template: {error}")),
+                }
+            }
+            window.request_redraw();
+            return;
+        }
         if let Event::UserEvent(AppEvent::StlLoaded(scene, batch)) = event {
             stl_loading = false;
             if scene != scene_generation || !recovery.is_empty() || electronics.tab.is_some() {
@@ -683,6 +709,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let request = match action {
+                FileCommand::NewFromTemplate => {
+                    gallery.open();
+                    window.request_redraw();
+                    None
+                }
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
                 FileCommand::ExportSketchSvg => Some(Request::ExportSketchSvg),
                 FileCommand::ExportDrillTemplate
@@ -979,6 +1010,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !response.consumed {
                         if let Some((x, y)) = cursor {
                             let pos = clip((x, y));
+                            if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace
+                                && matches!(mode, Mode::Body | Mode::Face) {
+                                if let Some((id, _)) = camera::pick(&displayed, pos) {
+                                    if template_motion.toggle(&doc, id, std::time::Instant::now()) {
+                                        inspector.select_body(&doc, id);
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                }
+                            }
                             if simulation.showing_stress() && simulation.stress.picking() {
                                 if let Some((last_view, last_workspace)) = displayed_view {
                                     if last_workspace == workspace {
@@ -1354,6 +1395,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Schematic edits live in the scene, so the unsaved dot, ⌘S,
                 // autosave and save on quit all include them.
                 electronics.sync_schematic(&mut doc);
+                if let Some(meshes) = outliner.poll_template(&mut doc) {
+                    template_motion.reset();
+                    template_meshes.extend(meshes);
+                }
+                if outliner.template_busy() {
+                    window.request_redraw();
+                }
                 if frame_start >= memory_log_at {
                     memory_log_at = frame_start + std::time::Duration::from_secs(15);
                     diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
@@ -1691,6 +1739,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = dock.take_changed();
                         let _ = dock.save(&recovery::application_data());
                     }
+                    if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace {
+                        template_motion.ui(ctx, &doc, workspace.right_top() + egui::vec2(-155., 12.), std::time::Instant::now());
+                    }
+                    if let Some(path) = gallery.show(ctx) {
+                        template_ticket = template_ticket.wrapping_add(1);
+                        let ticket = template_ticket;
+                        let scene = scene_generation;
+                        let engine = kernel.engine();
+                        let proxy = native_events.clone();
+                        modeling.status = Some("Preparing template…".into());
+                        std::thread::spawn(move || {
+                            let result = template_meshes::prepare_scene(&path, engine);
+                            let _ = proxy.send_event(AppEvent::TemplateReady(ticket, scene, path, result));
+                        });
+                    }
                     if let Some(message) = outliner.status.take() {
                         modeling.status = Some(message);
                     }
@@ -1874,6 +1937,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                     false
+                } else if let Some((path, prepared, meshes)) = template_to_open.take() {
+                    let (opened, status) = files.open_prepared_copy(&mut doc, &path, prepared);
+                    if opened { template_meshes.install(meshes); }
+                    if status.is_some() {
+                        modeling.status = status;
+                    }
+                    show_template_sizes = opened;
+                    if !opened { template_meshes.clear(); }
+                    opened
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
                     if status.is_some() {
@@ -1903,6 +1975,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
+                    template_motion.reset();
+                    if !show_template_sizes {
+                        template_meshes.clear();
+                    }
                     advance_scene(&mut scene_generation, &mut pinned_view);
                     electronics.reset_scene_board(&doc);
                                 if let Some(note) = electronics.use_scene_schematic(&mut doc, files.path.as_deref()) {
@@ -1918,6 +1994,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     outliner = outliner::Outliner::default();
                     simulation = simulation::Panel::default();
                     window.request_redraw();
+                }
+                if std::mem::take(&mut show_template_sizes) {
+                    outliner.tab = outliner::Tab::Params;
+                    show_layers = true;
                 }
                 if let Some(action) = selected_command {
                     if let Action::Display(mode) = action {
@@ -2036,6 +2116,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 simulation.stress = stress::Panel::default();
                             }
                             message
+                        }
+                        Request::NewFromTemplate => {
+                            gallery.open();
+                            None
                         }
                         Request::ExplodedView => {
                             modeling.cancel();
@@ -2334,7 +2418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The viewport asks Plop's engine interface for meshes.
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),
-                    &cad_plop::Shown(&kernel),
+                    &cad_plop::Shown(&template_meshes.with_kernel(&kernel)),
                     &mut display_meshes,
                     |id| {
                         if exploded.open {
@@ -2344,11 +2428,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             let view = simulation.model_view(render_view, id);
                             let view = modeling.placement_view(id, view);
-                            motion.model_view(
+                            let view = motion.model_view(
                                 modeling::Modeling::move_mesh_view(id, view, move_mesh),
                                 id,
                                 &study,
-                            )
+                            );
+                            if modeling.active() || simulation.open || print_panel.workspace { view }
+                            else { template_motion.view(view, &doc, id, std::time::Instant::now()) }
                         }
                     },
                     &chosen,
@@ -2359,6 +2445,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let turn = print_panel.turn(&doc, &inspector.all(&doc));
                 texture_panel.preview(&mut points, &shown, &doc, &cad_plop::Shown(&kernel), turn.as_ref());
+                if gridhaus::is_gridhaus(&doc) {
+                    for body in &mut points.bodies {
+                        body.brass_before_y = gridhaus::brass_limit(&doc, body.id);
+                    }
+                }
                 if modeling.grid {
                     let active = doc
                         .active_workplane()
@@ -2488,8 +2579,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (None, None)
                 };
                 let animation_at =
-                    (simulation.wants_redraw() || motion.animating() || animator.animating())
-                        .then(|| now + std::time::Duration::from_millis(33));
+                    (simulation.wants_redraw() || motion.animating() || animator.animating() || template_motion.animating(now))
+                        .then(|| now + std::time::Duration::from_millis(16));
                 let print_at = print_panel
                     .busy()
                     .then(|| now + std::time::Duration::from_millis(100));

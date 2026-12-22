@@ -188,6 +188,7 @@ impl Modeling {
                         ui.menu_button("File", |ui| {
                             use crate::menu_commands::{EXPORTS, IMPORTS};
                             for (label, action) in [
+                                ("New from Template…", Request::NewFromTemplate),
                                 ("Open…", Request::Open),
                                 ("Save", Request::Save),
                                 ("Save As…", Request::SaveAs),

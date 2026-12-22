@@ -21,6 +21,7 @@ pub enum FileCommand {
     ClearRecent,
     /// An autosave from File → Open Autosave, by its place in the list.
     Autosave(usize),
+    NewFromTemplate,
 }
 
 type Object = *mut c_void;
@@ -68,6 +69,7 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         13 => FileCommand::ImportCsv,
         15 => FileCommand::ExportSketchSvg,
         16 => FileCommand::ExportSketchOutlineSvg,
+        17 => FileCommand::NewFromTemplate,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -152,6 +154,12 @@ impl RecentMenu {
                 return None;
             }
             let file = send!(file_title, c"submenu" => Object);
+
+            let template = item("New from Template…", Some(c"cascadeChoose:"), "");
+            send!(template, c"setTarget:" => (), target => Object);
+            send!(template, c"setTag:" => (), 17_isize => isize);
+            send!(file, c"insertItem:atIndex:" => (), template => Object, 0_isize => isize);
+            send!(template, c"release" => ());
 
             // Open Recent, right under Open….
             let submenu = menu("Open Recent");

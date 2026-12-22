@@ -743,7 +743,7 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     doc.set_study(study);
     let params = params
         .iter()
-        .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
+        .filter_map(|line| map_param_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
         .collect();
     doc.set_params(params);
     doc.set_pcb(pcb);
@@ -1096,6 +1096,19 @@ fn map_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String
     words.map(|w| w.join(" "))
 }
 
+/// [`map_bodies`] for a `param` line. Text after the first `|` (a template's
+/// title, a slider's label and help) is kept exactly as written: only the
+/// words before it can name bodies.
+fn map_param_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String> {
+    match line.split_once('|') {
+        Some((words, text)) => {
+            let words = map_bodies(words, map)?;
+            Some(if words.is_empty() { format!("|{text}") } else { format!("{words} |{text}") })
+        }
+        None => map_bodies(line, map),
+    }
+}
+
 pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
     doc.check_mesh_budget(0)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1250,7 +1263,7 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "sch |{line}")?;
     }
     for line in doc.params() {
-        let by_position = map_bodies(line, |n| {
+        let by_position = map_param_bodies(line, |n| {
             doc.body_numbered(n).and_then(|id| doc.index_of(id))
         });
         if let Some(line) = by_position {
@@ -1489,6 +1502,45 @@ mod tests {
         let id = loaded.ids().next().unwrap();
         assert_eq!(loaded.params()[1], format!("link wall #{} step 0", id.number()));
         assert_eq!(loaded.params()[0], "value wall 2.5");
+    }
+
+    #[test]
+    fn template_and_slider_text_is_kept_exactly() {
+        let lines = vec![
+            "template | Mounting plate | Four holes, fits \\#8 screws  (two spaces)".to_owned(),
+            "value width 80".to_owned(),
+            "ui width 4 20 0.5 cm 8 | Width | How wide | not a new field \\#3".to_owned(),
+            "constraint horizontal 3".to_owned(),
+        ];
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [5., 5., 5.]).unwrap());
+        doc.set_params(lines.clone());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("param template | Mounting plate | Four holes"), "{text}");
+        let loaded = decode(&text).unwrap();
+        assert_eq!(loaded.params(), lines.as_slice());
+        let mut again = Vec::new();
+        encode(&loaded, &mut again).unwrap();
+        assert_eq!(String::from_utf8(again).unwrap(), text);
+    }
+
+    #[test]
+    fn a_scene_without_template_lines_saves_byte_for_byte() {
+        for stored in [
+            include_str!("../../../examples/bracket.cadscene"),
+            include_str!("../../../examples/mounting-block.cadscene"),
+            include_str!("../../../examples/switch-enclosure.cadscene"),
+        ] {
+            let doc = decode(stored).unwrap();
+            let mut first = Vec::new();
+            encode(&doc, &mut first).unwrap();
+            let mut second = Vec::new();
+            encode(&decode(std::str::from_utf8(&first).unwrap()).unwrap(), &mut second).unwrap();
+            assert_eq!(first, second);
+            assert_eq!(decode(std::str::from_utf8(&first).unwrap()).unwrap().params(), doc.params());
+        }
     }
 
     #[test]

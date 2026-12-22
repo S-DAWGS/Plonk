@@ -56,6 +56,16 @@ enum Dragged {
 }
 
 impl Outliner {
+    pub fn template_busy(&self) -> bool {
+        self.params.template_busy()
+    }
+
+    pub fn poll_template(&mut self, doc: &mut Document) -> Option<crate::template_meshes::Prepared> {
+        let (meshes, error) = self.params.poll_template(doc);
+        if let Some(error) = error { self.status = Some(error); }
+        meshes
+    }
+
     /// Draws the panel. Returns a body the user clicked, to select it.
     /// Open the History tab with the "Save version" name field ready.
     pub fn start_naming(&mut self) {
@@ -68,7 +78,7 @@ impl Outliner {
         &mut self,
         ctx: &egui::Context,
         doc: &mut Document,
-        kernel: &dyn cad_plop::Plop,
+        kernel: &crate::engine_setting::Kernel,
         selected: Option<BodyId>,
         scene: Option<&Path>,
         dock: &mut crate::panel_dock::Layout,

@@ -2,6 +2,7 @@
 //! be changed and the body rebuilt from its recipe; a step can be removed. Both are
 //! one undo step, and a rebuild that fails shows the kernel's reason instead.
 use cad_model::{Body, BodyId, Document, Feature};
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 
 #[derive(Default)]
@@ -98,7 +99,7 @@ impl History {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
-        kernel: &dyn cad_plop::Plop,
+        kernel: &crate::engine_setting::Kernel,
         id: BodyId,
     ) -> bool {
         let Some(index) = doc.index_of(id) else {

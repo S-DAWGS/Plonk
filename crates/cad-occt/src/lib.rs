@@ -962,6 +962,48 @@ impl OcctKernel {
         shape
     }
 
+    /// Move an evaluated solid without repeating its cuts, fillets or meshing.
+    /// The returned recipe and its exact solid remain available for editing and export.
+    pub fn translated(&self, body: &Body, shift: Point) -> Result<Body, String> {
+        let motion = cad_model::Motion::translation(shift);
+        let moved = body.moved(&motion).map_err(str::to_owned)?;
+        let key = recipe(&moved);
+        if self.cache.borrow().contains_key(&key) {
+            return Ok(moved);
+        }
+        let source = self.evaluate(body);
+        let source = source.as_ref().as_ref().map_err(Clone::clone)?;
+        let solid = source.solid()?.placed(&motion.placement())?;
+        let mut facts = source.facts.clone();
+        facts.lower = motion.point(facts.lower);
+        facts.upper = motion.point(facts.upper);
+        for cylinder in &mut facts.cylinders {
+            cylinder.x += shift[0];
+            cylinder.y += shift[1];
+            cylinder.z += shift[2];
+        }
+        let mut mesh = source.mesh.clone();
+        let mut points = (*mesh.mesh).clone();
+        for point in &mut points.vertices {
+            *point = motion.point(*point);
+        }
+        mesh.mesh = Rc::new(points);
+        for plane in mesh.planes.iter_mut().flatten() {
+            plane.origin = motion.point(plane.origin);
+        }
+        let mut edges = source.edges.clone();
+        for edge in &mut edges {
+            for point in &mut edge.points {
+                *point = motion.point(*point);
+            }
+        }
+        let shape = Evaluated { solid: Some(solid), facts, mesh, edges };
+        self.cache.borrow_mut().insert(key, Cached {
+            shape: Rc::new(Ok(shape)), used: self.frame.get(),
+        });
+        Ok(moved)
+    }
+
     /// Call once per drawn frame. Dragging a face or a fillet size builds a new
     /// solid at every mouse position; without this they would pile up forever.
     /// Shapes on screen are asked for every frame, so they always stay; anything

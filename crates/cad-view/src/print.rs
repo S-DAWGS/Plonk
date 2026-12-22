@@ -1998,6 +1998,18 @@ fn check_slice(gcode: &str, log: &str, series: EngineSeries) -> Result<(String, 
 
 #[cfg(test)]
 mod tests {
+    // Signal 0 checks for a live or unreaped process without starting ps.
+    fn assert_process_reaped(pid: u32) {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let result = unsafe { kill(i32::try_from(pid).unwrap(), 0) };
+        let error = std::io::Error::last_os_error();
+        assert!(result == -1 && error.raw_os_error() == Some(3),
+            "Process {pid} still exists or could not be checked: {error}");
+    }
+
+
     use super::*;
 
     #[test]
@@ -2070,8 +2082,7 @@ mod tests {
         }).unwrap_err();
         assert_eq!(error, SLICE_STOPPED);
         let pid = fs::read_to_string(&pid_file).unwrap();
-        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
-        assert!(ps.stdout.is_empty(), "{ps:?}");
+        assert_process_reaped(pid.trim().parse().unwrap());
     }
 
     #[test]
@@ -2141,8 +2152,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
         let pid = fs::read_to_string(&pid_file).unwrap();
         // Reaped: no process left with that id, not even a zombie.
-        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
-        assert!(String::from_utf8_lossy(&ps.stdout).trim().is_empty(), "{ps:?}");
+        assert_process_reaped(pid.trim().parse().unwrap());
         let mut done = Command::new("/usr/bin/true").spawn().unwrap();
         assert!(wait_within(&mut done, Duration::from_secs(10)).unwrap().unwrap().success());
     }
@@ -2259,8 +2269,7 @@ mod tests {
         stopper.join().unwrap();
         assert_eq!(error, SLICE_STOPPED);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
-        let ps = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
-        assert!(String::from_utf8_lossy(&ps.stdout).trim().is_empty(), "{ps:?}");
+        assert_process_reaped(pid);
     }
 
     #[test]

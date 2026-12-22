@@ -30,8 +30,16 @@ const OCCT_LIBS: &[&str] = &[
 ];
 
 fn main() {
-    occt_sys::build_occt();
-    let root = occt_sys::occt_path();
+    println!("cargo:rerun-if-env-changed=PLONK_OCCT_ROOT");
+    // A previously built static OCCT installation can be reused across worktrees.
+    let root = if let Some(path) = std::env::var_os("PLONK_OCCT_ROOT") {
+        let root = std::path::PathBuf::from(path);
+        assert!(root.join("lib/libTKernel.a").is_file(), "PLONK_OCCT_ROOT needs static OCCT libraries");
+        root
+    } else {
+        occt_sys::build_occt();
+        occt_sys::occt_path()
+    };
     // occt-sys installs headers straight into include/. Other OCCT installs use
     // include/opencascade or inc/. Same search as probes/kernel-probe/build.rs.
     let include = ["include/opencascade", "include", "inc"]
