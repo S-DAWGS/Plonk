@@ -2273,6 +2273,46 @@ fn blind_round_hole_tool_exposes_flat_bottom_pocket_option() {
 }
 
 #[test]
+fn blind_round_hole_accepts_export_equivalent_gridhaus_wall() {
+    for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+        let kernel = OcctKernel::with_engine(engine);
+        let source = crate::gridhaus::template().bodies()[0].clone();
+        let mut doc = Document::from_bodies(vec![source.clone()]);
+        let checked = kernel.evaluate(&source);
+        let actual = checked.as_ref().as_ref().unwrap();
+        assert!(actual.facts.valid && !actual.mesh.manifold && actual.mesh.checked_print_triangles().is_some());
+        assert!(cad_io::prepare_stl(&doc, &kernel).is_ok() && cad_io::write_3mf(&doc, &kernel).is_ok());
+        let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+        let shown = display(&doc, &kernel, view);
+        let mut model = Modeling::default();
+        model.hole();
+        model.press(cursor(view, [60., 100., 80.]), view, &shown, &mut doc, &kernel);
+        let Tool::Hole(place) = model.tool else { panic!("expected actual top face pick"); };
+        assert_eq!(place.plane.normal, [0.,0.,1.]);
+        model.blind_hole = true;
+        model.diameter = 6.3; model.blind_depth = 4.2; model.blind_allowance = 1.;
+        let history = doc.history_depth();
+        let preview = model.preview(&doc, &kernel);
+        assert!(preview[0].1 != source, "{engine:?} raw seam caused valid pocket refusal");
+        let expected = actual.facts.volume - std::f64::consts::PI * 3.15_f64.powi(2) * 4.2;
+        let evaluated = kernel.evaluate(&preview[0].1);
+        let cut = evaluated.as_ref().as_ref().unwrap();
+        assert!(cut.facts.valid && cut.mesh.checked_print_triangles().is_some());
+        assert!((cut.facts.volume - expected).abs() < 1e-5);
+        let imported = Body::imported_mesh([[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]]]).unwrap();
+        assert!(super::blind_hole::validate(&kernel, &imported, &preview[0].1, place, 6.3, 4.2, 1.).unwrap_err().contains("editable CAD"));
+        model.commit(&mut doc, &kernel);
+        assert!(model.error.is_none(), "{engine:?} {:?}", model.error);
+        assert_eq!(doc.bodies()[0], preview[0].1);
+        assert_eq!(doc.history_depth(), history+1);
+        assert!(cad_io::prepare_stl(&doc, &kernel).is_ok() && cad_io::write_3mf(&doc, &kernel).is_ok());
+        let cut_body=doc.bodies()[0].clone();
+        assert!(doc.undo()); assert_eq!(doc.bodies()[0],source);
+        assert!(doc.redo()); assert_eq!(doc.bodies()[0],cut_body);
+    }
+}
+
+#[test]
 fn blind_round_hole_side_face_and_internal_void_are_checked() {
     for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
         let kernel = OcctKernel::with_engine(engine);

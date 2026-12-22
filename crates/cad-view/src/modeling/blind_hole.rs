@@ -32,7 +32,7 @@ fn volume(kernel: &OcctKernel, body: &Body) -> Result<f64, String> {
     let evaluated = kernel.evaluate(body);
     let solid = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
     let facts = &solid.facts;
-    if !facts.valid || !solid.mesh.manifold || facts.solids != 1
+    if !facts.valid || solid.mesh.checked_print_triangles().is_none() || facts.solids != 1
         || !facts.volume.is_finite() || facts.volume <= 0.
     {
         return Err("Blind round holes need one valid closed solid.".into());
