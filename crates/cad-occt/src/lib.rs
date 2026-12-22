@@ -940,38 +940,65 @@ impl OcctKernel {
     /// Move an evaluated solid without repeating its cuts, fillets or meshing.
     /// The returned recipe and its exact solid remain available for editing and export.
     pub fn translated(&self, body: &Body, shift: Point) -> Result<Body, String> {
+        // A positive-size recipe can lose representability once translated,
+        // e.g. a 1 mm box at x=1e16. Do not attach the old valid facts/mesh to
+        // a recipe whose translated coordinates cannot preserve its geometry.
+        const WELD_PRECISION_MM: f64 = 1e-8;
+        let not_representable = || "Translation cannot preserve geometry at these coordinates.".to_string();
+        if shift.iter().any(|v| !v.is_finite()) {
+            return Err(not_representable());
+        }
         let motion = cad_model::Motion::translation(shift);
         let moved = body.moved(&motion).map_err(str::to_owned)?;
+        for i in 0..3 {
+            let origin = moved.origin()[i];
+            let end = origin + moved.size()[i];
+            if !origin.is_finite() || !end.is_finite() || (body.size()[i] > 0. && end <= origin) {
+                return Err(not_representable());
+            }
+        }
+        let checked_point = |point: Point| -> Result<Point, String> {
+            let moved = motion.point(point);
+            // Check both reconstruction of the original coordinate and the
+            // requested displacement, within the existing mesh weld precision.
+            if (0..3).any(|i| !point[i].is_finite() || !moved[i].is_finite()
+                || ((moved[i] - shift[i]) - point[i]).abs() > WELD_PRECISION_MM
+                || ((moved[i] - point[i]) - shift[i]).abs() > WELD_PRECISION_MM) {
+                return Err(not_representable());
+            }
+            Ok(moved)
+        };
         let key = recipe(&moved);
         if self.cache.borrow().contains_key(&key) {
             return Ok(moved);
         }
         let source = self.evaluate(body);
         let source = source.as_ref().as_ref().map_err(Clone::clone)?;
-        let solid = source.solid()?.placed(&motion.placement())?;
         let mut facts = source.facts.clone();
-        facts.lower = motion.point(facts.lower);
-        facts.upper = motion.point(facts.upper);
+        facts.lower = checked_point(facts.lower)?;
+        facts.upper = checked_point(facts.upper)?;
+        if (0..3).any(|i| source.facts.upper[i] > source.facts.lower[i] && facts.upper[i] <= facts.lower[i]) {
+            return Err(not_representable());
+        }
         for cylinder in &mut facts.cylinders {
-            cylinder.x += shift[0];
-            cylinder.y += shift[1];
-            cylinder.z += shift[2];
+            [cylinder.x, cylinder.y, cylinder.z] = checked_point([cylinder.x, cylinder.y, cylinder.z])?;
         }
         let mut mesh = source.mesh.clone();
         let mut points = (*mesh.mesh).clone();
         for point in &mut points.vertices {
-            *point = motion.point(*point);
+            *point = checked_point(*point)?;
         }
         mesh.mesh = Rc::new(points);
         for plane in mesh.planes.iter_mut().flatten() {
-            plane.origin = motion.point(plane.origin);
+            plane.origin = checked_point(plane.origin)?;
         }
         let mut edges = source.edges.clone();
         for edge in &mut edges {
             for point in &mut edge.points {
-                *point = motion.point(*point);
+                *point = checked_point(*point)?;
             }
         }
+        let solid = source.solid()?.placed(&motion.placement())?;
         let shape = Evaluated { solid: Some(solid), facts, mesh, edges };
         self.cache.borrow_mut().insert(key, Cached {
             shape: Rc::new(Ok(shape)), used: self.frame.get(),
@@ -2272,6 +2299,49 @@ mod tests {
             .moved(&cad_model::Motion::rotation(2, 90., joined.centre()))
             .unwrap();
         assert!((volume(&moved).unwrap() - v).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cached_translation_must_not_claim_valid_geometry_when_world_extent_collapses() {
+        let body = Body::new([0.; 3], [1.; 3]).unwrap();
+        let offset = [1e16, 0., 0.];
+        let recipe = body.moved(&cad_model::Motion::translation(offset)).unwrap();
+        assert!(Body::new(recipe.origin(), recipe.size()).is_err(), "saved box cannot be reconstructed with a collapsed x extent");
+        for engine in [Engine::Occt, Engine::Plop] {
+            let warm = OcctKernel::with_engine(engine);
+            let cold = OcctKernel::with_engine(engine);
+            assert!(warm.evaluate(&body).as_ref().as_ref().unwrap().facts.valid);
+            let rebuilt = cold.evaluate(&recipe);
+            assert!(rebuilt.is_err(), "{engine:?} cold evaluator must reject collapsed box");
+            let cached = warm.cached_shapes();
+            assert!(warm.translated(&body, offset).is_err(), "{engine:?} invalid rigid cache placement");
+            assert_eq!(warm.cached_shapes(), cached, "no translated result inserted");
+            assert!(warm.translated(&body, [f64::INFINITY, 0., 0.]).is_err());
+            assert_eq!(warm.cached_shapes(), cached);
+            // A normal practical translation retains the source topology,
+            // actual volume and ordinary reconstructed bounds.
+            let shift = [10_000.125, -250.125, 1.125];
+            let moved = warm.translated(&body, shift).unwrap();
+            let placed = warm.evaluate(&moved);
+            let placed = placed.as_ref().as_ref().unwrap();
+            let original = warm.evaluate(&body);
+            let original = original.as_ref().as_ref().unwrap();
+            let rebuilt = cold.evaluate(&moved);
+            let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+            assert!(placed.facts.valid && rebuilt.facts.valid);
+            assert!((placed.facts.volume - rebuilt.facts.volume).abs() < 1e-6);
+            assert_eq!(placed.mesh.mesh.triangles, original.mesh.mesh.triangles);
+            for (old, new) in original.mesh.mesh.vertices.iter().zip(&placed.mesh.mesh.vertices) {
+                assert_eq!(*new, std::array::from_fn(|i| old[i] + shift[i]));
+            }
+            // A broad solid still has representable overall extent at x=1e16,
+            // but small curved features' mesh coordinates may be lost.
+            let drilled = Body::new([0.; 3], [100., 100., 10.]).unwrap().drill_through([0.5, 0.5], 2.).unwrap();
+            assert!(warm.evaluate(&drilled).as_ref().as_ref().unwrap().facts.valid);
+            let cached = warm.cached_shapes();
+            assert!(warm.translated(&drilled, offset).is_err());
+            assert_eq!(warm.cached_shapes(), cached, "no distorted curved mesh result inserted");
+        }
     }
 
     #[test]
