@@ -203,24 +203,31 @@ pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'s
 
 type PrintBounds = ([f64; 3], [f64; 3]);
 
-/// Measure the actual print mesh, not the viewport's stand-in box if the
-/// geometry engine cannot build the body. A missing part means unknown size.
-fn solid_part_bounds(body: &Body, kernel: &OcctKernel) -> Option<PrintBounds> {
-    let mesh = cad_plop::Plop::mesh(kernel, body).ok()?;
+/// Actual print mesh bounds (even an open mesh may have a size), plus
+/// checked solid volume only for valid closed geometry. Reuse the same
+/// evaluated result: never measure the viewport's fallback box.
+fn print_part_facts(body: &Body, kernel: &OcctKernel) -> (Option<PrintBounds>, Option<f64>) {
+    let evaluated = kernel.evaluate(body);
+    let Ok(actual) = evaluated.as_ref() else { return (None, None); };
+    let mesh = &actual.mesh.mesh;
     if mesh.triangles.is_empty() || mesh.vertices.is_empty() {
-        return None;
+        return (None, None);
     }
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in &mesh.vertices {
         if !p.iter().all(|v| v.is_finite()) {
-            return None;
+            return (None, None);
         }
         for k in 0..3 {
             low[k] = low[k].min(p[k]);
             high[k] = high[k].max(p[k]);
         }
     }
-    Some((low, high))
+    let volume = (actual.facts.valid && actual.mesh.manifold
+        && actual.facts.volume.is_finite() && actual.facts.volume > 0.
+        && mesh.triangles.iter().flatten().all(|&i| i < mesh.vertices.len()))
+        .then_some(actual.facts.volume);
+    (Some((low, high)), volume)
 }
 
 fn combined_bounds(parts: &[Option<PrintBounds>]) -> Option<PrintBounds> {
@@ -237,7 +244,7 @@ fn combined_bounds(parts: &[Option<PrintBounds>]) -> Option<PrintBounds> {
 
 #[cfg(test)]
 fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<PrintBounds> {
-    combined_bounds(&bodies.iter().map(|body| solid_part_bounds(body, kernel)).collect::<Vec<_>>())
+    combined_bounds(&bodies.iter().map(|body| print_part_facts(body, kernel).0).collect::<Vec<_>>())
 }
 
 /// Check a calculated extent against the printer bed.
@@ -334,6 +341,7 @@ struct LayoutBounds {
     engine: cad_plop::Engine,
     tolerance: cad_occt::Tolerance,
     parts: Vec<Option<PrintBounds>>,
+    volumes_mm3: Vec<Option<f64>>,
     combined: Option<PrintBounds>,
 }
 
@@ -344,6 +352,7 @@ struct PartLayout {
     over: Vec<&'static str>,
     /// Gap above the lowest mesh point of this layout, when all bounds are known.
     raised: Option<f64>,
+    volume_mm3: Option<f64>,
 }
 
 /// CSV names can contain punctuation and user-supplied spreadsheet expressions.
@@ -393,9 +402,9 @@ impl PrintPrep {
         if self.layout.as_ref().is_none_or(|layout| {
             layout.engine != kernel.engine() || layout.tolerance != kernel.tolerance()
         }) {
-            let parts: Vec<_> = self.set.bodies().iter().map(|body| solid_part_bounds(body, kernel)).collect();
+            let (parts, volumes_mm3): (Vec<_>, Vec<_>) = self.set.bodies().iter().map(|body| print_part_facts(body, kernel)).unzip();
             let combined = combined_bounds(&parts);
-            self.layout = Some(LayoutBounds { engine: kernel.engine(), tolerance: kernel.tolerance(), parts, combined });
+            self.layout = Some(LayoutBounds { engine: kernel.engine(), tolerance: kernel.tolerance(), parts, volumes_mm3, combined });
         }
         self.layout.as_ref().unwrap()
     }
@@ -493,6 +502,8 @@ pub struct Panel {
     /// These session preferences never become a direct slicing preset.
     external_density_g_cm3: Option<f64>,
     external_spool_sgd: Option<f64>,
+    /// Opt-in comparison of the fully solid material, not sliced print mass.
+    show_solid_equivalent: bool,
     /// The ways up worked out for one body, best first.
     orient: Option<OrientationAnalysis>,
     orient_needs_refresh: bool,
@@ -610,19 +621,17 @@ impl Panel {
     }
 
     fn geometry_spool_sgd(&self) -> f64 {
-        if self.direct_slicing_available() {
-            return if self.spool_sgd > 0. { self.spool_sgd } else { 25. };
-        }
-        self.external_spool_sgd.filter(|v| (0.01..=500.).contains(v)).unwrap_or(25.)
+        let price = if self.direct_slicing_available() { Some(self.spool_sgd) } else { self.external_spool_sgd };
+        price.filter(|v| (0.01..=500.).contains(v)).unwrap_or(25.)
     }
 
-    /// Density and price only affect the geometric support estimate. They
+    /// Density and price only affect geometry-based material estimates. They
     /// are independent of the verified Ender-3 material/quality settings,
     /// Fit Check allowance, and the user's actual filament in their slicer.
     fn external_estimate_ui(&mut self, ui: &mut egui::Ui) {
         if self.direct_slicing_available() { return; }
         ui.strong("Estimate density & cost");
-        ui.weak("Support estimates only, not sliced print mass or printer settings. Use the density on your filament’s datasheet.");
+        ui.weak("For geometry estimates only, not sliced print mass or printer settings. Use the density on your filament’s datasheet.");
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(self.external_density_g_cm3.is_none(), "Follow PLA/PETG selection").clicked() {
                 self.external_density_g_cm3 = None;
@@ -858,15 +867,50 @@ impl Panel {
         prep.layout_bounds(kernel);
         let layout = prep.layout.as_ref().unwrap();
         let base = layout.combined.map(|bounds| bounds.0[2]);
-        prep.parts.iter().zip(&layout.parts).map(|((id, _), bounds)| {
+        prep.parts.iter().zip(&layout.parts).zip(&layout.volumes_mm3).map(|(((id, _), bounds), volume)| {
             let (size, over) = fit_bounds(*bounds, self.bed);
             PartLayout {
                 id: *id,
                 size: bounds.map(|_| size),
                 over,
                 raised: base.zip(*bounds).map(|(z, (low, _))| (low[2] - z).max(0.)),
+                volume_mm3: *volume,
             }
         }).collect()
+    }
+
+    /// The fully solid equivalent of a checked model volume, for comparing
+    /// designs without slicing. It is not the actual extrusion mass.
+    fn solid_equivalent(&self, volume_mm3: f64) -> Option<(f64, f64)> {
+        let grams = volume_mm3 * self.geometry_density_kg_m3() * 1e-6;
+        let cost = grams * self.geometry_spool_sgd() / 1000.;
+        (grams.is_finite() && grams > 0. && cost.is_finite() && cost >= 0.).then_some((grams, cost))
+    }
+
+    fn solid_equivalent_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
+        let count = body_count(doc, selected);
+        if count == 0 { return; }
+        ui.checkbox(&mut self.show_solid_equivalent, "Show 100% solid-equivalent material")
+            .on_hover_text("Compare model volumes, weight and cost before slicing.");
+        if !self.show_solid_equivalent { return; }
+        self.refresh_prep(doc, selected);
+        let (known, total) = self.prep.as_mut().map(|prep| {
+            prep.layout_bounds(kernel).volumes_mm3.iter().flatten()
+                .fold((0, 0.), |(count, total), volume| (count + 1, total + volume))
+        }).unwrap_or((0, 0.));
+        if let Some((grams, cost)) = self.solid_equivalent(total) {
+            let text = format!("{:.2} cm³ · {grams:.2} g · S${cost:.2}", total / 1000.);
+            if known == count {
+                ui.label(format!("100% solid equivalent: {text}"));
+            } else {
+                ui.colored_label(egui::Color32::LIGHT_RED,
+                    format!("Partial solid equivalent ({known}/{count} bodies known): {text}"));
+            }
+        } else {
+            ui.colored_label(egui::Color32::LIGHT_RED, "Solid equivalent unavailable: no usable closed volume.");
+        }
+        ui.weak(format!("At {:.3} g/cm³ and S${:.2}/kg. Sum of separate bodies; overlaps counted separately. Not sliced mass: infill, walls, supports and waste are not accounted for.",
+            self.geometry_density_kg_m3() / 1000., self.geometry_spool_sgd()));
     }
 
     /// Snapshot of actual selected visible print geometry, not a model BOM.
@@ -878,13 +922,18 @@ impl Panel {
         let group_status = size_fit_status(combined.is_some(), &over);
         let [w, d, h] = self.bed.envelope();
         let [tx, ty, tz] = self.active_tilt();
-        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg,tilt_z_deg\r\n");
+        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg,tilt_z_deg,solid_volume_mm3,solid_equivalent_mass_g,solid_equivalent_cost_sgd,estimate_density_g_cm3,estimate_spool_sgd_per_kg\r\n");
         for row in rows {
             let name = csv_part_name(&doc.body_info(row.id).name);
             let sizes = row.size.map(|[x,y,z]| format!("{x:.6},{y:.6},{z:.6}")).unwrap_or_else(|| ",,".into());
             let raised = row.raised.map(|z| format!("{z:.6}")).unwrap_or_default();
             let fit = size_fit_status(row.size.is_some(), &row.over);
-            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6},{tz:.6}\r\n", row.id.number()));
+            let volume = row.volume_mm3.map(|v| format!("{v:.6}")).unwrap_or_default();
+            let (mass, cost) = row.volume_mm3.and_then(|v| self.solid_equivalent(v))
+                .map(|(g, cost)| (format!("{g:.6}"), format!("{cost:.6}"))).unwrap_or_default();
+            let density = self.geometry_density_kg_m3() / 1000.;
+            let price = self.geometry_spool_sgd();
+            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6},{tz:.6},{volume},{mass},{cost},{density:.6},{price:.6}\r\n", row.id.number()));
         }
         csv
     }
@@ -1090,6 +1139,9 @@ impl Panel {
             } else {
                 self.external_estimate_ui(ui);
             }
+            if self.workspace {
+                self.solid_equivalent_ui(ui, doc, kernel, selected);
+            }
         });
         ui.add_space(6.);
         ui.group(|ui| self.orient_ui(ui, doc, kernel, selected));
@@ -1222,7 +1274,7 @@ impl Panel {
         }
         if body_count(doc, selected) > 0 {
             if ui.small_button("Copy print part list (CSV)")
-                .on_hover_text("Selected visible parts at the current tilt: mesh sizes, raised Z, individual and combined size fit, and bed dimensions. Not a printability check.")
+                .on_hover_text("Selected visible parts at the current tilt: mesh sizes, raised Z, size fit, bed dimensions, and 100% solid-equivalent volume/mass/cost. Not sliced mass or a printability check.")
                 .clicked()
             {
                 let csv = self.part_list_csv(doc, selected, kernel);
@@ -2456,6 +2508,103 @@ mod tests {
     }
 
     #[test]
+    fn solid_equivalent_material_uses_checked_volumes_including_cavities_and_reports_partial() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = OcctKernel::with_engine(engine);
+            let block = Body::new([0.; 3], [20., 10., 8.]).unwrap();
+            let drilled = block.subtract(cad_model::Cylinder::new([10., 5., -1.], 2., 10.).unwrap()).unwrap();
+            let cavity = Body::new([30., 0., 0.], [20.; 3]).unwrap().drawn().with_feature(cad_model::Feature::Boolean {
+                op: cad_model::BooleanOp::Subtract,
+                body: Box::new(Body::new([35., 5., 5.], [10.; 3]).unwrap()),
+            }).unwrap();
+            let imported_doc = Document::from_bodies(vec![Body::new([60., 0., 0.], [5.; 3]).unwrap()]);
+            let (bytes, _) = cad_io::prepare_stl(&imported_doc, &kernel).unwrap();
+            let imported = Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap();
+            let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [100., 100., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            let doc = Document::from_bodies(vec![block, drilled, cavity, imported, open, bad]);
+            let ids: Vec<_> = doc.ids().collect();
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let mut panel = Panel {
+                workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+                external_density_g_cm3: Some(0.90), external_spool_sgd: Some(3.75),
+                ..Panel::default()
+            };
+            let known = &ids[..4];
+            let expected = [1600., 1600. - 32. * std::f64::consts::PI, 7000., 125.];
+            let total: f64 = expected.iter().sum();
+            let rows = panel.part_layout(&doc, known, &kernel);
+            for (row, wanted) in rows.iter().zip(expected) {
+                assert!((row.volume_mm3.unwrap() - wanted).abs() < 1e-6, "{engine:?}: {row:?}, expected {wanted}");
+            }
+            let pointer = panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr();
+            assert_eq!(panel.part_layout(&doc, known, &kernel).len(), 4);
+            assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr(), pointer);
+            let csv = panel.part_list_csv(&doc, known, &kernel);
+            let values: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+            assert_eq!(&values[14..], ["1600.000000", "1.440000", "0.005400", "0.900000", "3.750000"]);
+            panel.external_density_g_cm3 = Some(1.27);
+            assert!(panel.part_list_csv(&doc, known, &kernel).contains(",1600.000000,2.032000,0.007620,1.270000,3.750000"));
+            assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr(), pointer);
+            panel.external_density_g_cm3 = Some(0.90);
+            panel.tilt = [27., 43., 15.];
+            for (row, wanted) in panel.part_layout(&doc, known, &kernel).iter().zip(expected) {
+                assert!((row.volume_mm3.unwrap() - wanted).abs() < 1e-6, "{engine:?}: rigid volume changed: {row:?}");
+            }
+            // Real headless UI: opt-in, exact total, then clearly partial
+            // after selecting invalid/open geometry too. Two overlapping
+            // separate CAD parts are counted independently, as labeled.
+            let ctx = egui::Context::default();
+            let frame = |panel: &mut Panel, selected: &[BodyId], events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                    |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.solid_equivalent_ui(ui, &doc, &kernel, selected)).inner,
+                )
+            };
+            let out = frame(&mut panel, known, vec![]);
+            assert!(!orientation_text(&out).iter().any(|t| t.starts_with("100% solid equivalent:")));
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Show 100% solid-equivalent material" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut panel, known, vec![egui::Event::PointerMoved(pos), press(true)]);
+            let out = frame(&mut panel, known, vec![press(false)]);
+            assert!(panel.show_solid_equivalent);
+            let (g, cost) = panel.solid_equivalent(total).unwrap();
+            let amount = format!("{:.2} cm³ · {g:.2} g · S${cost:.2}", total / 1000.);
+            let text = orientation_text(&out);
+            assert!(text.contains(&format!("100% solid equivalent: {amount}")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("overlaps counted separately") && t.contains("Not sliced mass")));
+            let out = frame(&mut panel, &[], vec![]);
+            let text = orientation_text(&out);
+            assert!(text.contains(&format!("Partial solid equivalent (4/6 bodies known): {amount}")), "{text:?}");
+            let rows = panel.part_layout(&doc, &[], &kernel);
+            assert!(rows[4].size.is_some(), "open mesh still has measured size");
+            assert_eq!(rows[4].volume_mm3, None);
+            assert_eq!(rows[5].size, None);
+            assert_eq!(rows[5].volume_mm3, None);
+            let csv = panel.part_list_csv(&doc, &[], &kernel);
+            let rows: Vec<_> = csv.lines().collect();
+            for line in &rows[5..] {
+                let values: Vec<_> = line.split(',').collect();
+                assert_eq!(&values[14..], ["", "", "", "0.900000", "3.750000"]);
+            }
+            let out = frame(&mut panel, &ids[4..], vec![]);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Solid equivalent unavailable")));
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+        }
+    }
+
+    #[test]
     fn csv_part_list_reports_live_names_and_current_transformed_print_set() {
         let kernel = OcctKernel::default();
         let mut doc = Document::from_bodies(vec![
@@ -2734,8 +2883,8 @@ mod tests {
             assert!(!panel.direct_slicing_available(), "custom printer must still hand off only");
 
             let csv = panel.part_list_csv(&doc, selected, &kernel);
-            assert!(csv.lines().next().unwrap().ends_with("tilt_x_deg,tilt_y_deg,tilt_z_deg"));
-            assert!(csv.lines().nth(1).unwrap().ends_with("0.000000,0.000000,45.000000"));
+            assert!(csv.lines().next().unwrap().contains("tilt_x_deg,tilt_y_deg,tilt_z_deg,solid_volume_mm3"));
+            assert!(csv.lines().nth(1).unwrap().contains("0.000000,0.000000,45.000000,90000.000000"));
             assert!(csv.contains("fits by size,fits by size"));
 
             // Actual local named STL export retains the orientation and is
