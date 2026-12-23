@@ -104,6 +104,10 @@ pub fn detail(ctx: &egui::Context) -> Detail {
     ctx.data(|d| d.get_temp(detail_id())).unwrap_or_default()
 }
 
+pub fn is_full(ctx: &egui::Context) -> bool {
+    detail(ctx) == Detail::Full
+}
+
 /// The open/closed state of a "More…" line, for tests.
 pub fn more_id(ui: &egui::Ui, key: &str) -> egui::Id {
     ui.make_persistent_id(("more", key))
