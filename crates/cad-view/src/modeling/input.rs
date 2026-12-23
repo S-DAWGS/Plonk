@@ -843,6 +843,67 @@ impl Modeling {
         }
     }
 
+    /// The Undo and Redo buttons, menu items and ⌘Z.
+    ///
+    /// A tool that is still open (say the fillet panel before Enter) already
+    /// shows its result, so Undo treats that result as the newest step: it is
+    /// applied the way Enter would and then taken back, which leaves it ready
+    /// for Redo. Undo never skips past it to the step before. An open edit
+    /// that can't be made is simply closed. With nothing shown yet (a tool
+    /// that is only picking), Undo is the ordinary Undo.
+    pub fn undo_or_redo(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel, undo: bool) {
+        if !undo {
+            self.cancel();
+            doc.redo();
+            return;
+        }
+        let depth = doc.history_depth();
+        // A line still being clicked out is on screen too: finish it first.
+        let drawn_line = matches!(self.tool, Tool::SketchLine { .. }) && self.sketch_points.len() >= 2;
+        let shown = drawn_line || self.shows_an_edit(doc, kernel);
+        if shown {
+            let status = self.status.clone();
+            if drawn_line {
+                self.finish_line(doc);
+            } else {
+                self.commit(doc, kernel);
+            }
+            self.status = status;
+        }
+        let drawing = self.mid_gesture();
+        self.cancel();
+        if doc.history_depth() > depth || !shown && !drawing {
+            doc.undo();
+        }
+    }
+
+    /// Half-way through drawing (a box's base clicked, a circle's centre
+    /// placed): Undo stops that drawing and goes no further.
+    fn mid_gesture(&self) -> bool {
+        match self.tool {
+            Tool::Corner { .. } | Tool::Extrude { .. } => true,
+            Tool::SketchCircle { centre, .. } | Tool::SketchPolygon { centre, .. } => centre.is_some(),
+            Tool::SketchArc { centre, .. } => centre.is_some(),
+            Tool::SketchRect { start, .. } => start.is_some(),
+            Tool::SketchLine { .. } | Tool::SketchSpline { .. } => !self.sketch_points.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// True when the open tool shows a change the scene does not have yet.
+    fn shows_an_edit(&self, doc: &Document, kernel: &crate::engine_setting::Kernel) -> bool {
+        let now: Vec<_> = doc.ids().zip(doc.bodies()).map(|(id, b)| (id, b.clone())).collect();
+        if self.preview(doc, kernel).into_iter().any(|shown| !now.contains(&shown)) {
+            return true;
+        }
+        // A chosen edit that can't be made still counts: it is closed, not skipped.
+        matches!(
+            self.tool,
+            Tool::OffsetSolid { .. } | Tool::Fillet { .. } | Tool::Hole(_) | Tool::OffsetFace { .. }
+                | Tool::RemoveFace { .. } | Tool::Pattern { .. }
+        )
+    }
+
     /// Apply the tool. A new undo step is named after the tool's message
     /// ("Moved by (5, 0, 0) mm"), for the History panel.
     pub fn commit(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
