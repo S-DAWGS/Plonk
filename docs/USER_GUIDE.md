@@ -382,7 +382,7 @@ The heat warm-up curve keeps its own **Save curve as CSV…** button.
 
 ## Inspector groups
 
-The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown. Click **Pin** on a group to keep it showing even when it's empty. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.
+The Inspector is split into groups: **Shape**, **Size & position**, **Print**, **Electronics**, **Analysis** and **Other**. Click a group's name to open or close it. Shape and Size & position start open; the rest start closed. Only groups that have something for what you've selected are shown; a closed group shows how many sections it contains for that selection. Click **Pin** on a group to keep it showing even when it's empty. Simple detail keeps the main measurements visible; Full adds balance and face details. The **⋯** menu at the top of the Inspector has **Expand all**, **Collapse all** and **Reset Inspector layout** (which also unpins). Your choices are remembered in `inspector.txt` in the Plonk data folder, one line per group such as `Print open` or `Shape closed pinned`. You can edit or share that file; if it can't be read, the starting layout is used.
 
 ## Settings
 
@@ -405,3 +405,5 @@ Any colour you leave out, or write wrongly, comes from the theme named in `based
 ## What's New
 
 Help → What's New (or ⌘K, "What's New") lists the features of this build in groups: Interface, Printing, Electronics, Simulation, Import/Export and Engine. Each one has a plain line, a "Try it" hint and, where a ⌘K command exists, a "Show me" button that runs it. The window opens by itself once after an update and not again until the next build. The words come from `docs/WHATS_NEW.md`, which you can edit.
+
+With one body selected, Print shows its texture pattern and offers **Edit texture…**, which opens the existing Surface Texture window. Full detail also shows the texture depth. Shape shows **Template sizes** when the scene has template controls; **Open Sizes** switches the Layers panel to its Sizes tab. Overall dimensions use compact millimetre values such as `60 mm` and `60.5 mm`.

@@ -1759,6 +1759,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             constraint_panel.ui(ui, &mut doc, &kernel, curve, modeling.paired_curve);
                                         }
                                         inspector.draw(ui, &mut doc, &kernel);
+                                        if let Some(request) = inspector.take_request() { modeling.ask(request); }
+                                        if inspector.take_open_sizes() { outliner.tab = outliner::Tab::Params; }
                                         if threads.show(
                                             ui,
                                             &mut doc,

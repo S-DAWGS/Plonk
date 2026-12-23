@@ -25,6 +25,8 @@ pub struct Inspector {
     layout: crate::inspector_groups::Layout,
     /// Save the group layout to inspector.txt when it changes (off in tests).
     persist: bool,
+    request: Option<crate::modeling::Request>,
+    open_sizes: bool,
 }
 
 impl Inspector {
@@ -269,7 +271,8 @@ impl Inspector {
         use crate::inspector_groups::{sections_in, section_applies, Context};
         let all = self.all(doc);
         let selected = self.selected.filter(|&id| doc.index_of(id).is_some());
-        let cx = Context { bodies: all.len() };
+        let template_sizes = crate::params::Params::read(doc).ui.len();
+        let cx = Context { bodies: all.len(), template_sizes };
         let before = self.layout.clone();
         ui.horizontal(|ui| {
             ui.weak("Groups");
@@ -283,7 +286,7 @@ impl Inspector {
                         self.layout.collapse_all();
                         ui.close_menu();
                     }
-                    if ui.button("Reset layout").clicked() {
+                    if ui.button("Reset Inspector layout").clicked() {
                         self.layout.reset();
                         ui.close_menu();
                     }
@@ -294,11 +297,11 @@ impl Inspector {
             ui.weak("Select a body to inspect it.");
         }
         for group in self.layout.visible(cx) {
+            let count = sections_in(group).filter(|&s| section_applies(s, cx)).count();
             ui.separator();
             let open = self.layout.is_open(group);
             ui.horizontal(|ui| {
-                let arrow = if open { "▾" } else { "▸" };
-                let title = egui::RichText::new(format!("{arrow} {}", group.name())).strong();
+                let title = egui::RichText::new(crate::inspector_groups::header(group, open, count)).strong();
                 if ui.add(egui::Button::new(title).frame(false)).clicked() {
                     self.layout.set_open(group, !open);
                 }
@@ -377,8 +380,34 @@ impl Inspector {
                     }
                 }
             }
+            Section::Texture => {
+                if let Some(id) = selected {
+                    let texture = doc.texture(id);
+                    let summary = texture_summary(texture.map(|t| (t.pattern.label(), t.depth)), crate::calm::is_full(ui.ctx()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(summary);
+                        if ui.button("Edit texture…").clicked() {
+                            self.request = Some(crate::modeling::Request::SurfaceTexture);
+                        }
+                    });
+                }
+            }
+            Section::TemplateSizes => {
+                let count = crate::params::Params::read(doc).ui.len();
+                if count > 0 {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Template sizes: {count}"));
+                        if ui.button("Open Sizes").clicked() {
+                            self.open_sizes = true;
+                        }
+                    });
+                }
+            }
         }
     }
+
+    pub fn take_request(&mut self) -> Option<crate::modeling::Request> { self.request.take() }
+    pub fn take_open_sizes(&mut self) -> bool { std::mem::take(&mut self.open_sizes) }
 
     fn draw_measurements(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel) {
         let Some(index) = self.index(doc) else { return };
@@ -507,39 +536,47 @@ impl Inspector {
         let facts = &shape.facts;
         ui.strong("Volume");
         ui.label(format!("{:.3} mm³", facts.volume));
-        if let Some([x, y, z]) = shape.balance_point() {
-            ui.strong("Balance point (mm)");
-            ui.label(format!("X {x:.3} · Y {y:.3} · Z {z:.3}"));
-            ui.checkbox(&mut self.show_balance_dot, "Show balance dot")
-                .on_hover_text("Assumes uniform density.");
-        }
-        ui.separator();
-        ui.strong("Faces");
-        ui.label(format!(
-            "{} planar · {} curved",
-            facts.planar_faces,
-            facts.faces - facts.planar_faces
-        ));
-        if let Some(label) = self.face_label() {
-            ui.label(label);
-        }
-        if self.face.is_some_and(|(_, surface)| surface == Surface::Plane) {
-            if let Some((_, face)) = self.selected_face() {
-                let area = shape.mesh.mesh.triangles.iter()
-                    .zip(&shape.mesh.mesh.triangle_faces)
-                    .filter(|(_, owner)| **owner == face)
-                    .map(|(tri, _)| {
-                        let points = tri.map(|i| shape.mesh.mesh.vertices[i]);
-                        cad_model::triangle_area(points[0], points[1], points[2])
-                    })
-                    .sum::<f64>();
-                ui.strong("Approximate face area");
-                ui.label(format!("{area:.2} mm²"));
+        let full = crate::calm::is_full(ui.ctx());
+        let shown = |line| full || !crate::inspector_groups::full_only(
+            crate::inspector_groups::Section::Measurements,
+            line,
+        );
+        if shown("balance point") {
+            if let Some([x, y, z]) = shape.balance_point() {
+                ui.strong("Balance point (mm)");
+                ui.label(format!("X {x:.3} · Y {y:.3} · Z {z:.3}"));
+                ui.checkbox(&mut self.show_balance_dot, "Show balance dot")
+                    .on_hover_text("Assumes uniform density.");
             }
         }
-        if let Some(label) = self.edge.and_then(|edge| edge.label(doc, kernel)) {
-            ui.label(label);
+        if shown("face counts") {
+            ui.separator();
+            ui.strong("Faces");
+            ui.label(format!("{} planar · {} curved", facts.planar_faces, facts.faces - facts.planar_faces));
+            if let Some(label) = self.face_label() { ui.label(label); }
+            if shown("face area") && self.face.is_some_and(|(_, surface)| surface == Surface::Plane) {
+                if let Some((_, face)) = self.selected_face() {
+                    let area = shape.mesh.mesh.triangles.iter()
+                        .zip(&shape.mesh.mesh.triangle_faces)
+                        .filter(|(_, owner)| **owner == face)
+                        .map(|(tri, _)| {
+                            let points = tri.map(|i| shape.mesh.mesh.vertices[i]);
+                            cad_model::triangle_area(points[0], points[1], points[2])
+                        }).sum::<f64>();
+                    ui.strong("Approximate face area");
+                    ui.label(format!("{area:.2} mm²"));
+                }
+            }
+            if let Some(label) = self.edge.and_then(|edge| edge.label(doc, kernel)) { ui.label(label); }
         }
+    }
+}
+
+fn texture_summary(texture: Option<(&str, f64)>, full: bool) -> String {
+    match texture {
+        None => "Texture: none".into(),
+        Some((pattern, depth)) if full => format!("Texture: {pattern} · {}", crate::units::mm(depth)),
+        Some((pattern, _)) => format!("Texture: {pattern}"),
     }
 }
 
@@ -565,10 +602,34 @@ fn overall_dimensions(ui: &mut egui::Ui, facts: &crate::engine_setting::ShapeFac
     egui::Grid::new("overall").show(ui, |ui| {
         for (name, dimension) in ["Width", "Depth", "Height"].into_iter().zip(dimensions) {
             ui.label(name);
-            ui.label(format!("{dimension:.3}"));
+            ui.label(crate::units::mm(dimension));
             ui.end_row();
         }
     });
+}
+
+#[cfg(test)]
+mod inspector_display_tests {
+    #[test]
+    fn overall_dimension_format_uses_compact_metric_values() {
+        assert_eq!(crate::units::mm(60.), "60 mm");
+        assert_eq!(crate::units::mm(60.5), "60.5 mm");
+    }
+
+    #[test]
+    fn texture_summary_shows_none_simple_pattern_and_full_depth() {
+        assert_eq!(super::texture_summary(None, false), "Texture: none");
+        assert_eq!(super::texture_summary(Some(("knurl", 0.6)), false), "Texture: knurl");
+        assert_eq!(super::texture_summary(Some(("knurl", 0.6)), true), "Texture: knurl · 0.6 mm");
+    }
+
+    #[test]
+    fn template_size_row_is_hidden_without_params_and_counts_available_controls() {
+        let no_template = crate::inspector_groups::Context::default();
+        let with_template = crate::inspector_groups::Context { template_sizes: 1, ..no_template };
+        assert!(!crate::inspector_groups::section_applies(crate::inspector_groups::Section::TemplateSizes, no_template));
+        assert!(crate::inspector_groups::section_applies(crate::inspector_groups::Section::TemplateSizes, with_template));
+    }
 }
 
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.
@@ -898,7 +959,7 @@ mod tests {
             let labels = drawn_labels(&mut editor, &mut doc, &kernel);
             assert!(labels.contains(&"Base size (mm)".to_string()), "{labels:?}");
             assert!(labels.contains(&"Committed overall size (mm)".to_string()), "{labels:?}");
-            assert!(labels.contains(&"140.000".to_string()), "{labels:?}");
+            assert!(labels.contains(&"140 mm".to_string()), "{labels:?}");
             assert!(std::rc::Rc::ptr_eq(&evaluation, &kernel.evaluate(&extended)));
             for i in [1, 2] {
                 editor.select_body(&doc, doc.id_at(i).unwrap());

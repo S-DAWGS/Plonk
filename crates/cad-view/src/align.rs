@@ -301,8 +301,8 @@ impl Panel {
             }
         });
         let mut gap_axis = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Space by gap");
+        ui.horizontal(|ui| {
+            ui.label("Gap");
             ui.add(egui::DragValue::new(&mut self.gap_mm).clamp_range(0. ..=MAX_GAP_MM).speed(0.1).fixed_decimals(2).suffix(" mm"));
             for (axis, name) in AXES.into_iter().enumerate() {
                 if ui.button(name).on_hover_text("Keep the first picked body fixed; preserve spatial order and set the gap along this axis.").clicked() {

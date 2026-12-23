@@ -61,10 +61,29 @@ pub enum Section {
     CableClips,
     MeasuredScale,
     History,
+    Texture,
+    TemplateSizes,
+}
+
+/// Lines in a section which are only shown at Full detail. The section's
+/// primary controls remain visible in Simple, so every command stays reachable.
+pub const FULL_ONLY: &[(Section, &[&str])] = &[
+    (Section::Measurements, &["balance point", "face counts", "face area"]),
+    (Section::Texture, &["texture depth"]),
+];
+
+pub fn full_only(section: Section, line: &str) -> bool {
+    FULL_ONLY.iter().any(|(owner, lines)| *owner == section && lines.contains(&line))
+}
+
+pub fn header(group: Group, open: bool, count: usize) -> String {
+    let arrow = if open { "▾" } else { "▸" };
+    let count = if open { String::new() } else { format!(" · {count}") };
+    format!("{arrow} {}{count}", group.name())
 }
 
 #[cfg(test)]
-pub const ALL_SECTIONS: [Section; 10] = [
+pub const ALL_SECTIONS: [Section; 12] = [
     Section::Align,
     Section::Size,
     Section::Measurements,
@@ -75,16 +94,20 @@ pub const ALL_SECTIONS: [Section; 10] = [
     Section::CableClips,
     Section::MeasuredScale,
     Section::History,
+    Section::Texture,
+    Section::TemplateSizes,
 ];
 
 /// The one place that says which group each section lives in (in order).
 pub const SECTIONS: &[(Section, Group)] = &[
     (Section::Gear, Group::Shape),
     (Section::Text, Group::Shape),
+    (Section::TemplateSizes, Group::Shape),
     (Section::Align, Group::SizePosition),
     (Section::Size, Group::SizePosition),
     (Section::MeasuredScale, Group::SizePosition),
     (Section::Mold, Group::Print),
+    (Section::Texture, Group::Print),
     (Section::BatteryHolder, Group::Electronics),
     (Section::CableClips, Group::Electronics),
     (Section::Measurements, Group::Analysis),
@@ -99,6 +122,7 @@ pub fn sections_in(group: Group) -> impl Iterator<Item = Section> {
 #[derive(Clone, Copy, Default)]
 pub struct Context {
     pub bodies: usize,
+    pub template_sizes: usize,
 }
 
 pub fn section_applies(section: Section, cx: Context) -> bool {
@@ -106,6 +130,8 @@ pub fn section_applies(section: Section, cx: Context) -> bool {
         Section::Align => cx.bodies >= 2,
         Section::Gear | Section::BatteryHolder | Section::CableClips => true,
         Section::Size | Section::Measurements | Section::History => cx.bodies >= 1,
+        Section::Texture => cx.bodies == 1,
+        Section::TemplateSizes => cx.template_sizes > 0,
         Section::Text | Section::Mold | Section::MeasuredScale => cx.bodies == 1,
     }
 }
@@ -263,13 +289,13 @@ mod tests {
     #[test]
     fn context_hides_empty_groups_and_pin_keeps_one() {
         let mut l = Layout::default();
-        let none = Context { bodies: 0 };
+        let none = Context { bodies: 0, ..Context::default() };
         assert_eq!(
             l.visible(none),
             vec![Group::Shape, Group::Electronics],
             "only the always-on generators show with nothing selected"
         );
-        let one = Context { bodies: 1 };
+        let one = Context { bodies: 1, ..Context::default() };
         assert!(l.visible(one).contains(&Group::Print));
         l.set_pinned(Group::Print, true);
         assert!(l.visible(none).contains(&Group::Print));
@@ -286,5 +312,23 @@ mod tests {
         l.set_pinned(Group::Other, true);
         l.reset();
         assert_eq!(l, Layout::default());
+    }
+
+    #[test]
+    fn full_detail_rules_are_data_driven_and_leave_primary_controls_visible() {
+        assert!(full_only(Section::Measurements, "balance point"));
+        assert!(!full_only(Section::Measurements, "volume"));
+        assert!(!full_only(Section::Size, "dimensions"));
+        assert!(full_only(Section::Texture, "texture depth"));
+        assert!(!full_only(Section::Texture, "pattern name"));
+        assert!(!section_applies(Section::TemplateSizes, Context::default()));
+        assert!(section_applies(Section::TemplateSizes, Context { template_sizes: 2, ..Context::default() }));
+        assert!(FULL_ONLY.iter().all(|(_, lines)| !lines.is_empty()));
+    }
+
+    #[test]
+    fn closed_header_shows_section_count_and_open_header_does_not() {
+        assert_eq!(header(Group::Print, false, 2), "▸ Print · 2");
+        assert_eq!(header(Group::Print, true, 2), "▾ Print");
     }
 }
