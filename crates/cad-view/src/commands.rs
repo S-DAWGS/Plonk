@@ -160,7 +160,7 @@ const COMMANDS: &[Command] = &[
     command(Revolve, "Revolve", "V", "turn sketch axis lathe"),
     command(Loft, "Loft", "J", "profiles sections taper"),
     command(Sweep, "Sweep", "", "profile path"),
-    command(Pipe, "Pipe", "", "tube path sweep"),
+    command(Pipe, "Pipe", "", "tube path sweep plumbing round pipe elbow route"),
     command(DripLip, "Drip Lip", "", "rain shield edge water deflector"),
     command(Rectangle, "Block", "R", "box rectangle cube solid ground"),
     command(SketchRectangle, "Sketch Rectangle", "⇧R", "outline rectangle"),
@@ -172,7 +172,7 @@ const COMMANDS: &[Command] = &[
         "repeat array linear radial mirror",
     ),
     command(Pull, "Pull", "P", "resize press face"),
-    command(Hole, "Hole", "H", "drill bore"),
+    command(Hole, "Hole", "H", "drill bore blind hole flat bottom"),
     command(Thread, "Thread", "", "screw bolt nut helix tap"),
     command(Fillet, "Fillet", "L", "round edge"),
     command(Chamfer, "Chamfer", "K", "bevel edge"),
@@ -214,7 +214,7 @@ const COMMANDS: &[Command] = &[
         "⇧A",
         "sketch fillet corner arc round sketch corner",
     ),
-    command(Split, "Split", "⇧K", "cut knife slice body by plane"),
+    command(Split, "Split", "⇧K", "cut knife slice body by plane split pin dowel retaining spring pin"),
     command(Draft, "Draft", "⇧D", "tilt angle mould slope face"),
     command(ViewTop, "Top View", "5", "camera plan"),
     command(ViewBottom, "Bottom View", "⇧5", "camera underside below flat"),
@@ -255,7 +255,7 @@ const COMMANDS: &[Command] = &[
         Request(File::Simulation),
         "Simulate",
         "",
-        "fea cfd stress tension air fluid flow simulation preview",
+        "fea cfd stress tension air fluid flow heat thermal temperature simulation preview",
     ),
     command(
         Request(File::BenchbrickPlumbing),
@@ -313,10 +313,12 @@ const COMMANDS: &[Command] = &[
     command(CustomiseToolbar, "Customise Toolbar…", "", "toolbar tools shelf pin buttons size position"),
     command(Settings, "Settings…", "⌘,", "preferences options theme dark light colour opacity touch grid snap toolbar printer autosave engine folder"),
     command(KeyboardShortcuts, "Keyboard Shortcuts…", "", "keys keyboard bindings hotkeys shortcut customise rebind"),
-    command(TestKit, "Printer Test Kit", "", "calibrate calibration tolerance clearance fit gap insert test print"),
+    command(TestKit, "Printer Test Kit", "", "calibrate calibration tolerance clearance fit gap insert test print texture test pieces surface finish fuzzy skin"),
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
     command(Request(File::Open), "Open…", "⌘O", "load file scene"),
+    command(Request(File::ClearRecentFiles), "Clear Recent Files", "", "remove history recent opened files menu"),
+    command(Request(File::NewFromTemplate), "New from Template…", "", "new starter template gallery blank mounting plate open box create project"),
     command(Request(File::Save), "Save", "⌘S", "file scene"),
     command(Request(File::SaveAs), "Save As…", "⇧⌘S", "file scene"),
     command(
@@ -331,7 +333,7 @@ const COMMANDS: &[Command] = &[
         Request(File::OpenCura),
         "Open in Cura",
         "",
-        "print slicer handoff",
+        "print slicer handoff external",
     ),
     command(
         Request(File::SlicePrint),
@@ -430,13 +432,13 @@ const COMMANDS: &[Command] = &[
         Request(File::PrintWorkspace),
         "3D Print",
         "",
-        "slice prepare preview export printer cura bambu prusa workspace",
+        "slice prepare preview export printer cura bambu prusa workspace kobra s1 anycubic orca orcaslicer open in slicer",
     ),
     command(
         Request(File::SurfaceTexture),
         "Surface Texture…",
         "",
-        "fuzzy skin knurl knurling grip pattern bumps ribs leather honeycomb print finish",
+        "fuzzy skin knurl knurling grip pattern bumps ribs leather honeycomb print finish surface texture test pieces",
     ),
     menu(M::ToggleLayers, "Layers", "outliner sidebar bodies panel left show hide toggle"),
     menu(M::ResetPanels, "Reset Panel Layout", "panels dock float hide layers inspector sidebar left right restore default"),
@@ -779,6 +781,47 @@ mod tests {
     }
 
     #[test]
+    fn runtime_file_commands_have_palette_entries() {
+        use crate::recent_menu::FileCommand as F;
+        let entries = [
+            ("New from Template…", Request(File::NewFromTemplate)),
+            ("Clear Recent Files", Request(File::ClearRecentFiles)),
+            ("Export Face as DXF…", Request(File::ExportFaceDxf)),
+            ("Export Sketch as SVG…", Request(File::ExportSketchSvg)),
+            ("Export Drill Template (SVG)…", Request(File::ExportDrillTemplate)),
+            ("Export Sketch Outline as SVG…", Request(File::ExportSketchOutlineSvg)),
+            ("Import DXF as Sketch…", Request(File::ImportDxf)),
+            ("Import XY CSV as Sketch…", Request(File::ImportCsv)),
+            ("Import SVG as Sketch…", Request(File::ImportSvg)),
+            ("Import KiCad Board…", Request(File::ImportKicad)),
+            ("Export KiCad Board…", Request(File::ExportKicad)),
+        ];
+        for (title, action) in entries {
+            assert!(COMMANDS.iter().any(|c| c.title == title && c.action == action), "{title}");
+        }
+        // Every FileCommand variant has a palette action; recent paths and autosave indices
+        // are runtime data, so those entries resolve to the Open command.
+        let runtime = [
+            (F::ExportDxf, Request(File::ExportFaceDxf)),
+            (F::ExportSketchSvg, Request(File::ExportSketchSvg)),
+            (F::ExportDrillTemplate, Request(File::ExportDrillTemplate)),
+            (F::ExportSketchOutlineSvg, Request(File::ExportSketchOutlineSvg)),
+            (F::ImportDxf, Request(File::ImportDxf)),
+            (F::ImportCsv, Request(File::ImportCsv)),
+            (F::ImportSvg, Request(File::ImportSvg)),
+            (F::ImportKicad, Request(File::ImportKicad)),
+            (F::ExportKicad, Request(File::ExportKicad)),
+            (F::Recent(0), Request(File::Open)),
+            (F::ClearRecent, Request(File::ClearRecentFiles)),
+            (F::Autosave(0), Request(File::Open)),
+            (F::NewFromTemplate, Request(File::NewFromTemplate)),
+        ];
+        for (file_command, action) in runtime {
+            assert!(COMMANDS.iter().any(|c| c.action == action), "{file_command:?}");
+        }
+    }
+
+    #[test]
     fn search_and_shortcut_resolve_the_same_actions() {
         let find = |query| {
             COMMANDS
@@ -882,6 +925,7 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+        assert_eq!(Request(File::NewFromTemplate).title(), "New from Template…");
     }
 
     #[test]
@@ -921,7 +965,7 @@ mod tests {
 
     #[test]
     fn titles_are_title_case() {
-        const SMALL: &[&str] = &["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
+        const SMALL: &[&str] = &["a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"];
         for c in COMMANDS {
             for (i, word) in c.title.split_whitespace().enumerate() {
                 let word = word.trim_matches(|ch: char| !ch.is_alphanumeric());
