@@ -1,0 +1,23 @@
+{
+  "name": "plonk-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local MCP server (stdio) that talks to a running Plonk app over its Unix socket.",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "type": "module",
+  "bin": {
+    "plonk-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js",
+    "smoke:live": "node scripts/live-smoke.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}
