@@ -102,7 +102,7 @@ impl Window {
     /// Open the window by itself the first time this build runs.
     pub fn open_if_new(&mut self, root: &Path) {
         let build = build_id();
-        if should_show(root, &build) {
+        if should_show(root, &build) && !crate::ui_shot::active() {
             self.open = true;
             let _ = mark_seen(root, &build);
         }

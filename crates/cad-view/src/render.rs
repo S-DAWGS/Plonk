@@ -391,9 +391,15 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default(), None)
             .await?;
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("unsupported surface")?;
+        // Scripted UI screenshots read the frame back before it is shown.
+        if crate::ui_shot::active()
+            && surface.get_capabilities(&adapter).usages.contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         surface.configure(&device, &config);
         // Smooth edges: 4x MSAA where the colour format allows it.
         let samples = if adapter
@@ -793,7 +799,58 @@ impl Renderer {
         for id in &output.textures_delta.free {
             self.ui.free_texture(id);
         }
+        if let Some(path) = crate::ui_shot::take_shot() {
+            match self.read_back(&frame.texture) {
+                Ok(rgba) => {
+                    let png = crate::offscreen::png(self.config.width, self.config.height, &rgba);
+                    match std::fs::write(&path, png) {
+                        Ok(()) => println!("UI shot {}", path.display()),
+                        Err(e) => eprintln!("UI script: couldn't save {}: {e}", path.display()),
+                    }
+                }
+                Err(e) => eprintln!("UI script: {e}"),
+            }
+        }
         frame.present();
         Ok(())
+    }
+
+    /// Copy a finished frame back to the CPU as RGBA (scripted screenshots only).
+    fn read_back(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
+        if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err("this display can't be read back".into());
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        let row = (4 * w).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui shot"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::ImageCopyBuffer {
+                buffer: &buffer,
+                layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (send, receive) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = send.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let data = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((4 * w * h) as usize);
+        for y in 0..h as usize {
+            let start = y * row as usize;
+            pixels.extend_from_slice(&data[start..start + 4 * w as usize]);
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(crate::ui_shot::to_rgba(self.config.format, pixels))
     }
 }

@@ -1,6 +1,7 @@
 mod align;
 mod animation;
 mod calm;
+mod ui_shot;
 mod panel_dock;
 mod ar_export;
 mod benchbrick_plumbing;
@@ -196,6 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).is_some_and(|a| a == "--render") {
         return offscreen::run_cli().map_err(Into::into);
     }
+    ui_shot::start();
     recovery::carry_over_old_data();
     let mut args = env::args_os().skip(1).peekable();
     let smoke = args.peek().is_some_and(|arg| arg == "--smoke");
@@ -1482,12 +1484,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         title = new_title;
                         window.set_title(&title);
                     }
-                let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                let mut raw = ui.take_egui_input(&window);
+                    let _ = ui_shot::before_frame(&mut raw);
+                    let mut output = ctx.run(raw, |ctx| {
                         calm::set_detail(ctx, look.detail);
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
                         roadmap::show(ctx, &mut show_roadmap);
                     });
+                    ui_shot::after_frame(&ctx, &output);
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                     let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
                     if repaint.is_zero() {
@@ -1498,6 +1503,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let result = renderer.draw(
                         &camera::Projection::default(), display_mode, ctx.screen_rect(), &ctx, output,
                     );
+                    if ui_shot::quit() {
+                        target.exit();
+                    }
                     observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
                         frame_start, &result, doc.bodies().len(), 0);
                     match result {
@@ -1533,7 +1541,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Sizes (wall, gap…) are understood in every number box.
                 params::publish(&doc);
                 let displayed_autosave = files.autosave_status().clone();
-                let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                let mut raw = ui.take_egui_input(&window);
+                let script_pick = ui_shot::before_frame(&mut raw);
+                let mut output = ctx.run(raw, |ctx| {
                     if !recovery.is_empty() {
                         workspace = ctx.screen_rect();
                         recovery_choice = recovery.prompt(ctx, recovery_error.as_deref());
@@ -1940,11 +1950,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let palette_was_open = palette.is_open();
                     palette.layouts = shelf.layout_names();
                     palette.themes = theme::custom::list_in(&theme::custom::themes_dir());
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take()).or(whats_new_pick.take());
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take()).or(whats_new_pick.take()).or(script_pick);
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
                 });
+                ui_shot::after_frame(&ctx, &output);
                 ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                 if let Some(choice) = plane_choice {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
@@ -2678,6 +2689,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .min();
                 target.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
                 let frame = renderer.draw(&points, display_mode, workspace, &ctx, output);
+                if ui_shot::quit() {
+                    target.exit();
+                }
                 observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
                     frame_start, &frame, doc.bodies().len(), points.triangle_count());
                 match frame {
