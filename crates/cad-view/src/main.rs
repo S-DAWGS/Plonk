@@ -18,6 +18,7 @@ mod enclosure;
 mod exploded;
 mod engine_setting;
 mod settings_panel;
+mod workspace_file;
 mod whats_new;
 mod texture_panel;
 mod files;
