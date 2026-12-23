@@ -2162,12 +2162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(request) = modeling.take_request() {
                     let message = match request {
                         Request::Undo | Request::Redo => {
-                            modeling.cancel();
-                            if request == Request::Undo {
-                                doc.undo();
-                            } else {
-                                doc.redo();
-                            }
+                            modeling.undo_or_redo(&mut doc, &kernel, request == Request::Undo);
                             // Joints and fit checks may have changed back too.
                             reload_study = true;
                             inspector.reset(&doc);

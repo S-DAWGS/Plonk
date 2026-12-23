@@ -4497,3 +4497,170 @@ fn long_move_depth_contains_all_visible_board_pieces() {
         assert_eq!(doc.history_depth(), depth);
     }
 }
+
+/// Undo pressed while a tool still shows its result (the fillet panel is open,
+/// Enter not pressed yet) takes back only that result, and Redo brings it back.
+/// Before, Undo threw the open edit away and then undid the step before it.
+#[test]
+fn undo_with_an_open_tool_takes_back_only_what_it_shows() {
+    let kernel = crate::test_engine::kernel();
+    let block = 1600.;
+    let camera = Camera::default();
+    // The vertical edge nearest the viewer, picked through the real hover path.
+    let open_edge_tool = |model: &mut Modeling, doc: &mut Document, chamfer: bool| {
+        let view = View::new(doc.bodies(), &camera, 1.5);
+        let shown = display(doc, &kernel, view);
+        let corner = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]]
+            .into_iter()
+            .min_by(|a, b| {
+                let depth = |c: &[f64; 2]| view.project([c[0], c[1], 4.])[2];
+                depth(a).total_cmp(&depth(b))
+            })
+            .unwrap();
+        let mid = cursor(view, [corner[0], corner[1], 4.]);
+        if chamfer { model.chamfer(); } else { model.fillet(); }
+        model.hover(mid, view, &shown, doc, &kernel, VIEWPORT, 10.);
+        model.press(mid, view, &shown, doc, &kernel);
+        assert!(matches!(model.tool, Tool::Fillet { .. }), "{:?}", model.error);
+    };
+    let open_hole = |model: &mut Modeling, doc: &mut Document| {
+        let view = View::new(doc.bodies(), &camera, 1.5);
+        let shown = display(doc, &kernel, view);
+        model.hole();
+        model.press(cursor(view, [10.2, 4.9, 8.]), view, &shown, doc, &kernel);
+        assert!(matches!(model.tool, Tool::Hole(_)), "{:?}", model.error);
+    };
+    let open_move = |model: &mut Modeling, doc: &mut Document| {
+        model.tool = Tool::Move { id: doc.id_at(0).unwrap(), offset: [5., 0., 0.] };
+    };
+    let cases: [(&str, &dyn Fn(&mut Modeling, &mut Document)); 4] = [
+        ("fillet", &|m, d| open_edge_tool(m, d, false)),
+        ("chamfer", &|m, d| open_edge_tool(m, d, true)),
+        ("hole", &open_hole),
+        ("move", &open_move),
+    ];
+    for (name, open) in cases {
+        let mut doc = extruded_block(&kernel);
+        assert_eq!((doc.bodies().len(), doc.history_depth()), (1, 1), "{name}");
+        let made = doc.bodies().to_vec();
+        let mut model = Modeling::default();
+        open(&mut model, &mut doc);
+        assert_eq!(doc.history_depth(), 1, "{name}: an open tool has not changed the scene yet");
+        let shown = model.preview(&doc, &kernel);
+        assert_ne!(shown[0].1, made[0], "{name}: the preview shows the edit");
+
+        model.undo_or_redo(&mut doc, &kernel, true);
+        assert_eq!(doc.bodies(), &made[..], "{name}: Undo keeps the block and drops only the edit");
+        assert!(matches!(model.tool, Tool::Select), "{name}: the tool is closed");
+        assert!(doc.can_redo(), "{name}: the edit can be redone");
+
+        model.undo_or_redo(&mut doc, &kernel, false);
+        assert_eq!(doc.bodies().len(), 1, "{name}");
+        assert_eq!(doc.bodies()[0], shown[0].1, "{name}: Redo brings back what the tool showed");
+        if name != "move" {
+            assert!(volume(&doc, &kernel) < block - 1e-6, "{name}: material was removed");
+        }
+
+        // Two Undos: the edit, then the block. Two Redos bring both back in order.
+        model.undo_or_redo(&mut doc, &kernel, true);
+        assert_eq!(doc.bodies(), &made[..], "{name}");
+        model.undo_or_redo(&mut doc, &kernel, true);
+        assert!(doc.bodies().is_empty(), "{name}: the second Undo removes the block");
+        model.undo_or_redo(&mut doc, &kernel, false);
+        assert_eq!(doc.bodies(), &made[..], "{name}");
+        model.undo_or_redo(&mut doc, &kernel, false);
+        assert_eq!(doc.bodies()[0], shown[0].1, "{name}");
+    }
+}
+
+/// With a tool open but nothing changed yet (only picking), Undo is the
+/// ordinary Undo of the last step.
+#[test]
+fn undo_with_a_tool_open_but_nothing_shown_undoes_the_last_step() {
+    let kernel = crate::test_engine::kernel();
+    let mut doc = extruded_block(&kernel);
+    let mut model = Modeling::default();
+    model.fillet();
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert!(doc.bodies().is_empty());
+    assert!(matches!(model.tool, Tool::Select));
+    // A move that has not moved anything yet changes nothing either.
+    model.undo_or_redo(&mut doc, &kernel, false);
+    model.tool = Tool::Move { id: doc.id_at(0).unwrap(), offset: [0.; 3] };
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert!(doc.bodies().is_empty());
+}
+
+/// An open edit that cannot be made (fillet too big) is not applied: Undo
+/// just closes the tool, leaving the block.
+#[test]
+fn undo_with_an_impossible_open_edit_only_closes_the_tool() {
+    let kernel = crate::test_engine::kernel();
+    let mut doc = extruded_block(&kernel);
+    let made = doc.bodies().to_vec();
+    let mut model = Modeling::default();
+    model.tool = Tool::OffsetSolid { id: doc.id_at(0).unwrap(), distance: -50. };
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert_eq!(doc.bodies(), &made[..]);
+    assert_eq!(doc.history_depth(), 1);
+    assert!(!doc.can_redo());
+    assert!(matches!(model.tool, Tool::Select));
+}
+
+/// A line clicked out but not finished is on screen, so Undo takes back that
+/// line, not the block drawn before it; Redo brings the line back.
+#[test]
+fn undo_with_an_unfinished_sketch_line_takes_back_only_the_line() {
+    let kernel = crate::test_engine::kernel();
+    let mut doc = extruded_block(&kernel);
+    let made = doc.bodies().to_vec();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let mut model = Modeling::default();
+    model.line();
+    for p in [[30., 0., 0.], [40., 0., 0.], [40., 10., 0.]] {
+        click(&mut model, &mut doc, &kernel, view, p);
+    }
+    assert_eq!(model.sketch_points.len(), 3, "{:?}", model.error);
+    assert!(doc.curves().is_empty());
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert_eq!(doc.bodies(), &made[..], "the block stays");
+    assert!(doc.curves().is_empty());
+    assert!(model.sketch_points.is_empty());
+    model.undo_or_redo(&mut doc, &kernel, false);
+    assert_eq!(doc.curves().len(), 2, "Redo brings back both segments");
+    assert_eq!(doc.bodies(), &made[..]);
+    // One point alone is not a line yet: Undo drops the point and goes no further.
+    model.undo_or_redo(&mut doc, &kernel, true);
+    model.line();
+    click(&mut model, &mut doc, &kernel, view, [30., 0., 0.]);
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert_eq!(doc.bodies(), &made[..]);
+    assert!(model.sketch_points.is_empty());
+}
+
+/// A second box half drawn (height on screen, not clicked yet): Undo stops
+/// drawing it and leaves the first block alone.
+#[test]
+fn undo_while_drawing_a_box_takes_back_only_that_box() {
+    let kernel = crate::test_engine::kernel();
+    let mut doc = extruded_block(&kernel);
+    let made = doc.bodies().to_vec();
+    let view = View::new(doc.bodies(), &Camera::default(), 1.5);
+    let blank = Projection::default();
+    let mut model = Modeling::default();
+    model.rectangle();
+    for p in [[30., 0., 0.], [40., 10., 0.]] {
+        let at = cursor(view, p);
+        model.motion(at, view);
+        model.press(at, view, &blank, &mut doc, &kernel);
+    }
+    model.motion(cursor(view, [40., 10., 6.]), view);
+    assert!(matches!(model.tool, Tool::Extrude { .. }));
+    assert_eq!(doc.bodies().len(), 1);
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert_eq!(doc.bodies(), &made[..], "the first block stays");
+    assert!(matches!(model.tool, Tool::Select));
+    // The next Undo is the ordinary one.
+    model.undo_or_redo(&mut doc, &kernel, true);
+    assert!(doc.bodies().is_empty());
+}
