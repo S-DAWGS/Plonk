@@ -388,6 +388,8 @@ The Inspector is split into groups: **Shape**, **Size & position**, **Print**, *
 
 Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one window with the settings that used to be scattered around: theme, panel opacity, touch mode, grid and snap, toolbar, geometry engine, print material and cost. Each row has a short explanation, its control and a Reset button. Type in the search box to filter, for example "dark" finds Theme and "sgd" finds the cost rows. Open settings folder shows the plain text files (toolbar.txt, theme.txt and others) that you can edit or share. Settings are still saved in the same files as before.
 
+Use Export workspace… to save the current settings files together as one text file with sections such as `[toolbar.txt]`. Import workspace… writes known sections back to the settings folder, skips and lists unknown sections, and saves a backup first. Restart Plonk after importing so every setting reloads. Reset everything to default backs up the saved settings and custom themes before removing them; restart Plonk to apply the defaults. Open settings folder reveals the folder in Finder.
+
 ## Make your own colour theme
 
 Open Settings (⌘,), find Theme in the Look group and click Edit Theme… (or press ⌘K and type "edit theme"). Change Background, Panel, Text, Accent, Selection, Grid, Viewport background, Warning, Error or the model face colours with the colour pickers; the app updates as you go. A small orange warning appears if the text is hard to read on the panel or background (contrast below 4.5:1). Type a name and click Save as… to keep it.

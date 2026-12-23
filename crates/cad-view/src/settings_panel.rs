@@ -223,6 +223,34 @@ impl Window {
                     }
                     ui.weak(settings_folder().display().to_string());
                 });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Export workspace…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_file_name("plonk-workspace.txt").add_filter("Text file", &["txt"]).save_file() {
+                            self.message = crate::workspace_file::export(&settings_folder()).and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string())).err().map(|e| format!("Workspace export failed: {e}"));
+                            if self.message.is_none() { self.message = Some("Workspace exported. Settings that reload at launch need a restart after import.".into()); }
+                        }
+                    }
+                    if ui.button("Import workspace…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Text file", &["txt"]).pick_file() {
+                            self.message = match std::fs::read_to_string(path) {
+                                Err(e) => Some(format!("Workspace import failed: {e}")),
+                                Ok(text) => match crate::workspace_file::import(&settings_folder(), &text) {
+                                    Err(e) => Some(format!("Workspace import failed: {e}")),
+                                    Ok((unknown, backup)) => {
+                                        let skipped = if unknown.is_empty() { String::new() } else { format!(" Skipped unknown sections: {}.", unknown.join(", ")) };
+                                        Some(format!("Workspace imported. Backup: {}. Restart Plonk to apply all settings.{skipped}", backup.display()))
+                                    }
+                                },
+                            };
+                        }
+                    }
+                    if ui.button("Reset everything to default").clicked() {
+                        match crate::workspace_file::reset(&settings_folder()) {
+                            Ok(path) => self.message = Some(format!("Settings reset. Backup: {}. Restart Plonk to apply defaults.", path.display())),
+                            Err(e) => self.message = Some(format!("Couldn't reset settings: {e}")),
+                        }
+                    }
+                });
                 if let Some(m) = &self.message {
                     ui.colored_label(egui::Color32::LIGHT_RED, m);
                 }
