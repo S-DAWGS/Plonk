@@ -317,6 +317,7 @@ const COMMANDS: &[Command] = &[
     command(Request(File::Undo), "Undo", "Z", "history"),
     command(Request(File::Redo), "Redo", "Y", "history"),
     command(Request(File::Open), "Open…", "⌘O", "load file scene"),
+    command(Request(File::NewFromTemplate), "New From Template…", "", "starter model template new example begin"),
     command(Request(File::Save), "Save", "⌘S", "file scene"),
     command(Request(File::SaveAs), "Save As…", "⇧⌘S", "file scene"),
     command(
