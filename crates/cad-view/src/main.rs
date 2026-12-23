@@ -26,6 +26,8 @@ mod modeling;
 mod mold;
 mod render_studio;
 mod line_pass;
+#[cfg(unix)]
+mod live_control;
 mod sketch_solid;
 mod toolbox;
 mod constraints;
@@ -84,6 +86,13 @@ use winit::{
 
 /// Choices from the native Mac menu bar, delivered to the event loop.
 enum AppEvent {
+    #[cfg(unix)]
+    Control(
+        live_control::Request,
+        std::sync::mpsc::SyncSender<serde_json::Value>,
+        std::time::Instant,
+        live_control::Permit,
+    ),
     /// A validated native menu command.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(MenuCommand),
@@ -233,6 +242,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let events = event_builder.build()?;
     let native_events = events.create_proxy();
+    #[cfg(unix)]
+    let mut live_control = match live_control::start(native_events.clone()) {
+        Ok(control) => control,
+        Err(error) => {
+            eprintln!("Plonk live control could not start: {error}");
+            None
+        }
+    };
     #[cfg(target_os = "macos")]
     let finder_setup_error = mac_menu::install_open_documents(native_events.clone()).err();
     #[cfg(target_os = "macos")]
@@ -366,6 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Closing the window, ⌘Q and Quit from the Dock all end here: keep
         // unsaved work (saved to its file, or a backup when untitled).
         if let Event::LoopExiting = event {
+            #[cfg(unix)]
+            drop(live_control.take());
             if !smoke {
                 if !checked_close {
                     let board = electronics.pcb_recovery_contents();
@@ -403,6 +422,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
                 let _ = diagnostics.flush_for(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        #[cfg(unix)]
+        if let Event::UserEvent(AppEvent::Control(request, reply, deadline, _permit)) = event {
+            if std::time::Instant::now() < deadline {
+                if request.edits_document() && (!recovery.is_empty() || electronics.tab.is_some()) {
+                    let _ = reply.try_send(request.reject("finish recovery or leave Electronics before editing"));
+                    return;
+                }
+                let (response, changed) = live_control::apply(request, &mut doc);
+                if changed {
+                    modeling.cancel();
+                    inspector.reset(&doc);
+                    reload_study = true;
+                    window.request_redraw();
+                }
+                let _ = reply.try_send(response);
             }
             return;
         }
