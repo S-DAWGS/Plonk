@@ -7,6 +7,7 @@ use std::{
 };
 use winit::event_loop::EventLoopProxy;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand {
     ExportDxf,
     ExportSketchSvg,

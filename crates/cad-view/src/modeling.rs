@@ -570,6 +570,7 @@ pub enum Request {
     /// Keep the scene as a named version (⌥⌘S).
     SaveVersion,
     Open,
+    ClearRecentFiles,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     NewFromTemplate,
     Save,

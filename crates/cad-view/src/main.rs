@@ -2184,6 +2184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             message
                         }
+                        Request::ClearRecentFiles => files.clear_recent(),
                         Request::NewFromTemplate => {
                             gallery.open();
                             None

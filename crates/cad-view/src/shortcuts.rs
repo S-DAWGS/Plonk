@@ -624,6 +624,17 @@ mod tests {
     }
 
     #[test]
+    fn every_palette_command_accepts_a_user_shortcut() {
+        let mut map = Map::default();
+        for info in commands::all() {
+            let key = Combo::new("F", true, true, true);
+            map.assign_replace(info.title, key.clone());
+            assert_eq!(map.effective(info.title), Some(key), "{}", info.title);
+            assert_eq!(Map::find(info.title).map(|found| found.action), Some(info.action));
+        }
+    }
+
+    #[test]
     fn recording_asks_before_taking_a_key() {
         let mut panel = Panel::default();
         panel.record("Line", combo("E"));

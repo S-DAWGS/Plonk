@@ -102,7 +102,7 @@ File has two submenus. **File > Import** holds STEP, STL, Scan, DXF, XY CSV, SVG
 
 One name everywhere: a tool has the same name on the toolbar, in ⌘K and in the menus (Title Case, British spelling). The old name still finds it in ⌘K. For example, **Block** is the solid you pull up from a rectangle on the ground (search "rectangle"), **Sketch Rectangle** draws the flat outline, **Pull** was Pull face, **Round Corner** was Round sketch corner, **Split** was Split body by plane, **Simulate** was Simulation preview, **Mold** was Make a mold, and **Text** was Add text. **Fit Test** is now **Fit Check** and **Enclosure tools** is now **Enclosure Tools**.
 
-Every menu item is also in the command palette (press Cmd+K): themes, Layers and Inspector, each workspace (including 3D Print, also under View > 3D Print), Roadmap, geometry engine and Import Scan. Only Quit and the palette itself are left out.
+Native menu commands are also searchable with ⌘K, including themes, panels, workspaces, Roadmap, geometry engine and Scan import. Use ⌘K for **New from Template…**, print texture settings and print tools; Surface Texture is grouped under **File → Export**. Quit and the command palette itself are not palette commands.
 
 ### Your own keyboard shortcuts
 
