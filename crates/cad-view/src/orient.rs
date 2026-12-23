@@ -65,7 +65,9 @@ pub fn measure(tris: &[Tri]) -> (f64, f64, f64, f64) {
             continue;
         }
         let z = (t[0][2] + t[1][2] + t[2][2]) / 3.;
-        if z - low < 0.3 {
+        // Match the layer preview: only exempt a downward facet when
+        // every corner is within the 0.3 mm bed-contact allowance.
+        if t.iter().all(|p| p[2] <= low + 0.3) {
             if n.z < -0.999 {
                 contact += area;
             }
@@ -147,9 +149,9 @@ pub fn choices(tris: &[Tri], pivot: Point, mode: Supports) -> Vec<Choice> {
             let mut notes = Vec::new();
             let mut score = support_mm3 * 0.05 + height * 0.3;
             if overhang_mm2 < 1. {
-                notes.push("no supports".to_owned());
+                notes.push("no significant steep overhangs detected".to_owned());
             } else {
-                notes.push(format!("{} needs support", crate::units::mm2(overhang_mm2)));
+                notes.push(format!("{} steep overhang (may need support)", crate::units::mm2(overhang_mm2)));
             }
             if contact_mm2 < 20. {
                 score += 40.;
@@ -185,9 +187,18 @@ pub fn choices(tris: &[Tri], pivot: Point, mode: Supports) -> Vec<Choice> {
         })
         .collect();
     out.sort_by(|a, b| {
-        a.support_mm3
-            .total_cmp(&b.support_mm3)
-            .then_with(|| a.score.total_cmp(&b.score))
+        // With supports OFF, the sliced support estimate is zero for every
+        // candidate, irrespective of the geometry. Prefer orientations with
+        // negligible steep overhangs and otherwise minimize their area before
+        // comparing print height and contact. This is a geometry heuristic,
+        // not a guarantee that a bridge or overhang will print unsupported.
+        let primary = if mode == Supports::Off {
+            let risk = |c: &Choice| if c.overhang_mm2 < 1. { 0. } else { c.overhang_mm2 };
+            risk(a).total_cmp(&risk(b))
+        } else {
+            a.support_mm3.total_cmp(&b.support_mm3)
+        };
+        primary.then_with(|| a.score.total_cmp(&b.score))
     });
     out
 }
@@ -208,8 +219,7 @@ pub fn pillars(tris: &[Tri], limit: usize) -> Vec<[[f64; 3]; 2]> {
     let mut out = Vec::new();
     for t in tris {
         let (n, area) = area_normal(t);
-        let z = (t[0][2] + t[1][2] + t[2][2]) / 3.;
-        if n.z >= -OVERHANG || z - low < 0.3 {
+        if n.z >= -OVERHANG || t.iter().all(|p| p[2] <= low + 0.3) {
             continue;
         }
         // Big triangles get a pillar at each corner too.
@@ -283,6 +293,54 @@ mod tests {
         assert!((as_is.overhang_mm2 - 320.).abs() < 1., "{as_is:?}");
         assert!(as_is.support_mm3 > 0.);
         assert!(!pillars(&tris, 100).is_empty());
+    }
+
+    #[test]
+    fn bed_contact_does_not_exempt_a_steep_facet_rising_off_the_bed() {
+        let bed = [[0., 0., 0.], [0., 2., 0.], [2., 0., 0.]];
+        let (overhang, _, contact, _) = measure(&[bed]);
+        assert_eq!(overhang, 0.);
+        assert_eq!(contact, 2.);
+        // The far corner is raised, but the centroid is only 0.2 mm
+        // above the bed. Counting it by centroid alone hides its overhang.
+        let slope = [[0., 0., 0.], [0., 2., 0.], [2., 0., 0.6]];
+        let (overhang, _, contact, _) = measure(&[slope]);
+        assert!(overhang > 2.);
+        assert_eq!(contact, 0.);
+        assert!(pillars(&[bed], 100).is_empty());
+        assert!(!pillars(&[slope], 100).is_empty());
+    }
+
+    #[test]
+    fn supports_off_prioritizes_low_overhang_before_print_height() {
+        // A long T: standing up and flipped are equally short, and both
+        // have ample bed contact. The old support-off ranking broke the tie
+        // in favour of the unsupported arms because both support volumes
+        // are zero.
+        let kernel = crate::test_engine::kernel();
+        let pts = [
+            [0., 0.], [40., 0.], [40., 8.], [24., 8.],
+            [24., 30.], [16., 30.], [16., 8.], [0., 8.],
+        ];
+        let p3 = |p: [f64; 2]| [p[0], 0., 30. - p[1]];
+        let profile = Profile {
+            curves: (0..8).map(|i| Curve::Line {
+                a: p3(pts[i]), b: p3(pts[(i + 1) % 8]),
+            }).collect(),
+            normal: [0., 1., 0.],
+        };
+        let body = Body::extrude_profile(profile, 60.).unwrap();
+        let tris = body_triangles(&kernel, &body);
+        let choices = choices(&tris, [20., 30., 15.], Supports::Off);
+        let upright = choices.iter().find(|c| c.name == "As it is").unwrap();
+        assert!(upright.overhang_mm2 > 1000.);
+        assert!(choices.iter().all(|c| c.support_mm3 == 0.));
+        assert_eq!(choices[0].name, "Upside down", "{choices:#?}");
+        assert!(choices[0].overhang_mm2 < 1.);
+        assert!((upright.height - choices[0].height).abs() < 0.01);
+        assert!((upright.score - choices[0].score).abs() < 0.01,
+            "previous ranking compared only these identical scores");
+        assert!(choices[0].notes.iter().any(|n| n.contains("detected")));
     }
 
     #[test]

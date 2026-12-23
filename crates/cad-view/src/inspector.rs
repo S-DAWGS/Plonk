@@ -421,16 +421,13 @@ impl Inspector {
             ui.strong("Overall size (mm)");
             match kernel.evaluate(body).as_ref() {
                 Ok(solid) => {
-                    let low = solid.facts.lower;
-                    let high = solid.facts.upper;
-                    egui::Grid::new("overall").show(ui, |ui| {
-                        for (i, name) in ["Width", "Depth", "Height"].into_iter().enumerate() {
-                            ui.label(name);
-                            ui.label(format!("{:.3}", (high[i] - low[i]).max(0.)));
-                            ui.end_row();
-                        }
-                    });
+                    overall_dimensions(ui, &solid.facts);
                     ui.weak("Shaped by its outline or other steps, so it isn't resized here.");
+                    if let Some(lines) = crate::shape_tools::committed_pipe_sizing(body, solid) {
+                        ui.collapsing("Pipe route sizing", |ui| {
+                            crate::shape_tools::draw_pipe_sizing(ui, &lines);
+                        });
+                    }
                 }
                 Err(e) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
@@ -438,7 +435,11 @@ impl Inspector {
             }
             return;
         }
-        ui.strong("Size (mm)");
+        // These editable fields describe the recipe's base block, not material
+        // added or reshaped by later features. Show committed evaluated bounds
+        // separately so a boss extending beyond the block is not overlooked.
+        let featured_block = !body.features().is_empty();
+        ui.strong(if featured_block { "Base size (mm)" } else { "Size (mm)" });
         egui::Grid::new("dimensions").show(ui, |ui| {
             for (name, value) in ["Width", "Depth", "Height"]
                 .into_iter()
@@ -473,6 +474,27 @@ impl Inspector {
                 });
             }
         });
+        // Re-read the index: Apply may have replaced the body.
+        if featured_block {
+            if let Some(index) = self.index(doc) {
+                let shape = kernel.evaluate(&doc.bodies()[index]);
+                ui.separator();
+                match shape.as_ref() {
+                    Ok(solid) if solid.facts.valid => {
+                        ui.strong("Committed overall size (mm)");
+                        overall_dimensions(ui, &solid.facts);
+                    }
+                    Ok(_) => {
+                        ui.strong("Committed overall size (mm)");
+                        ui.colored_label(egui::Color32::LIGHT_RED, "Overall size unavailable: invalid solid.");
+                    }
+                    Err(e) => {
+                        ui.label("Committed overall size unavailable");
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                }
+            }
+        }
     }
 
     fn metrics(
@@ -532,6 +554,23 @@ pub(crate) fn balance_point(facts: &cad_plop::Facts) -> Option<Point> {
     .then_some(point)
 }
 
+/// The evaluated bounds must be finite and ordered; never substitute recipe sizes
+/// or silently clamp an invalid bound to zero.
+fn overall_dimensions(ui: &mut egui::Ui, facts: &crate::engine_setting::ShapeFacts) {
+    let dimensions: [f64; 3] = std::array::from_fn(|i| facts.upper[i] - facts.lower[i]);
+    if dimensions.iter().any(|d| !d.is_finite() || *d < 0.) {
+        ui.colored_label(egui::Color32::LIGHT_RED, "Overall size unavailable: invalid bounds.");
+        return;
+    }
+    egui::Grid::new("overall").show(ui, |ui| {
+        for (name, dimension) in ["Width", "Depth", "Height"].into_iter().zip(dimensions) {
+            ui.label(name);
+            ui.label(format!("{dimension:.3}"));
+            ui.end_row();
+        }
+    });
+}
+
 /// Inspector measurements come from the committed body's cached Open CASCADE solid.
 pub fn solid_summary(body: &Body, kernel: &dyn Plop) -> Vec<String> {
     if let Body::ImportedMesh { facets, .. } = body {
@@ -572,6 +611,7 @@ pub fn solid_summary(body: &Body, kernel: &dyn Plop) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_setting::Kernel;
 
     #[test]
     fn a_face_with_another_selected_body_is_not_a_single_face() {
@@ -678,6 +718,203 @@ mod tests {
         assert!(!doc.undo());
         doc.resize(original_id.unwrap(), [6., 32., 35.]).unwrap();
         assert!(!doc.redo());
+    }
+
+    fn drawn_labels(editor: &mut Inspector, doc: &mut Document, kernel: &Kernel) -> Vec<String> {
+        fn labels(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 1000.))),
+            ..Default::default()
+        };
+        // Grid performs a sizing pass on the first frame; inspect the settled paint.
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, kernel));
+        });
+        let output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, kernel));
+        });
+        let mut result = Vec::new();
+        for clipped in &output.shapes {
+            labels(&clipped.shape, &mut result);
+        }
+        result
+    }
+
+    #[test]
+    fn saved_round_pipe_has_route_sizing_in_inspector() {
+        use cad_model::{Curve, Motion};
+        let path = vec![
+            Curve::Line { a: [0.,0.,0.], b: [2.,0.,0.] },
+            Curve::Arc { centre: [2.,5.,0.], normal: [0.,0.,1.], start: [2.,0.,0.], end: [7.,5.,0.] },
+            Curve::Line { a: [7.,5.,0.], b: [7.,7.,0.] },
+        ];
+        let pipe = Body::round_sweep(path, 8., 1.).unwrap();
+        let moved = pipe.moved(&Motion::rotation(2, 90., [0.; 3])).unwrap()
+            .moved(&Motion::translation([20., 30., 5.])).unwrap();
+        let direct = Body::round_sweep(vec![Curve::Line { a: [5.,5.,10.], b: [35.,5.,15.] }], 8., 1.).unwrap();
+        let solid = Body::round_sweep(vec![Curve::Line { a: [5.,5.,10.], b: [35.,5.,15.] }], 8., 0.).unwrap();
+        let spline = Body::round_sweep(vec![Curve::Bezier {
+            a: [0.,0.,0.], c1: [10.,0.,0.], c2: [20.,5.,0.], b: [30.,5.,0.],
+        }], 2., 0.25).unwrap();
+        let doc = Document::from_bodies(vec![pipe, moved, direct, solid, spline]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let mut reopened = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(reopened.bodies(), doc.bodies());
+        let before = reopened.bodies().to_vec();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut editor = Inspector::default();
+            for (index, expected_length, inside) in [
+                (0, "Centreline length: 11.854 mm", "Inside diameter: 6.000 mm"),
+                (1, "Centreline length: 11.854 mm", "Inside diameter: 6.000 mm"),
+                (2, "Centreline length: 30.414 mm", "Inside diameter: 6.000 mm"),
+                (3, "Centreline length: 30.414 mm", "Inside diameter: none (solid)"),
+                (4, "Centreline length: exact length unavailable for this path", "Inside diameter: 1.500 mm"),
+            ] {
+                let evaluated = kernel.evaluate(&reopened.bodies()[index]);
+                let actual = evaluated.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && actual.mesh.manifold);
+                let report = crate::shape_tools::committed_pipe_sizing(&reopened.bodies()[index], actual).unwrap();
+                assert_eq!(report[0], expected_length);
+                assert_eq!(report[2], inside);
+                assert!(report.contains(&format!("Solid volume: {:.3} mm³", actual.facts.volume)));
+                editor.select_body(&reopened, reopened.id_at(index).unwrap());
+                let labels = drawn_labels(&mut editor, &mut reopened, &kernel);
+                assert!(labels.iter().any(|s| s == "Pipe route sizing"), "{engine:?} {index}: {labels:?}");
+            }
+            // Show and explicitly copy the rounded, rigidly moved, reopened
+            // pipe using actual egui controls, without editing its recipe.
+            editor.select_body(&reopened, reopened.id_at(1).unwrap());
+            let ctx = egui::Context::default();
+            let frame = |editor: &mut Inspector, doc: &mut Document, events: Vec<egui::Event>| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 1000.))),
+                    events, ..Default::default()
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| editor.draw_body(ui, doc, &kernel)); })
+            };
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            let click = |editor: &mut Inspector, doc: &mut Document, label: &str| {
+                let out = frame(editor, doc, vec![]);
+                assert!(out.platform_output.copied_text.is_empty());
+                let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("Missing {label}"));
+                let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(editor, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+                frame(editor, doc, vec![press(false)])
+            };
+            frame(&mut editor, &mut reopened, vec![]);
+            click(&mut editor, &mut reopened, "Pipe route sizing");
+            // Let the collapsing header settle before the button click.
+            let mut out = frame(&mut editor, &mut reopened, vec![]);
+            for _ in 0..20 { out = frame(&mut editor, &mut reopened, vec![]); }
+            assert!(out.shapes.iter().any(|s| find(&s.shape, "Centreline length: 11.854 mm").is_some()));
+            let copied = click(&mut editor, &mut reopened, "Copy pipe sizing").platform_output.copied_text;
+            assert!(copied.contains("Centreline length: 11.854 mm"));
+            assert!(copied.contains("Inside diameter: 6.000 mm"));
+            assert!(copied.contains("cut allowance"));
+            assert_eq!(reopened.bodies(), before);
+            assert_eq!(reopened.history_depth(), 0);
+        }
+    }
+
+    #[test]
+    fn inspector_does_not_label_modified_or_ambiguous_sweeps_as_round_pipes() {
+        use cad_model::{BooleanOp, Curve, Profile, ProfileSolid};
+        let line = vec![Curve::Line { a: [0.,0.,0.], b: [30.,0.,0.] }];
+        let rod = Body::round_sweep(line.clone(), 8., 0.).unwrap();
+        let modified = rod.clone().with_feature(Feature::Boolean {
+            op: BooleanOp::Union,
+            body: Box::new(Body::extrude_rectangle([10.,-2.,2.], 5.,4.,5.).unwrap()),
+        }).unwrap();
+        let off_centre = Body::round_sweep(vec![Curve::Line { a: [0.,1.,0.], b: [30.,1.,0.] }], 2., 0.).unwrap();
+        let ambiguous = rod.with_feature(Feature::Boolean { op: BooleanOp::Subtract, body: Box::new(off_centre) }).unwrap();
+        let corners = [[0.,-2.,-2.], [0.,2.,-2.], [0.,2.,2.], [0.,-2.,2.]];
+        let unrelated = Body::from_profile_solid(ProfileSolid::Sweep {
+            profile: Profile {
+                normal: [1.,0.,0.],
+                curves: (0..4).map(|i| Curve::Line { a: corners[i], b: corners[(i+1)%4] }).collect(),
+            },
+            path: line,
+        }).unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![modified.clone(), ambiguous.clone(), unrelated.clone()]);
+            let mut editor = Inspector::default();
+            for index in 0..3 {
+                let actual = kernel.evaluate(&doc.bodies()[index]);
+                let actual = actual.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && actual.mesh.manifold, "{engine:?} {index}");
+                assert!(crate::shape_tools::committed_pipe_sizing(&doc.bodies()[index], actual).is_none());
+                editor.select_body(&doc, doc.id_at(index).unwrap());
+                assert!(drawn_labels(&mut editor, &mut doc, &kernel).iter().all(|s| s != "Pipe route sizing"));
+            }
+            assert_eq!(doc.history_depth(), 0);
+        }
+    }
+
+    #[test]
+    fn inspector_distinguishes_committed_overall_size_from_editable_base_size() {
+        use cad_model::{Curve, Profile};
+        let points = [[40., 0., 0.], [40., 30., 0.], [40., 30., 20.], [40., 0., 20.]];
+        let extended = Body::new([0.; 3], [40., 30., 20.]).unwrap().drawn()
+            .with_feature(Feature::Extrude {
+                profile: Profile {
+                    normal: [1., 0., 0.],
+                    curves: (0..4).map(|i| Curve::Line { a: points[i], b: points[(i + 1) % 4] }).collect(),
+                },
+                distance: 100.,
+            }).unwrap();
+        let block = Body::new([0.; 3], [40., 30., 20.]).unwrap();
+        let drilled = block.clone().drill_through([0.5, 0.5], 2.).unwrap();
+        let z = [0., 0., 1.];
+        let invalid = block.clone().drawn().with_feature(Feature::Extrude {
+            profile: Profile { normal: z, curves: vec![Curve::Circle {
+                centre: [60., 60., 20.], normal: z, radius: 2.,
+            }] }, distance: 5.,
+        }).unwrap();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let evaluation = kernel.evaluate(&extended);
+            assert!((evaluation.as_ref().as_ref().unwrap().facts.upper[0] - 140.).abs() < 1e-6);
+            let mut doc = Document::from_bodies(vec![extended.clone(), block.clone(), drilled.clone(), invalid.clone()]);
+            let mut editor = Inspector::default();
+            editor.select_body(&doc, doc.id_at(0).unwrap());
+            assert_eq!(editor.fields, ["40", "30", "20"]);
+            // A draft base width must not silently change the displayed committed size.
+            editor.fields[0] = "50".into();
+            let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+            assert!(labels.contains(&"Base size (mm)".to_string()), "{labels:?}");
+            assert!(labels.contains(&"Committed overall size (mm)".to_string()), "{labels:?}");
+            assert!(labels.contains(&"140.000".to_string()), "{labels:?}");
+            assert!(std::rc::Rc::ptr_eq(&evaluation, &kernel.evaluate(&extended)));
+            for i in [1, 2] {
+                editor.select_body(&doc, doc.id_at(i).unwrap());
+                let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+                assert!(labels.contains(&"Size (mm)".to_string()));
+                assert!(!labels.contains(&"Base size (mm)".to_string()));
+                assert!(!labels.contains(&"Committed overall size (mm)".to_string()));
+            }
+            assert!(kernel.evaluate(&invalid).is_err());
+            editor.select_body(&doc, doc.id_at(3).unwrap());
+            let labels = drawn_labels(&mut editor, &mut doc, &kernel);
+            assert!(labels.contains(&"Committed overall size unavailable".to_string()), "{labels:?}");
+            assert!(!labels.contains(&"40.000".to_string()));
+            assert_eq!(doc.bodies(), &[extended.clone(), block.clone(), drilled.clone(), invalid.clone()]);
+            assert_eq!(doc.history_depth(), 0);
+        }
     }
 
     #[test]

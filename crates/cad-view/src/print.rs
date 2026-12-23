@@ -1,4 +1,5 @@
 //! Send the current selection to the installed slicer or export a local print file.
+use crate::engine_setting::Kernel;
 use crate::diagnostics::{Diagnostics, Event, Operation, Outcome};
 use crate::print_preview::{duration, grams, Kind, Toolpath};
 use crate::print_profile::PrintProfile;
@@ -22,6 +23,52 @@ const CURA: &str = "/Applications/UltiMaker Cura.app";
 const PROFILE: &str = "Creality Ender-3 / Ender-3 v2";
 const END_CODE: &str =
     "G91\nG1 E-2 F2700\nG1 Z5 F600\nG90\nG1 X0 Y200 F3000\nM106 S0\nM104 S0\nM140 S0\nM84";
+
+/// External slicers receive geometry only; the user's own printer and
+/// filament presets remain in that slicer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalSlicer {
+    Anycubic,
+    Orca,
+}
+
+impl ExternalSlicer {
+    const ALL: [Self; 2] = [Self::Anycubic, Self::Orca];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Anycubic => "Anycubic Slicer Next",
+            Self::Orca => "OrcaSlicer",
+        }
+    }
+
+    fn bundle(self) -> &'static str {
+        match self {
+            Self::Anycubic => "AnycubicSlicerNext.app",
+            Self::Orca => "OrcaSlicer.app",
+        }
+    }
+
+    fn find_in(self, roots: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
+        roots.into_iter().map(|root| root.join(self.bundle()))
+            .find(|app| app.join("Contents/Info.plist").is_file())
+            .ok_or_else(|| format!("Install {} in Applications and try again.", self.label()))
+    }
+
+    fn app(self) -> Result<PathBuf, String> {
+        if !cfg!(target_os = "macos") {
+            return Err("Opening an external slicer is supported on macOS.".into());
+        }
+        let user = std::env::var_os("HOME").map(PathBuf::from).map(|home| home.join("Applications"));
+        self.find_in(std::iter::once(PathBuf::from("/Applications")).chain(user))
+    }
+}
+
+fn external_open_command(app: &Path, file: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-a").arg(app).arg(file);
+    cmd
+}
 
 /// The 3D Print workspace's steps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +163,8 @@ pub enum Bed {
     /// The tested Creality Ender-3 / Ender-3 v2: the only one Plonk makes G-code for.
     #[default]
     Ender3,
+    /// Nominal Anycubic Kobra S1 build volume; external slicing only.
+    KobraS1,
     /// Any FDM printer: shown and checked here, sliced elsewhere (3MF, STL, Cura).
     Custom { width: f64, depth: f64, height: f64 },
 }
@@ -126,6 +175,7 @@ impl Bed {
     pub fn plate(self) -> [f64; 2] {
         match self {
             Bed::Ender3 => BED_MM,
+            Bed::KobraS1 => [250., 250.],
             Bed::Custom { width, depth, .. } => [width, depth],
         }
     }
@@ -133,6 +183,7 @@ impl Bed {
     pub fn envelope(self) -> [f64; 3] {
         match self {
             Bed::Ender3 => ENDER3_ENVELOPE,
+            Bed::KobraS1 => [250.; 3],
             Bed::Custom { width, depth, height } => [width, depth, height],
         }
     }
@@ -211,9 +262,9 @@ impl BedSettings {
     }
 }
 
-/// How the parts are tilted for printing: degrees about X, then about Y,
-/// turning about their middle. Only for printing: the model isn't changed.
-pub type Tilt = [f64; 2];
+/// Print orientation in degrees about X, then Y, then Z (on the plate),
+/// turning about their common middle. The model isn't changed.
+pub type Tilt = [f64; 3];
 
 /// The parts as they'll print: `bodies` turned by `tilt` about the middle of
 /// them all. Returns the originals when there's no tilt.
@@ -225,17 +276,21 @@ pub fn tilted(bodies: &[Body], tilt: Tilt) -> Result<Vec<Body>, String> {
     bodies.iter().map(|b| b.moved(&motion).map_err(str::to_owned)).collect()
 }
 
-/// The turn a print tilt makes, about the middle of the parts.
-fn tilt_motion(bodies: &[Body], tilt: Tilt) -> Option<cad_model::Motion> {
+/// The turn a print tilt makes, about the middle of the parts. The same
+/// pivot is used by export and the viewport, even if some of the printed
+/// parts have been replaced by their toolpath preview.
+fn tilt_motion<'a>(bodies: impl IntoIterator<Item = &'a Body>, tilt: Tilt) -> Option<cad_model::Motion> {
     if tilt.iter().all(|t| t.abs() < 1e-9) {
         return None;
     }
     let (low, high) = span(bodies)?;
     let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
-    Some(cad_model::Motion::rotation(0, tilt[0], pivot).then(&cad_model::Motion::rotation(1, tilt[1], pivot)))
+    Some(cad_model::Motion::rotation(0, tilt[0], pivot)
+        .then(&cad_model::Motion::rotation(1, tilt[1], pivot))
+        .then(&cad_model::Motion::rotation(2, tilt[2], pivot)))
 }
 
-fn span(bodies: &[Body]) -> Option<([f64; 3], [f64; 3])> {
+fn span<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> Option<([f64; 3], [f64; 3])> {
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for b in bodies {
         let (l, h) = b.bounds();
@@ -263,17 +318,50 @@ pub fn fit(bodies: &[Body], kernel: &OcctKernel, bed: Bed) -> ([f64; 3], Vec<&'s
     (size, over)
 }
 
-/// The real solids' extent, not the recipe box (a turned body's box is loose).
-fn solid_bounds(bodies: &[Body], kernel: &OcctKernel) -> Option<([f64; 3], [f64; 3])> {
+type PrintBounds = ([f64; 3], [f64; 3]);
+
+/// Actual print mesh bounds (even an open mesh may have a size), plus
+/// checked solid volume only for valid closed geometry. Reuse the same
+/// evaluated result: never measure the viewport's fallback box.
+fn print_part_facts(body: &Body, kernel: &Kernel) -> (Option<PrintBounds>, Option<f64>) {
+    let evaluated = kernel.evaluate(body);
+    let Ok(actual) = evaluated.as_ref() else { return (None, None); };
+    let mesh = &actual.mesh.mesh;
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty() {
+        return (None, None);
+    }
     let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for b in bodies {
-        let (l, h) = crate::mold::bounds(kernel, b).ok()?;
+    for p in &mesh.vertices {
+        if !p.iter().all(|v| v.is_finite()) {
+            return (None, None);
+        }
+        for k in 0..3 {
+            low[k] = low[k].min(p[k]);
+            high[k] = high[k].max(p[k]);
+        }
+    }
+    let volume = (actual.facts.valid
+        && actual.facts.volume.is_finite() && actual.facts.volume > 0.
+        && actual.mesh.checked_print_triangles().is_some_and(|t| !t.is_empty() && t.iter().flatten().all(|&i| i < mesh.vertices.len())))
+        .then_some(actual.facts.volume);
+    (Some((low, high)), volume)
+}
+
+fn combined_bounds(parts: &[Option<PrintBounds>]) -> Option<PrintBounds> {
+    let (mut low, mut high) = (*parts.first()?)?;
+    for part in &parts[1..] {
+        let (l, h) = (*part)?;
         for k in 0..3 {
             low[k] = low[k].min(l[k]);
             high[k] = high[k].max(h[k]);
         }
     }
-    low[0].is_finite().then_some((low, high))
+    Some((low, high))
+}
+
+#[cfg(test)]
+fn solid_bounds(bodies: &[Body], kernel: &Kernel) -> Option<PrintBounds> {
+    combined_bounds(&bodies.iter().map(|body| print_part_facts(body, kernel).0).collect::<Vec<_>>())
 }
 
 /// Check a calculated extent against the printer bed.
@@ -406,15 +494,159 @@ struct PrintPrep {
     parts: Vec<(BodyId, Body)>,
     tilt: Tilt,
     set: Document,
-    /// The set's extent, for the bed. Worked out when first needed.
-    bounds: Option<Option<([f64; 3], [f64; 3])>>,
+    /// The exact print mesh's individual and combined extents, cached together.
+    layout: Option<LayoutBounds>,
+}
+
+struct LayoutBounds {
+    engine: cad_plop::Engine,
+    tolerance: crate::engine_setting::Tolerance,
+    parts: Vec<Option<PrintBounds>>,
+    volumes_mm3: Vec<Option<f64>>,
+    combined: Option<PrintBounds>,
+}
+
+#[derive(Debug)]
+struct PartLayout {
+    id: BodyId,
+    size: Option<[f64; 3]>,
+    over: Vec<&'static str>,
+    /// Gap above the lowest mesh point of this layout, when all bounds are known.
+    raised: Option<f64>,
+    volume_mm3: Option<f64>,
+}
+
+/// CSV names can contain punctuation and user-supplied spreadsheet expressions.
+fn csv_part_name(name: &str) -> String {
+    let formula = name.trim_start().starts_with(['=', '+', '-', '@'])
+        || name.starts_with(['\t', '\r', '\n']);
+    let prefix = if formula { "'" } else { "" };
+    format!("\"{prefix}{}\"", name.replace('"', "\"\""))
+}
+
+fn size_fit_status(size_known: bool, axes: &[&str]) -> String {
+    if !size_known {
+        "unknown".into()
+    } else if axes.is_empty() {
+        "fits by size".into()
+    } else {
+        format!("too big in {}", axes.join(" and "))
+    }
+}
+
+/// Imported facets and STEP text are immutable shared data. A matching
+/// pointer plus the placement/recipe is sufficient; a different source is a
+/// cache miss even if its bounds happen to match. Don't scan the whole mesh
+/// on every frame just to decide if the already turned part can be reused.
+fn same_print_recipe(a: &Body, b: &Body) -> bool {
+    match (a, b) {
+        (Body::ImportedMesh { block: ab, facets: af, placement: ap },
+         Body::ImportedMesh { block: bb, facets: bf, placement: bp }) =>
+            ab == bb && ap == bp && Arc::ptr_eq(af, bf),
+        (Body::Imported { block: ab, step: af, placement: ap, features: ar },
+         Body::Imported { block: bb, step: bf, placement: bp, features: br }) =>
+            ab == bb && ap == bp && ar == br && Arc::ptr_eq(af, bf),
+        _ => a == b,
+    }
+}
+
+fn same_print_parts(parts: &[(BodyId, Body)], doc: &Document, selected: &[BodyId]) -> bool {
+    let mut current = print_parts(doc, selected);
+    parts.iter().all(|(id, body)| {
+        current.next().is_some_and(|(now_id, now)| *id == now_id && same_print_recipe(body, now))
+    }) && current.next().is_none()
+}
+
+/// A plate-angle search message belongs only to the exact print setup
+/// which was checked. Geometry/selection/bed/angle/engine edits expire it.
+struct ZFitNotice {
+    parts: Vec<(BodyId, Body)>,
+    tilt: Tilt,
+    bed: Bed,
+    engine: cad_plop::Engine,
+    tolerance: crate::engine_setting::Tolerance,
+    message: String,
+    error: bool,
+}
+
+impl ZFitNotice {
+    fn matches(&self, panel: &Panel, doc: &Document, kernel: &Kernel, selected: &[BodyId]) -> bool {
+        self.tilt == panel.active_tilt() && self.bed == panel.bed
+            && self.engine == kernel.engine() && self.tolerance == kernel.tolerance()
+            && same_print_parts(&self.parts, doc, selected)
+    }
 }
 
 impl PrintPrep {
     fn matches(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> bool {
-        self.tilt == tilt
-            && self.parts.iter().map(|(id, body)| (*id, body)).eq(print_parts(doc, selected))
+        self.tilt == tilt && same_print_parts(&self.parts, doc, selected)
     }
+
+    fn layout_bounds(&mut self, kernel: &Kernel) -> &LayoutBounds {
+        if self.layout.as_ref().is_none_or(|layout| {
+            layout.engine != kernel.engine() || layout.tolerance != kernel.tolerance()
+        }) {
+            let (parts, volumes_mm3): (Vec<_>, Vec<_>) = self.set.bodies().iter().map(|body| print_part_facts(body, kernel)).unzip();
+            let combined = combined_bounds(&parts);
+            self.layout = Some(LayoutBounds { engine: kernel.engine(), tolerance: kernel.tolerance(), parts, volumes_mm3, combined });
+        }
+        self.layout.as_ref().unwrap()
+    }
+}
+
+/// The current model and print setup behind a six-way estimate. Body IDs
+/// survive geometry edits, and engine/tolerance changes can change meshes.
+struct OrientationInput {
+    id: BodyId,
+    body: Body,
+    engine: cad_plop::Engine,
+    tolerance: crate::engine_setting::Tolerance,
+    supports: crate::print_profile::Supports,
+    bed: Bed,
+    tilt: Tilt,
+    workspace: bool,
+}
+
+struct OrientationAnalysis {
+    input: OrientationInput,
+    result: Result<Vec<crate::orient::Choice>, String>,
+}
+
+impl OrientationInput {
+    fn matches(&self, id: BodyId, body: &Body, kernel: &Kernel, panel: &Panel) -> bool {
+        self.id == id && &self.body == body
+            && self.engine == kernel.engine() && self.tolerance == kernel.tolerance()
+            && self.supports == panel.profile.supports
+            && self.bed == panel.bed && self.tilt == panel.active_tilt()
+            && self.workspace == panel.workspace
+    }
+}
+
+/// Orientation scoring is a print estimate, not a viewport preview. Refuse
+/// build failures, open/non-manifold meshes and invalid geometry instead of
+/// evaluating the analytic stand-in that the viewport can show on errors.
+fn orientation_choices(
+    body: &Body, kernel: &Kernel, pivot: [f64; 3], supports: crate::print_profile::Supports,
+) -> Result<Vec<crate::orient::Choice>, String> {
+    let evaluated = kernel.evaluate(body);
+    let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+    if !actual.facts.valid || !actual.facts.volume.is_finite() || actual.facts.volume <= 0. {
+        return Err("A valid closed solid or printable closed mesh is required.".into());
+    }
+    let triangles = actual.mesh.checked_print_triangles().ok_or("A valid closed solid or printable closed mesh is required.")?;
+    let mesh = &actual.mesh.mesh;
+    if triangles.is_empty() || mesh.vertices.is_empty()
+        || !mesh.vertices.iter().flatten().all(|v| v.is_finite())
+        || !pivot.iter().all(|v| v.is_finite())
+        || triangles.iter().flatten().any(|&i| i >= mesh.vertices.len()) {
+        return Err("The evaluated geometry has no usable print mesh.".into());
+    }
+    let tris: Vec<crate::orient::Tri> = triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+    let choices = crate::orient::choices(&tris, pivot, supports);
+    if choices.iter().any(|choice| ![choice.overhang_mm2, choice.support_mm3, choice.height, choice.contact_mm2, choice.score].iter().all(|v| v.is_finite())) {
+        return Err("The orientation estimate is outside the usable numeric range.".into());
+    }
+    Ok(choices)
 }
 
 #[derive(Default)]
@@ -433,6 +665,7 @@ pub struct Panel {
     bed_name: String,
     bed_message: Option<String>,
     pub tilt: Tilt,
+    z_fit_notice: Option<ZFitNotice>,
     /// What the layer lines and bed were worked out for, to redo them when
     /// the tilt or the parts change.
     prep: Option<PrintPrep>,
@@ -444,6 +677,8 @@ pub struct Panel {
     last: Option<(PathBuf, f64)>,
     previews: Vec<Scratch>,
     job: Option<mpsc::Receiver<Result<(PathBuf, SliceStats), String>>>,
+    /// A direct export already authorized for a now-replaced scene.
+    job_previous_scene: bool,
     message: Option<String>,
     /// Layer lines and the toolpath preview.
     pub preview: crate::print_preview::Preview,
@@ -462,8 +697,15 @@ pub struct Panel {
     finish: crate::print_finish::FinishSettings,
     /// Number of copies in the batch estimate.
     copies: String,
+    /// Geometry-only mass/cost estimates for printers sliced elsewhere.
+    /// These session preferences never become a direct slicing preset.
+    external_density_g_cm3: Option<f64>,
+    external_spool_sgd: Option<f64>,
+    /// Opt-in comparison of the fully solid material, not sliced print mass.
+    show_solid_equivalent: bool,
     /// The ways up worked out for one body, best first.
-    orient: Option<(BodyId, Vec<crate::orient::Choice>)>,
+    orient: Option<OrientationAnalysis>,
+    orient_needs_refresh: bool,
     /// A turn the user chose, for the app to apply to the document.
     pub turn: Option<(BodyId, cad_model::Motion, String)>,
     /// "Make printer test kit" was pressed: the app adds it to the document.
@@ -497,15 +739,47 @@ impl Panel {
     }
 
 
+    /// Invalidate scene-owned print intents and calculations, not the user's
+    /// machine/material preferences or a direct export already writing its
+    /// original file. Dropping the preview job requests cancellation; keep
+    /// its worker handle so a second preview cannot start while it stops.
+    pub fn reset_scene(&mut self) {
+        self.turn = None;
+        self.make_kit = false;
+        self.request = None;
+        self.tilt = [0.; 3];
+        self.step = Step::Prepare;
+        self.confirmed = false;
+        self.prep = None;
+        self.orient = None;
+        self.z_fit_notice = None;
+        self.orient_needs_refresh = false;
+        self.preview_job = None;
+        self.preview_input = None;
+        self.preview_message = None;
+        let mut preview = crate::print_preview::Preview::default();
+        preview.layer_lines = self.preview.layer_lines;
+        preview.supports = self.preview.supports;
+        preview.hidden = std::mem::take(&mut self.preview.hidden);
+        self.preview = preview;
+        self.last = None;
+        self.message = None;
+        self.job_previous_scene = self.job.is_some();
+    }
+
     /// The tilt in use: only inside the 3D Print workspace.
     fn active_tilt(&self) -> Tilt {
-        if self.workspace { self.tilt } else { [0.; 2] }
+        if self.workspace { self.tilt } else { [0.; 3] }
     }
 
     /// The parts as they'll print (shown or selected ones, tilted in the
     /// workspace), as their own document so nothing touches the real one.
     pub fn print_set(&self, doc: &Document, selected: &[BodyId]) -> Result<Document, String> {
-        let mut set = Document::from_bodies(tilted(&bodies(doc, selected)?, self.active_tilt())?);
+        self.print_set_at(doc, selected, self.active_tilt())
+    }
+
+    fn print_set_at(&self, doc: &Document, selected: &[BodyId], tilt: Tilt) -> Result<Document, String> {
+        let mut set = Document::from_bodies(tilted(&bodies(doc, selected)?, tilt)?);
         let export_ids: Vec<_> = set.ids().collect();
         for (export_id, (source_id, _)) in export_ids.into_iter().zip(print_parts(doc, selected)) {
             let mut info = set.body_info(export_id);
@@ -515,6 +789,88 @@ impl Panel {
         }
         set.set_print_frame(tilt_motion(&bodies(doc, selected)?, self.active_tilt()));
         Ok(set)
+    }
+
+    /// Search a bounded set of Z angles only on explicit request. Sample
+    /// exact current mesh points (not bounding-box corners or CAD stand-ins),
+    /// then verify a prospective fit by rebuilding the actual print set.
+    /// Fit here is by size only; there is no packing or support check.
+    fn find_z_fit(&self, doc: &Document, selected: &[BodyId], kernel: &Kernel) -> Result<Option<f64>, String> {
+        const MAX_POINTS: usize = 500_000;
+        const MAX_VERIFY: usize = 3;
+        let tilt = self.active_tilt();
+        if !self.workspace || !tilt.iter().all(|v| v.is_finite()) || !self.bed.envelope().iter().all(|v| v.is_finite() && *v > 0.) {
+            return Err("Choose a valid print bed and orientation first.".into());
+        }
+        let (low, high) = span(print_bodies(doc, selected)).ok_or("Show or select a solid body first.")?;
+        let pivot: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
+        if !pivot.iter().all(|v| v.is_finite()) { return Err("Could not calculate the print group pivot.".into()); }
+        let set = self.print_set(doc, selected)?;
+        let mut points = Vec::new();
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for body in set.bodies() {
+            let evaluated = kernel.evaluate(body);
+            let actual = evaluated.as_ref().as_ref().map_err(Clone::clone)?;
+            let mesh = &actual.mesh.mesh;
+            if !actual.facts.valid || !actual.facts.volume.is_finite() || actual.facts.volume <= 0.
+                || mesh.vertices.is_empty()
+                || !actual.mesh.checked_print_triangles().is_some_and(|t| !t.is_empty() && t.iter().flatten().all(|&i| i < mesh.vertices.len())) {
+                return Err("Every selected body must be a valid closed solid or printable closed mesh.".into());
+            }
+            if points.len().saturating_add(mesh.vertices.len()) > MAX_POINTS {
+                return Err("Too many mesh points for the angle search (limit 500,000). Adjust Z manually.".into());
+            }
+            for p in &mesh.vertices {
+                if !p.iter().all(|v| v.is_finite()) { return Err("The print mesh has unusable coordinates.".into()); }
+                for i in 0..3 { low[i] = low[i].min(p[i]); high[i] = high[i].max(p[i]); }
+                let xy = [p[0] - pivot[0], p[1] - pivot[1]];
+                if !xy.iter().all(|v| v.is_finite()) { return Err("The print mesh is outside the usable coordinate range.".into()); }
+                points.push(xy);
+            }
+        }
+        if points.is_empty() { return Err("Show or select a solid body first.".into()); }
+        let (_, _, over) = fit_bounds(Some((low, high)), self.bed);
+        if over.is_empty() { return Ok(None); }
+        if over.contains(&"height") {
+            return Err("Too tall at this X/Y tilt. Turning on the plate cannot reduce height.".into());
+        }
+        // Footprints are symmetric after a half-turn. Sort the absolute
+        // 5° grid (including 0°) by change from the present angle and test
+        // each unique footprint once, at most 36 candidates.
+        let mut candidates: Vec<i32> = (-36..=36).collect();
+        candidates.sort_by(|a, b| ((*a as f64 * 5. - tilt[2]).abs()).total_cmp(&((*b as f64 * 5. - tilt[2]).abs())));
+        let mut seen = [false; 36];
+        let mut verified = 0;
+        for step in candidates {
+            let key = step.rem_euclid(36) as usize;
+            if seen[key] { continue; }
+            seen[key] = true;
+            let angle = step as f64 * 5.;
+            let (sin, cos) = (angle - tilt[2]).to_radians().sin_cos();
+            let (mut lo, mut hi) = ([f64::INFINITY, f64::INFINITY, low[2]], [f64::NEG_INFINITY, f64::NEG_INFINITY, high[2]]);
+            for &[x, y] in &points {
+                let p = [cos * x - sin * y, sin * x + cos * y];
+                for i in 0..2 { lo[i] = lo[i].min(p[i]); hi[i] = hi[i].max(p[i]); }
+            }
+            if !fit_bounds(Some((lo, hi)), self.bed).2.is_empty() { continue; }
+            if verified == MAX_VERIFY {
+                return Err("Could not verify the first three candidate angles. Adjust Z manually.".into());
+            }
+            verified += 1;
+            // Re-evaluation catches any discrepancy from mesh sampling or
+            // a transformed recipe that the engine cannot actually build.
+            let Ok(candidate) = self.print_set_at(doc, selected, [tilt[0], tilt[1], angle]) else { continue; };
+            let (bounds, volumes): (Vec<_>, Vec<_>) = candidate.bodies().iter().map(|body| print_part_facts(body, kernel)).unzip();
+            if volumes.iter().any(Option::is_none) { continue; }
+            if let Some(bounds) = combined_bounds(&bounds) {
+                if fit_bounds(Some(bounds), self.bed).2.is_empty() { return Ok(Some(angle)); }
+            }
+        }
+        if verified > 0 {
+            Err("Could not verify a sampled Z fit with the rebuilt geometry. Adjust Z manually.".into())
+        } else {
+            Err("No sampled 5° Z angle fits by size. Try a different X/Y tilt or rearrange parts in the slicer.".into())
+        }
     }
 
     /// The print set for slicing. Slicing hands bare bodies to CuraEngine,
@@ -534,20 +890,88 @@ impl Panel {
 
     /// What the viewport draws in the 3D Print workspace: the shown parts
     /// tilted as they'll print. Outside it, unchanged.
-    pub fn displayed(&self, shown: Vec<(BodyId, Body)>) -> Vec<(BodyId, Body)> {
+    pub fn displayed(&mut self, shown: Vec<(BodyId, Body)>, doc: &Document, selected: &[BodyId]) -> Vec<(BodyId, Body)> {
         let tilt = self.active_tilt();
-        if tilt.iter().all(|t| t.abs() < 1e-9) {
+        if tilt.iter().all(|t| t.abs() < 1e-9) || shown.is_empty() {
             return shown;
         }
-        let bodies: Vec<Body> = shown.iter().map(|(_, b)| b.clone()).collect();
-        match tilted(&bodies, tilt) {
-            Ok(turned) => shown.into_iter().map(|(id, _)| id).zip(turned).collect(),
-            Err(_) => shown,
-        }
+        // Use the same selected visible parts and pivot as print_set, not
+        // whichever parts happen to remain in the rendered scene.
+        let Some(motion) = tilt_motion(print_bodies(doc, selected), tilt) else {
+            return shown;
+        };
+        let ids: std::collections::HashSet<_> = print_parts(doc, selected).map(|(id, _)| id).collect();
+        self.refresh_prep(doc, selected);
+        let cached: std::collections::HashMap<_, _> = self.prep.as_ref().into_iter()
+            .flat_map(|prep| prep.parts.iter().zip(prep.set.bodies()))
+            .map(|((id, source), turned)| (*id, (source, turned))).collect();
+        let turned: Result<Vec<_>, _> = shown.iter().map(|(id, body)| {
+            if ids.contains(id) {
+                // A live inspector/modeling candidate may differ from the
+                // committed source despite the same ID. Keep turning it
+                // exactly as before, using the common committed pivot.
+                if let Some(&(source, turned)) = cached.get(id) {
+                    if same_print_recipe(source, body) { return Ok((*id, turned.clone())); }
+                }
+                body.moved(&motion).map(|b| (*id, b))
+            } else {
+                Ok((*id, body.clone()))
+            }
+        }).collect();
+        turned.unwrap_or(shown)
     }
 
     fn direct_slicing_available(&self) -> bool {
         !self.workspace || matches!(self.bed, Bed::Ender3)
+    }
+
+    fn geometry_density_kg_m3(&self) -> f64 {
+        let profile = self.profile.material().density_kg_m3;
+        if self.direct_slicing_available() { return profile; }
+        self.external_density_g_cm3
+            .filter(|v| (0.1..=5.).contains(v))
+            .map(|v| v * 1000.)
+            .unwrap_or(profile)
+    }
+
+    fn geometry_spool_sgd(&self) -> f64 {
+        let price = if self.direct_slicing_available() { Some(self.cost.price_per_kg) } else { self.external_spool_sgd };
+        price.filter(|v| (0.01..=500.).contains(v)).unwrap_or(25.)
+    }
+
+    /// Density and price only affect geometry-based material estimates. They
+    /// are independent of the verified Ender-3 material/quality settings,
+    /// Fit Check allowance, and the user's actual filament in their slicer.
+    fn external_estimate_ui(&mut self, ui: &mut egui::Ui) {
+        if self.direct_slicing_available() { return; }
+        ui.strong("Estimate density & cost");
+        ui.weak("For geometry estimates only, not sliced print mass or printer settings. Use the density on your filament’s datasheet.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.external_density_g_cm3.is_none(), "Follow PLA/PETG selection").clicked() {
+                self.external_density_g_cm3 = None;
+            }
+            for (label, density) in [("PLA 1.24", 1.24), ("PETG 1.27", 1.27), ("PP 0.90", 0.90)] {
+                if ui.selectable_label(self.external_density_g_cm3 == Some(density), label)
+                    .on_hover_text("Approximate density in g/cm³ only. Not a print profile.")
+                    .clicked() {
+                    self.external_density_g_cm3 = Some(density);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Density");
+            let mut density = self.geometry_density_kg_m3() / 1000.;
+            if ui.add(egui::DragValue::new(&mut density).speed(0.01).fixed_decimals(3)
+                .clamp_range(0.1..=5.).suffix(" g/cm³")).changed() && (0.1..=5.).contains(&density) {
+                self.external_density_g_cm3 = Some(density);
+            }
+            ui.label("Spool price");
+            let mut price = self.geometry_spool_sgd();
+            if ui.add(egui::DragValue::new(&mut price).speed(0.25).fixed_decimals(2)
+                .clamp_range(0.01..=500.).prefix("S$").suffix(" / kg")).changed() && (0.01..=500.).contains(&price) {
+                self.external_spool_sgd = Some(price);
+            }
+        });
     }
 
     pub fn busy(&self) -> bool {
@@ -571,10 +995,53 @@ impl Panel {
         Ok("Opened the model in Cura. Choose your printer and preset there.".into())
     }
 
+    /// Hand off named geometry, not G-code or a printer profile, and keep
+    /// the temporary file alive for asynchronous opening by the slicer.
+    fn external_handoff(
+        &mut self,
+        doc: &Document,
+        selected: &[BodyId],
+        kernel: &OcctKernel,
+        temp: &Path,
+        launch: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let set = self.print_set(doc, selected)?;
+        for (id, body) in set.ids().zip(set.bodies()) {
+            kernel.evaluate(body).as_ref().as_ref()
+                .map_err(|error| format!("{}: {error}", set.body_info(id).name))?;
+        }
+        let file = cad_io::write_3mf(&set, kernel)?;
+        let scratch = Scratch::new(temp).map_err(show)?;
+        let path = scratch.path().join("Plonk model.3mf");
+        fs::write(&path, file.bytes).map_err(show)?;
+        launch(&path)?;
+        self.previews.push(scratch);
+        Ok(())
+    }
+
+    fn open_in_external_slicer(
+        &mut self, slicer: ExternalSlicer, doc: &Document, selected: &[BodyId], kernel: &Kernel,
+    ) -> Result<String, String> {
+        let app = slicer.app()?;
+        self.external_handoff(doc, selected, kernel, &std::env::temp_dir(), |file| {
+            let output = external_open_command(&app, file).output().map_err(show)?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!("Could not open {}: {}", slicer.label(), String::from_utf8_lossy(&output.stderr).trim()))
+            }
+        })?;
+        Ok(format!("Opened named 3MF geometry in {}. Choose your printer and preset there.", slicer.label()))
+    }
+
     /// Slice in the background just to look at the toolpaths.
     fn start_preview(&mut self, doc: &Document, selected: &[BodyId]) -> Result<(), String> {
         if !self.direct_slicing_available() {
-            return Err("The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed.".into());
+            return Err(if self.bed == Bed::KobraS1 {
+                "The Kobra S1 uses external slicing. Preview its toolpaths in Anycubic Slicer Next or OrcaSlicer."
+            } else {
+                "The toolpath preview slices with the tested Ender-3 settings, so it's off for a custom bed."
+            }.into());
         }
         if self.preview_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
             let state = if self.preview_job.is_some() { "running" } else { "stopping" };
@@ -696,7 +1163,7 @@ impl Panel {
             parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
             tilt,
             set,
-            bounds: None,
+            layout: None,
         });
         self.prep.is_some()
     }
@@ -706,8 +1173,86 @@ impl Panel {
         if !self.refresh_prep(doc, selected) {
             return None;
         }
-        let PrintPrep { set, bounds, .. } = self.prep.as_mut()?;
-        *bounds.get_or_insert_with(|| solid_bounds(set.bodies(), kernel))
+        self.prep.as_mut()?.layout_bounds(kernel).combined
+    }
+
+    fn part_layout(&mut self, doc: &Document, selected: &[BodyId], kernel: &Kernel) -> Vec<PartLayout> {
+        if !self.refresh_prep(doc, selected) {
+            return Vec::new();
+        }
+        let prep = self.prep.as_mut().unwrap();
+        prep.layout_bounds(kernel);
+        let layout = prep.layout.as_ref().unwrap();
+        let base = layout.combined.map(|bounds| bounds.0[2]);
+        prep.parts.iter().zip(&layout.parts).zip(&layout.volumes_mm3).map(|(((id, _), bounds), volume)| {
+            let (size, _, over) = fit_bounds(*bounds, self.bed);
+            PartLayout {
+                id: *id,
+                size: bounds.map(|_| size),
+                over,
+                raised: base.zip(*bounds).map(|(z, (low, _))| (low[2] - z).max(0.)),
+                volume_mm3: *volume,
+            }
+        }).collect()
+    }
+
+    /// The fully solid equivalent of a checked model volume, for comparing
+    /// designs without slicing. It is not the actual extrusion mass.
+    fn solid_equivalent(&self, volume_mm3: f64) -> Option<(f64, f64)> {
+        let grams = volume_mm3 * self.geometry_density_kg_m3() * 1e-6;
+        let cost = grams * self.geometry_spool_sgd() / 1000.;
+        (grams.is_finite() && grams > 0. && cost.is_finite() && cost >= 0.).then_some((grams, cost))
+    }
+
+    fn solid_equivalent_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &Kernel, selected: &[BodyId]) {
+        let count = body_count(doc, selected);
+        if count == 0 { return; }
+        ui.checkbox(&mut self.show_solid_equivalent, "Show 100% solid-equivalent material")
+            .on_hover_text("Compare model volumes, weight and cost before slicing.");
+        if !self.show_solid_equivalent { return; }
+        self.refresh_prep(doc, selected);
+        let (known, total) = self.prep.as_mut().map(|prep| {
+            prep.layout_bounds(kernel).volumes_mm3.iter().flatten()
+                .fold((0, 0.), |(count, total), volume| (count + 1, total + volume))
+        }).unwrap_or((0, 0.));
+        if let Some((grams, cost)) = self.solid_equivalent(total) {
+            let text = format!("{:.2} cm³ · {grams:.2} g · S${cost:.2}", total / 1000.);
+            if known == count {
+                ui.label(format!("100% solid equivalent: {text}"));
+            } else {
+                ui.colored_label(egui::Color32::LIGHT_RED,
+                    format!("Partial solid equivalent ({known}/{count} bodies known): {text}"));
+            }
+        } else {
+            ui.colored_label(egui::Color32::LIGHT_RED, "Solid equivalent unavailable: no usable closed volume.");
+        }
+        ui.weak(format!("At {:.3} g/cm³ and S${:.2}/kg. Sum of separate bodies; overlaps counted separately. Not sliced mass: infill, walls, supports and waste are not accounted for.",
+            self.geometry_density_kg_m3() / 1000., self.geometry_spool_sgd()));
+    }
+
+    /// Snapshot of actual selected visible print geometry, not a model BOM.
+    /// All numeric dimensions are in mm, with unknown measurements left blank.
+    fn part_list_csv(&mut self, doc: &Document, selected: &[BodyId], kernel: &Kernel) -> String {
+        let rows = self.part_layout(doc, selected, kernel);
+        let combined = self.print_bounds(doc, selected, kernel);
+        let (_, _, over) = fit_bounds(combined, self.bed);
+        let group_status = size_fit_status(combined.is_some(), &over);
+        let [w, d, h] = self.bed.envelope();
+        let [tx, ty, tz] = self.active_tilt();
+        let mut csv = String::from("body_id,part,width_mm,depth_mm,height_mm,raised_z_mm,individual_size_fit,layout_size_fit,bed_width_mm,bed_depth_mm,bed_height_mm,tilt_x_deg,tilt_y_deg,tilt_z_deg,solid_volume_mm3,solid_equivalent_mass_g,solid_equivalent_cost_sgd,estimate_density_g_cm3,estimate_spool_sgd_per_kg\r\n");
+        for row in rows {
+            let name = csv_part_name(&doc.body_info(row.id).name);
+            let sizes = row.size.map(|[x,y,z]| format!("{x:.6},{y:.6},{z:.6}")).unwrap_or_else(|| ",,".into());
+            let raised = row.raised.map(|z| format!("{z:.6}")).unwrap_or_default();
+            let fit = size_fit_status(row.size.is_some(), &row.over);
+            let volume = row.volume_mm3.map(|v| format!("{v:.6}")).unwrap_or_default();
+            let (mass, cost) = row.volume_mm3.and_then(|v| self.solid_equivalent(v))
+                .map(|(g, cost)| (format!("{g:.6}"), format!("{cost:.6}"))).unwrap_or_default();
+            let density = self.geometry_density_kg_m3() / 1000.;
+            let price = self.geometry_spool_sgd();
+            csv.push_str(&format!("{},{name},{sizes},{raised},{fit},{group_status},{w:.6},{d:.6},{h:.6},{tx:.6},{ty:.6},{tz:.6},{volume},{mass},{cost},{density:.6},{price:.6}\r\n", row.id.number()));
+        }
+        csv
     }
 
     pub fn draw(
@@ -755,11 +1300,14 @@ impl Panel {
                 Ok(Ok((path, stats))) => {
                     let per_gram = self.cost.price_per_kg / 1000.;
                     let total = crate::print_cost::estimate(stats.part_g + stats.support_g, stats.seconds, &self.cost);
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    let location = if previous { path.as_os_str() } else {
+                        path.file_name().unwrap_or_else(|| path.as_os_str())
+                    };
                     self.message = Some(format!(
-                        "Saved {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
-                        path.file_name()
-                            .unwrap_or_else(|| path.as_os_str())
-                            .to_string_lossy(),
+                        "{} {} · {} layers · about {} min\nPart {:.2} g (S${:.2}) · Support {:.2} g (S${:.2})",
+                        if previous { "Previous scene: saved" } else { "Saved" },
+                        location.to_string_lossy(),
                         stats.layers,
                         stats.seconds.div_ceil(60), stats.part_g, stats.part_g * per_gram, stats.support_g, stats.support_g * per_gram
                     ) + &format!("\n{}", total.summary()));
@@ -767,11 +1315,13 @@ impl Panel {
                     self.job = None;
                 }
                 Ok(Err(error)) => {
-                    self.message = Some(format!("Slicing failed: {error}"));
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    self.message = Some(format!("{}Slicing failed: {error}", if previous { "Previous scene: " } else { "" }));
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.message = Some("The slicing worker stopped before finishing.".into());
+                    let previous = std::mem::take(&mut self.job_previous_scene);
+                    self.message = Some(format!("{}The slicing worker stopped before finishing.", if previous { "Previous scene: " } else { "" }));
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
@@ -801,6 +1351,8 @@ impl Panel {
                     ui.heading("3D Print");
                     ui.weak(if self.direct_slicing_available() {
                         "Ender-3 · slice in Plonk"
+                    } else if self.bed == Bed::KobraS1 {
+                        "Kobra S1 · export to your slicer"
                     } else {
                         "Custom printer · export to your slicer"
                     });
@@ -832,7 +1384,7 @@ impl Panel {
                             Step::Prepare => {
                                 self.prepare_ui(ui, doc, kernel, selected, count);
                             }
-                            Step::Preview => self.preview_ui(ui, kernel, count, &mut preview_now),
+                            Step::Preview => self.preview_ui(ui, doc, kernel, selected, count, &mut preview_now),
                             Step::Export => self.export_ui(ui, doc, kernel, selected, count, busy, &mut start),
                         }
                         if let Some(next) = self.step.next() {
@@ -855,7 +1407,7 @@ impl Panel {
                     ui.separator();
                     self.export_ui(ui, doc, kernel, selected, count, busy, &mut start);
                     ui.separator();
-                    self.preview_ui(ui, kernel, count, &mut preview_now);
+                    self.preview_ui(ui, doc, kernel, selected, count, &mut preview_now);
                 });
         }
         self.open = open;
@@ -900,7 +1452,7 @@ impl Panel {
             if self.profile.ui(ui) {
                 self.check_preview(doc, selected);
                 self.preview_message = None;
-                self.orient = None;
+                self.invalidate_orientation();
                 self.confirmed = false;
                 self.profile.save();
             }
@@ -909,6 +1461,11 @@ impl Panel {
                 if let Some(note) = crate::print_profile::ambient_bed_note(30.0) {
                     ui.weak(note);
                 }
+            } else {
+                self.external_estimate_ui(ui);
+            }
+            if self.workspace {
+                self.solid_equivalent_ui(ui, doc, kernel, selected);
             }
         });
         ui.add_space(6.);
@@ -928,6 +1485,8 @@ impl Panel {
         let using_saved = self.bed == saved_bed && self.bed_name == saved_name;
         let label = if self.bed == Bed::Ender3 {
             ENDER3_BED_LABEL
+        } else if self.bed == Bed::KobraS1 {
+            "Kobra S1"
         } else if using_saved {
             saved_name
         } else {
@@ -937,6 +1496,12 @@ impl Panel {
         egui::ComboBox::from_id_source("print-bed").selected_text(label).show_ui(ui, |ui| {
             if ui.selectable_label(label == ENDER3_BED_LABEL, ENDER3_BED_LABEL).clicked() {
                 choose = Some(None);
+            }
+            if ui.selectable_label(self.bed == Bed::KobraS1, "Kobra S1")
+                .on_hover_text("250 × 250 × 250 mm nominal build volume. Check fit here; slice in Anycubic Slicer Next or OrcaSlicer.").clicked() {
+                self.bed = Bed::KobraS1;
+                self.bed_name.clear();
+                self.bed_message = None;
             }
             for (index, (name, _)) in self.beds.custom.iter().enumerate() {
                 if ui.selectable_label(using_saved && self.beds.selected == Some(index), name).clicked() {
@@ -996,15 +1561,18 @@ impl Panel {
             self.confirmed = false;
             self.preview_message = None;
         }
+        if self.bed == Bed::KobraS1 {
+            ui.weak("Nominal build volume only. Check skirt, supports and restricted areas in your slicer.");
+        }
         ui.add_space(4.);
-        ui.strong("Tilt for printing");
+        ui.strong("Orientation for printing");
         let before = self.tilt;
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.tilt == [0., 0.], "Flat").clicked() {
-                self.tilt = [0., 0.];
+            if ui.selectable_label(self.tilt[..2] == [0., 0.], "Flat").clicked() {
+                [self.tilt[0], self.tilt[1]] = [0., 0.];
             }
-            if ui.selectable_label(self.tilt == [90., 0.], "On its side").on_hover_text("Turned 90° about X").clicked() {
-                self.tilt = [90., 0.];
+            if ui.selectable_label(self.tilt[..2] == [90., 0.], "On its side").on_hover_text("Turned 90° about X").clicked() {
+                [self.tilt[0], self.tilt[1]] = [90., 0.];
             }
         });
         crate::calm::advanced(ui, "print-tilt-xy", |ui| {
@@ -1015,21 +1583,62 @@ impl Panel {
                 ui.add(egui::DragValue::new(&mut self.tilt[1]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
             });
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Z (on plate)");
+            ui.add(egui::DragValue::new(&mut self.tilt[2]).speed(1.).clamp_range(-180. ..=180.).suffix("°").custom_parser(crate::params::parse));
+            for (angle, label) in [(0., "Z 0°"), (45., "Z 45°"), (90., "Z 90°")] {
+                if ui.selectable_label(self.tilt[2] == angle, label).clicked() {
+                    self.tilt[2] = angle;
+                }
+            }
+        });
         if self.tilt != before {
             // The old toolpath was sliced the other way up.
             self.preview.toolpath = None;
-            self.orient = None;
+            self.invalidate_orientation();
+            self.confirmed = false;
         }
-        ui.weak("For printing only: your model isn't turned or changed.");
+        if self.z_fit_notice.as_ref().is_some_and(|notice| !notice.matches(self, doc, kernel, selected)) {
+            self.z_fit_notice = None;
+        }
+        if ui.add_enabled(body_count(doc, selected) > 0, egui::Button::new("Find a Z fit"))
+            .on_hover_text("Sample on-plate angles every 5° and verify actual geometry. Keeps X/Y and relative part placement.")
+            .clicked()
+        {
+            let (message, error) = match self.find_z_fit(doc, selected, kernel) {
+                Ok(Some(angle)) => {
+                    self.tilt[2] = angle;
+                    self.preview.toolpath = None;
+                    self.preview_message = None;
+                    self.invalidate_orientation();
+                    self.confirmed = false;
+                    (format!("Z {angle:.0}° fits by size. Check supports and actual sliced placement separately."), false)
+                }
+                Ok(None) => ("Current Z angle already fits by size.".into(), false),
+                Err(error) => (error, true),
+            };
+            self.z_fit_notice = Some(ZFitNotice {
+                parts: print_parts(doc, selected).map(|(id, body)| (id, body.clone())).collect(),
+                tilt: self.active_tilt(), bed: self.bed, engine: kernel.engine(), tolerance: kernel.tolerance(),
+                message, error,
+            });
+        }
+        if let Some(notice) = &self.z_fit_notice {
+            if notice.error { ui.colored_label(egui::Color32::LIGHT_RED, &notice.message); }
+            else { ui.weak(&notice.message); }
+        }
+        ui.weak("X and Y tip the part, then Z turns it on the plate. For printing only: your model isn't changed.");
+        let mut group_too_large = false;
         if let Some(bounds) = self.print_bounds(doc, selected, kernel) {
             let (size, margin, over) = fit_bounds(Some(bounds), self.bed);
+            group_too_large = !over.is_empty();
             let room = self.bed.envelope();
             let text = format!(
                 "Print size {:.1} × {:.1} × {:.1} mm (room {:.0} × {:.0} × {:.0}; smallest edge margin {:.1} mm)",
                 size[0], size[1], size[2], room[0], room[1], room[2], margin.unwrap_or_default()
             );
             if over.is_empty() {
-                ui.label(egui::RichText::new(format!("{text} ✓")).weak());
+                ui.label(egui::RichText::new(format!("{text} · fits by size ✓")).weak());
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 110, 100), format!("Too big in {}: {text}", over.join(" and ")));
             }
@@ -1050,6 +1659,52 @@ impl Panel {
             ui.weak(format!("Approx. brim: {filament_g:.2} g · {:.0} cm of 1.75 mm filament (rectangular outline)", filament_mm / 10.));
         } else if body_count(doc, selected) > 0 {
             ui.weak("Couldn’t check print size. Check the selected bodies before exporting.");
+        }
+        if body_count(doc, selected) > 1 {
+            let layout = self.part_layout(doc, selected, kernel);
+            let fits = layout.iter().filter(|p| p.size.is_some() && p.over.is_empty()).count();
+            let unknown = layout.iter().filter(|p| p.size.is_none()).count();
+            let raised = layout.iter().filter(|p| p.raised.is_some_and(|z| z > 0.05)).count();
+            if group_too_large && fits == layout.len() {
+                ui.weak("Every part fits individually by size at this tilt. Rearrange in the slicer or export separately.");
+            }
+            if raised > 0 {
+                ui.colored_label(egui::Color32::from_rgb(240, 190, 100), format!("{raised} part(s) start above the layout's lowest point. Check placement in the slicer."));
+            }
+            ui.collapsing(format!("Parts · {fits}/{} fit by size", layout.len()), |ui| {
+                ui.weak("Current tilt, mesh bounds only. Supports, collisions and bed adhesion are not checked.");
+                if unknown > 0 {
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("{unknown} part(s) could not be measured."));
+                }
+                egui::ScrollArea::vertical().id_source("print-part-layout").max_height(150.).show(ui, |ui| {
+                    for part in &layout {
+                        let name = doc.body_info(part.id).name;
+                        match part.size {
+                            Some(size) => {
+                                let mut text = format!("{name}: {:.1} × {:.1} × {:.1} mm", size[0], size[1], size[2]);
+                                if let Some(z) = part.raised.filter(|z| *z > 0.05) {
+                                    text.push_str(&format!(" · raised {z:.1} mm"));
+                                }
+                                if part.over.is_empty() {
+                                    ui.label(text);
+                                } else {
+                                    ui.colored_label(egui::Color32::LIGHT_RED, format!("{text} · too big in {}", part.over.join(" and ")));
+                                }
+                            }
+                            None => { ui.colored_label(egui::Color32::LIGHT_RED, format!("{name}: size unknown")); }
+                        }
+                    }
+                });
+            });
+        }
+        if body_count(doc, selected) > 0 {
+            if ui.small_button("Copy print part list (CSV)")
+                .on_hover_text("Selected visible parts at the current tilt: mesh sizes, raised Z, size fit, bed dimensions, and 100% solid-equivalent volume/mass/cost. Not sliced mass or a printability check.")
+                .clicked()
+            {
+                let csv = self.part_list_csv(doc, selected, kernel);
+                ui.output_mut(|output| output.copied_text = csv);
+            }
         }
     }
 
@@ -1079,7 +1734,7 @@ impl Panel {
             };
             fs::write(&path, bytes).map_err(show)?;
             let tilt = self.active_tilt();
-            let turned = if tilt == [0., 0.] { String::new() } else { format!(", tilted X {}° Y {}°", tilt[0], tilt[1]) };
+            let turned = if tilt == [0.; 3] { String::new() } else { format!(", turned X {}° Y {}° Z {}°", tilt[0], tilt[1], tilt[2]) };
             Ok(Some(format!("Saved {} ({what}{turned})", path.display())))
         })();
         match result {
@@ -1162,8 +1817,8 @@ impl Panel {
             if direct { ui.separator(); }
             ui.strong("Export to another slicer");
             ui.weak("For multiple filaments, use 3MF to keep bodies separate. Assign body and support filaments in your printer’s slicer.");
-            if self.tilt != [0., 0.] {
-                ui.weak(format!("These export the parts tilted X {}° Y {}°, as on the bed.", self.tilt[0], self.tilt[1]));
+            if self.tilt != [0.; 3] {
+                ui.weak(format!("These export the parts turned X {}° Y {}° Z {}°, as on the bed.", self.tilt[0], self.tilt[1], self.tilt[2]));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(count > 0, egui::Button::new("Export 3MF…")).on_hover_text("Each part as its own object, in mm: Cura, PrusaSlicer, Bambu Studio").clicked() {
@@ -1190,53 +1845,95 @@ impl Panel {
                 if ui.button("Surface texture…").on_hover_text("Fuzzy skin, knurling and more, baked into the exported mesh").clicked() {
                     self.request = Some(crate::modeling::Request::SurfaceTexture);
                 }
+                for slicer in ExternalSlicer::ALL {
+                    if ui.add_enabled(count > 0, egui::Button::new(format!("Open in {}", slicer.label())))
+                        .on_hover_text("Open named 3MF geometry. Choose the printer and filament settings in the slicer.")
+                        .clicked()
+                    {
+                        self.message = Some(match self.open_in_external_slicer(slicer, doc, selected, kernel) {
+                            Ok(message) => message,
+                            Err(error) => format!("Slicer handoff failed: {error}"),
+                        });
+                    }
+                }
             });
+        }
+    }
+
+    fn invalidate_orientation(&mut self) {
+        if self.orient.take().is_some() {
+            self.orient_needs_refresh = true;
         }
     }
 
     /// "Best way up": score the six ways the part can sit on the bed.
     fn orient_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &OcctKernel, selected: &[BodyId]) {
-        use cad_model::Tessellator;
         ui.strong("Best way up");
         let shown: Vec<BodyId> = doc
             .ids()
             .filter(|&id| doc.is_body_shown(id) && (selected.is_empty() || selected.contains(&id)))
             .collect();
         let [id] = shown[..] else {
+            self.invalidate_orientation();
             ui.weak("Select one part to find its best way up.");
             return;
         };
-        if self.orient.as_ref().is_some_and(|(o, _)| *o != id) {
-            self.orient = None;
+        let Some(index) = doc.index_of(id) else { return };
+        let body = &doc.bodies()[index];
+        if self.orient.as_ref().is_some_and(|analysis| !analysis.input.matches(id, body, kernel, self)) {
+            self.invalidate_orientation();
         }
         if ui
             .button("Find the best way up")
             .on_hover_text("Tries all six sides on the bed: supports, print height and how much touches the bed")
-            .clicked()
+            .clicked() && self.orient.is_none()
         {
-            let Some(index) = doc.index_of(id) else { return };
-            let mesh = kernel.shared_mesh(&doc.bodies()[index]);
-            let tris: Vec<crate::orient::Tri> =
-                mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
-            if let Some(pivot) = crate::orient::pivot(doc, id) {
-                self.orient = Some((id, crate::orient::choices(&tris, pivot, self.profile.supports)));
-            }
+            let result = crate::orient::pivot(doc, id).ok_or_else(|| "The selected part is missing.".to_owned())
+                .and_then(|pivot| orientation_choices(body, kernel, pivot, self.profile.supports));
+            let input = OrientationInput {
+                id, body: body.clone(), engine: kernel.engine(), tolerance: kernel.tolerance(),
+                supports: self.profile.supports, bed: self.bed, tilt: self.active_tilt(), workspace: self.workspace,
+            };
+            self.orient = Some(OrientationAnalysis { input, result });
+            self.orient_needs_refresh = false;
         }
-        let Some((_, choices)) = &self.orient else { return };
-        let density = self.profile.material().density_kg_m3;
+        let Some(analysis) = &self.orient else {
+            if self.orient_needs_refresh {
+                ui.weak("Part or print setup changed. Find the best way up again.");
+            }
+            return;
+        };
+        let choices = match &analysis.result {
+            Ok(choices) => choices,
+            Err(error) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, format!("Could not estimate orientation: {error}"));
+                return;
+            }
+        };
+        ui.weak("Geometry estimate only. Check bed size and sliced layers separately.");
+        if self.workspace {
+            ui.weak("Six sides of the original CAD orientation, keeping your Z turn on the plate.");
+        }
+        let choice_name = |c: &crate::orient::Choice| {
+            if self.workspace && c.degrees == 0. { "Original CAD orientation" } else { c.name }
+        };
+        let density = self.geometry_density_kg_m3();
         if self.profile.supports == crate::print_profile::Supports::Off {
-            ui.weak("Supports are off in every orientation.");
+            ui.weak("Supports are off. Ranked by estimated steep overhang area, then height and bed contact.");
+            if let Some(best) = choices.first() {
+                ui.label(format!("Best geometry estimate: {}. Check bridge and overhang layers in your slicer.", choice_name(best)));
+            }
         } else if let Some(best) = choices.first() {
             ui.label(format!(
                 "Least estimated support ({}): {}",
                 self.profile.supports.label(),
-                best.name
+                choice_name(best)
             ));
         }
         let mut chosen = None;
         for (rank, c) in choices.iter().take(3).enumerate() {
             ui.horizontal_wrapped(|ui| {
-                let title = if rank == 0 { format!("★ {}", c.name) } else { c.name.to_owned() };
+                let title = if rank == 0 { format!("★ {}", choice_name(c)) } else { choice_name(c).to_owned() };
                 ui.strong(title);
                 let support = crate::orient::support_grams(c.support_mm3, density);
                 let mut notes = c.notes.join(" · ");
@@ -1244,30 +1941,40 @@ impl Panel {
                     notes.push_str(&format!(" · ≈{} of support", crate::units::grams(support)));
                 }
                 ui.label(egui::RichText::new(notes).weak());
-                if c.degrees != 0. && ui.small_button("Turn it this way").clicked() {
+                let action = if c.degrees != 0. {
+                    Some("Turn it this way")
+                } else if self.workspace && self.tilt[..2] != [0., 0.] {
+                    Some("Reset X/Y to original")
+                } else {
+                    None
+                };
+                if action.is_some_and(|label| ui.small_button(label).clicked()) {
                     chosen = Some(c.clone());
                 }
             });
         }
         if let (Some(c), true) = (&chosen, self.workspace) {
             // In 3D Print: tilt for printing; the model stays as it is.
-            self.tilt = match c.axis {
+            [self.tilt[0], self.tilt[1]] = match c.axis {
                 0 => [c.degrees, 0.],
                 1 => [0., c.degrees],
                 _ => [0., 0.],
             };
             self.preview.toolpath = None;
             self.orient = None;
+            self.orient_needs_refresh = false;
+            self.confirmed = false;
             return;
         }
         if let (Some(c), Some(pivot)) = (chosen, crate::orient::pivot(doc, id)) {
             let motion = cad_model::Motion::rotation(c.axis, c.degrees, pivot);
             self.turn = Some((id, motion, format!("Turned to print {}", c.name.to_lowercase())));
             self.orient = None;
+            self.orient_needs_refresh = false;
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, kernel: &OcctKernel, count: usize, preview_now: &mut bool) {
+    fn preview_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &Kernel, selected: &[BodyId], count: usize, preview_now: &mut bool) {
         ui.strong("Before slicing");
         ui.weak("Geometry estimates, not the printer’s toolpaths.");
         ui.checkbox(&mut self.preview.layer_lines, "Show layer lines on the model")
@@ -1290,24 +1997,41 @@ impl Panel {
         ui.checkbox(&mut self.preview.supports, "Show where supports would go")
             .on_hover_text("Orange pillars from each overhang down to the bed");
         if self.preview.supports {
-            let g = crate::orient::support_grams(self.preview.support_mm3, self.profile.material().density_kg_m3);
-            if g < 0.05 {
-                ui.weak("No supports needed this way up.");
-            } else {
-                ui.weak(format!(
-                    "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
-                    g / 1000. * self.cost.price_per_kg
-                ));
-            }
+            self.external_estimate_ui(ui);
         }
-        if self.preview.layer_lines && self.preview.overhang_mm2 > 0.5 {
-            ui.colored_label(
-                egui::Color32::from_rgb(250, 120, 110),
-                format!(
-                    "{:.0} mm² of overhang past 45° (in red). Try turning the part or adding supports.",
-                    self.preview.overhang_mm2
-                ),
-            );
+        if self.preview.supports || self.preview.layer_lines {
+            if self.preview.toolpath.is_some() {
+                ui.weak("Hide toolpaths to see geometry estimates.");
+            } else {
+                if self.refresh_prep(doc, selected) {
+                    let prep = self.prep.as_ref().unwrap();
+                    let ids: Vec<_> = prep.set.ids().collect();
+                    self.preview.refresh_estimate(&prep.set, kernel, &ids, self.profile.quality().layer_mm);
+                }
+                match self.preview.estimate() {
+                    Some(Ok(estimate)) => {
+                        if self.preview.supports {
+                            let g = crate::orient::support_grams(estimate.support_mm3, self.geometry_density_kg_m3());
+                            if g < 0.05 {
+                                ui.weak("Little estimated support volume. Check the sliced layers; this is not a printability guarantee.");
+                            } else {
+                                ui.weak(format!(
+                                    "Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.",
+                                    g / 1000. * self.geometry_spool_sgd()
+                                ));
+                            }
+                        }
+                        if self.preview.layer_lines && estimate.overhang_mm2 > 0.5 {
+                            ui.colored_label(egui::Color32::from_rgb(250, 120, 110),
+                                format!("{:.0} mm² of overhang past 45° (in red). Try turning the part or adding supports.", estimate.overhang_mm2));
+                        }
+                    }
+                    unavailable => {
+                        let reason = unavailable.and_then(Result::err).unwrap_or("Show or select a solid body first.");
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("Geometry estimate unavailable: {reason}"));
+                    }
+                }
+            }
         }
         ui.separator();
         ui.strong("Sliced toolpaths");
@@ -1344,10 +2068,10 @@ impl Panel {
             .map(|(input, path)| (input, path, PreviewSummary::from_toolpath(path, input.profile)));
         if let Some(baseline) = &self.preview_baseline {
             let profile = baseline.input.profile;
-            let [x, y] = baseline.input.tilt;
+            let [x, y, z] = baseline.input.tilt;
             ui.strong("Pinned slice");
-            ui.weak(format!("{} · {} · Supports {} · Tilt X {} / Y {}",
-                profile.material().name, profile.quality().name, profile.supports.label(), crate::units::deg(x), crate::units::deg(y)));
+            ui.weak(format!("{} · {} · Supports {} · Tilt X {} / Y {} / Z {}",
+                profile.material().name, profile.quality().name, profile.supports.label(), crate::units::deg(x), crate::units::deg(y), crate::units::deg(z)));
             ui.label(format!("{} · {:.2} g total · {:.2} g support",
                 duration(baseline.summary.seconds), baseline.summary.filament_g, baseline.summary.support_g));
             if let Some((_, _, summary)) = slice {
@@ -1538,6 +2262,7 @@ impl Panel {
             })
             .map_err(show)?;
         self.job = Some(receive);
+        self.job_previous_scene = false;
         self.message = None;
         Ok(())
     }
@@ -2187,7 +2912,7 @@ mod tests {
         let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
         let (send, stop) = running_preview(&mut panel, &doc, &[]);
         send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
-        panel.tilt = [90., 0.];
+        panel.tilt = [90., 0., 0.];
         draw_once(&mut panel, &doc, &kernel);
         assert!(panel.preview.toolpath.is_none());
         assert!(panel.preview_job.is_none());
@@ -2212,6 +2937,72 @@ mod tests {
         // The same setup keeps it on the next frame.
         draw_once(&mut panel, &doc, &kernel);
         assert!(panel.preview.toolpath.is_some());
+    }
+
+    #[test]
+    fn scene_replacement_resets_print_preview_and_keeps_authorized_export() {
+        let doc = block_doc();
+        let kernel = Kernel::default();
+        let id = doc.id_at(0).unwrap();
+        let mut panel = Panel {
+            open: true, workspace: true, step: Step::Preview,
+            bed: Bed::KobraS1, tilt: [10., 20., 30.], cost: crate::print_cost::CostSettings { price_per_kg: 21., ..Default::default() },
+            ..Panel::default()
+        };
+        panel.profile.material = 1;
+        let profile = panel.profile;
+        panel.preview.layer_lines = true;
+        panel.preview.supports = true;
+        panel.preview.hidden = vec![crate::print_preview::Kind::Support];
+        panel.last = Some((PathBuf::from("/Scratch/older-export.gcode"), 1.));
+        panel.preview.toolpath = Some(Default::default());
+        panel.preview.bodies = vec![id];
+        panel.preview.playing = true;
+        panel.preview_input = Some(panel.preview_input(&doc, &[]));
+        panel.confirmed = true;
+        assert!(panel.refresh_prep(&doc, &[]));
+        let (_preview_sender, stop) = running_preview(&mut panel, &doc, &[]);
+        let (release_worker, worker_wait) = mpsc::channel::<()>();
+        panel.preview_worker = Some(std::thread::spawn(move || {
+            let _ = worker_wait.recv_timeout(Duration::from_secs(10));
+        }));
+        // An export already authorised for the previous model's file must
+        // finish independently. No external slicer is run by this test.
+        let (export_sender, export_receiver) = mpsc::channel();
+        panel.job = Some(export_receiver);
+        let mut start_slice = true;
+
+        crate::reset_print_scene_if_replaced(false, &mut panel, &mut start_slice);
+        assert!(!stop.load(Ordering::Relaxed) && panel.preview.toolpath.is_some() && panel.busy());
+        assert!(start_slice);
+        crate::reset_print_scene_if_replaced(true, &mut panel, &mut start_slice);
+        assert!(stop.load(Ordering::Relaxed), "old preview worker was not cancelled");
+        assert!(panel.preview_job.is_none() && panel.preview_input.is_none());
+        assert!(panel.preview_worker.is_some(), "stopping worker guard must remain in place");
+        assert!(panel.preview.toolpath.is_none() && panel.preview.bodies.is_empty() && !panel.preview.playing);
+        assert!(panel.prep.is_none() && panel.orient.is_none() && !panel.confirmed);
+        assert!(!start_slice);
+        assert_eq!(panel.tilt, [0.; 3]);
+        assert_eq!(panel.step, Step::Prepare);
+        assert_eq!(panel.bed, Bed::KobraS1);
+        assert_eq!(panel.profile, profile);
+        assert_eq!(panel.cost.price_per_kg, 21.);
+        assert!(panel.open && panel.workspace && panel.preview.layer_lines && panel.preview.supports);
+        assert_eq!(panel.preview.hidden, vec![crate::print_preview::Kind::Support]);
+        assert!(panel.last.is_none());
+        assert!(panel.busy(), "already authorized export must still finish");
+        assert!(panel.job_previous_scene);
+        release_worker.send(()).unwrap();
+        panel.preview_worker.take().unwrap().join().unwrap();
+        let old_path = PathBuf::from("/Scratch/original-scene.gcode");
+        export_sender.send(Ok((old_path.clone(), SliceStats {
+            layers: 1, seconds: 30, part_g: 1., support_g: 0., total_g: 1.,
+        }))).unwrap();
+        draw_once(&mut panel, &doc, &kernel);
+        assert!(!panel.busy() && !panel.job_previous_scene);
+        assert_eq!(panel.last, Some((old_path.clone(), 1.)));
+        let message = panel.message.as_ref().unwrap();
+        assert!(message.contains("Previous scene") && message.contains(&*old_path.to_string_lossy()), "{message}");
     }
 
     #[test]
@@ -2292,7 +3083,7 @@ mod tests {
             assert_eq!(cached, fresh, "{what}");
             assert_eq!(panel.prep.as_ref().unwrap().set.bodies(), panel.print_set(doc, selected).unwrap().bodies(), "{what}");
         };
-        panel.tilt = [90., 0.];
+        panel.tilt = [90., 0., 0.];
         check(&mut panel, &doc, &[], "tilt");
         check(&mut panel, &doc, &ids[1..], "selection");
         doc.resize(ids[1], [8.; 3]).unwrap();
@@ -2309,16 +3100,388 @@ mod tests {
     }
 
     #[test]
+    fn part_layout_distinguishes_individual_fit_group_size_and_unknown_geometry() {
+        let kernel = Kernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [150., 80., 10.]).unwrap(),
+            Body::new([180., 0., 15.], [140., 70., 10.]).unwrap(),
+            Body::new([0., 200., 0.], [260., 10., 20.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        let selected = &ids[..2];
+        let rows = panel.part_layout(&doc, selected, &kernel);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].size, Some([150., 80., 10.]));
+        assert_eq!(rows[1].size, Some([140., 70., 10.]));
+        assert!(rows.iter().all(|row| row.over.is_empty()));
+        assert_eq!((rows[0].raised, rows[1].raised), (Some(0.), Some(15.)));
+        assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed).2, vec!["width"]);
+        let cached = panel.prep.as_ref().unwrap().layout.as_ref().unwrap().parts.as_ptr();
+        assert_eq!(panel.part_layout(&doc, selected, &kernel).len(), 2);
+        assert_eq!(cached, panel.prep.as_ref().unwrap().layout.as_ref().unwrap().parts.as_ptr());
+        // An oversized unselected part doesn't affect the selected layout.
+        let over = panel.part_layout(&doc, &ids[2..], &kernel);
+        assert_eq!(over[0].id, ids[2]);
+        assert_eq!(over[0].over, ["width"]);
+        panel.tilt = [0., 90., 0.];
+        let tilted = panel.part_layout(&doc, &ids[2..], &kernel);
+        assert_eq!(tilted[0].over, ["height"]);
+        assert!((tilted[0].size.unwrap()[2] - 260.).abs() < 1e-6);
+        doc.resize(ids[2], [240., 10., 20.]).unwrap();
+        assert!(panel.part_layout(&doc, &ids[2..], &kernel)[0].over.is_empty());
+        let mut info = doc.body_info(ids[2]);
+        info.visible = false;
+        doc.set_body_info(ids[2], info);
+        assert!(panel.part_layout(&doc, &ids[2..], &kernel).is_empty());
+        assert!(panel.prep.is_none());
+
+        let z = [0., 0., 1.];
+        let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+            profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+            distance: 5.,
+        }).unwrap();
+        assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+        doc.add(bad);
+        panel.tilt = [0.; 3];
+        let rows = panel.part_layout(&doc, &[], &kernel);
+        assert_eq!(rows.len(), 3); // two good, one invalid; hidden third excluded.
+        assert_eq!(rows[2].size, None);
+        assert!(rows.iter().all(|row| row.raised.is_none()));
+        assert!(panel.print_bounds(&doc, &[], &kernel).is_none());
+        let plop = Kernel::with_engine(cad_plop::Engine::Plop);
+        let _ = panel.part_layout(&doc, &[], &plop);
+        assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().engine, cad_plop::Engine::Plop);
+    }
+
+    #[test]
+    fn existing_gridhaus_export_surface_supports_print_estimates_without_masking_raw_seams() {
+        let mut failures = Vec::new();
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut template = crate::gridhaus::template();
+            for stack_ports in [false, true] {
+                if stack_ports {
+                    let mut params = crate::params::Params::read(&template);
+                    params.set_ui("stack_ports", 1.);
+                    params.commit(&mut template, &kernel, "Stack ports").unwrap();
+                }
+                let body = &template.bodies()[0];
+                let shape = kernel.evaluate(body);
+                let actual = shape.as_ref().as_ref().unwrap();
+                assert!(actual.facts.valid && !actual.mesh.manifold);
+                let corners = actual.solid().unwrap().corners(kernel.tolerance()).unwrap();
+                let raw = crate::engine_setting::weld_with(&corners, engine).unwrap();
+                assert_eq!(raw.triangles, actual.mesh.mesh.triangles);
+                let mut exact_repeat = 0;
+                let mut zero_area = 0;
+                let mut repeated = 0;
+                let mut used = vec![false; raw.vertices.len()];
+                for (tri, &source) in raw.triangles.iter().zip(&raw.source) {
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        for &index in tri { used[index] = true; }
+                        continue;
+                    }
+                    repeated += 1;
+                    let points = &corners[source * 9..source * 9 + 9];
+                    let a = glam::DVec3::from_array([points[0], points[1], points[2]]);
+                    let b = glam::DVec3::from_array([points[3], points[4], points[5]]);
+                    let c = glam::DVec3::from_array([points[6], points[7], points[8]]);
+                    if a == b || b == c || c == a { exact_repeat += 1; }
+                    if (b - a).cross(c - a) == glam::DVec3::ZERO { zero_area += 1; }
+                    eprintln!("{engine:?} stack={stack_ports} collapsed source {source}: {points:?}, area={:.16e}", (b-a).cross(c-a).length()/2.);
+                }
+                let isolated = used.iter().filter(|&&used| !used).count();
+                let doc = Document::from_bodies(vec![body.clone()]);
+                let (stl, check) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+                let mf = cad_io::write_3mf(&doc, &kernel).unwrap();
+                assert_eq!(check.triangles, raw.triangles.len() - repeated);
+                assert_eq!(mf.triangles, check.triangles);
+                assert_eq!((repeated, exact_repeat, zero_area, isolated), (4,4,4,0));
+                let retained: Vec<_> = raw.triangles.iter().copied().filter(|&[a,b,c]| a != b && b != c && c != a).collect();
+                let checked = actual.mesh.checked_print_triangles().unwrap();
+                assert_eq!(checked, retained.as_slice());
+                let again = kernel.evaluate(body);
+                assert!(std::rc::Rc::ptr_eq(&shape, &again));
+                assert_eq!(again.as_ref().as_ref().unwrap().mesh.checked_print_triangles().unwrap().as_ptr(), checked.as_ptr());
+                let moved = kernel.translated(body, [7., -3., 5.]).unwrap();
+                let placed = kernel.evaluate(&moved);
+                let placed = placed.as_ref().as_ref().unwrap();
+                assert_eq!(placed.mesh.checked_print_triangles().unwrap().as_ptr(), checked.as_ptr());
+                let cold = Kernel::with_engine(engine);
+                let rebuilt = cold.evaluate(&moved);
+                let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+                assert_eq!(rebuilt.mesh.checked_print_triangles().unwrap().len(), checked.len());
+                assert!((rebuilt.facts.volume - placed.facts.volume).abs() < 1e-6);
+                let moved_doc = Document::from_bodies(vec![moved]);
+                assert_eq!(cad_io::prepare_stl(&moved_doc, &kernel).unwrap().1.triangles, cad_io::prepare_stl(&moved_doc, &cold).unwrap().1.triangles);
+                let (size, volume) = print_part_facts(body, &kernel);
+                assert!(size.is_some());
+                eprintln!("{engine:?} stack={stack_ports}: raw repeated={repeated}, exact source repeat={exact_repeat}, exact zero area={zero_area}, isolated vertices={isolated}, checked export tris={}, print volume={volume:?}", check.triangles);
+                let mut panel = Panel { workspace: true, bed: Bed::KobraS1, ..Default::default() };
+                let fit = panel.find_z_fit(&doc, &[], &kernel);
+                let orientations = orientation_choices(body, &kernel, [60., 100., 40.], panel.profile.supports);
+                panel.preview.supports = true;
+                panel.preview.layer_lines = true;
+                let ids = doc.ids().collect::<Vec<_>>();
+                panel.preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+                let preview = panel.preview.estimate().unwrap();
+                if volume != Some(actual.facts.volume) || fit != Ok(None) || orientations.is_err() || preview.is_err() {
+                    failures.push(format!("{engine:?} stack={stack_ports}: volume={volume:?}, fit={fit:?}, orient_ok={}, preview_ok={}", orientations.is_ok(), preview.is_ok()));
+                } else {
+                    assert!(preview.unwrap().overhang_mm2.is_finite());
+                    let view = crate::camera::View::new(doc.bodies(), &crate::camera::Camera::default(), 1.5);
+                    assert!(!panel.preview.lines(&doc, &kernel, &ids, 0.2, view).is_empty());
+                }
+                // The analysis must not change an actual exported model.
+                assert_eq!(cad_io::prepare_stl(&doc, &kernel).unwrap().0, stl);
+                assert_eq!(cad_io::write_3mf(&doc, &kernel).unwrap().bytes, mf.bytes);
+            }
+        }
+        assert!(failures.is_empty(), "export-compatible geometry unavailable to print analysis: {failures:?}");
+    }
+
+    #[test]
+    fn imported_shell_validity_matches_export_and_print_estimates() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let cube = |origin, size| {
+                let doc = Document::from_bodies(vec![Body::new(origin, [size; 3]).unwrap()]);
+                let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+                cad_io::read_stl(&bytes).unwrap()
+            };
+            let outer = cube([0.; 3], 20.);
+            let inner = cube([30., 0., 0.], 10.);
+            let inward = outer.iter().copied().chain(inner.iter().copied().map(|mut tri| { tri.swap(1, 2); tri })).collect::<Vec<_>>();
+            let inspection = cad_io::check_stl(&inward);
+            assert!((inspection.volume - 7000.).abs() < 1e-6 && inspection.closed && inspection.oriented);
+            assert!(inspection.shell_issue.unwrap().contains("inward-facing shell"));
+            let body = Body::imported_mesh(inward).unwrap();
+            let doc = Document::from_bodies(vec![body.clone()]);
+            assert!(cad_io::prepare_stl(&doc, &kernel).unwrap_err().contains("inward-facing shell"));
+            assert!(cad_io::write_3mf(&doc, &kernel).unwrap_err().contains("inward-facing shell"));
+            let (bounds, volume) = print_part_facts(&body, &kernel);
+            assert_eq!(bounds, Some(([0.; 3], [40., 20., 20.])));
+            assert_eq!(volume, None, "{engine:?}: exporter refuses this inward shell, but the print estimate returns a solid volume");
+            let evaluated = kernel.evaluate(&body);
+            assert!(!evaluated.as_ref().as_ref().unwrap().facts.valid);
+            assert!(crate::inspector::solid_summary(&body, &kernel).iter().any(|s| s.contains("Repair this mesh")));
+            let mut panel = Panel { workspace: true, bed: Bed::KobraS1, ..Default::default() };
+            assert!(panel.find_z_fit(&doc, &[], &kernel).unwrap_err().contains("valid closed"));
+            assert!(orientation_choices(&body, &kernel, [0.; 3], panel.profile.supports).is_err());
+            assert!(panel.sliceable_set(&doc, &[]).is_err());
+            panel.preview.layer_lines = true;
+            panel.preview.supports = true;
+            let ids: Vec<_> = doc.ids().collect();
+            panel.preview.refresh_estimate(&doc, &kernel, &ids, 0.2);
+            assert!(panel.preview.estimate().unwrap().is_err());
+            let repaired = Body::imported_mesh(outer.iter().copied().chain(inner.iter().copied())).unwrap();
+            let cavity = Body::imported_mesh(outer.iter().copied().chain(cube([5.; 3], 10.).into_iter().map(|mut tri| { tri.swap(1, 2); tri }))).unwrap();
+            for (valid, expected) in [(repaired, 9000.), (cavity, 7000.)] {
+                let valid_doc = Document::from_bodies(vec![valid.clone()]);
+                assert!(kernel.evaluate(&valid).as_ref().as_ref().unwrap().facts.valid);
+                assert!((print_part_facts(&valid, &kernel).1.unwrap() - expected).abs() < 1e-6);
+                assert!((cad_io::prepare_stl(&valid_doc, &kernel).unwrap().1.volume - expected).abs() < 1e-6);
+                assert!(cad_io::write_3mf(&valid_doc, &kernel).is_ok());
+                assert_eq!(panel.find_z_fit(&valid_doc, &[], &kernel).unwrap(), None);
+                let valid_ids: Vec<_> = valid_doc.ids().collect();
+                panel.preview.refresh_estimate(&valid_doc, &kernel, &valid_ids, 0.2);
+                assert!(panel.preview.estimate().unwrap().is_ok());
+            }
+            let moved = body.moved(&cad_model::Motion::rotation(2, 45., [0.; 3])).unwrap();
+            if let (Body::ImportedMesh { facets: original, .. }, Body::ImportedMesh { facets: transformed, .. }) = (&body, &moved) {
+                assert!(std::sync::Arc::ptr_eq(original, transformed), "rigid placement must keep cached shell identity");
+            } else { panic!("expected imported mesh"); }
+            assert_eq!(print_part_facts(&moved, &kernel).1, None);
+            let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+            assert_eq!(print_part_facts(&open, &kernel), (Some(([0.; 3], [20., 20., 0.])), None));
+            assert_eq!(doc.history_depth(), 0);
+        }
+    }
+
+    #[test]
+    fn solid_equivalent_material_uses_checked_volumes_including_cavities_and_reports_partial() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let block = Body::new([0.; 3], [20., 10., 8.]).unwrap();
+            let drilled = block.subtract(cad_model::Cylinder::new([10., 5., -1.], 2., 10.).unwrap()).unwrap();
+            let cavity = Body::new([30., 0., 0.], [20.; 3]).unwrap().drawn().with_feature(cad_model::Feature::Boolean {
+                op: cad_model::BooleanOp::Subtract,
+                body: Box::new(Body::new([35., 5., 5.], [10.; 3]).unwrap()),
+            }).unwrap();
+            let imported_doc = Document::from_bodies(vec![Body::new([60., 0., 0.], [5.; 3]).unwrap()]);
+            let (bytes, _) = cad_io::prepare_stl(&imported_doc, &kernel).unwrap();
+            let imported = Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap();
+            let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [100., 100., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            let doc = Document::from_bodies(vec![block, drilled, cavity, imported, open, bad]);
+            let ids: Vec<_> = doc.ids().collect();
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let mut panel = Panel {
+                workspace: true, bed: Bed::KobraS1,
+                external_density_g_cm3: Some(0.90), external_spool_sgd: Some(3.75),
+                ..Panel::default()
+            };
+            assert!(!panel.direct_slicing_available());
+            let initial_3mf = cad_io::write_3mf(&panel.print_set(&doc, &ids[..4]).unwrap(), &kernel).unwrap().bytes;
+            let known = &ids[..4];
+            let expected = [1600., 1600. - 32. * std::f64::consts::PI, 7000., 125.];
+            let total: f64 = expected.iter().sum();
+            let rows = panel.part_layout(&doc, known, &kernel);
+            for (row, wanted) in rows.iter().zip(expected) {
+                assert!((row.volume_mm3.unwrap() - wanted).abs() < 1e-6, "{engine:?}: {row:?}, expected {wanted}");
+            }
+            let pointer = panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr();
+            assert_eq!(panel.part_layout(&doc, known, &kernel).len(), 4);
+            assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr(), pointer);
+            let csv = panel.part_list_csv(&doc, known, &kernel);
+            let values: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+            assert_eq!(&values[14..], ["1600.000000", "1.440000", "0.005400", "0.900000", "3.750000"]);
+            panel.external_density_g_cm3 = Some(1.27);
+            assert!(panel.part_list_csv(&doc, known, &kernel).contains(",1600.000000,2.032000,0.007620,1.270000,3.750000"));
+            assert_eq!(panel.prep.as_ref().unwrap().layout.as_ref().unwrap().volumes_mm3.as_ptr(), pointer);
+            panel.external_density_g_cm3 = Some(0.90);
+            assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, known).unwrap(), &kernel).unwrap().bytes, initial_3mf);
+            panel.tilt = [27., 43., 15.];
+            for (row, wanted) in panel.part_layout(&doc, known, &kernel).iter().zip(expected) {
+                assert!((row.volume_mm3.unwrap() - wanted).abs() < 1e-6, "{engine:?}: rigid volume changed: {row:?}");
+            }
+            // Real headless UI: opt-in, exact total, then clearly partial
+            // after selecting invalid/open geometry too. Two overlapping
+            // separate CAD parts are counted independently, as labeled.
+            let ctx = egui::Context::default();
+            let frame = |panel: &mut Panel, selected: &[BodyId], events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                    |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.solid_equivalent_ui(ui, &doc, &kernel, selected)).inner,
+                )
+            };
+            let out = frame(&mut panel, known, vec![]);
+            assert!(!orientation_text(&out).iter().any(|t| t.starts_with("100% solid equivalent:")));
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Show 100% solid-equivalent material" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut panel, known, vec![egui::Event::PointerMoved(pos), press(true)]);
+            let out = frame(&mut panel, known, vec![press(false)]);
+            assert!(panel.show_solid_equivalent);
+            let (g, cost) = panel.solid_equivalent(total).unwrap();
+            let amount = format!("{:.2} cm³ · {g:.2} g · S${cost:.2}", total / 1000.);
+            let text = orientation_text(&out);
+            assert!(text.contains(&format!("100% solid equivalent: {amount}")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("overlaps counted separately") && t.contains("Not sliced mass")));
+            let out = frame(&mut panel, &[], vec![]);
+            let text = orientation_text(&out);
+            assert!(text.contains(&format!("Partial solid equivalent (4/6 bodies known): {amount}")), "{text:?}");
+            let rows = panel.part_layout(&doc, &[], &kernel);
+            assert!(rows[4].size.is_some(), "open mesh still has measured size");
+            assert_eq!(rows[4].volume_mm3, None);
+            assert_eq!(rows[5].size, None);
+            assert_eq!(rows[5].volume_mm3, None);
+            let csv = panel.part_list_csv(&doc, &[], &kernel);
+            let rows: Vec<_> = csv.lines().collect();
+            for line in &rows[5..] {
+                let values: Vec<_> = line.split(',').collect();
+                assert_eq!(&values[14..], ["", "", "", "0.900000", "3.750000"]);
+            }
+            let out = frame(&mut panel, &ids[4..], vec![]);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Solid equivalent unavailable")));
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+        }
+    }
+
+    #[test]
+    fn pattern_copies_report_meaningful_live_names_in_part_list_csv() {
+        let kernel = Kernel::default();
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [20.,10.,8.]).unwrap()]);
+        let source = doc.id_at(0).unwrap();
+        let mut info = doc.body_info(source);
+        info.name = "Magnet socket".into();
+        doc.set_body_info(source, info);
+        let mut model = crate::modeling::Modeling::default();
+        model.pattern(&doc, Some(source), &kernel);
+        // Default mirror produces one real independent CAD body on Apply.
+        model.commit(&mut doc, &kernel);
+        assert_eq!(doc.bodies().len(), 2);
+        let copy = doc.id_at(1).unwrap();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        let csv = panel.part_list_csv(&doc, &[copy], &kernel);
+        println!("Pattern copy CSV: {csv}");
+        assert_eq!(csv.lines().count(), 2);
+        assert!(csv.contains("\"Magnet socket copy 1\""));
+        assert!(!csv.contains("\"Magnet socket\""));
+    }
+
+    #[test]
+    fn csv_part_list_reports_live_names_and_current_transformed_print_set() {
+        let kernel = Kernel::default();
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [150., 80., 10.]).unwrap(),
+            Body::new([180., 0., 15.], [140., 70., 10.]).unwrap(),
+            Body::new([0., 200., 0.], [260., 10., 20.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        for (id, name) in ids.iter().zip(["Drawer, \"front\"", "=formula()", "Hidden or unselected"]) {
+            let mut info = doc.body_info(*id);
+            info.name = name.into();
+            doc.set_body_info(*id, info);
+        }
+        let csv = panel.part_list_csv(&doc, &ids[..2], &kernel);
+        assert_eq!(csv.lines().count(), 3);
+        assert!(csv.contains("\"Drawer, \"\"front\"\"\",150.000000,80.000000,10.000000,0.000000,fits by size,too big in width"));
+        assert!(csv.contains("\"'=formula()\",140.000000,70.000000,10.000000,15.000000,fits by size,too big in width"));
+        assert!(!csv.contains("Hidden or unselected"));
+        let mut info = doc.body_info(ids[0]);
+        info.name = "Renamed".into();
+        doc.set_body_info(ids[0], info);
+        assert!(panel.part_list_csv(&doc, &ids[..2], &kernel).contains("\"Renamed\""));
+        panel.tilt = [0., 90., 0.];
+        let csv = panel.part_list_csv(&doc, &ids[2..], &kernel);
+        assert!(csv.contains("20.000000,10.000000,260.000000,0.000000,too big in height,too big in height,250.000000,250.000000,250.000000,0.000000,90.000000"));
+        let mut info = doc.body_info(ids[2]);
+        info.visible = false;
+        doc.set_body_info(ids[2], info);
+        assert_eq!(panel.part_list_csv(&doc, &ids[2..], &kernel).lines().count(), 1);
+        let z = [0., 0., 1.];
+        let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+            profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+            distance: 5.,
+        }).unwrap();
+        let id = doc.next_body_id();
+        doc.add(bad);
+        let mut info = doc.body_info(id);
+        info.name = "Invalid".into();
+        doc.set_body_info(id, info);
+        panel.tilt = [0.; 3];
+        let csv = panel.part_list_csv(&doc, &[], &kernel);
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.contains("\"Invalid\",,,,,unknown,unknown"));
+        assert!(csv.contains("150.000000,80.000000,10.000000,,fits by size,unknown"));
+        assert_eq!(csv_part_name(" +1"), "\"' +1\"");
+        assert_eq!(csv_part_name("Line\nBreak"), "\"Line\nBreak\"");
+    }
+
+    #[test]
     fn a_preview_stays_only_while_its_setup_matches() {
         let mut doc = block_doc();
         doc.add(Body::new([0.; 3], [5.; 3]).unwrap());
         let ids: Vec<_> = doc.ids().collect();
         let chosen = &ids[..1];
         let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
-        for change in 0..7 {
+        for change in 0..8 {
             panel.workspace = true;
             panel.bed = Bed::Ender3;
-            panel.tilt = [0.; 2];
+            panel.tilt = [0.; 3];
             panel.profile = PrintProfile::default();
             panel.preview_input = Some(panel.preview_input(&doc, chosen));
             panel.preview.toolpath = Some(Default::default());
@@ -2326,12 +3489,13 @@ mod tests {
             assert!(panel.preview.toolpath.is_some(), "unchanged setup must keep the preview");
             let mut selection = chosen;
             match change {
-                0 => panel.tilt = [90., 0.],
+                0 => panel.tilt = [90., 0., 0.],
                 1 => panel.bed = Bed::Custom { width: 200., depth: 200., height: 200. },
                 2 => panel.profile.material = 1,
                 3 => panel.profile.quality = 0,
                 4 => selection = &ids[1..],
                 5 => doc.resize(ids[0], [20., 20., 20.]).unwrap(),
+                6 => panel.tilt = [0., 0., 45.],
                 _ => panel.workspace = false,
             }
             panel.check_preview(&doc, selection);
@@ -2395,10 +3559,10 @@ mod tests {
         pin(&mut panel, &doc);
         panel.preview_input = Some(panel.preview_input(&doc, chosen));
         panel.preview.toolpath = Some(Toolpath::default());
-        panel.tilt = [90., 0.];
+        panel.tilt = [90., 0., 0.];
         panel.check_preview(&doc, chosen);
         assert!(panel.preview.toolpath.is_none());
-        assert_eq!(panel.preview_baseline.as_ref().unwrap().input.tilt, [0.; 2]);
+        assert_eq!(panel.preview_baseline.as_ref().unwrap().input.tilt, [0.; 3]);
 
         panel.profile.material = 1;
         panel.profile.quality = 0;
@@ -2425,6 +3589,68 @@ mod tests {
     }
 
     #[test]
+    fn external_slicer_handoff_uses_the_selected_tilted_named_geometry() {
+        let doc = Document::from_bodies(vec![
+            Body::new([0., 0., 0.], [5., 8., 12.]).unwrap(),
+            Body::new([30., 40., 5.], [20., 10., 8.]).unwrap(),
+        ]);
+        let kernel = Kernel::default();
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let expected = cad_io::write_3mf(&panel.print_set(&doc, &ids[1..]).unwrap(), &kernel).unwrap();
+        let mut handed = None;
+        panel.external_handoff(&doc, &ids[1..], &kernel, folder.path(), |path| {
+            assert_eq!(path.extension().unwrap(), "3mf");
+            assert_eq!(fs::read(path).unwrap(), expected.bytes);
+            handed = Some(path.to_owned());
+            Ok(())
+        }).unwrap();
+        let handed = handed.unwrap();
+        assert!(handed.is_file(), "slicer may open its input asynchronously");
+        let text = String::from_utf8_lossy(&expected.bytes);
+        assert!(text.contains("name=\"Body 2\"") && !text.contains("name=\"Body 1\""));
+        let mut failed_path = None;
+        let err = panel.external_handoff(&doc, &ids[1..], &kernel, folder.path(), |path| {
+            failed_path = Some(path.to_owned());
+            Err("launch failed".into())
+        }).unwrap_err();
+        assert_eq!(err, "launch failed");
+        assert!(!failed_path.unwrap().exists());
+        drop(panel);
+        assert!(!handed.exists());
+    }
+
+    #[test]
+    fn external_slicer_does_not_prepare_or_launch_invalid_models() {
+        let open = Body::imported_mesh([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]]).unwrap();
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [5.; 3]).unwrap(), open]);
+        let kernel = Kernel::default();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let result = panel.external_handoff(&doc, &[], &kernel, folder.path(), |_| panic!("invalid mesh must not launch slicer"));
+        assert!(result.unwrap_err().contains("Body 2"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn external_slicer_bundles_are_discovered_and_opened_explicitly() {
+        let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+        let apps = folder.path().to_owned();
+        for slicer in ExternalSlicer::ALL {
+            assert!(slicer.find_in([apps.clone()]).is_err());
+            let bundle = apps.join(slicer.bundle());
+            fs::create_dir_all(bundle.join("Contents")).unwrap();
+            fs::write(bundle.join("Contents/Info.plist"), b"test").unwrap();
+            assert_eq!(slicer.find_in([apps.clone()]).unwrap(), bundle);
+            let file = folder.path().join("A file.3mf");
+            let cmd = external_open_command(&bundle, &file);
+            assert_eq!(cmd.get_program(), "/usr/bin/open");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![std::ffi::OsStr::new("-a"), bundle.as_os_str(), file.as_os_str()]);
+        }
+    }
+
+    #[test]
     fn a_multi_body_handoff_exports_named_objects() {
         let mut doc = block_doc();
         doc.add(Body::new([21., 0., 0.], [25., 5., 5.]).unwrap());
@@ -2434,7 +3660,7 @@ mod tests {
             info.name = name.into();
             doc.set_body_info(id, info);
         }
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let output = cad_io::write_3mf(&set, &crate::test_engine::kernel()).unwrap();
         assert_eq!(output.objects, 2);
@@ -2460,11 +3686,901 @@ mod tests {
     }
 
     #[test]
+    fn turn_on_plate_fits_a_long_part_diagonally_and_exports_the_same_geometry() {
+        let bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [300., 30., 10.]).unwrap(),
+                Body::new([0., 100., 0.], [20.; 3]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut info = doc.body_info(ids[0]);
+            info.name = "Long beam".into();
+            doc.set_body_info(ids[0], info);
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let selected = &ids[..1];
+            let mut panel = Panel { workspace: true, bed, ..Panel::default() };
+            assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), bed).2, ["width"]);
+            let original = panel.print_bounds(&doc, selected, &kernel).unwrap();
+            assert_eq!(original, ([0.; 3], [300., 30., 10.]));
+            panel.tilt = [0., 0., 45.];
+            let set = panel.print_set(&doc, selected).unwrap();
+            let (size, _, over) = fit_bounds(panel.print_bounds(&doc, selected, &kernel), bed);
+            let diagonal = 330. / 2_f64.sqrt();
+            assert!(over.is_empty());
+            assert!((size[0] - diagonal).abs() < 1e-6 && (size[1] - diagonal).abs() < 1e-6);
+            assert!((size[2] - 10.).abs() < 1e-6);
+            assert_eq!(panel.prep.as_ref().unwrap().tilt, [0., 0., 45.]);
+            assert_eq!(panel.prep.as_ref().unwrap().set.bodies(), set.bodies());
+            let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+            let displayed = panel.displayed(shown.clone(), &doc, selected);
+            assert_eq!(displayed[0].0, ids[0]);
+            assert_eq!(&displayed[0].1, &set.bodies()[0]);
+            assert_eq!(displayed[1], shown[1]);
+            assert_eq!(set.body_info(set.id_at(0).unwrap()).name, "Long beam");
+            assert!(!panel.direct_slicing_available(), "custom printer must still hand off only");
+
+            let csv = panel.part_list_csv(&doc, selected, &kernel);
+            assert!(csv.lines().next().unwrap().contains("tilt_x_deg,tilt_y_deg,tilt_z_deg,solid_volume_mm3"));
+            assert!(csv.lines().nth(1).unwrap().contains("0.000000,0.000000,45.000000,90000.000000"));
+            assert!(csv.contains("fits by size,fits by size"));
+
+            // Actual local named STL export retains the orientation and is
+            // still a closed part. No file dialog or slicer is launched.
+            let folder = Scratch::new(&std::env::temp_dir()).unwrap();
+            assert_eq!(panel.export_each_body(&doc, &kernel, selected, folder.path()).unwrap(), 1);
+            let bytes = fs::read(folder.path().join("Long beam.stl")).unwrap();
+            let stl = cad_io::check_stl(&cad_io::read_stl(&bytes).unwrap());
+            assert!(stl.closed && stl.oriented && (stl.volume - 90_000.).abs() < 0.2);
+            let stl_size: [f64; 3] = std::array::from_fn(|i| f64::from(stl.high[i]) - f64::from(stl.low[i]));
+            assert!(stl_size.iter().zip(size).all(|(a,b)| (*a-b).abs() < 0.001));
+            let expected = cad_io::write_3mf(&set, &kernel).unwrap();
+            panel.external_handoff(&doc, selected, &kernel, folder.path(), |path| {
+                assert_eq!(fs::read(path).unwrap(), expected.bytes);
+                let xml = String::from_utf8_lossy(&expected.bytes);
+                assert!(xml.contains("name=\"Long beam\"") && !xml.contains("name=\"Body 2\""));
+                // The 3MF uses stored XML: independently read the exported
+                // vertex coordinates, not just the same writer's byte result.
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                let mut vertices = 0;
+                for tag in xml.split("<vertex ").skip(1) {
+                    let attr = tag.split_once("/>").unwrap().0;
+                    for (i, key) in ["x=\"", "y=\"", "z=\""].iter().enumerate() {
+                        let value: f64 = attr.split_once(key).unwrap().1.split('"').next().unwrap().parse().unwrap();
+                        lo[i] = lo[i].min(value);
+                        hi[i] = hi[i].max(value);
+                    }
+                    vertices += 1;
+                }
+                assert!(vertices >= 8);
+                assert!((0..3).all(|i| (hi[i] - lo[i] - size[i]).abs() < 0.0001));
+                Ok(())
+            }).unwrap();
+            // X, then Y, then Z use the same original common pivot. This is
+            // not a separate model operation and has no history entry.
+            panel.tilt = [30., -20., 45.];
+            let pivot = [150., 15., 5.];
+            let motion = cad_model::Motion::rotation(0, 30., pivot)
+                .then(&cad_model::Motion::rotation(1, -20., pivot))
+                .then(&cad_model::Motion::rotation(2, 45., pivot));
+            assert_eq!(panel.print_set(&doc, selected).unwrap().bodies()[0], doc.bodies()[0].moved(&motion).unwrap());
+            panel.workspace = false;
+            assert_eq!(panel.displayed(shown.clone(), &doc, selected), shown);
+            assert_eq!(panel.print_set(&doc, selected).unwrap().bodies(), &doc.bodies()[..1]);
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+        }
+    }
+
+    #[test]
+    fn find_z_fit_click_verifies_selected_geometry_and_preserves_xy_and_cad() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [300., 30., 10.]).unwrap(),
+                Body::new([400., 0., 0.], [300., 50., 260.]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut info = doc.body_info(ids[0]);
+            info.name = "Long beam".into();
+            doc.set_body_info(ids[0], info);
+            let before = (doc.bodies().to_vec(), doc.history_depth());
+            let mut panel = Panel { workspace: true, bed: Bed::KobraS1,
+                tilt: [90., 0., 0.], ..Panel::default() };
+            assert!(!panel.direct_slicing_available());
+            let selected = &ids[..1];
+            assert_eq!(fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed).2, ["width"]);
+            let ctx = egui::Context::default();
+            let frame = |panel: &mut Panel, doc: &Document, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                    |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.setup_ui(ui, doc, &kernel, selected)).inner,
+                )
+            };
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Find a Z fit" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let click = |panel: &mut Panel, doc: &Document| {
+                let out = frame(panel, doc, vec![]);
+                let pos = out.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+                let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(panel, doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+                frame(panel, doc, vec![press(false)])
+            };
+            panel.confirmed = true;
+            panel.preview.toolpath = Some(Default::default());
+            let out = click(&mut panel, &doc);
+            assert_eq!(panel.tilt[..2], [90., 0.]);
+            assert_eq!(panel.tilt[2].abs(), 40.);
+            assert!(!panel.confirmed && panel.preview.toolpath.is_none());
+            assert!(orientation_text(&out).iter().any(|t| t.contains("fits by size. Check supports")), "{:?}", orientation_text(&out));
+            let (size, _, over) = fit_bounds(panel.print_bounds(&doc, selected, &kernel), panel.bed);
+            assert!(over.is_empty() && (size[2] - 30.).abs() < 1e-6, "{size:?}");
+            let set = panel.print_set(&doc, selected).unwrap();
+            assert_eq!(set.body_info(set.id_at(0).unwrap()).name, "Long beam");
+            let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+            let drawn = panel.displayed(shown.clone(), &doc, selected);
+            assert_eq!(drawn[0].1, set.bodies()[0]);
+            assert_eq!(drawn[1], shown[1]);
+            assert!(cad_io::write_3mf(&set, &kernel).is_ok());
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+            // A confirmed current fit needs no new orientation or toolpath reset.
+            panel.confirmed = true;
+            panel.preview.toolpath = Some(Default::default());
+            let angle = panel.tilt;
+            let out = click(&mut panel, &doc);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            assert_eq!(panel.tilt, angle);
+            assert!(panel.confirmed && panel.preview.toolpath.is_some());
+            // Same-ID resize expires the old fit notice.
+            doc.resize(ids[0], [400., 30., 10.]).unwrap();
+            let out = frame(&mut panel, &doc, vec![]);
+            assert!(panel.z_fit_notice.is_none());
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            let out = click(&mut panel, &doc);
+            assert!(orientation_text(&out).iter().any(|t| t.contains("No sampled 5° Z angle fits")), "{:?}", orientation_text(&out));
+            assert_eq!(panel.tilt, angle);
+            // A replacement with identical IDs, geometry, bed and neutral
+            // tilt must not inherit the prior scene's transient fit notice.
+            doc.resize(ids[0], [30., 30., 10.]).unwrap();
+            panel.tilt = [0.; 3];
+            let out = click(&mut panel, &doc);
+            assert!(panel.z_fit_notice.is_some());
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+            panel.reset_scene();
+            assert!(panel.z_fit_notice.is_none());
+            assert_eq!(panel.bed, Bed::KobraS1);
+            assert_eq!(panel.tilt, [0.; 3]);
+            let out = frame(&mut panel, &doc, vec![]);
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Current Z angle already fits")));
+        }
+    }
+
+    #[test]
+    fn find_z_fit_handles_rectangular_bed_neutral_and_refuses_invalid_or_tall_mesh() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 200., depth: 180., height: 250. }, ..Panel::default() };
+            let doc = Document::from_bodies(vec![Body::new([0.; 3], [230., 30., 10.]).unwrap()]);
+            let angle = panel.find_z_fit(&doc, &[], &kernel).unwrap().unwrap();
+            assert_eq!(angle.abs(), 40.);
+            let actual = panel.print_set_at(&doc, &[], [0., 0., angle]).unwrap();
+            assert!(fit(actual.bodies(), &kernel, panel.bed).1.is_empty());
+            assert_eq!(panel.tilt, [0.; 3], "search alone does not apply changes");
+            // The exact neutral sample matters when the old angle isn't on
+            // the 5° grid: only 0° fits this narrow bed.
+            panel.bed = Bed::Custom { width: 250., depth: 20., height: 250. };
+            panel.tilt = [0., 0., 2.5];
+            let narrow = Document::from_bodies(vec![Body::new([0.; 3], [250., 20., 10.]).unwrap()]);
+            assert_eq!(panel.find_z_fit(&narrow, &[], &kernel).unwrap(), Some(0.));
+            assert_eq!(panel.tilt[2], 2.5);
+            panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+            panel.tilt = [0.; 3];
+            let tall = Document::from_bodies(vec![Body::new([0.; 3], [10., 20., 260.]).unwrap()]);
+            assert!(panel.find_z_fit(&tall, &[], &kernel).unwrap_err().contains("Too tall"));
+            let open = Document::from_bodies(vec![Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap()]);
+            assert!(panel.find_z_fit(&open, &[], &kernel).unwrap_err().contains("valid closed"));
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            let bad = Document::from_bodies(vec![bad]);
+            assert!(panel.find_z_fit(&bad, &[], &kernel).is_err());
+            assert!(panel.find_z_fit(&Document::default(), &[], &kernel).is_err());
+            assert_eq!(panel.tilt, [0.; 3]);
+        }
+    }
+
+    #[test]
+    fn z_turn_controls_keep_tip_and_invalidate_prepared_print_confirmation() {
+        let kernel = Kernel::default();
+        let doc = block_doc();
+        let before = (doc.bodies().to_vec(), doc.history_depth());
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel, events| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.setup_ui(ui, &doc, &kernel, &[])); },
+            )
+        };
+        let click = |panel: &mut Panel, label: &str| {
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            let output = frame(panel, vec![]);
+            let pos = output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(panel, vec![press(false)]);
+        };
+        frame(&mut panel, vec![]);
+        panel.confirmed = true;
+        panel.preview.toolpath = Some(Default::default());
+        click(&mut panel, "Z 45°");
+        assert_eq!(panel.tilt, [90., 0., 45.]);
+        assert!(!panel.confirmed && panel.preview.toolpath.is_none());
+        assert_eq!(panel.prep.as_ref().unwrap().tilt, panel.tilt);
+        click(&mut panel, "Z 90°");
+        assert_eq!(panel.tilt, [90., 0., 90.]);
+        click(&mut panel, "Flat");
+        assert_eq!(panel.tilt, [0., 0., 90.]);
+        click(&mut panel, "Z 0°");
+        assert_eq!(panel.tilt, [0.; 3]);
+        assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    fn orientation_frame(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &Kernel,
+        events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+            |ctx| { egui::CentralPanel::default().show(ctx, |ui| panel.orient_ui(ui, doc, kernel, &[])); },
+        )
+    }
+
+    fn orientation_text(output: &egui::FullOutput) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => { for s in shapes { collect(s, out); } }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in &output.shapes { collect(&s.shape, &mut out); }
+        out
+    }
+
+    fn orientation_click(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &Kernel, label: &str) -> egui::FullOutput {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let output = orientation_frame(ctx, panel, doc, kernel, vec![]);
+        let pos = output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap();
+        let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        orientation_frame(ctx, panel, doc, kernel, vec![egui::Event::PointerMoved(pos), press(true)]);
+        orientation_frame(ctx, panel, doc, kernel, vec![press(false)])
+    }
+
+    fn find_orientation(ctx: &egui::Context, panel: &mut Panel, doc: &Document, kernel: &Kernel) -> egui::FullOutput {
+        orientation_click(ctx, panel, doc, kernel, "Find the best way up")
+    }
+
+    #[test]
+    fn orientation_recommendation_does_not_survive_a_same_id_shape_change() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [80., 20., 5.]).unwrap()]);
+            let id = doc.id_at(0).unwrap();
+            let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, tilt: [0., 0., 45.], ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: Original CAD orientation")));
+            let choices = panel.orient.as_ref().unwrap().result.as_ref().unwrap().as_ptr();
+            let cache = kernel.cached_shapes();
+            find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert_eq!(panel.orient.as_ref().unwrap().result.as_ref().unwrap().as_ptr(), choices);
+            assert_eq!(kernel.cached_shapes(), cache);
+            doc.resize(id, [5., 20., 80.]).unwrap();
+            let before = (doc.bodies().to_vec(), doc.history_depth(), panel.tilt, panel.bed);
+            let output = orientation_frame(&ctx, &mut panel, &doc, &kernel, vec![]);
+            assert_eq!(kernel.cached_shapes(), cache, "invalidating stale choices must not rebuild during editing");
+            assert!(panel.orient.is_none());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Find the best way up again")));
+            let stale = orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate: Original CAD orientation"));
+            if stale { println!("{engine:?}: old flat-shape orientation remains after same-ID change to 80 mm tall"); }
+            assert!(!stale, "stale orientation must not be shown for changed geometry");
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let text = orientation_text(&output);
+            assert!(text.iter().any(|t| t.contains("Best geometry estimate: On its left side") || t.contains("Best geometry estimate: On its right side")), "{text:?}");
+            assert!((doc.bodies().to_vec(), doc.history_depth(), panel.tilt, panel.bed) == before);
+            panel.confirmed = true;
+            orientation_click(&ctx, &mut panel, &doc, &kernel, "Turn it this way");
+            assert_eq!(panel.tilt[2], 45., "a way-up tip preserves the on-plate turn");
+            assert!(panel.tilt[1].abs() == 90. && panel.tilt[0] == 0.);
+            assert!(!panel.confirmed && panel.turn.is_none(), "print orientation does not request a CAD edit");
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth(), panel.bed), (before.0, before.1, before.3));
+        }
+    }
+
+    #[test]
+    fn original_cad_orientation_can_be_applied_after_manual_tipping() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let doc = Document::from_bodies(vec![Body::new([0.; 3], [80., 20., 5.]).unwrap()]);
+            let mut panel = Panel { workspace: true, tilt: [90., 0., 45.], ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let before = (doc.bodies().to_vec(), doc.history_depth(), panel.bed);
+            let (low, high) = panel.print_bounds(&doc, &[], &kernel).unwrap();
+            assert!((high[2] - low[2] - 20.).abs() < 1e-6);
+            let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let best = &panel.orient.as_ref().unwrap().result.as_ref().unwrap()[0];
+            assert_eq!(best.degrees, 0.);
+            assert!((best.height - 5.).abs() < 1e-6);
+            let text = orientation_text(&out);
+            println!("{engine:?}: manual X90 height 20 mm, recommended original 5 mm: {text:?}");
+            assert!(text.iter().any(|t| t.contains("Reset X/Y to original")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("Original CAD orientation")), "{text:?}");
+            panel.confirmed = true;
+            orientation_click(&ctx, &mut panel, &doc, &kernel, "Reset X/Y to original");
+            assert_eq!(panel.tilt, [0., 0., 45.]);
+            assert!(!panel.confirmed && panel.turn.is_none());
+            let (low, high) = panel.print_bounds(&doc, &[], &kernel).unwrap();
+            assert!((high[2] - low[2] - 5.).abs() < 1e-6);
+            assert_eq!((doc.bodies().to_vec(), doc.history_depth(), panel.bed), before);
+            let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            assert!(!orientation_text(&out).iter().any(|t| t.contains("Reset X/Y to original")));
+        }
+    }
+
+    #[test]
+    fn orientation_cache_respects_setup_and_requires_a_valid_closed_mesh() {
+        let kernel = Kernel::default();
+        let plop = Kernel::with_engine(cad_plop::Engine::Plop);
+        let tolerance = Kernel::with_tolerance(crate::engine_setting::Tolerance { linear: 0.02, angular: 0.2 });
+        let ctx = egui::Context::default();
+        let doc = block_doc();
+        let mut panel = Panel { workspace: true, ..Panel::default() };
+        for change in 0..5 {
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            panel.bed = Bed::Ender3;
+            panel.tilt = [0.; 3];
+            panel.workspace = true;
+            find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let changed_kernel = match change {
+                0 => { panel.profile.supports = crate::print_profile::Supports::Smart; &kernel }
+                1 => { panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. }; &kernel }
+                2 => { panel.tilt[2] = 45.; &kernel }
+                3 => &plop,
+                _ => &tolerance,
+            };
+            let output = orientation_frame(&ctx, &mut panel, &doc, changed_kernel, vec![]);
+            assert!(panel.orient.is_none(), "stale setup {change} retained");
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Find the best way up again")));
+            find_orientation(&ctx, &mut panel, &doc, changed_kernel);
+            assert!(panel.orient.as_ref().unwrap().result.is_ok());
+        }
+
+        // A printable imported STL is genuine processable geometry; an open
+        // triangulated surface is not. No fallback should stand in for it.
+        let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+        let closed = Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap();
+        let open = Body::imported_mesh([[[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]]]).unwrap();
+        for current in [&kernel, &plop] {
+            let doc = Document::from_bodies(vec![closed.clone()]);
+            let output = find_orientation(&ctx, &mut panel, &doc, current);
+            assert!(panel.orient.as_ref().unwrap().result.is_ok());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("Best geometry estimate")));
+            let doc = Document::from_bodies(vec![open.clone()]);
+            let output = find_orientation(&ctx, &mut panel, &doc, current);
+            assert!(panel.orient.as_ref().unwrap().result.is_err());
+            assert!(orientation_text(&output).iter().any(|t| t.contains("valid closed solid")));
+            let text = orientation_text(&output);
+            assert!(!text.iter().any(|t| t.contains("Turn it this way")));
+        }
+    }
+
+    #[test]
+    fn orientation_refuses_unbuildable_geometry_instead_of_scoring_analytic_placeholder() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let ctx = egui::Context::default();
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+            let doc = Document::from_bodies(vec![bad]);
+            let mut panel = Panel { workspace: true, ..Panel::default() };
+            panel.profile.supports = crate::print_profile::Supports::Off;
+            let output = find_orientation(&ctx, &mut panel, &doc, &kernel);
+            let text = orientation_text(&output);
+            if text.iter().any(|t| t.contains("Best geometry estimate")) {
+                println!("{engine:?}: invalid solid still displays analytic placeholder recommendation {text:?}");
+            }
+            assert!(!text.iter().any(|t| t.contains("Best geometry estimate") || t.contains("Turn it this way")));
+            assert!(text.iter().any(|t| t.contains("Could not estimate orientation")), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn external_estimate_controls_change_support_mass_and_cost_without_slicing() {
+        let kernel = Kernel::default();
+        let doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [100., 100., 2.]).unwrap(),
+            Body::new([110., 0., 30.], [100., 100., 2.]).unwrap(),
+        ]);
+        let mut panel = Panel {
+            workspace: true,
+            bed: Bed::Custom { width: 250., depth: 250., height: 250. },
+            cost: crate::print_cost::CostSettings { price_per_kg: 12., ..Default::default() },
+            ..Panel::default()
+        };
+        panel.profile.material = 1;
+        panel.preview.supports = true;
+        let direct = (panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance());
+        let before_3mf = cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes;
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))), events, ..Default::default() },
+                |ctx| egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut slice = false;
+                    panel.preview_ui(ui, &doc, &kernel, &[], 2, &mut slice);
+                    assert!(!slice);
+                }).inner,
+            )
+        };
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let click = |panel: &mut Panel, label: &str| {
+            let out = frame(panel, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("missing {label:?}: {:?}", orientation_text(&out)));
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(panel, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(panel, vec![press(false)]);
+        };
+        let edit = |panel: &mut Panel, label: &str, new: &str| {
+            click(panel, label);
+            frame(panel, vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Text(new.into()),
+            ]);
+            frame(panel, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        };
+        let out = frame(&mut panel, vec![]);
+        let vol = panel.preview.estimate().unwrap().unwrap().support_mm3;
+        assert!(vol > 10_000.);
+        let expected = |density, price| {
+            let g = crate::orient::support_grams(vol, density);
+            format!("Supports would add about {g:.1} g (≈ S${:.2}). Slice for the actual amount.", g / 1000. * price)
+        };
+        assert!(orientation_text(&out).contains(&expected(1270., 25.)));
+        click(&mut panel, "PP 0.90");
+        assert_eq!(panel.external_density_g_cm3, Some(0.90));
+        let out = frame(&mut panel, vec![]);
+        assert!(orientation_text(&out).contains(&expected(900., 25.)));
+        edit(&mut panel, "S$25.00 / kg", "3.75");
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        let out = frame(&mut panel, vec![]);
+        assert!(orientation_text(&out).contains(&expected(900., 3.75)));
+        edit(&mut panel, "0.900 g/cm³", "1.05");
+        assert_eq!(panel.external_density_g_cm3, Some(1.05));
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(1050., 3.75)));
+        click(&mut panel, "Follow PLA/PETG selection");
+        assert_eq!(panel.external_density_g_cm3, None);
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(1270., 3.75)));
+        click(&mut panel, "PP 0.90");
+        assert_eq!(panel.preview.estimate().unwrap().unwrap().support_mm3, vol);
+        assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes, before_3mf);
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+        panel.bed = Bed::Ender3;
+        let text = orientation_text(&frame(&mut panel, vec![]));
+        assert!(!text.iter().any(|t| t.contains("PP 0.90")));
+        assert!(text.contains(&expected(1270., 12.)));
+        assert_eq!(panel.external_density_g_cm3, Some(0.9));
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        panel.bed = Bed::Custom { width: 250., depth: 250., height: 250. };
+        assert!(orientation_text(&frame(&mut panel, vec![])).contains(&expected(900., 3.75)));
+
+        // The named Kobra S1 bed is also external slicing only. Its PP and
+        // price estimates must not expose a direct G-code preset or modify
+        // the verified Ender-3 profile / Fit Check allowances / model data.
+        panel.bed = Bed::KobraS1;
+        assert!(!panel.direct_slicing_available());
+        let text = orientation_text(&frame(&mut panel, vec![]));
+        assert!(text.iter().any(|label| label.contains("PP 0.90")));
+        assert!(text.contains(&expected(900., 3.75)));
+        assert_eq!(panel.external_density_g_cm3, Some(0.9));
+        assert_eq!(panel.external_spool_sgd, Some(3.75));
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+        assert_eq!(cad_io::write_3mf(&panel.print_set(&doc, &[]).unwrap(), &kernel).unwrap().bytes, before_3mf);
+        panel.step = Step::Export;
+        panel.open = true;
+        let export_ctx = egui::Context::default();
+        let out = export_ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))),
+            ..Default::default()
+        }, |ctx| assert!(!panel.draw(ctx, &doc, &kernel, &[])));
+        let text = orientation_text(&out);
+        assert!(text.iter().any(|t| t.contains("Kobra S1") && t.contains("export to your slicer")), "{text:?}");
+        assert!(!text.iter().any(|t| t.contains("Slice & Save G-code")), "{text:?}");
+        panel.reset_scene();
+        assert_eq!(panel.bed, Bed::KobraS1);
+        assert_eq!(panel.geometry_density_kg_m3(), 900.);
+        assert_eq!(panel.geometry_spool_sgd(), 3.75);
+        assert_eq!((panel.profile.settings(), panel.profile.to_text(), panel.profile.summary(), panel.profile.allowance()), direct);
+
+        // Invalid external metadata must not produce a false cost/mass.
+        for bad in [0., f64::NAN, f64::INFINITY, -1., 501.] {
+            panel.external_density_g_cm3 = Some(bad);
+            panel.external_spool_sgd = Some(bad);
+            assert_eq!(panel.geometry_density_kg_m3(), 1270.);
+            assert_eq!(panel.geometry_spool_sgd(), 25.);
+        }
+    }
+
+    #[test]
+    fn external_estimate_density_changes_orientation_mass_not_geometry_rank() {
+        let kernel = Kernel::default();
+        let doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [20.; 3]).unwrap(),
+            Body::new([50.; 3], [20.; 3]).unwrap(),
+        ]);
+        let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
+        let doc = Document::from_bodies(vec![Body::imported_mesh(cad_io::read_stl(&bytes).unwrap()).unwrap()]);
+        let mut panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+        panel.profile.material = 1;
+        panel.profile.supports = crate::print_profile::Supports::Smart;
+        let ctx = egui::Context::default();
+        let out = find_orientation(&ctx, &mut panel, &doc, &kernel);
+        let cached = panel.orient.as_ref().unwrap().result.as_ref().unwrap();
+        let vol = cached[0].support_mm3;
+        assert!(vol > 0.);
+        let rows = cached.clone();
+        let pointer = cached.as_ptr();
+        let mass = |density| format!("≈{} of support", crate::units::grams(crate::orient::support_grams(vol, density)));
+        assert!(orientation_text(&out).iter().any(|t| t.contains(&mass(1270.))));
+        panel.external_density_g_cm3 = Some(0.90);
+        let out = orientation_frame(&ctx, &mut panel, &doc, &kernel, vec![]);
+        let cached = panel.orient.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(cached.as_ptr(), pointer);
+        assert_eq!(cached, &rows);
+        assert!(orientation_text(&out).iter().any(|t| t.contains(&mass(900.))));
+    }
+
+    #[test]
+    fn preview_estimates_do_not_show_stale_or_placeholder_support_guidance() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let doc = block_doc();
+            let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+            panel.preview.supports = true;
+            panel.preview.layer_lines = true;
+            let ctx = egui::Context::default();
+            let camera = crate::camera::Camera::default();
+            let view = crate::camera::View::new(doc.bodies(), &camera, 1.);
+            let lines = panel.preview_lines(&doc, &kernel, &[], view);
+            assert!(!lines.is_empty());
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &[]); });
+            assert!(orientation_text(&out).iter().any(|t| t.contains("Little estimated support volume")));
+
+            let z = [0., 0., 1.];
+            let bad = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap().with_feature(cad_model::Feature::Extrude {
+                profile: cad_model::Profile { normal: z, curves: vec![cad_model::Curve::Circle { centre: [50., 50., 8.], normal: z, radius: 2. }] },
+                distance: 5.,
+            }).unwrap();
+            assert!(cad_plop::Plop::mesh(&kernel, &bad).is_err());
+            let invalid = Document::from_bodies(vec![bad]);
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &invalid, &kernel, &[]); });
+            let text = orientation_text(&out);
+            let invalid_lines = panel.preview_lines(&invalid, &kernel, &[], view);
+            println!("{engine:?}: invalid preview text={text:?}; lines={}", invalid_lines.len());
+            assert!(invalid_lines.is_empty(), "unbuildable solid displayed placeholder layer lines");
+            assert!(!text.iter().any(|t| t.contains("Little estimated support volume") || t.contains("Supports would add")));
+            assert!(text.iter().any(|t| t.contains("Geometry estimate unavailable")), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn support_preview_updates_before_drawing_and_keeps_toolpaths_separate() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let doc = Document::from_bodies(vec![
+                Body::new([0.; 3], [20., 20., 2.]).unwrap(),
+                Body::new([40., 0., 20.], [20., 20., 4.]).unwrap(),
+            ]);
+            let ids: Vec<_> = doc.ids().collect();
+            let mut panel = Panel { open: true, workspace: true, step: Step::Preview, ..Panel::default() };
+            panel.preview.supports = true;
+            panel.preview.layer_lines = true;
+            let ctx = egui::Context::default();
+            let camera = crate::camera::Camera::default();
+            let view = crate::camera::View::new(doc.bodies(), &camera, 1.);
+            let history = doc.history_depth();
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &[]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Supports would add")), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("400 mm² of overhang")), "{text:?}");
+            assert!(panel.preview_lines(&doc, &kernel, &[], view).iter().any(|l| l.color == [0.98, 0.72, 0.30]));
+            // Switch to the grounded body; stale old support warning should
+            // disappear before the first geometry render on that selection.
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &ids[..1]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Little estimated support volume")), "{text:?}");
+            assert!(!text.iter().any(|t| t.contains("Supports would add") || t.contains("mm² of overhang")));
+            assert!(panel.preview_lines(&doc, &kernel, &ids[..1], view).iter().all(|l| l.color != [0.98, 0.72, 0.30]));
+            assert_eq!(doc.history_depth(), history);
+            let (send, _) = running_preview(&mut panel, &doc, &ids[..1]);
+            send.send(Ok(crate::print_preview::prepare(ONE_WALL, None))).unwrap();
+            let out = ctx.run(Default::default(), |ctx| { panel.draw(ctx, &doc, &kernel, &ids[..1]); });
+            let text = orientation_text(&out);
+            assert!(text.iter().any(|t| t.contains("Hide toolpaths to see geometry estimates")), "{text:?}");
+            assert!(!text.iter().any(|t| t.contains("Little estimated support volume") || t.contains("Supports would add")));
+            assert_eq!(panel.preview.toolpath.as_ref().unwrap().layers.len(), 1);
+            assert!(panel.preview_lines(&doc, &kernel, &ids[..1], view).iter().any(|l| l.color == crate::print_preview::Kind::OuterWall.colour()));
+        }
+    }
+
+    /// A closed, consistently oriented dense cube, with exact matching
+    /// seams (integer coordinates). Exercises the real imported-mesh path.
+    fn dense_print_mesh(n: usize) -> Body {
+        let mut triangles = Vec::new();
+        for a in 0..3 {
+            for upper in [false, true] {
+                let b = (a + 1) % 3;
+                let c = (a + 2) % 3;
+                let point = |x: usize, y: usize| {
+                    let mut p = [0.; 3];
+                    p[a] = if upper { n as f32 } else { 0. };
+                    p[b] = x as f32;
+                    p[c] = y as f32;
+                    p
+                };
+                for x in 0..n {
+                    for y in 0..n {
+                        let p = point(x, y);
+                        let q = point(x + 1, y);
+                        let r = point(x + 1, y + 1);
+                        let t = point(x, y + 1);
+                        let pair = if upper { [[p, q, r], [p, r, t]] } else { [[p, r, q], [p, t, r]] };
+                        triangles.extend(pair);
+                    }
+                }
+            }
+        }
+        let body = Body::imported_mesh(triangles).unwrap();
+        if let Body::ImportedMesh { facets, .. } = &body {
+            assert_eq!(facets.triangles().len(), 12 * n * n);
+            assert!(facets.printable(), "fixture must be closed and oriented");
+        } else { unreachable!() }
+        body
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_dense_import_shell_check() {
+        let source = dense_print_mesh(100);
+        let Body::ImportedMesh { facets, .. } = source else { unreachable!() };
+        let triangles: Vec<_> = facets.triangles().iter().map(|t| t.map(|i| facets.points()[i].map(|v| v as f32))).collect();
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let imported = Body::imported_mesh(triangles.iter().copied()).unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            let Body::ImportedMesh { facets, .. } = imported else { unreachable!() };
+            assert!(facets.printable() && facets.triangles().len() == 120000);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("Cold imported Facets build, 120000 closed triangles median {:.3} ms", times[4]);
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_cold_dense_z_fit_search() {
+        let source = dense_print_mesh(100);
+        let Body::ImportedMesh { facets, .. } = source else { unreachable!() };
+        for (length, fits) in [(300., true), (400., false)] {
+            let points = facets.points();
+            let beam = Body::imported_mesh(facets.triangles().iter().map(|t|
+                t.map(|i| [(points[i][0] * length / 100.) as f32, (points[i][1] * 0.3) as f32, (points[i][2] * 0.1) as f32]))).unwrap();
+            let doc = Document::from_bodies(vec![beam]);
+            let panel = Panel { workspace: true, bed: Bed::Custom { width: 250., depth: 250., height: 250. }, ..Panel::default() };
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let kernel = Kernel::default();
+                let start = Instant::now();
+                let result = panel.find_z_fit(&doc, &[], &kernel);
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+                if fits { assert!(result.unwrap().is_some()); }
+                else { assert!(result.unwrap_err().contains("No sampled 5° Z angle fits")); }
+            }
+            times.sort_by(f64::total_cmp);
+            println!("Cold actual Z-fit search CPU: dense 120000 triangles, {length}×30×10 mm, fits={fits}, median {:.3} ms", times[2]);
+        }
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_warm_print_display_dense_closed_meshes() {
+        let mesh = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![
+            mesh.clone(),
+            mesh.moved(&cad_model::Motion::translation([120., 0., 0.])).unwrap(),
+            mesh.moved(&cad_model::Motion::translation([0., 120., 0.])).unwrap(),
+        ]);
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let mut panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        assert!(panel.refresh_prep(&doc, &[]));
+        let expected = panel.print_set(&doc, &[]).unwrap().bodies().to_vec();
+        for _ in 0..5 {
+            let actual = panel.displayed(shown.clone(), &doc, &[]);
+            assert_eq!(actual.iter().map(|(_, body)| body).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        }
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            let actual = std::hint::black_box(panel.displayed(std::hint::black_box(shown.clone()), &doc, &[]));
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            std::hint::black_box(actual);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("Warm print display CPU, 3 × 120000 closed triangles, tilt X27 Y43 Z15, 100 iterations: median {:.6} ms, p90 {:.6} ms", times[50], times[90]);
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_dense_print_layer_intersections() {
+        let source = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![source]);
+        let panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        let set = panel.print_set(&doc, &[]).unwrap();
+        let kernel = Kernel::default();
+        let result = kernel.evaluate(&set.bodies()[0]);
+        let actual = result.as_ref().as_ref().unwrap();
+        assert!(actual.mesh.manifold && actual.facts.valid);
+        let mesh = &actual.mesh.mesh;
+        assert_eq!(mesh.triangles.len(), 120000);
+        let triangles: Vec<_> = mesh.triangles.iter().map(|t| t.map(|i| mesh.vertices[i])).collect();
+        let expected = crate::print_preview::reference_layer_lines(&triangles, 0.2, 600);
+        let mut times = Vec::new();
+        let mut output = None;
+        for _ in 0..5 {
+            let start = Instant::now();
+            let current = std::hint::black_box(crate::print_preview::layer_lines(std::hint::black_box(&triangles), 0.2, 600));
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(current, expected, "dense actual mesh output must be identical to the old scan");
+            let stats = (current.0.len(), current.1);
+            assert!(stats.0 > 0 && stats.1 > 0);
+            if let Some(previous) = output { assert_eq!(previous, stats); }
+            output = Some(stats);
+            std::hint::black_box(current);
+        }
+        times.sort_by(f64::total_cmp);
+        let (segments, stride) = output.unwrap();
+        println!("Cold layer intersection CPU, actual 120000 closed tilted mesh triangles, 0.2 mm layers cap600: median {:.3} ms, {} segments, sampling stride {}", times[2], segments, stride);
+    }
+
+    #[test]
+    #[ignore = "actual CPU microbenchmark, run explicitly"]
+    fn benchmark_cold_support_only_print_preview() {
+        let source = dense_print_mesh(100);
+        let doc = Document::from_bodies(vec![source]);
+        let panel = Panel { workspace: true, tilt: [15., 20., 15.], ..Panel::default() };
+        let set = panel.print_set(&doc, &[]).unwrap();
+        let ids: Vec<_> = set.ids().collect();
+        let view = crate::camera::View::new(set.bodies(), &crate::camera::Camera::default(), 1.);
+        let warm_kernel = Kernel::default();
+        assert!(warm_kernel.evaluate(&set.bodies()[0]).as_ref().as_ref().unwrap().mesh.manifold);
+        let mut expected = None;
+        for cold_mesh in [false, true] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let cold_kernel = Kernel::default();
+                let kernel = if cold_mesh { &cold_kernel } else { &warm_kernel };
+                let mut preview = crate::print_preview::Preview::default();
+                preview.supports = true;
+                let start = Instant::now();
+                preview.refresh_estimate(&set, kernel, &ids, 0.2);
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+                let estimate = preview.estimate().unwrap().unwrap();
+                let stats = (estimate.support_mm3, estimate.overhang_mm2);
+                assert!(stats.0 > 0. && stats.1 > 0.);
+                let lines = preview.lines(&set, kernel, &ids, 0.2, view);
+                assert!(!lines.is_empty());
+                let sample = (stats, lines.iter().map(|l| (l.a, l.b, l.color, l.width, l.bias)).collect::<Vec<_>>());
+                if let Some(previous) = &expected { assert_eq!(previous, &sample); }
+                else { expected = Some(sample); }
+            }
+            times.sort_by(f64::total_cmp);
+            let (stats, lines) = expected.as_ref().unwrap();
+            println!("Support-only cold preview CPU, actual 120000 closed tilted triangles, {} mesh cache: median {:.3} ms, support {:.8} mm³, overhang {:.8} mm², {} pillars", if cold_mesh { "cold" } else { "warm" }, times[2], stats.0, stats.1, lines.len());
+        }
+    }
+
+    #[test]
+    fn cached_print_display_matches_export_and_exact_live_candidates() {
+        let source = dense_print_mesh(4);
+        let mut doc = Document::from_bodies(vec![
+            source.clone(), Body::new([20., 0., 0.], [10., 20., 5.]).unwrap(),
+            Body::new([40., 0., 5.], [3., 4., 5.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let mut panel = Panel { workspace: true, tilt: [27., 43., 15.], ..Panel::default() };
+        let shown = |doc: &Document| doc.ids().zip(doc.bodies().iter().cloned()).collect::<Vec<_>>();
+        let chosen = &ids[..2];
+        let exported = panel.print_set(&doc, chosen).unwrap();
+        let original = shown(&doc);
+        let actual = panel.displayed(original.clone(), &doc, chosen);
+        assert_eq!(&actual[0].1, &exported.bodies()[0]);
+        assert_eq!(&actual[1].1, &exported.bodies()[1]);
+        assert_eq!(actual[2], original[2]);
+        let cached = panel.prep.as_ref().unwrap().set.bodies().as_ptr();
+        assert_eq!(panel.displayed(original.clone(), &doc, chosen), actual);
+        assert_eq!(panel.prep.as_ref().unwrap().set.bodies().as_ptr(), cached);
+        // Real draft geometry with a same-ID different placement must not
+        // borrow the committed transformed body; keep the committed pivot.
+        let mut draft = original.clone();
+        draft[0].1 = source.moved(&cad_model::Motion::translation([5., 0., 0.])).unwrap();
+        let pivot = tilt_motion(print_bodies(&doc, chosen), panel.tilt).unwrap();
+        let expected = draft[0].1.moved(&pivot).unwrap();
+        let drawn = panel.displayed(draft.clone(), &doc, chosen);
+        assert_eq!(drawn[0].1, expected);
+        assert_ne!(drawn[0].1, actual[0].1);
+        assert_eq!(drawn[1..], actual[1..]);
+        assert_eq!(panel.prep.as_ref().unwrap().set.bodies().as_ptr(), cached);
+        // Omitting a printed body's render entry (toolpath hiding) cannot
+        // change the original group pivot or reintroduce that body.
+        let subset = panel.displayed(vec![original[1].clone(), original[2].clone()], &doc, chosen);
+        assert_eq!(subset, actual[1..]);
+        // Same ID with a newly imported mesh, even a visually similar shape,
+        // must invalidate the cache instead of returning the old recipe.
+        doc.modify(ids[0], dense_print_mesh(5)).unwrap();
+        let history = doc.history_depth();
+        let now = panel.displayed(shown(&doc), &doc, chosen);
+        let exported = panel.print_set(&doc, chosen).unwrap();
+        assert_eq!(now[0].1, exported.bodies()[0]);
+        assert_eq!(now[1].1, exported.bodies()[1]);
+        assert_ne!(now[0].1, actual[0].1);
+        assert_eq!(doc.history_depth(), history);
+        // A live draft outside the valid rotated mesh placement domain
+        // still returns the entire unturned render set as before.
+        panel.tilt = [0., 0., 45.];
+        let mut unsupported = shown(&doc);
+        unsupported[0].1 = source.moved(&cad_model::Motion::translation([9e8, 9e8, 0.])).unwrap();
+        let motion = tilt_motion(print_bodies(&doc, chosen), panel.tilt).unwrap();
+        assert!(unsupported[0].1.moved(&motion).is_err());
+        assert_eq!(panel.displayed(unsupported.clone(), &doc, chosen), unsupported);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
     fn tilt_is_for_printing_only_and_never_changes_the_model() {
         let kernel = crate::test_engine::kernel();
         let doc = block_doc();
         let before = (doc.bodies().to_vec(), doc.history_depth());
-        let mut panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         // On its side: 30 wide, 5 deep, 20 tall.
         let (size, over) = fit(set.bodies(), &kernel, Bed::Ender3);
@@ -2472,21 +4588,51 @@ mod tests {
         assert!(over.is_empty());
         // The viewport shows it turned in the workspace, under the same id.
         let shown: Vec<(BodyId, Body)> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        let drawn = panel.displayed(shown.clone());
+        let drawn = panel.displayed(shown.clone(), &doc, &[]);
         assert_eq!(drawn[0].0, shown[0].0);
         assert_ne!(drawn[0].1, shown[0].1);
         // Leaving the workspace: everything is as it was.
         panel.workspace = false;
-        assert_eq!(panel.displayed(shown.clone()), shown);
+        assert_eq!(panel.displayed(shown.clone(), &doc, &[]), shown);
         assert_eq!(panel.print_set(&doc, &[]).unwrap().bodies(), doc.bodies());
         assert_eq!((doc.bodies().to_vec(), doc.history_depth()), before);
+    }
+
+    #[test]
+    fn selected_print_tilt_matches_export_and_keeps_other_bodies_in_place() {
+        let doc = Document::from_bodies(vec![
+            Body::new([0., 0., 0.], [5., 8., 12.]).unwrap(),
+            Body::new([30., 40., 5.], [20., 10., 8.]).unwrap(),
+            Body::new([60., 80., 20.], [6., 9., 12.]).unwrap(),
+        ]);
+        let ids: Vec<_> = doc.ids().collect();
+        let shown: Vec<_> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let mut panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
+        let selected = &ids[1..];
+        let set = panel.print_set(&doc, selected).unwrap();
+        let drawn = panel.displayed(shown.clone(), &doc, selected);
+        assert_eq!(drawn[0], shown[0]);
+        assert_eq!(&drawn[1].1, &set.bodies()[0]);
+        assert_eq!(&drawn[2].1, &set.bodies()[1]);
+        // The toolpath can replace a rendered part without changing pivot.
+        let remaining = vec![shown[0].clone(), shown[2].clone()];
+        let drawn = panel.displayed(remaining, &doc, selected);
+        assert_eq!(drawn[0], shown[0]);
+        assert_eq!(&drawn[1].1, &set.bodies()[1]);
+        let single = panel.print_set(&doc, &ids[1..2]).unwrap();
+        let drawn = panel.displayed(shown.clone(), &doc, &ids[1..2]);
+        assert_eq!(&drawn[1].1, &single.bodies()[0]);
+        assert_eq!(drawn[2], shown[2]);
+        let all = panel.print_set(&doc, &[]).unwrap();
+        let drawn = panel.displayed(shown, &doc, &[]);
+        assert!(drawn.iter().map(|(_, b)| b).eq(all.bodies()));
     }
 
     #[test]
     fn exported_mesh_is_the_tilted_part() {
         let kernel = crate::test_engine::kernel();
         let doc = block_doc();
-        let panel = Panel { workspace: true, tilt: [0., 90.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [0., 90., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let (bytes, _) = cad_io::prepare_stl(&set, &kernel).unwrap();
         let mesh = cad_io::read_stl(&bytes).unwrap();
@@ -2533,7 +4679,7 @@ mod tests {
             info.visible = index != 2;
             doc.set_body_info(id, info);
         }
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let kernel = crate::test_engine::kernel();
         let root = std::env::temp_dir();
         let folder = Scratch::new(&root).unwrap();
@@ -2636,11 +4782,42 @@ mod tests {
     }
 
     #[test]
+    fn kobra_s1_preset_checks_nominal_fit_and_refuses_direct_slicing() {
+        let bed = Bed::KobraS1;
+        assert_eq!(bed.plate(), [250., 250.]);
+        assert_eq!(bed.envelope(), [250.; 3]);
+        assert!(fit_bounds(Some(([0.; 3], [250.; 3])), bed).2.is_empty());
+        assert_eq!(
+            fit_bounds(Some(([0.; 3], [251., 252., 253.])), bed).2,
+            vec!["width", "depth", "height"]
+        );
+        let kernel = Kernel::default();
+        let mut doc = Document::default();
+        doc.add(Body::extrude_rectangle([0.; 3], 240., 20., 5.).unwrap());
+        assert_eq!(fit(doc.bodies(), &kernel, Bed::Ender3).1, vec!["width"]);
+        assert!(fit(doc.bodies(), &kernel, bed).1.is_empty());
+        let mut panel = Panel { open: true, workspace: true, ..Panel::default() };
+        panel.preview_input = Some(panel.preview_input(&doc, &[]));
+        panel.preview.toolpath = Some(Default::default());
+        panel.preview.playing = true;
+        let (_send, stop) = running_preview(&mut panel, &doc, &[]);
+        panel.bed = bed;
+        panel.check_preview(&doc, &[]);
+        assert!(stop.load(Ordering::Relaxed) && panel.preview_job.is_none());
+        assert!(panel.preview.toolpath.is_none() && !panel.preview.playing);
+        assert!(!panel.direct_slicing_available());
+        assert!(panel.start_preview(&doc, &[]).unwrap_err().contains("Kobra S1"));
+        let gcode = panel.start(&doc, &[], std::env::temp_dir().join("never-kobra.gcode"));
+        assert!(gcode.unwrap_err().contains("only makes G-code for the tested Ender-3"));
+        assert!(!panel.busy());
+    }
+
+    #[test]
     #[ignore = "requires CuraEngine 5.13 or 5.14 on macOS"]
     fn a_tilted_part_slices_the_way_it_shows() {
         let doc = block_doc();
         let app = cura_app().unwrap();
-        let panel = Panel { workspace: true, tilt: [90., 0.], ..Panel::default() };
+        let panel = Panel { workspace: true, tilt: [90., 0., 0.], ..Panel::default() };
         let set = panel.print_set(&doc, &[]).unwrap();
         let (gcode, _) = slice_gcode(&app, set, PrintProfile::default()).unwrap();
         let path = crate::print_preview::parse(&gcode);

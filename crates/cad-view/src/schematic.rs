@@ -97,6 +97,15 @@ impl Canvas {
         *pan += delta;
         self.centre += delta;
     }
+    /// Center a reported world point without changing the current zoom.
+    pub(crate) fn centre_on(&mut self, rect: Rect, point: [f64; 2], pan: &mut Vec2) {
+        let delta = rect.center() - self.screen(point);
+        if delta.is_finite() && (*pan + delta).is_finite() {
+            *pan += delta;
+            self.centre += delta;
+        }
+    }
+
     pub(crate) fn grid(self, painter: &Painter, rect: Rect) {
         painter.rect_filled(rect, 8., BG);
         let step = [1., 2., 5., 10., 20., 50., 100., 250., 500., 1000., 5000.]
@@ -201,6 +210,74 @@ impl Multimeter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shelf {
+    Library,
+    Parts,
+    Nets,
+}
+
+/// Names can collide with a generated name. A group is identified by both
+/// name and the sorted set of real terminal identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NetGroup {
+    name: String,
+    members: Vec<(String, String)>,
+}
+
+impl NetGroup {
+    fn new(name: &str, members: &[(String, String)]) -> Self {
+        let mut members = members.to_vec();
+        members.sort();
+        Self { name: name.to_owned(), members }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetPinFocus {
+    group: NetGroup,
+    member: (String, String),
+}
+
+impl NetPinFocus {
+    fn still_connected(&self, nets: &cad_pcb::Netlist) -> bool {
+        nets.nets.iter().any(|(name, members)| {
+            *name == self.group.name
+                && members.contains(&self.member)
+                && NetGroup::new(name, members) == self.group
+        })
+    }
+}
+
+struct NetRow {
+    group: NetGroup,
+    labels: Vec<String>,
+}
+
+/// Only terminals in the current netlist appear here. Search matches a net
+/// or any of its actual component/pin names; keep all terminals of a match.
+fn net_rows(design: &Schematic, nets: &cad_pcb::Netlist, query: &str) -> Vec<NetRow> {
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let pins: std::collections::BTreeMap<_, _> = design.symbols.iter()
+        .flat_map(|symbol| symbol.pins().into_iter()
+            .map(move |pin| ((symbol.reference.as_str(), pin.number), pin.name)))
+        .collect();
+    nets.nets.iter().filter_map(|(name, members)| {
+        let group = NetGroup::new(name, members);
+        let labels: Vec<_> = group.members.iter().map(|(reference, number)| {
+            let pin_name = pins.get(&(reference.as_str(), number.clone())).copied().unwrap_or("");
+            if pin_name.is_empty() {
+                format!("{reference} · pin {number}")
+            } else {
+                format!("{reference} · pin {number} ({pin_name})")
+            }
+        }).collect();
+        let haystack = format!("{} {}", name, labels.join(" ")).to_lowercase();
+        terms.iter().all(|term| haystack.contains(term)).then_some(NetRow { group, labels })
+    }).collect()
+}
+
 pub(crate) struct Editor {
     design: Schematic,
     saved: Schematic,
@@ -219,16 +296,20 @@ pub(crate) struct Editor {
     quick: Option<Quick>,
     /// A pin to ring on the sheet (symbol, pin number), from the pin list.
     hover_pin: Option<(usize, String)>,
+    /// The reported electrical check location explicitly chosen by the user.
+    focused_issue: Option<cad_sch::Issue>,
+    focused_net_pin: Option<NetPinFocus>,
+    locate_pending: bool,
     /// Where the pointer is on the sheet, so A adds a part there.
     last_cursor: Option<(Point, Pos2)>,
     /// The middle of the visible sheet, for the Add part button.
     view_centre: (Point, Pos2),
-    /// Show the parts list instead of the library.
-    parts_list: bool,
+    shelf: Shelf,
     /// Boards the parts-list cost is worked out for.
     cost_boards: u32,
     placing: String,
     search: String,
+    net_search: String,
     /// The circuit test is showing.
     testing: bool,
     /// Buttons held down in the test.
@@ -317,12 +398,16 @@ impl Default for Editor {
             drag: None,
             quick: None,
             hover_pin: None,
+            focused_issue: None,
+            focused_net_pin: None,
+            locate_pending: false,
             last_cursor: None,
             view_centre: ([0, 0], Pos2::ZERO),
-            parts_list: false,
+            shelf: Shelf::Library,
             cost_boards: 1,
             placing: "R_0805".into(),
             search: String::new(),
+            net_search: String::new(),
             testing: false,
             pressed: BTreeSet::new(),
             test: None,
@@ -495,6 +580,9 @@ impl Editor {
         self.wire = None;
         self.drag = None;
         self.hover_pin = None;
+        self.focused_issue = None;
+        self.focused_net_pin = None;
+        self.locate_pending = false;
     }
 
     fn undo(&mut self) {
@@ -691,7 +779,7 @@ impl Editor {
     }
 
     /// Everything about the selected part: what it is, its pins and nets.
-    fn selection_card(&mut self, ui: &mut egui::Ui) {
+    fn selection_card(&mut self, ui: &mut egui::Ui, netlist: &mut Option<cad_pcb::Netlist>) {
         self.hover_pin = None;
         if let Some(w) = self.selected_wire.filter(|&w| w < self.design.wires.len()) {
             self.wire_card(ui, w);
@@ -764,11 +852,7 @@ impl Editor {
             if let Some(info) = info.filter(|i| i.ratings != Default::default()) {
                 ui.label(ratings_text(info));
             }
-            if sim::simulated(&symbol.part) {
-                ui.colored_label(MINT, "⚡ Test circuit checks this part");
-            } else {
-                ui.weak("Test circuit leaves this part out for now");
-            }
+            ui.weak(sim::model_scope(&symbol.part));
         }
         if !rail && symbol.part.starts_with("LED") {
             self.led_helper(ui, i, &symbol);
@@ -786,16 +870,18 @@ impl Editor {
             }
             if ui.button("Duplicate  ⌘D").clicked() {
                 self.duplicate_selected();
+                *netlist = None;
             }
             if ui.button("Remove  ⌫").clicked() {
                 self.delete_selected();
+                *netlist = None;
             }
         });
         if rail {
             return;
         }
         let pins = symbol.pins();
-        let nets = self.design.netlist();
+        let nets = netlist.get_or_insert_with(|| self.design.netlist());
         ui.add_space(4.);
         ui.strong(format!("Pins · {}", pins.len()));
         egui::ScrollArea::vertical()
@@ -1151,6 +1237,49 @@ impl Editor {
             });
     }
 
+    fn nets_panel(&mut self, ui: &mut egui::Ui, nets: &cad_pcb::Netlist) {
+        ui.add(egui::TextEdit::singleline(&mut self.net_search)
+            .hint_text("Net, reference or pin name")
+            .desired_width(f32::INFINITY));
+        if nets.nets.is_empty() {
+            ui.weak("No connected or named nets yet. Draw a wire or label a pin.");
+            return;
+        }
+        let busy = self.wire.is_some() || self.drag.is_some() || self.quick.is_some();
+        ui.weak("Current schematic netlist, including named one-pin nets. Pins without a net appear in ERC. This is not an electrical check.");
+        let rows = net_rows(&self.design, nets, &self.net_search);
+        ui.weak(format!("{} of {} nets · click a pin to locate", rows.len(), nets.nets.len()));
+        if rows.is_empty() {
+            ui.weak("No matching nets.");
+            return;
+        }
+        egui::ScrollArea::vertical().id_source("net-navigator").max_height(340.).show(ui, |ui| {
+            for row in rows {
+                let n = row.group.members.len();
+                egui::CollapsingHeader::new(format!("{} · {n} pin{}", row.group.name, if n == 1 { "" } else { "s" }))
+                    .id_source(("net-group", &row.group))
+                    .show(ui, |ui| {
+                        for (member, label) in row.group.members.iter().zip(&row.labels) {
+                            let selected = self.focused_net_pin.as_ref().is_some_and(|pin| {
+                                pin.member == *member && pin.group == row.group
+                            });
+                            if ui.add_enabled(
+                                !busy,
+                                egui::SelectableLabel::new(selected, label),
+                            )
+                            .on_hover_text("Click to locate this pin on the sheet.")
+                            .on_disabled_hover_text("Finish or cancel the current wire, drag or Add part search first.")
+                            .clicked() && self.pin_point(&member.0, &member.1).is_some() {
+                                self.focused_net_pin = Some(NetPinFocus { group: row.group.clone(), member: member.clone() });
+                                self.focused_issue = None;
+                                self.locate_pending = true;
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
     pub(crate) fn save(&mut self, scene: Option<&Path>, ask: bool) -> bool {
         let mut dialog = rfd::FileDialog::new().add_filter("Plonk schematic", &["cassch"]);
         if let Some(suggested) = self
@@ -1294,6 +1423,25 @@ impl Editor {
         }
     }
 
+    fn erc_issue_button(&mut self, ui: &mut egui::Ui, issue: &cad_sch::Issue, busy: bool) {
+        let text = if issue.rule == cad_sch::Rule::UnconnectedPin {
+            egui::RichText::new(&issue.detail).weak()
+        } else {
+            egui::RichText::new(&issue.detail).color(AMBER)
+        };
+        if ui.add_enabled(
+            !busy,
+            egui::SelectableLabel::new(self.focused_issue.as_ref() == Some(issue), text),
+        )
+        .on_hover_text("Click to locate the reported pin on the sheet.")
+        .on_disabled_hover_text("Finish or cancel the current wire, drag or Add part search first.")
+        .clicked() {
+            self.focused_issue = Some(issue.clone());
+            self.focused_net_pin = None;
+            self.locate_pending = true;
+        }
+    }
+
     pub(crate) fn show(&mut self, ctx: &egui::Context, scene: Option<&Path>) -> Request {
         let mut request = Request::Nothing;
         egui::TopBottomPanel::top("schematic-tools").show(ctx, |ui| {
@@ -1410,6 +1558,10 @@ impl Editor {
         });
         let mut issues = self.design.erc();
         issues.extend(cad_sch::check_connector_power_ground(&self.design));
+        if self.focused_issue.as_ref().is_some_and(|issue| !issues.contains(issue)) {
+            self.focused_issue = None;
+            self.locate_pending = false;
+        }
         egui::SidePanel::right("schematic-library")
             .resizable(true)
             .default_width(300.)
@@ -1438,28 +1590,47 @@ impl Editor {
                         let (at, screen) = self.view_centre;
                         self.open_quick(at, screen);
                     }
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.parts_list, false, "Library");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.shelf, Shelf::Library, "Library");
                         let count = self
                             .design
                             .symbols
                             .iter()
                             .filter(|s| !cad_sch::rail(&s.part))
                             .count();
-                        ui.selectable_value(&mut self.parts_list, true, format!("Parts list ({count})"));
+                        ui.selectable_value(&mut self.shelf, Shelf::Parts, format!("Parts list ({count})"));
+                        ui.selectable_value(&mut self.shelf, Shelf::Nets, "Nets");
                     });
-                    if self.parts_list {
-                        self.parts_list_panel(ui);
-                    } else if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
-                        self.tool = Tool::Place;
-                        self.wire = None;
+                    // Reuse the netlist between the Nets shelf, the selected
+                    // part card and focus validation; unrelated frames don't
+                    // incur another connectivity pass.
+                    let mut nets = None;
+                    match self.shelf {
+                        Shelf::Parts => self.parts_list_panel(ui),
+                        Shelf::Nets => {
+                            nets = Some(self.design.netlist());
+                            self.nets_panel(ui, nets.as_ref().unwrap());
+                        }
+                        Shelf::Library => {
+                            if picker(ui, "schematic", &mut self.search, &["GND", "VCC", "3V3"], &mut self.placing) {
+                                self.tool = Tool::Place;
+                                self.wire = None;
+                            }
+                        }
                     }
                     if self.tool == Tool::Label {
                         ui.label("Net label");
                         ui.text_edit_singleline(&mut self.label);
                     }
                     ui.separator();
-                    self.selection_card(ui);
+                    self.selection_card(ui, &mut nets);
+                    if let Some(pin) = &self.focused_net_pin {
+                        let current = nets.get_or_insert_with(|| self.design.netlist());
+                        if !pin.still_connected(current) {
+                            self.focused_net_pin = None;
+                            self.locate_pending = false;
+                        }
+                    }
                     ui.separator();
                     self.divider_helper(ui);
                     if self.testing {
@@ -1467,27 +1638,39 @@ impl Editor {
                         self.test_panel(ui);
                     }
                     ui.separator();
-                    // Unwired pins are normal while drawing: one line per part.
-                    let mut unwired = std::collections::BTreeMap::<String, usize>::new();
+                    // Unwired pins are normal while drawing: keep one
+                    // summary per part, expandable to locate each actual pin.
+                    let mut unwired = std::collections::BTreeMap::<&str, Vec<&cad_sch::Issue>>::new();
                     let mut problems = Vec::new();
                     for issue in &issues {
                         if issue.rule == cad_sch::Rule::UnconnectedPin {
-                            let part = issue.detail.split(' ').next().unwrap_or("").to_owned();
-                            *unwired.entry(part).or_default() += 1;
+                            let part = issue.detail.split(' ').next().unwrap_or("");
+                            unwired.entry(part).or_default().push(issue);
                         } else {
-                            problems.push(&issue.detail);
+                            problems.push(issue);
                         }
                     }
                     ui.strong(format!("Electrical checks · {}", problems.len()));
+                    if !issues.is_empty() {
+                        ui.weak("Click a check to locate its pin.");
+                    }
+                    let busy = self.wire.is_some() || self.drag.is_some() || self.quick.is_some();
                     egui::ScrollArea::vertical().id_source("erc").max_height(200.).show(ui, |ui| {
-                        for detail in problems {
-                            ui.colored_label(AMBER, detail);
+                        for issue in problems {
+                            self.erc_issue_button(ui, issue, busy);
                         }
-                        for (part, n) in &unwired {
-                            ui.weak(format!(
+                        for (part, pins) in &unwired {
+                            let n = pins.len();
+                            egui::CollapsingHeader::new(egui::RichText::new(format!(
                                 "{part}: {n} pin{} not wired yet",
-                                if *n == 1 { "" } else { "s" }
-                            ));
+                                if n == 1 { "" } else { "s" }
+                            )).weak())
+                            .id_source(("erc-unwired", part))
+                            .show(ui, |ui| {
+                                for issue in pins {
+                                    self.erc_issue_button(ui, issue, busy);
+                                }
+                            });
                         }
                     });
                 });
@@ -1638,9 +1821,11 @@ impl Editor {
                 let step = if shift { 5 } else { 1 };
                 if let Some(i) = self.selected.filter(|&i| i < self.design.symbols.len()) {
                     let before = self.design.clone();
-                    match self.design.move_symbol(i, [dx * step, dy * step]) {
-                        Ok(()) if self.design != before => self.remember(before),
-                        Ok(()) => {}
+                    match self.design.move_symbol_preserving(i, [dx * step, dy * step]) {
+                        Ok(()) => {
+                            if self.design != before { self.remember(before); }
+                            self.status.clear();
+                        }
                         Err(error) => self.status = error,
                     }
                 } else {
@@ -1769,6 +1954,7 @@ impl Editor {
             }
         }
         crate::sim_trust::assumes_line(ui, crate::sim_trust::Sim::Circuit);
+        ui.weak("Simplified DC estimates only. No timing or firmware validation.");
         for b in buttons {
             let mut held = self.pressed.contains(&b);
             if ui.checkbox(&mut held, format!("Hold {b} down")).changed() {
@@ -1829,7 +2015,10 @@ impl Editor {
                         AMBER,
                         format!("⚠ {warn} thing{} to look at", if warn == 1 { "" } else { "s" }),
                     ),
-                    _ => (MINT, "✓ Every part is within its ratings".into()),
+                    _ if report.parts.is_empty() => (INK, "No modeled component results".into()),
+                    _ if !report.has_supply => (AMBER, "No modeled supply".into()),
+                    Level::Note => (INK, "No ratings warnings in modeled results · see notes".into()),
+                    Level::Good => (MINT, "No ratings warnings in modeled results".into()),
                 };
                 ui.colored_label(colour, egui::RichText::new(headline).strong());
                 let supply = sim::supply_amps(&self.design, report);
@@ -1967,7 +2156,7 @@ impl Editor {
         if self.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary) {
             self.pan += ui.input(|i| i.pointer.delta());
         }
-        let canvas = Canvas::with_min_scale(
+        let mut canvas = Canvas::with_min_scale(
             ui,
             &response,
             self.frame_bounds,
@@ -1975,6 +2164,14 @@ impl Editor {
             &mut self.pan,
             0.00001,
         );
+        if std::mem::take(&mut self.locate_pending) {
+            let at = self.focused_issue.as_ref().map(|issue| issue.at).or_else(|| {
+                self.focused_net_pin.as_ref().and_then(|pin| self.pin_point(&pin.member.0, &pin.member.1))
+            });
+            if let Some(at) = at {
+                canvas.centre_on(response.rect, at.map(f64::from), &mut self.pan);
+            }
+        }
         canvas.grid(&painter, response.rect);
         #[cfg(test)]
         {
@@ -2012,8 +2209,17 @@ impl Editor {
         if let Some((i, start, before)) = &self.drag {
             if let Some(now) = response.interact_pointer_pos().map(raw) {
                 let mut moved = before.clone();
-                if moved.move_symbol(*i, [now[0] - start[0], now[1] - start[1]]).is_ok() {
-                    self.design = moved;
+                match moved.move_symbol_preserving(*i, [now[0] - start[0], now[1] - start[1]]) {
+                    Ok(()) => {
+                        self.design = moved;
+                        self.status.clear();
+                    }
+                    Err(error) => {
+                        // An invalid drop restores the start of this drag,
+                        // rather than committing an earlier preview position.
+                        self.design = before.clone();
+                        self.status = error;
+                    }
                 }
             }
             if !response.dragged() {
@@ -2123,8 +2329,16 @@ impl Editor {
                     }
                 }
                 Tool::Label if response.clicked() && !self.label.trim().is_empty() => {
-                    self.checkpoint();
-                    self.design.labels.insert(at, self.label.trim().into());
+                    if self.design.unjoined_crossing_at(at) {
+                        self.status = "Add a junction at the crossing before labeling it.".into();
+                    } else {
+                        let label = self.label.trim().to_owned();
+                        if self.design.labels.get(&at) != Some(&label) {
+                            self.checkpoint();
+                            self.design.labels.insert(at, label);
+                        }
+                        self.status.clear();
+                    }
                 }
                 Tool::Junction if response.clicked() => {
                     self.checkpoint();
@@ -2248,7 +2462,15 @@ impl Editor {
             painter.circle_filled(pos(j), 3.4, colour);
         }
         for marker in issues {
-            painter.circle_stroke(pos(marker.at), 6., Stroke::new(1.25, AMBER));
+            let selected = self.focused_issue.as_ref() == Some(marker);
+            painter.circle_stroke(
+                pos(marker.at),
+                if selected { 10. } else { 6. },
+                Stroke::new(if selected { 2.5 } else { 1.25 }, AMBER),
+            );
+        }
+        if let Some(at) = self.focused_net_pin.as_ref().and_then(|pin| self.pin_point(&pin.member.0, &pin.member.1)) {
+            painter.circle_stroke(pos(at), 10., Stroke::new(2.5, MINT));
         }
         if !trace.is_empty() {
             for symbol in &self.design.symbols {
@@ -2627,8 +2849,33 @@ mod tests {
         first.design.labels.insert([0, 0], "FIRST".into());
         first.save_to(path.clone()).unwrap();
         other.design.labels.insert([0, 0], "SECOND".into());
-        assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        let expected = fs::read(&path).unwrap();
+        let local = other.design.clone();
+        // A simultaneous writer must refuse to save without clearing edits.
+        let writer = document_save::lock(&path).unwrap();
+        assert_eq!(other.save_to(path.clone()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert!(other.dirty());
+        assert_eq!(other.design, local);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        drop(writer);
+
+        // Under parallel tests, a transient lock can outlive close briefly
+        // while another test spawns a process. Still require the exact stale
+        // revision rejection once the lock is gone, never a successful save.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let error = other.save_to(path.clone()).unwrap_err();
+            assert!(other.dirty());
+            assert_eq!(other.design, local);
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                assert!(std::time::Instant::now() < deadline, "schematic writer lock did not release");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            break;
+        }
         assert_eq!(cad_sch::decode(&fs::read_to_string(path).unwrap()).unwrap(), first.design);
     }
 
@@ -2727,6 +2974,317 @@ mod tests {
         assert_eq!(editor.design.symbols[0].value, "10k");
         editor.undo();
         assert_eq!(editor.design.symbols[0].value, "4k7");
+    }
+
+    #[test]
+    fn electrical_checks_locate_actual_pins_without_editing_the_sheet() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { shelf: Shelf::Parts, ..Editor::default() };
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.place("R_0805", [35, 20]).unwrap();
+        let labelled = pin_of(&editor, 0, "1");
+        editor.design.labels.insert(labelled, "LONELY".into());
+        editor.saved = editor.design.clone();
+        editor.fit_view();
+        editor.zoom = 2.5;
+        editor.pan = Vec2::new(120., -70.);
+        editor.selected = Some(0);
+        let before = editor.design.clone();
+        let issues = before.erc();
+        let warning = issues.iter().find(|i| i.rule == cad_sch::Rule::SinglePinNet).unwrap().clone();
+        assert_eq!(warning.at, labelled);
+        let mut pins: Vec<_> = issues.iter().filter(|i| {
+            i.rule == cad_sch::Rule::UnconnectedPin && i.detail.starts_with("R2 pin ")
+        }).cloned().collect();
+        pins.sort_by_key(|i| i.detail.clone());
+        assert_eq!(pins.len(), 2);
+        assert_ne!(pins[0].at, pins[1].at);
+
+        let frame = |editor: &mut Editor, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 1100.))),
+                    events, ..Default::default()
+                },
+                |ctx| { editor.show(ctx, None); },
+            )
+        };
+        let click = |editor: &mut Editor, label: &str| {
+            let output = frame(editor, vec![]);
+            let pos = toolbar_label(&output, label);
+            frame(editor, vec![egui::Event::PointerMoved(pos), primary_button(pos, true)]);
+            frame(editor, vec![primary_button(pos, false)])
+        };
+        fn marker(output: &egui::FullOutput) -> Option<Pos2> {
+            fn find(shape: &egui::Shape) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Circle(c) if c.radius == 10. && c.stroke.color == AMBER => Some(c.center),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| find(&s.shape))
+        }
+        frame(&mut editor, vec![]);
+        let initial = frame(&mut editor, vec![]);
+        assert!(marker(&initial).is_none());
+
+        // Clicking a report during an active wire is disabled, and the
+        // draft, selection, sheet and current tool stay intact.
+        editor.tool = Tool::Wire;
+        editor.wire = Some(WirePath::start(labelled));
+        let busy = click(&mut editor, &warning.detail);
+        assert!(marker(&busy).is_none());
+        assert!(editor.wire.is_some() && editor.tool == Tool::Wire);
+        assert_eq!(editor.design, before);
+        assert_eq!(editor.selected, Some(0));
+        editor.wire = None;
+
+        // The Add part popup has its ordinary click-away behavior, but
+        // clicking a check during the popup must not relocate the canvas.
+        editor.open_quick([0, 0], Pos2::new(10., 100.));
+        let pan = editor.pan;
+        let busy = click(&mut editor, &warning.detail);
+        assert!(marker(&busy).is_none() && editor.focused_issue.is_none());
+        assert_eq!(editor.pan, pan);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        editor.quick = None;
+        editor.tool = Tool::Wire;
+
+        let located = click(&mut editor, &warning.detail);
+        assert_eq!(editor.focused_issue.as_ref(), Some(&warning));
+        assert!(marker(&located).unwrap().distance(canvas_rect(&located).center()) < 0.01);
+        assert!(on_screen(&editor, warning.at).distance(canvas_rect(&located).center()) < 0.01);
+        assert_eq!(editor.zoom, 2.5);
+        assert!(editor.tool == Tool::Wire && editor.wire.is_none());
+
+        // The two unwired R2 pins remain grouped, but each is individually
+        // reachable and centers its own known pin location.
+        click(&mut editor, "R2: 2 pins not wired yet");
+        for pin in &pins {
+            let located = click(&mut editor, &pin.detail);
+            assert_eq!(editor.focused_issue.as_ref(), Some(pin));
+            assert!(marker(&located).unwrap().distance(canvas_rect(&located).center()) < 0.01);
+            assert!(on_screen(&editor, pin.at).distance(canvas_rect(&located).center()) < 0.01);
+            assert_eq!(editor.zoom, 2.5);
+            assert_eq!(editor.selected, Some(0));
+            assert!(editor.tool == Tool::Wire && editor.wire.is_none());
+            assert_eq!(editor.design, before);
+            assert!(editor.undo.is_empty() && editor.redo.is_empty() && !editor.dirty());
+        }
+
+        // Adding a label resolves the last unconnected-pin check. The
+        // now-stale focus clears on recompute without changing the camera.
+        let last = pins.last().unwrap();
+        editor.design.labels.insert(last.at, "FIXED".into());
+        let pan = editor.pan;
+        let refreshed = frame(&mut editor, vec![]);
+        assert!(editor.focused_issue.is_none() && marker(&refreshed).is_none());
+        assert_eq!(editor.pan, pan);
+    }
+
+    fn net_fixture() -> Editor {
+        let mut editor = Editor::default();
+        for (part, at) in [
+            ("ESP32_DevKitC", [0, 0]),
+            ("R_0805", [40, 35]),
+            ("R_0805", [80, 0]),
+            ("R_0805", [110, 0]),
+        ] {
+            editor.design.place(part, at).unwrap();
+        }
+        let mcu = pin_of(&editor, 0, "25");
+        assert_eq!(editor.design.symbols[0].pins().into_iter().find(|p| p.number == "25").unwrap().name, "IO21");
+        let resistor = pin_of(&editor, 1, "1");
+        editor.design.labels.insert(mcu, "PUMP_ENABLE".into());
+        editor.design.labels.insert(resistor, "PUMP_ENABLE".into());
+        editor.design.wire(pin_of(&editor, 2, "2"), pin_of(&editor, 3, "1"));
+        editor
+    }
+
+    #[test]
+    fn net_search_uses_actual_connected_members_and_distinguishes_name_collisions() {
+        let mut editor = net_fixture();
+        let nets = editor.design.netlist();
+        assert_eq!(nets.nets.len(), 2);
+        for query in ["pump_enable", "pUmP", "IO21", "u1 25", "R1", "u1 r1"] {
+            let rows = net_rows(&editor.design, &nets, query);
+            assert_eq!(rows.len(), 1, "query={query}");
+            assert_eq!(rows[0].group.name, "PUMP_ENABLE");
+            assert_eq!(rows[0].labels, ["R1 · pin 1", "U1 · pin 25 (IO21)"]);
+        }
+        assert!(net_rows(&editor.design, &nets, "IO36").is_empty(), "unconnected input is not a net");
+        let auto = nets.nets.iter().find(|(name, _)| name.starts_with("N$")).unwrap().0.clone();
+        let rows = net_rows(&editor.design, &nets, &auto.to_lowercase());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].labels, ["R2 · pin 2", "R3 · pin 1"]);
+        // A real user label equal to a generated name is still a different
+        // group; focus identity cannot confuse the two member sets.
+        editor.design.labels.insert(pin_of(&editor, 1, "2"), auto.clone());
+        let nets = editor.design.netlist();
+        let rows = net_rows(&editor.design, &nets, &auto);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].group.name, rows[1].group.name);
+        assert_ne!(rows[0].group, rows[1].group);
+        let focus = NetPinFocus { group: rows[0].group.clone(), member: rows[0].group.members[0].clone() };
+        assert!(focus.still_connected(&nets));
+        let only_other = cad_pcb::Netlist { nets: vec![(rows[1].group.name.clone(), rows[1].group.members.clone())] };
+        assert!(!focus.still_connected(&only_other));
+    }
+
+    #[test]
+    fn nets_tab_search_and_peer_pin_click_locate_without_mutating_the_schematic() {
+        let ctx = egui::Context::default();
+        let mut editor = net_fixture();
+        editor.design.labels.insert(pin_of(&editor, 1, "2"), "LONELY".into());
+        let warning = editor.design.erc().into_iter().find(|i| i.rule == cad_sch::Rule::SinglePinNet).unwrap();
+        editor.saved = editor.design.clone();
+        editor.fit_view();
+        editor.zoom = 2.;
+        editor.selected = Some(0);
+        let before = editor.design.clone();
+        let frame = |editor: &mut Editor, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 3000.))),
+                    events, ..Default::default()
+                },
+                |ctx| { editor.show(ctx, None); },
+            )
+        };
+        let click = |editor: &mut Editor, label: &str| {
+            let pos = toolbar_label(&frame(editor, vec![]), label);
+            frame(editor, vec![egui::Event::PointerMoved(pos), primary_button(pos, true)]);
+            frame(editor, vec![primary_button(pos, false)])
+        };
+        fn ring(output: &egui::FullOutput) -> Option<Pos2> {
+            fn find(shape: &egui::Shape) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Circle(c) if c.radius == 10. && c.stroke.color == MINT => Some(c.center),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| find(&s.shape))
+        }
+
+        frame(&mut editor, vec![]);
+        click(&mut editor, "Nets");
+        assert_eq!(editor.shelf, Shelf::Nets);
+        click(&mut editor, "Net, reference or pin name");
+        frame(&mut editor, vec![egui::Event::Text("iO21".into())]);
+        assert_eq!(editor.net_search, "iO21");
+        click(&mut editor, "PUMP_ENABLE · 2 pins");
+        // One whole matching net, including the peer that did not match
+        // the search, must be reachable in the visible list.
+        let pos = toolbar_label(&frame(&mut editor, vec![]), "R1 · pin 1");
+        assert!(pos.x.is_finite());
+        editor.tool = Tool::Wire;
+        editor.wire = Some(WirePath::start(pin_of(&editor, 0, "25")));
+        let blocked = click(&mut editor, "R1 · pin 1");
+        assert!(ring(&blocked).is_none());
+        assert!(editor.wire.is_some());
+        assert_eq!(editor.design, before);
+        editor.wire = None;
+
+        let located = click(&mut editor, "R1 · pin 1");
+        let focus = editor.focused_net_pin.as_ref().unwrap();
+        assert_eq!(focus.member, ("R1".into(), "1".into()));
+        assert_eq!(focus.group.name, "PUMP_ENABLE");
+        assert!(ring(&located).unwrap().distance(canvas_rect(&located).center()) < 0.01);
+        assert!(on_screen(&editor, pin_of(&editor, 1, "1")).distance(canvas_rect(&located).center()) < 0.01);
+        assert_eq!(editor.zoom, 2.);
+        assert!(editor.tool == Tool::Wire && editor.wire.is_none());
+        assert_eq!(editor.selected, Some(0));
+        assert!(!editor.dirty() && editor.undo.is_empty() && editor.redo.is_empty());
+        assert_eq!(editor.design, before);
+
+        // Only one explicit location can stay highlighted: the prior net
+        // pin focus clears on clicking a real ERC warning, and vice versa.
+        let checked = click(&mut editor, &warning.detail);
+        assert!(editor.focused_net_pin.is_none() && ring(&checked).is_none());
+        assert_eq!(editor.focused_issue.as_ref(), Some(&warning));
+        let located = click(&mut editor, "R1 · pin 1");
+        assert!(editor.focused_issue.is_none() && ring(&located).is_some());
+        assert_eq!(editor.design, before);
+
+        // Moving a terminal while keeping the same net makes its highlight
+        // follow the new actual pin location, without recentering the view.
+        editor.design.move_symbol_preserving(1, [8, 0]).unwrap();
+        let pan = editor.pan;
+        let shifted = frame(&mut editor, vec![]);
+        assert_eq!(editor.pan, pan);
+        assert!(ring(&shifted).unwrap().distance(on_screen(&editor, pin_of(&editor, 1, "1"))) < 0.01);
+        // Rename the group: the old selected net/pin identity is now stale.
+        for label in editor.design.labels.values_mut() {
+            if label == "PUMP_ENABLE" { *label = "RENAMED".into(); }
+        }
+        let renamed = frame(&mut editor, vec![]);
+        assert!(editor.focused_net_pin.is_none() && ring(&renamed).is_none());
+        assert_eq!(editor.pan, pan);
+    }
+
+    #[test]
+    fn circuit_test_does_not_claim_unsupported_devices_or_unpowered_parts_passed() {
+        fn text_present(output: &egui::FullOutput, text: &str) -> bool {
+            fn present(shape: &egui::Shape, text: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.job.text.contains(text),
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| present(s, text)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|s| present(&s.shape, text))
+        }
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor| {
+            ctx.run(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 3000.))), ..Default::default() },
+                |ctx| { editor.show(ctx, None); },
+            )
+        };
+        let mut editor = Editor { testing: true, shelf: Shelf::Parts, selected: Some(0), ..Editor::default() };
+        for (part, x) in [("ESP32_DevKitC", 0), ("Pump_R385", 40), ("PinHeader_1x04", 80), ("Fuse_Inline", 120)] {
+            editor.design.place(part, [x, 0]).unwrap();
+        }
+        for (number, label) in [("19", "5V"), ("20", "GND"), ("1", "3V3_BUS")] {
+            editor.design.labels.insert(pin_of(&editor, 0, number), label.into());
+        }
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        let report = editor.test.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(report.worst(), Level::Note);
+        assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6);
+        assert!(report.part("M1").is_none() && report.part("F1").is_none());
+        if text_present(&output, "Every part is within its ratings") {
+            println!("Circuit panel declares every part within ratings while Pump and Fuse have no PartResult: {:?}", report.parts);
+        }
+        assert!(!text_present(&output, "Every part is within its ratings"), "partial simulation cannot claim an entire circuit passed");
+        assert!(text_present(&output, "No ratings warnings in modeled results"));
+        assert!(text_present(&output, "Simplified DC estimates"));
+        assert!(text_present(&output, "GPIO and firmware"));
+        assert!(report.part("U1").unwrap().summary.starts_with("power model"));
+        assert!(report.findings.iter().any(|f| f.reference == "M1" && f.text.contains("isn't simulated")));
+        assert!(report.findings.iter().any(|f| f.reference == "F1" && f.text.contains("tripping")));
+        assert!(report.findings.iter().any(|f| f.reference == "J1" && f.text.contains("isn't simulated")));
+
+        // A resistor with no supply must not claim a safe operating point.
+        editor = Editor { testing: true, shelf: Shelf::Parts, ..Editor::default() };
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        editor.design.symbols[0].value = "1k".into();
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        assert!(text_present(&output, "No modeled supply"));
+        assert!(!text_present(&output, "Every part is within its ratings"));
+        assert!(text_present(&output, "Nothing powers this circuit"));
+
+        editor = Editor { testing: true, shelf: Shelf::Parts, ..Editor::default() };
+        editor.design.place("Pump_R385", [0, 0]).unwrap();
+        frame(&mut editor);
+        let output = frame(&mut editor);
+        assert!(text_present(&output, "No modeled component results"));
+        assert!(!text_present(&output, "Every part is within its ratings"));
     }
 
     #[test]
@@ -2909,6 +3467,57 @@ mod tests {
     }
 
     #[test]
+    fn nudge_cannot_accidentally_join_pins_or_add_an_undo_step() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        let a = pin_of(&editor, 0, "2");
+        let b = pin_of(&editor, 0, "1");
+        editor.design.place("R_0805", [a[0] - b[0] + 1, a[1] - b[1]]).unwrap();
+        editor.selected = Some(0);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("connections"), "{}", editor.status);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowLeft)]);
+        assert_ne!(editor.design, before);
+        assert_eq!(editor.design.netlist(), before.netlist());
+        assert_eq!(editor.undo.len(), 1);
+        editor.undo();
+        assert_eq!(editor.design, before);
+    }
+
+    #[test]
+    fn nudge_cannot_join_anonymous_wire_or_dirty_the_sheet() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.design.place("R_0805", [0, 0]).unwrap();
+        let a = pin_of(&editor, 0, "2");
+        editor.design.wire(a, [a[0] + 10, a[1]]);
+        editor.design.wire([a[0] + 1, a[1] - 4], [a[0] + 1, a[1] + 4]);
+        assert_ne!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        editor.selected = Some(0);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("connections"), "{}", editor.status);
+        editor_frame(&ctx, &mut editor, vec![key(egui::Key::ArrowLeft)]);
+        assert_ne!(editor.design, before);
+        assert_eq!(editor.design.netlist(), before.netlist());
+        assert_eq!(editor.undo.len(), 1);
+        editor.undo();
+        assert_eq!(editor.design, before);
+    }
+
+    #[test]
     fn clicking_a_wire_selects_it_and_backspace_removes_it() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
@@ -2933,7 +3542,7 @@ mod tests {
             editor.selected = Some(i);
             editor_frame(&ctx, &mut editor, Vec::new());
         }
-        editor.parts_list = true;
+        editor.shelf = Shelf::Parts;
         editor_frame(&ctx, &mut editor, Vec::new());
         editor.design.rotate_symbol(0).unwrap();
         editor.design.mirror_symbol(1).unwrap();
@@ -3021,7 +3630,7 @@ mod tests {
     #[test]
     fn multimeter_probes_follow_pins_and_read_the_button_state() {
         let ctx = egui::Context::default();
-        let mut editor = Editor { testing: true, parts_list: true, ..Editor::default() };
+        let mut editor = Editor { testing: true, shelf: Shelf::Parts, ..Editor::default() };
         editor.design.place("Button_6mm", [-18, 0]).unwrap();
         editor.design.place("R_0805", [18, 0]).unwrap();
         editor.design.place("R_0805", [0, -12]).unwrap();
@@ -3177,6 +3786,44 @@ mod tests {
     }
 
     #[test]
+    fn labeling_an_unjoined_crossing_requires_an_explicit_undoable_junction() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor { tool: Tool::Label, label: "SUPPLY".into(), ..Editor::default() };
+        editor.design.wire([-10, 0], [10, 0]);
+        editor.design.wire([0, -10], [0, 10]);
+        editor.saved = editor.design.clone();
+        let before = editor.design.clone();
+        editor_frame(&ctx, &mut editor, Vec::new());
+        editor_frame(&ctx, &mut editor, Vec::new());
+        assert_ne!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design, before);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty());
+        assert!(editor.status.contains("junction"));
+        editor.tool = Tool::Junction;
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        assert!(editor.design.crossings().is_empty());
+        assert!(editor.design.connection_dots().contains(&[0, 0]));
+        editor.tool = Tool::Label;
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.design.labels.get(&[0, 0]).map(String::as_str), Some("SUPPLY"));
+        assert_eq!(editor.undo.len(), 2);
+        click_sheet(&ctx, &mut editor, [0, 0]);
+        assert_eq!(editor.undo.len(), 2, "reapplying an unchanged label is a no-op");
+        editor.undo();
+        assert!(editor.design.labels.is_empty());
+        assert_eq!(editor.design.wire_nets()[0], editor.design.wire_nets()[1]);
+        editor.undo();
+        assert_eq!(editor.design, before);
+        assert!(!editor.dirty());
+        editor.redo();
+        editor.redo();
+        assert!(editor.design.labels.contains_key(&[0, 0]));
+    }
+
+    #[test]
     fn crossing_coloured_wires_draw_a_bridge() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
@@ -3199,7 +3846,7 @@ mod tests {
     fn wire_selection_and_pin_hover_trace_the_same_net() {
         let ctx = egui::Context::default();
         let mut editor = Editor {
-            parts_list: true,
+            shelf: Shelf::Parts,
             ..Editor::default()
         };
         editor.design.place("R_0805", [24, 12]).unwrap();

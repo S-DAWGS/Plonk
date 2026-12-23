@@ -184,9 +184,13 @@ pub(crate) fn open<T>(
     }
 }
 
+/// The writer's lock. `FileLock` unlocks on drop, so a forked child that
+/// inherited the descriptor cannot keep it held.
+pub(crate) type WriterGuard = FileLock;
+
 /// Hold this across the comparison, replacement, and optional archive write.
 /// Keep the lock file in place: removing it can let a writer lock another inode.
-pub(crate) fn lock(path: &Path) -> io::Result<FileLock> {
+pub(crate) fn lock(path: &Path) -> io::Result<WriterGuard> {
     let mut name = OsString::from(".");
     name.push(path.file_name().ok_or_else(conflict)?);
     name.push(".plonk-lock");
@@ -217,6 +221,10 @@ impl FileLock {
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+    /// Unlock now, before the handle is dropped.
+    pub(crate) fn release(&self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Drop for FileLock {
@@ -244,6 +252,24 @@ pub(crate) fn conflict() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writer_release_is_not_delayed_by_a_forked_child_inheriting_the_fd() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Forked.cadscene");
+        fs::write(&path, b"original").unwrap();
+        let writer = lock(&path).unwrap();
+        let (blocked, released) = crate::scratch::with_inherited_fds(|| {
+            let blocked = lock(&path).err().map(|error| error.kind());
+            drop(writer);
+            // The child is still alive here, retaining its copy of the old FD.
+            (blocked, lock(&path))
+        });
+        assert_eq!(blocked, Some(io::ErrorKind::WouldBlock));
+        assert!(released.is_ok(), "old owner release should unlock: {released:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -870,6 +870,41 @@ meta 0 1 Heater
 ";
 
     #[test]
+    fn scene_replacement_resets_heat_field_job_and_source_assignments() {
+        let doc = cad_io::decode(FIXTURE).unwrap();
+        let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();
+        let enclosure = scene[0].0;
+        let heater = scene[1].0;
+        let mut simulation = crate::simulation::Panel::default();
+        simulation.heat_field.scene = scene;
+        simulation.heat_field.enclosure = Some(enclosure);
+        simulation.heat_field.watts.insert(heater, 1.);
+        // A real launched worker that only ends when it is cancelled.
+        let (control_sender, control_receiver) = std::sync::mpsc::channel();
+        let key = Inputs { scene: Vec::new(), enclosure, watts: Vec::new(), numbers: [0; 3], pcb: None, resolution: 1 };
+        simulation.heat_field.run.launch("heat-field-test", key, 1, || {}, move |control| {
+            let _ = control_sender.send(control.clone());
+            while !control.cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(crate::sim_job::CANCELLED.into())
+        });
+        let control: crate::sim_job::Control = control_receiver.recv().unwrap();
+        let mut player = crate::template_motion::Player::default();
+        let mut meshes = crate::template_meshes::TemplateMeshes::default();
+        crate::reset_scene_simulations_if_replaced(false, &mut simulation, &mut player, &mut meshes, false);
+        assert!(simulation.heat_field.run.busy());
+        assert!(!control.cancelled());
+        assert_eq!(simulation.heat_field.watts[&heater], 1.);
+        crate::reset_scene_simulations_if_replaced(true, &mut simulation, &mut player, &mut meshes, false);
+        assert!(control.cancelled(), "replacing the document did not cancel its Heat Field work");
+        assert!(!simulation.heat_field.run.busy());
+        assert!(simulation.heat_field.scene.is_empty());
+        assert!(simulation.heat_field.watts.is_empty());
+        assert!(simulation.heat_field.enclosure.is_none());
+    }
+
+    #[test]
     fn enclosure_scene_runs_in_background_and_preserves_owners() {
         let doc = cad_io::decode(FIXTURE).unwrap();
         let scene: Scene = doc.ids().zip(doc.bodies().iter().cloned()).collect();

@@ -17,8 +17,10 @@ fn run() -> Result<(), String> {
                 c.triangles, c.low[0], c.low[1], c.low[2], c.high[0], c.high[1], c.high[2],
                 c.closed, c.oriented, c.volume
             );
-            return if c.closed && c.oriented && c.volume > 0. {
+            return if c.printable() {
                 Ok(())
+            } else if let Some(issue) = c.shell_issue {
+                Err(format!("STL {issue}"))
             } else {
                 Err("STL is not a closed, consistently oriented, positive-volume surface".into())
             };

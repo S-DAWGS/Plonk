@@ -112,12 +112,18 @@ param value depth 200
 param value drawers 1
 param value pull 0
 param value open 0
+param value stack_ports 0
+param value magnet_diameter 6.3
+param value magnet_depth 4.2
 param ui width 120 480 120 mm 120 | Width | Cell width in 120 mm units
 param ui height 80 240 80 mm 80 | Height | Cell height in 80 mm units
 param ui depth 100 400 1 mm 200 | Depth | Overall carcass depth
 param ui drawers 1 3 1 x 1 | Drawer count | Number of stacked drawers
 param ui pull 0 2 1 x 0 | Pull type | 0 scoop, 1 bar, 2 none
 param ui open 0 1 0.01 x 0 | Open amount | Fraction of the 67 percent travel
+param ui stack_ports 0 1 1 x 0 | Stack magnet ports | Add matching blind top and bottom sockets
+param ui magnet_diameter 5.8 7 0.1 mm 6.3 | Magnet pocket diameter | Shared side and stack pocket diameter; test your printed fit
+param ui magnet_depth 3 5 0.1 mm 4.2 | Magnet pocket depth | Shared blind depth; retains at least 1 mm of nominal wall
 param generator gridhaus-drawer-v1
 keyframe 1 0 0 0 0 0 0 0
 keyframe 1 125 0 -5.7578125 0 0 0 0

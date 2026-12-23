@@ -1,5 +1,5 @@
 //! Faceted imports are printable geometry, not editable CAD solids.
-use crate::{Block, Body, Motion, Placement, Point};
+use crate::{mesh_shell, Block, Body, Motion, Placement, Point};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -55,6 +55,7 @@ pub struct Facets {
     pub unmatched_edges: usize,
     pub overused_edges: usize,
     pub oriented: bool,
+    shell_issue: Option<mesh_shell::Issue>,
 }
 
 impl Facets {
@@ -67,13 +68,17 @@ impl Facets {
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
+    pub fn shell_issue(&self) -> Option<mesh_shell::Issue> {
+        self.shell_issue
+    }
 
     fn new(input: impl IntoIterator<Item = StlTriangle>) -> Result<Self, &'static str> {
         let mut ids = HashMap::new();
         let mut points: Vec<Point> = Vec::new();
         let mut triangles = Vec::new();
         let mut collinear = Vec::new();
-        let mut edges = HashMap::<(usize, usize), (u32, i32)>::new();
+        let mut edges = HashMap::<(usize, usize), (u32, i32, usize)>::new();
+        let mut parents = Vec::new();
         let mut hash = DefaultHasher::new();
         let mut volume = 0.0;
         let sub = |a: Point, b: Point| std::array::from_fn(|i| a[i] - b[i]);
@@ -111,13 +116,16 @@ impl Facets {
                     i
                 })
             });
+            let index = triangles.len();
             triangles.push(idx);
+            parents.push(index);
             let [a, b, c] = p.map(|p| sub(p, points[0]));
             let normal = cross(b, c);
             volume += (0..3).map(|i| a[i] * normal[i]).sum::<f64>() / 6.;
             let [a, b, c] = idx;
             for (a, b) in [(a, b), (b, c), (c, a)] {
-                let e = edges.entry((a.min(b), a.max(b))).or_default();
+                let e = edges.entry((a.min(b), a.max(b))).or_insert((0, 0, index));
+                if e.0 == 1 { mesh_shell::join(&mut parents, e.2, index); }
                 e.0 += 1;
                 e.1 += if a < b { 1 } else { -1 };
             }
@@ -141,14 +149,25 @@ impl Facets {
                 .collect();
             return Self::new(rebuilt);
         }
+        let unmatched_edges = edges.values().filter(|e| e.0 == 1).count();
+        let overused_edges = edges.values().filter(|e| e.0 > 2).count();
+        let oriented = edges.values().all(|e| e.0 != 2 || e.1 == 0);
+        // Facets are immutable and shared by Arc across rigid placements.
+        // Check component volumes once, not on each estimate or frame.
+        let shell_issue = if unmatched_edges == 0 && overused_edges == 0 && oriented {
+            let checked = mesh_shell::summarize(&mut parents, triangles.iter().map(|t| t.map(|i| points[i])));
+            volume = checked.volume;
+            checked.issue
+        } else { None };
         Ok(Self {
             points,
             triangles,
             fingerprint: hash.finish(),
             volume,
-            unmatched_edges: edges.values().filter(|e| e.0 == 1).count(),
-            overused_edges: edges.values().filter(|e| e.0 > 2).count(),
-            oriented: edges.values().all(|e| e.0 != 2 || e.1 == 0),
+            unmatched_edges,
+            overused_edges,
+            oriented,
+            shell_issue,
         })
     }
 
@@ -171,7 +190,9 @@ impl Facets {
     }
 
     pub fn printable(&self) -> bool {
-        self.unmatched_edges == 0 && self.overused_edges == 0 && self.oriented && self.volume > 0.
+        self.unmatched_edges == 0 && self.overused_edges == 0 && self.oriented
+            && self.volume.is_finite() && self.volume > 0. && self.shell_issue.is_none()
+
     }
 }
 
@@ -217,7 +238,7 @@ const MAX_JUNCTION_POINTS: usize = 64;
 fn split_t_junctions(
     points: &[Point],
     triangles: &mut Vec<[usize; 3]>,
-    edges: &HashMap<(usize, usize), (u32, i32)>,
+    edges: &HashMap<(usize, usize), (u32, i32, usize)>,
     slivers: &[[usize; 3]],
 ) -> bool {
     if slivers.is_empty() {
@@ -226,7 +247,7 @@ fn split_t_junctions(
     let key = |a: usize, b: usize| (a.min(b), a.max(b));
     let sense = |a: usize, b: usize| if a < b { 1 } else { -1 };
     // Used by exactly one face, which runs from `a` to `b`.
-    let boundary = |a: usize, b: usize| edges.get(&key(a, b)) == Some(&(1, sense(a, b)));
+    let boundary = |a: usize, b: usize| edges.get(&key(a, b)).is_some_and(|&(count, balance, _)| count == 1 && balance == sense(a, b));
     let sub = |a: Point, b: Point| -> Point { std::array::from_fn(|i| a[i] - b[i]) };
     let dot = |a: Point, b: Point| (0..3).map(|i| a[i] * b[i]).sum::<f64>();
 
@@ -406,6 +427,31 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immutable_facets_check_each_connected_shell_without_rejecting_cavities() {
+        use crate::{BoxKernel, Tessellator};
+        let cube = |origin, size| {
+            let mesh = BoxKernel.tessellate(&Body::new(origin, [size; 3]).unwrap());
+            mesh.triangles.into_iter().map(|tri| tri.map(|i| mesh.vertices[i].map(|v| v as f32))).collect::<Vec<_>>()
+        };
+        let outer = cube([0.; 3], 20.);
+        let inward = |tri: StlTriangle| [tri[0], tri[2], tri[1]];
+        let bad = Facets::new(outer.iter().copied().chain(cube([30., 0., 0.], 10.).into_iter().map(inward))).unwrap();
+        assert!(!bad.printable() && bad.oriented && bad.unmatched_edges == 0);
+        assert_eq!(bad.shell_issue(), Some(mesh_shell::Issue::DisjointInward));
+        assert!((bad.volume - 7000.).abs() < 1e-6);
+        let (a,b,c,d) = ([30., 0., 0.], [31., 0., 0.], [30., 1., 0.], [31., 1., 0.]);
+        let flat = Facets::new(outer.iter().copied().chain([[a,c,b], [a,b,d], [a,d,c], [b,c,d]])).unwrap();
+        assert!(!flat.printable());
+        assert_eq!(flat.shell_issue(), Some(mesh_shell::Issue::Degenerate));
+        let cavity = Facets::new(outer.iter().copied().chain(cube([5.; 3], 10.).into_iter().map(inward))).unwrap();
+        assert!(cavity.printable() && cavity.shell_issue().is_none());
+        assert!((cavity.volume - 7000.).abs() < 1e-6);
+        let independent = Facets::new(outer.into_iter().chain(cube([30., 0., 0.], 10.))).unwrap();
+        assert!(independent.printable());
+        assert!((independent.volume - 9000.).abs() < 1e-6);
+    }
 
     #[test]
     fn replaces_a_boundary_sliver_with_real_faces_without_hiding_open_meshes() {

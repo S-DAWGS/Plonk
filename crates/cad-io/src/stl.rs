@@ -1,5 +1,5 @@
 //! Binary STL export and an independent re-read check of the written file.
-use cad_model::{Body, Document, Tessellator};
+use cad_model::{mesh_shell, Body, Document, Mesh, Tessellator};
 use std::{
     collections::HashMap,
     fmt,
@@ -11,20 +11,36 @@ use std::{
 pub fn write_stl(
     doc: &Document,
     kernel: &impl Tessellator,
-    mut out: impl Write,
+    out: impl Write,
 ) -> io::Result<u32> {
-    let meshes: Vec<_> = doc
-        .ids()
-        .zip(doc.bodies())
-        .map(|(id, body)| {
-            let mut mesh = kernel.tessellate(body);
-            // The kernel can leave a repeated vertex at a curved seam.
-            // This triangle has no area; discarding it adds no new surface.
-            mesh.triangles
-                .retain(|&[a, b, c]| a != b && b != c && c != a);
-            doc.print_mesh(id, mesh).map_err(io::Error::other)
-        })
-        .collect::<io::Result<_>>()?;
+    let meshes = stl_meshes(doc, kernel)?;
+    write_meshes(&meshes, out)
+}
+
+fn stl_meshes(doc: &Document, kernel: &impl Tessellator) -> io::Result<Vec<Mesh>> {
+    doc.ids().zip(doc.bodies()).map(|(id, body)| {
+        let mut mesh = kernel.tessellate(body);
+        // Reject bad references and coordinates before emitting any bytes,
+        // even if the malformed triangle would otherwise be discarded.
+        for &index in mesh.triangles.iter().flatten() {
+            let Some(vertex) = mesh.vertices.get(index) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("STL body ‘{}’ has a triangle with a missing vertex.", doc.body_info(id).name)));
+            };
+            if vertex.iter().any(|&v| !(v as f32).is_finite()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("STL body ‘{}’ has a coordinate outside finite STL precision.", doc.body_info(id).name)));
+            }
+        }
+        // The kernel can leave a repeated vertex at a curved seam.
+        // This triangle has no area; discarding it adds no new surface.
+        mesh.triangles.retain(|&[a, b, c]| a != b && b != c && c != a);
+        // A print texture, if the body has one, is baked in here.
+        doc.print_mesh(id, mesh).map_err(io::Error::other)
+    }).collect()
+}
+
+fn write_meshes(meshes: &[Mesh], mut out: impl Write) -> io::Result<u32> {
     let count = meshes.iter().map(|m| m.triangles.len()).sum::<usize>();
     let count = u32::try_from(count).map_err(|_| io::Error::other("too many triangles for STL"))?;
     let mut header = [0u8; 80];
@@ -32,7 +48,7 @@ pub fn write_stl(
     header[..label.len()].copy_from_slice(label);
     out.write_all(&header)?;
     out.write_all(&count.to_le_bytes())?;
-    for mesh in &meshes {
+    for mesh in meshes {
         for tri in &mesh.triangles {
             let [a, b, c] = tri.map(|i| mesh.vertices[i]);
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -61,6 +77,8 @@ pub fn write_stl(
 #[derive(Debug)]
 pub enum StlPrepareError {
     ImportedMesh(String),
+    BodySurface(String),
+    BodyShell(String, &'static str),
     CombinedSurface,
     Serialization(String),
 }
@@ -75,6 +93,8 @@ impl fmt::Display for StlPrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ImportedMesh(name) => f.write_str(&repair_stl_message(name)),
+            Self::BodySurface(name) => write!(f, "STL body ‘{name}’ is not a closed, oriented mesh with positive volume. Hide or repair it and try again."),
+            Self::BodyShell(name, issue) => write!(f, "STL body ‘{name}’ {issue}. Hide or repair it and try again."),
             Self::CombinedSurface => f.write_str("STL requires a closed, oriented mesh with positive volume. Combine touching bodies with Union or export them separately."),
             Self::Serialization(message) => f.write_str(message),
         }
@@ -95,24 +115,53 @@ pub fn prepare_stl(
 /// The name of the first imported mesh in `doc` that isn't a closed solid.
 /// Check a set that still has its users' names before handing it on as bare bodies.
 pub fn open_mesh_name(doc: &Document) -> Option<String> {
-    doc.ids()
-        .zip(doc.bodies())
-        .find(|(_, body)| matches!(body, Body::ImportedMesh { facets, .. } if !facets.printable()))
-        .map(|(id, _)| doc.body_info(id).name)
+    invalid_imported(doc).map(|(name, _)| name)
+}
+
+fn invalid_imported(doc: &Document) -> Option<(String, Option<mesh_shell::Issue>)> {
+    doc.ids().zip(doc.bodies()).find_map(|(id, body)| match body {
+        Body::ImportedMesh { facets, .. } if !facets.printable() => Some((doc.body_info(id).name, facets.shell_issue())),
+        _ => None,
+    })
 }
 
 pub fn prepare_stl_checked(
     doc: &Document,
     kernel: &impl Tessellator,
 ) -> Result<(Vec<u8>, StlCheck), StlPrepareError> {
-    if let Some(name) = open_mesh_name(doc) {
-        return Err(StlPrepareError::ImportedMesh(name));
+    if let Some((name, issue)) = invalid_imported(doc) {
+        return Err(match issue {
+            Some(issue) => StlPrepareError::BodyShell(name, issue.description()),
+            None => StlPrepareError::ImportedMesh(name),
+        });
     }
-    let mut bytes = Vec::new();
-    write_stl(doc, kernel, &mut bytes)
+    let meshes = stl_meshes(doc, kernel)
         .map_err(|error| StlPrepareError::Serialization(error.to_string()))?;
-    let check = check_stl(&read_stl(&bytes).map_err(StlPrepareError::Serialization)?);
-    if !check.closed || !check.oriented || !check.volume.is_finite() || check.volume <= 0. {
+    let mut bytes = Vec::new();
+    write_meshes(&meshes, &mut bytes)
+        .map_err(|error| StlPrepareError::Serialization(error.to_string()))?;
+    let triangles = read_stl(&bytes).map_err(StlPrepareError::Serialization)?;
+    let mut offset = 0;
+    let mut single = None;
+    // Validate every body's exact serialized slice. A large positive volume
+    // must not mask a missing or fully inward-wound body elsewhere. Keep
+    // nested cavity shells together in their own body's signed volume.
+    for (id, mesh) in doc.ids().zip(&meshes) {
+        let count = mesh.triangles.len();
+        let check = check_stl(&triangles[offset..offset + count]);
+        if let Some(issue) = check.shell_issue {
+            return Err(StlPrepareError::BodyShell(doc.body_info(id).name, issue));
+        }
+        if !check.printable() {
+            return Err(StlPrepareError::BodySurface(doc.body_info(id).name));
+        }
+        single = Some(check);
+        offset += count;
+    }
+    // Keep the combined-edge check: distinct valid bodies can still produce
+    // a non-manifold STL when they share a touching boundary.
+    let check = if meshes.len() == 1 { single.unwrap() } else { check_stl(&triangles) };
+    if !check.printable() {
         return Err(StlPrepareError::CombinedSurface);
     }
     Ok((bytes, check))
@@ -151,36 +200,62 @@ pub struct StlCheck {
     pub oriented: bool,
     /// Signed volume in mm³; positive when the normals point outward.
     pub volume: f64,
+    /// A problem within a closed, edge-oriented shell, beyond the edge check.
+    /// Absence does not prove containment or detect all intersections.
+    pub shell_issue: Option<&'static str>,
+}
+
+impl StlCheck {
+    /// Passes our available topology and signed-volume checks, not an
+    /// exhaustive geometric or manufacturability proof.
+    pub fn printable(&self) -> bool {
+        self.closed && self.oriented && self.volume.is_finite()
+            && self.volume > 0. && self.shell_issue.is_none()
+    }
 }
 
 pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
     let mut ids: HashMap<[u32; 3], usize> = HashMap::new();
-    let mut directed: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut edges: HashMap<(usize, usize), (usize, i64, usize)> = HashMap::new();
+    let mut parents: Vec<_> = (0..triangles.len()).collect();
     let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let mut volume = 0.;
-    for tri in triangles {
+    // The signed volume of a closed surface is translation invariant. Use a
+    // nearby reference, as the imported mesh and 3MF checks do, to avoid
+    // cancellation for a solid translated far from the world origin.
+    let origin = triangles.first().map_or([0.; 3], |t| t[0]).map(f64::from);
+    for (i, tri) in triangles.iter().enumerate() {
         let index = tri.map(|p| {
             for axis in 0..3 {
                 low[axis] = low[axis].min(p[axis]);
                 high[axis] = high[axis].max(p[axis]);
             }
             let next = ids.len();
-            *ids.entry(p.map(f32::to_bits)).or_insert(next)
+            *ids.entry(p.map(|v| if v == 0. { 0 } else { v.to_bits() })).or_insert(next)
         });
         for k in 0..3 {
-            *directed.entry((index[k], index[(k + 1) % 3])).or_default() += 1;
+            let (a, b) = (index[k], index[(k + 1) % 3]);
+            let edge = edges.entry((a.min(b), a.max(b))).or_insert((0, 0, i));
+            if edge.0 == 1 {
+                mesh_shell::join(&mut parents, edge.2, i);
+            }
+            edge.0 += 1;
+            edge.1 += if a < b { 1 } else { -1 };
         }
-        let [a, b, c] = tri.map(|p| p.map(f64::from));
-        volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
-            + a[1] * (b[2] * c[0] - b[0] * c[2])
-            + a[2] * (b[0] * c[1] - b[1] * c[0]))
-            / 6.;
+        volume += mesh_shell::signed_volume(tri.map(|p| p.map(f64::from)), origin);
     }
     let (mut closed, mut oriented) = (!triangles.is_empty(), !triangles.is_empty());
-    for (&(a, b), &forward) in &directed {
-        let reverse = directed.get(&(b, a)).copied().unwrap_or(0);
-        closed &= a != b && forward + reverse == 2;
-        oriented &= forward == 1 && reverse == 1;
+    for (&(a, b), &(count, balance, _)) in &edges {
+        closed &= a != b && count == 2;
+        oriented &= count == 2 && balance == 0;
+    }
+    let mut shell_issue = None;
+    if closed && oriented {
+        // Edge-connected shells, not vertex-connected ones. Local volume for
+        // each shell prevents cancellation between small distant components.
+        let checked = mesh_shell::summarize(&mut parents, triangles.iter().map(|tri| tri.map(|p| p.map(f64::from))));
+        volume = checked.volume;
+        shell_issue = checked.issue.map(mesh_shell::Issue::description);
     }
     StlCheck {
         triangles: triangles.len(),
@@ -189,6 +264,7 @@ pub fn check_stl(triangles: &[[[f32; 3]; 3]]) -> StlCheck {
         closed,
         oriented,
         volume,
+        shell_issue,
     }
 }
 
@@ -227,6 +303,147 @@ mod tests {
         assert_eq!(repaired, clean);
         assert!(prepare_stl(&doc, &Damage::Open).is_err());
         assert!(prepare_stl(&doc, &Damage::Reversed).is_err());
+    }
+
+    #[test]
+    fn combined_preflight_does_not_hide_an_empty_or_inward_body() {
+        #[derive(Clone, Copy)]
+        enum Damage { Empty, Inward, MissingVertex, Infinite }
+        impl Tessellator for Damage {
+            fn tessellate(&self, body: &Body) -> Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                if body.origin()[0] > 10. {
+                    match self {
+                        Self::Empty => mesh.triangles.clear(),
+                        Self::Inward => mesh.triangles.iter_mut().for_each(|t| t.swap(1, 2)),
+                        Self::MissingVertex => mesh.triangles[0][0] = usize::MAX,
+                        Self::Infinite => mesh.vertices[0][0] = f64::MAX,
+                    }
+                }
+                mesh
+            }
+        }
+        let mut doc = Document::from_bodies(vec![
+            Body::new([0.; 3], [10.; 3]).unwrap(),
+            Body::new([20., 0., 0.], [2.; 3]).unwrap(),
+        ]);
+        let id = doc.id_at(1).unwrap();
+        let mut info = doc.body_info(id);
+        info.name = "Small peg".into();
+        doc.set_body_info(id, info);
+        let (_, good) = prepare_stl(&doc, &BoxKernel).unwrap();
+        assert_eq!(good.triangles, 24);
+        assert!((good.volume - 1008.).abs() < 1e-9);
+        for damage in [Damage::Empty, Damage::Inward] {
+            // The old combined-only predicate incorrectly accepted both.
+            let mut bytes = Vec::new();
+            write_stl(&doc, &damage, &mut bytes).unwrap();
+            let combined = check_stl(&read_stl(&bytes).unwrap());
+            assert!(combined.closed && combined.oriented && combined.volume > 0.);
+            let error = prepare_stl_checked(&doc, &damage).unwrap_err();
+            match damage {
+                Damage::Empty => assert!(matches!(error, StlPrepareError::BodySurface(name) if name == "Small peg")),
+                Damage::Inward => assert!(matches!(error, StlPrepareError::BodyShell(name, _) if name == "Small peg")),
+                _ => unreachable!(),
+            }
+        }
+        for damage in [Damage::MissingVertex, Damage::Infinite] {
+            let mut bytes = Vec::new();
+            let error = write_stl(&doc, &damage, &mut bytes).unwrap_err();
+            assert!(error.to_string().contains("Small peg"));
+            assert!(bytes.is_empty());
+            assert!(prepare_stl(&doc, &damage).unwrap_err().contains("Small peg"));
+        }
+        let touching = Document::from_bodies(vec![
+            Body::new([0.; 3], [2.; 3]).unwrap(),
+            Body::new([2., 0., 0.], [2.; 3]).unwrap(),
+        ]);
+        assert!(matches!(prepare_stl_checked(&touching, &BoxKernel), Err(StlPrepareError::CombinedSurface)));
+    }
+
+    #[test]
+    fn disconnected_shells_cannot_hide_inside_a_positive_body_volume() {
+        #[derive(Clone, Copy)]
+        enum ExtraShell { Zero, Inward, Cavity, Outward }
+        impl Tessellator for ExtraShell {
+            fn tessellate(&self, body: &Body) -> Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                let offset = mesh.vertices.len();
+                if matches!(self, Self::Zero) {
+                    mesh.vertices.extend([[20., 0., 0.], [21., 0., 0.], [22., 0., 0.], [23., 0., 0.]]);
+                    mesh.triangles.extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t| t.map(|i| i + offset)));
+                } else {
+                    let at = if matches!(self, Self::Cavity) { [2.; 3] } else { [20., 0., 0.] };
+                    let inner = BoxKernel.tessellate(&Body::new(at, [1.; 3]).unwrap());
+                    mesh.vertices.extend(inner.vertices);
+                    mesh.triangles.extend(inner.triangles.into_iter().map(|mut t| {
+                        if !matches!(self, Self::Outward) { t.swap(1, 2); }
+                        t.map(|i| i + offset)
+                    }));
+                }
+                mesh
+            }
+        }
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        for (extra, expected) in [
+            (ExtraShell::Zero, "nonzero volume"),
+            (ExtraShell::Inward, "inward-facing shell"),
+        ] {
+            let mut bytes = Vec::new();
+            write_stl(&doc, &extra, &mut bytes).unwrap();
+            let check = check_stl(&read_stl(&bytes).unwrap());
+            assert!(check.closed && check.oriented && check.volume > 0.);
+            assert!(!check.printable());
+            assert!(check.shell_issue.unwrap().contains(expected));
+            let error = prepare_stl(&doc, &extra).unwrap_err();
+            assert!(error.contains("Body 1") && error.contains(expected), "{error}");
+        }
+        for (extra, volume) in [(ExtraShell::Cavity, 999.), (ExtraShell::Outward, 1001.)] {
+            let (_, check) = prepare_stl(&doc, &extra).unwrap();
+            assert!(check.printable() && check.shell_issue.is_none());
+            assert!((check.volume - volume).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_body_with_a_valid_inward_cavity_keeps_its_subtracted_volume() {
+        struct Cavity;
+        impl Tessellator for Cavity {
+            fn tessellate(&self, body: &Body) -> Mesh {
+                let mut mesh = BoxKernel.tessellate(body);
+                let inner = BoxKernel.tessellate(&Body::new([2.; 3], [2.; 3]).unwrap());
+                let offset = mesh.vertices.len();
+                mesh.vertices.extend(inner.vertices);
+                mesh.triangles.extend(inner.triangles.iter().map(|t| [t[0] + offset, t[2] + offset, t[1] + offset]));
+                mesh
+            }
+        }
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap()]);
+        let (_, check) = prepare_stl(&doc, &Cavity).unwrap();
+        assert!(check.closed && check.oriented);
+        assert!((check.volume - 992.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn signed_zero_welds_and_translated_volume_uses_local_coordinates() {
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [1.; 3]).unwrap()]);
+        let mut bytes = Vec::new();
+        write_stl(&doc, &BoxKernel, &mut bytes).unwrap();
+        let mut triangles = read_stl(&bytes).unwrap();
+        triangles[0][0][0] = -0.;
+        let check = check_stl(&triangles);
+        assert!(check.closed && check.oriented);
+        assert!((check.volume - 1.).abs() < 1e-9);
+        let p: [[f32; 3]; 4] = [
+            [52502160., 7875806., 55725296.],
+            [52502164., 7875766., 55725280.],
+            [52502120., 7875840.5, 55725328.],
+            [52502188., 7875790.5, 55725260.],
+        ];
+        let t = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|tri| tri.map(|i| p[i]));
+        let check = check_stl(&t);
+        assert!(check.closed && check.oriented);
+        assert!((check.volume - 4052.).abs() < 1e-9, "{check:?}");
     }
 
     #[test]

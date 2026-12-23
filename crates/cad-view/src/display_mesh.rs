@@ -52,6 +52,12 @@ pub struct DisplayMesh {
 }
 
 impl DisplayMesh {
+    /// Extrema of the exact vertices retained for viewport drawing and picking.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        (self.low.is_finite() && self.high.is_finite() && self.low.cmple(self.high).all())
+            .then_some((self.low, self.high))
+    }
+
     pub fn new(mesh: &Mesh) -> Self {
         let points: Vec<DVec3> = mesh
             .vertices
@@ -152,6 +158,12 @@ impl DisplayMesh {
 
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
+    }
+
+    /// Test the actual cached mesh at its displayed pose, without tessellating
+    /// the document again just because the user drew a selection box.
+    pub fn has_projected_vertex(&self, view: View, inside: impl Fn([f32; 3]) -> bool) -> bool {
+        self.points.iter().any(|p| inside(view.project(p.to_array())))
     }
 
     /// The model edges as dark lines for this frame's camera.

@@ -41,18 +41,29 @@ pub struct Snapped {
 
 /// Snap targets of every body, from the engine's edges.
 pub fn targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
+    targets_with_access(doc, kernel, false)
+}
+
+/// Direct construction picks use only visible, unlocked, evaluated geometry.
+/// Ordinary measurement/sketch snapping retain their established behavior.
+pub(crate) fn editable_targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
+    targets_with_access(doc, kernel, true)
+}
+
+fn targets_with_access(doc: &Document, kernel: &dyn Plop, editable_only: bool) -> Vec<Target> {
     let mut out = Vec::new();
     // Hidden bodies and sketches offer no snap points.
     let shown: Vec<_> = doc
         .ids()
         .zip(doc.bodies())
-        .filter(|(id, _)| doc.is_body_shown(*id))
+        .filter(|(id, _)| doc.is_body_shown(*id) && (!editable_only || !doc.is_body_locked(*id)))
         .map(|(_, b)| b)
         .collect();
     for body in shown.iter().copied() {
         let Ok(edges) = kernel.edges(body) else {
             continue;
         };
+        if editable_only && !kernel.facts(body).is_ok_and(|f| f.valid) { continue; }
         for edge in &edges {
             let points = &edge.points;
             let (first, last) = (points[0], points[points.len() - 1]);
@@ -112,6 +123,7 @@ pub fn targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
         let Ok(mesh) = kernel.mesh(body) else {
             continue;
         };
+        if editable_only && !kernel.facts(body).is_ok_and(|f| f.valid) { continue; }
         for (face, surface) in mesh.faces.iter().enumerate() {
             if *surface == Surface::Plane {
                 if let Some((low, high)) = face_bounds(&mesh, FaceId(face)) {
@@ -125,7 +137,9 @@ pub fn targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
         }
     }
     // Sketch curves snap like edges: line ends and midpoints, circle and arc centres.
-    for curve in &doc.visible_curves() {
+    for (index, curve) in doc.curves().iter().enumerate() {
+        let Some(id) = doc.curve_sketch(index) else { continue; };
+        if !doc.is_sketch_shown(id) || (editable_only && doc.is_sketch_locked(id)) { continue; }
         match *curve {
             Curve::Line { a, b } => {
                 out.push(Target {

@@ -1,25 +1,72 @@
 //! Editing helpers: moving, turning and copying symbols with their wires,
 //! the parts list, and the part search.
-use super::{check_point, on_segment, rail, Point, Schematic, Symbol};
+use super::{check_point, on_segment, rail, Connected, Point, Schematic, Symbol};
 use cad_pcb::library::{self, Category};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReshapeSafety {
+    Unrestricted,
+    KeepPins,
+    KeepConnections,
+}
+
+/// Capture named connections even when a label or power rail has no pins.
+/// Ignore new names that simply make an old anonymous net explicit after
+/// rerouting, but preserve each existing name's grouping and pin membership.
+fn named_connections(graph: &Connected<'_>, known: &BTreeSet<String>) -> BTreeSet<(Vec<String>, Vec<(String, String)>)> {
+    graph.groups.values().filter_map(|group| {
+        let names: Vec<_> = group.names.iter().copied().filter(|name| known.contains(*name)).map(str::to_owned).collect();
+        if names.is_empty() { return None; }
+        let mut pins: Vec<_> = group.pins.iter().map(|t| (t.symbol.reference.clone(), t.pin.number.clone())).collect();
+        pins.sort();
+        Some((names, pins))
+    }).collect()
+}
+
+/// Preserve membership of existing electrical anchors, including anonymous
+/// wire-only nets omitted by the pin netlist. Anchor coordinates can follow
+/// the moved symbol. Compare component partitions, not the rerouted lines.
+fn same_anchor_connections(
+    before: &mut Connected<'_>,
+    after: &mut Connected<'_>,
+    moved: impl Fn(Point) -> Point,
+) -> bool {
+    let anchors: Vec<_> = before.points.keys().copied().collect();
+    let mut forward = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
+    for old in anchors {
+        let (Some(a), Some(b)) = (before.net_of(old), after.net_of(moved(old))) else {
+            return false;
+        };
+        // Every original component maps to exactly one new component, and
+        // vice versa. A many-to-one mapping is an unintended short; a
+        // one-to-many mapping is an unintended disconnection.
+        if forward.insert(a, b).is_some_and(|previous| previous != b)
+            || reverse.insert(b, a).is_some_and(|previous| previous != a)
+        {
+            return false;
+        }
+    }
+    true
+}
 
 impl Schematic {
     /// Change symbol `i` with `change`, keeping the wires, labels and junctions
     /// that end on its pins attached. A wire that would go diagonal gets an
     /// elbow. Nothing changes if the symbol would leave the sheet.
     pub fn reshape(&mut self, i: usize, change: impl FnOnce(&mut Symbol)) -> Result<(), String> {
-        self.reshape_with(i, change, false)
+        self.reshape_with(i, change, ReshapeSafety::Unrestricted)
     }
 
-    /// As [`Schematic::reshape`]. With `keep_nets`, a wire that can't be
+    /// As [`Schematic::reshape`]. In a preserving mode, a wire that can't be
     /// re-routed without touching another net is replaced by a pair of net
     /// labels, and the change is refused if the circuit would still differ.
     fn reshape_with(
         &mut self,
         i: usize,
         change: impl FnOnce(&mut Symbol),
-        keep_nets: bool,
+        safety: ReshapeSafety,
     ) -> Result<(), String> {
         let original = self.clone();
         let nets_before = self.netlist();
@@ -116,7 +163,7 @@ impl Schematic {
             .map(|(p, colour)| (moved(p), colour))
             .collect();
         self.keep_colours(&original);
-        if keep_nets && groups(&self.netlist()) != groups(&nets_before) {
+        if safety != ReshapeSafety::Unrestricted && groups(&self.netlist()) != groups(&nets_before) {
             // Join each moved wire by name instead of by copper.
             self.wires.truncate(routed_from);
             let reference = self.symbols[i].reference.clone();
@@ -138,8 +185,25 @@ impl Schematic {
             if groups(&self.netlist()) != groups(&nets_before) {
                 *self = original;
                 return Err(format!(
-                    "Turning {reference} here would join wires that aren't connected. Move it into open space first."
+                    "{} {reference} here would change circuit connections. Move it into open space first.",
+                    if safety == ReshapeSafety::KeepConnections { "Moving" } else { "Turning" }
                 ));
+            }
+        }
+        if safety == ReshapeSafety::KeepConnections {
+            let known: BTreeSet<_> = original.labels.values().filter(|v| !v.is_empty()).cloned()
+                .chain(original.symbols.iter().filter(|s| rail(&s.part)).map(|s| s.part.clone())).collect();
+            let preserved = {
+                let mut before = original.connect();
+                let mut after = self.connect();
+                self.netlist() == nets_before
+                    && named_connections(&after, &known) == named_connections(&before, &known)
+                    && same_anchor_connections(&mut before, &mut after, moved)
+            };
+            if !preserved {
+                let reference = self.symbols[i].reference.clone();
+                *self = original;
+                return Err(format!("Moving {reference} here would change circuit connections. Use Wire to join nets deliberately."));
             }
         }
         Ok(())
@@ -152,14 +216,26 @@ impl Schematic {
         })
     }
 
+    /// Move from the editor without unintentionally changing existing nets.
+    /// Deliberate layout/placement operations may use the unrestricted method.
+    pub fn move_symbol_preserving(&mut self, i: usize, delta: Point) -> Result<(), String> {
+        let source = self.symbols.get(i).ok_or("No such symbol")?;
+        let at = [
+            source.at[0].checked_add(delta[0]).ok_or("Move outside the sheet")?,
+            source.at[1].checked_add(delta[1]).ok_or("Move outside the sheet")?,
+        ];
+        check_point(at)?;
+        self.reshape_with(i, |s| s.at = at, ReshapeSafety::KeepConnections)
+    }
+
     /// Turn symbol `i` a quarter turn counter-clockwise.
     pub fn rotate_symbol(&mut self, i: usize) -> Result<(), String> {
-        self.reshape_with(i, |s| s.rotation = (s.rotation + 1) % 4, true)
+        self.reshape_with(i, |s| s.rotation = (s.rotation + 1) % 4, ReshapeSafety::KeepPins)
     }
 
     /// Flip symbol `i` left-to-right.
     pub fn mirror_symbol(&mut self, i: usize) -> Result<(), String> {
-        self.reshape_with(i, |s| s.mirrored = !s.mirrored, true)
+        self.reshape_with(i, |s| s.mirrored = !s.mirrored, ReshapeSafety::KeepPins)
     }
 
     /// A copy of symbol `i` at `at`, with the next free reference. Returns its index.
@@ -253,14 +329,14 @@ impl Schematic {
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 line.references.len(),
-                if line.title.is_empty() {
+                super::wiring::spreadsheet_cell(if line.title.is_empty() {
                     &line.part
                 } else {
                     line.title
-                },
-                line.value,
-                line.references.join(", "),
-                line.uses.join("; ")
+                }),
+                super::wiring::spreadsheet_cell(&line.value),
+                super::wiring::spreadsheet_cell(&line.references.join(", ")),
+                super::wiring::spreadsheet_cell(&line.uses.join("; "))
             ));
         }
         text
@@ -468,6 +544,64 @@ mod tests {
     }
 
     #[test]
+    fn move_cannot_join_anonymous_stationary_wire_to_a_wired_pin() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        let a = pin(&s, 0, "2");
+        s.wire(a, [a[0] + 10, a[1]]);
+        s.wire([a[0], a[1] + 4], [a[0], a[1] + 8]);
+        let before = s.clone();
+        assert_ne!(s.wire_nets()[0], s.wire_nets()[1]);
+
+        // The two old wire networks merge, despite identical pin netlists.
+        let mut unsafe_move = s.clone();
+        unsafe_move.move_symbol(0, [0, 6]).unwrap();
+        assert_eq!(unsafe_move.netlist(), before.netlist());
+        assert!(unsafe_move.wire_nets().windows(2).all(|nets| nets[0] == nets[1]));
+
+        assert!(s.move_symbol_preserving(0, [0, 6]).is_err());
+        assert_eq!(s, before);
+        s.move_symbol_preserving(0, [0, -6]).unwrap();
+        assert_eq!(s.netlist(), before.netlist());
+        assert_eq!(s.symbols[0].at, [0, -6]);
+        // Deliberate wiring remains available.
+        let mut deliberate = before.clone();
+        deliberate.wire(a, [a[0], a[1] + 4]);
+        assert!(deliberate.wire_nets().windows(2).all(|nets| nets[0] == nets[1]));
+    }
+
+    #[test]
+    fn safe_editor_move_rejects_pin_and_label_joins_but_allows_wired_rearrangement() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        s.place("LED_0805", [30, 0]).unwrap();
+        let (a, b) = (pin(&s, 0, "2"), pin(&s, 1, "1"));
+        let before = s.clone();
+        let delta = [b[0] - a[0], b[1] - a[1]];
+        // An unconstrained geometry move can silently join these pins.
+        let mut unrestricted = s.clone();
+        unrestricted.move_symbol(0, delta).unwrap();
+        assert_ne!(unrestricted.netlist(), before.netlist());
+        assert!(s.move_symbol_preserving(0, delta).unwrap_err().contains("connections"));
+        assert_eq!(s, before);
+        s.wire(a, b);
+        let before = s.netlist();
+        s.move_symbol_preserving(0, [0, 6]).unwrap();
+        assert_eq!(s.netlist(), before);
+        assert_eq!(s.symbols[0].at, [0, 6]);
+
+        // Named-only networks also matter even when the pin netlist is empty.
+        let mut rails = Schematic::default();
+        rails.place("GND", [0, 0]).unwrap();
+        rails.labels.insert([10, 0], "SUPPLY".into());
+        let before = rails.clone();
+        assert!(rails.move_symbol_preserving(0, [10, 0]).is_err());
+        assert_eq!(rails, before);
+        rails.move_symbol_preserving(0, [0, 5]).unwrap();
+        assert_eq!(rails.symbols[0].at, [0, 5]);
+    }
+
+    #[test]
     fn turning_and_flipping_keep_the_connections() {
         let mut s = Schematic::default();
         s.place("ESP32_DevKitC", [0, 0]).unwrap();
@@ -549,6 +683,23 @@ mod tests {
             .bom_text()
             .contains("9\tTowerPro MG90S servo\tMG90S\tM1, M2"));
         assert!(!s.bom_text().contains("GND"));
+    }
+
+    #[test]
+    fn parts_list_text_keeps_one_safe_spreadsheet_row_per_part() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0,0]).unwrap();
+        s.symbols[0].value = "=1+2".into();
+        s.symbols[0].purpose = "filter\tline\n\"quoted\"".into();
+        let before = s.clone();
+        let text = s.bom_text();
+        println!("Actual BOM TSV:\n{text}");
+        assert_eq!(text.lines().count(), 2, "purpose introduced an extra spreadsheet row");
+        let fields: Vec<_> = text.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(fields.len(), 5, "purpose introduced an extra spreadsheet column");
+        assert_eq!(fields[2], "'=1+2", "spreadsheet formula must be stored as text");
+        assert_eq!(fields[4], "\"R1: filter line \"\"quoted\"\"\"");
+        assert_eq!(s, before);
     }
 
     #[test]

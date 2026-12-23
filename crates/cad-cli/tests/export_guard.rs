@@ -52,3 +52,36 @@ fn export_obj_refuses_a_body_open_cascade_cannot_build() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn check_stl_refuses_disjoint_inward_shell_but_accepts_a_cavity() {
+    use cad_model::{BoxKernel, Mesh, Tessellator};
+    struct ReversedSmall;
+    impl Tessellator for ReversedSmall {
+        fn tessellate(&self, body: &Body) -> Mesh {
+            let mut mesh = BoxKernel.tessellate(body);
+            if body.size() == [1.; 3] {
+                for triangle in &mut mesh.triangles { triangle.swap(1, 2); }
+            }
+            mesh
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("cad-cli-shell-guard-{}-{}",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("shell.stl");
+    for (at, valid) in [([20., 0., 0.], false), ([2.; 3], true)] {
+        let doc = Document::from_bodies(vec![Body::new([0.; 3], [10.; 3]).unwrap(), Body::new(at, [1.; 3]).unwrap()]);
+        let mut bytes = Vec::new();
+        // Raw STL intentionally bypasses the checked writer, as an imported file may.
+        cad_io::write_stl(&doc, &ReversedSmall, &mut bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cad-cli")).arg("check-stl").arg(&path).output().unwrap();
+        assert_eq!(output.status.success(), valid, "{:?}", output);
+        if !valid {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("inward-facing shell"));
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&folder).unwrap();
+}

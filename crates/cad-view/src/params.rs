@@ -275,6 +275,22 @@ impl Params {
                 _ => p.other.push(line.clone()),
             }
         }
+        // Older saved GRIDHAUS cells did not have stack ports. Supply the
+        // default control in the in-memory parameter view only; opening or
+        // reading the scene neither edits its geometry nor creates history.
+        if crate::gridhaus::is_gridhaus(doc) {
+            for control in [
+                UiParam { name: "stack_ports".into(), min: 0., max: 1., step: 1., unit: Unit::Count, default: 0.,
+                    label: "Stack magnet ports".into(), help: "Add matching blind top and bottom sockets".into() },
+                UiParam { name: "magnet_diameter".into(), min: 5.8, max: 7., step: 0.1, unit: Unit::Mm, default: 6.3,
+                    label: "Magnet pocket diameter".into(), help: "Shared side and stack pocket diameter; test your printed fit".into() },
+                UiParam { name: "magnet_depth".into(), min: 3., max: 5., step: 0.1, unit: Unit::Mm, default: 4.2,
+                    label: "Magnet pocket depth".into(), help: "Shared blind depth; retains at least 1 mm of nominal wall".into() },
+            ] {
+                if p.value(&control.name).is_none() { p.values.push((control.name.clone(), control.default)); }
+                if p.ui_param(&control.name).is_none() { p.ui.push(control); }
+            }
+        }
         p
     }
 
@@ -459,53 +475,65 @@ pub fn parse(text: &str) -> Option<f64> {
     VALUES.with(|v| eval(text, &v.borrow()))
 }
 
+// A pasted number-box expression should never consume an unbounded amount
+// of memory or recurse until the UI thread runs out of stack.
+const MAX_EXPRESSION_TOKENS: usize = 4096;
+const MAX_EXPRESSION_DEPTH: usize = 64;
+
+fn finite(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
 /// Work out a sum like `(40 - wall) / 2` with + − × ÷, brackets and names.
 pub fn eval(text: &str, values: &[(String, f64)]) -> Option<f64> {
-    let tokens: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let tokens: Vec<char> = text.chars().filter(|c| !c.is_whitespace())
+        .take(MAX_EXPRESSION_TOKENS + 1).collect();
+    if tokens.len() > MAX_EXPRESSION_TOKENS { return None; }
     let mut at = 0;
-    let v = sum(&tokens, &mut at, values)?;
+    let v = sum(&tokens, &mut at, values, 0)?;
     (at == tokens.len() && v.is_finite()).then_some(v)
 }
 
-fn sum(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
-    let mut v = product(t, at, values)?;
+fn sum(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    let mut v = product(t, at, values, depth)?;
     while let Some(&op) = t.get(*at) {
-        if op != '+' && op != '-' {
+        if !matches!(op, '+' | '-' | '−') {
             break;
         }
         *at += 1;
-        let r = product(t, at, values)?;
-        v = if op == '+' { v + r } else { v - r };
+        let r = product(t, at, values, depth)?;
+        v = finite(if op == '+' { v + r } else { v - r })?;
     }
     Some(v)
 }
 
-fn product(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
-    let mut v = unary(t, at, values)?;
+fn product(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    let mut v = unary(t, at, values, depth)?;
     while let Some(&op) = t.get(*at) {
         if !matches!(op, '*' | '/' | '×' | '÷') {
             break;
         }
         *at += 1;
-        let r = unary(t, at, values)?;
-        v = if matches!(op, '*' | '×') { v * r } else { v / r };
+        let r = unary(t, at, values, depth)?;
+        v = finite(if matches!(op, '*' | '×') { v * r } else { v / r })?;
     }
     Some(v)
 }
 
-fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
+fn unary(t: &[char], at: &mut usize, values: &[(String, f64)], depth: usize) -> Option<f64> {
+    if depth > MAX_EXPRESSION_DEPTH { return None; }
     match t.get(*at)? {
         '-' | '−' => {
             *at += 1;
-            Some(-unary(t, at, values)?)
+            Some(-unary(t, at, values, depth + 1)?)
         }
         '+' => {
             *at += 1;
-            unary(t, at, values)
+            unary(t, at, values, depth + 1)
         }
         '(' => {
             *at += 1;
-            let v = sum(t, at, values)?;
+            let v = sum(t, at, values, depth + 1)?;
             (t.get(*at) == Some(&')')).then(|| *at += 1)?;
             Some(v)
         }
@@ -514,7 +542,7 @@ fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
             while t.get(*at).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
                 *at += 1;
             }
-            t[start..*at].iter().collect::<String>().parse().ok()
+            t[start..*at].iter().collect::<String>().parse().ok().and_then(finite)
         }
         c if c.is_ascii_alphabetic() || *c == '_' => {
             let start = *at;
@@ -522,7 +550,7 @@ fn unary(t: &[char], at: &mut usize, values: &[(String, f64)]) -> Option<f64> {
                 *at += 1;
             }
             let name: String = t[start..*at].iter().collect();
-            values.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+            values.iter().find(|(n, _)| *n == name).and_then(|(_, v)| finite(*v))
         }
         _ => None,
     }
@@ -544,17 +572,44 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// Pending size edits and job receivers belong to the scene they started in.
+    /// A restored version may reuse exactly the same body IDs and values.
+    pub fn discard_scene_work(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Workers hold the engine chosen at submission. Cancel their receivers on
+    /// an engine switch, but keep unsent editor fields and the document intact.
+    pub fn cancel_engine_work(&mut self) -> bool {
+        let grid = self.grid_job.take().is_some();
+        let linked = self.linked_job.take().is_some();
+        if grid {
+            self.grid_draft = None;
+        }
+        if linked {
+            self.pending = None;
+        }
+        if grid || linked {
+            self.error = Some("Geometry engine changed. Retry the cancelled size update.".into());
+        }
+        grid || linked
+    }
+
     pub fn template_busy(&self) -> bool {
         self.grid_job.is_some() || self.linked_job.is_some()
     }
 
-    fn start_change(&mut self, doc: &Document, params: Params, name: String, kernel: &Kernel) {
+    fn start_change(&mut self, doc: &Document, params: Params, name: String, kernel: &Kernel, cache: Option<&crate::template_meshes::TemplateMeshes>) {
         if self.template_busy() {
             self.error = Some("A size update is already running.".into());
             return;
         }
         if crate::gridhaus::is_gridhaus(doc) {
-            match crate::template_jobs::Job::start(doc, params, name, kernel.engine()) {
+            let job = match cache {
+                Some(cache) => crate::template_jobs::Job::start_with_cached(doc, params, name, kernel.engine(), cache),
+                None => crate::template_jobs::Job::start(doc, params, name, kernel.engine()),
+            };
+            match job {
                 Ok(job) => { self.grid_job = Some(job); self.error = None; }
                 Err(error) => self.error = Some(error),
             }
@@ -592,11 +647,19 @@ impl Panel {
         }
     }
 
-    fn gridhaus_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &Kernel, params: &Params) {
+    fn gridhaus_ui(&mut self, ui: &mut egui::Ui, doc: &Document, kernel: &Kernel, params: &Params, cache: &crate::template_meshes::TemplateMeshes) {
         let mut draft = self.grid_draft.clone().unwrap_or_else(|| params.clone());
         let mut submit = false;
         ui.add_enabled_ui(!self.template_busy(), |ui| {
             for item in &params.ui {
+                if item.name == "stack_ports" {
+                    let mut enabled = draft.ui_value("stack_ports").unwrap_or(0.) == 1.;
+                    if ui.checkbox(&mut enabled, &item.label).on_hover_text(&item.help).changed() {
+                        draft.set_ui("stack_ports", if enabled { 1. } else { 0. });
+                        submit = true;
+                    }
+                    continue;
+                }
                 ui.label(&item.label).on_hover_text(&item.help);
                 if item.name == "pull" {
                     let mut value = draft.ui_value("pull").unwrap_or(0.) as usize;
@@ -627,9 +690,15 @@ impl Panel {
                 draft.reset();
                 submit = true;
             }
+            if ui.button("Copy current magnet pocket spec").clicked() {
+                match crate::gridhaus::magnet_report(doc) {
+                    Ok(report) => { ui.output_mut(|out| out.copied_text = report); self.error = None; }
+                    Err(error) => self.error = Some(error),
+                }
+            }
         });
         if submit && draft.lines() != params.lines() {
-            match crate::template_jobs::Job::start(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine()) {
+            match crate::template_jobs::Job::start_with_cached(doc, draft.clone(), "Change GRIDHAUS sizes".into(), kernel.engine(), cache) {
                 Ok(job) => { self.grid_job = Some(job); self.error = None; }
                 Err(error) => self.error = Some(error),
             }
@@ -643,10 +712,10 @@ impl Panel {
     fn slider_finish_params<'a>(name: &str, current: &'a Params, pending: Option<&'a (String, Params)>) -> &'a Params {
         pending.filter(|(pending_name, _)| pending_name == name).map_or(current, |(_, params)| params)
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &Kernel) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &Kernel, cache: &crate::template_meshes::TemplateMeshes) {
         let params = Params::read(doc);
         if let Some(template) = params.template.clone() {
-            self.template_ui(ui, doc, kernel, &params, template);
+            self.template_ui(ui, doc, kernel, &params, template, cache);
         }
         if self.template_busy() { return; }
         ui.label(
@@ -723,7 +792,7 @@ impl Panel {
             }
         });
         if let Some((p, step)) = change {
-            self.start_change(doc, p, step, kernel);
+            self.start_change(doc, p, step, kernel, Some(cache));
         }
         if let Some(e) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, e);
@@ -737,12 +806,13 @@ impl Panel {
         kernel: &Kernel,
         params: &Params,
         template: TemplateInfo,
+        cache: &crate::template_meshes::TemplateMeshes,
     ) {
         ui.heading(template.title);
         ui.label(template.description);
         ui.add_space(8.);
         if crate::gridhaus::is_gridhaus(doc) {
-            self.gridhaus_ui(ui, doc, kernel, params);
+            self.gridhaus_ui(ui, doc, kernel, params, cache);
             if let Some(error) = &self.error {
                 ui.colored_label(Color32::RED, error);
             }
@@ -804,7 +874,7 @@ impl Panel {
         }
         if let Some((updated, name)) = changed {
             self.pending = None;
-            self.start_change(doc, updated, name, kernel);
+            self.start_change(doc, updated, name, kernel, Some(cache));
         }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::RED, error);
@@ -872,6 +942,175 @@ mod tests {
         assert_eq!(eval("nope", &v), None);
         assert_eq!(eval("2 +", &v), None);
         assert_eq!(eval("1/0", &v), None);
+    }
+
+    #[test]
+    fn number_boxes_reject_invalid_intermediate_values_and_accept_math_symbols() {
+        let values = [("wall".to_owned(), 2.), ("huge".to_owned(), f64::MAX),
+            ("broken".to_owned(), f64::INFINITY)];
+        assert_eq!(eval("(40 − wall) ÷ 2 × 3", &values), Some(57.));
+        assert_eq!(eval("1/(1/0)", &values), None);
+        assert_eq!(eval("1/(huge*huge)", &values), None);
+        assert_eq!(eval("1/broken", &values), None);
+        assert_eq!(parse("(40 − 2) ÷ 2 mm"), Some(19.));
+        assert_eq!(parse("1/(1/0) mm"), None);
+    }
+
+    #[test]
+    fn deeply_nested_and_oversized_number_box_expressions_are_refused() {
+        let nested = |n: usize| format!("{}2{}", "(".repeat(n), ")".repeat(n));
+        assert_eq!(eval(&nested(MAX_EXPRESSION_DEPTH), &[]), Some(2.));
+        assert_eq!(eval(&nested(MAX_EXPRESSION_DEPTH + 1), &[]), None);
+        assert_eq!(eval(&format!("{}2", "-".repeat(MAX_EXPRESSION_DEPTH + 1)), &[]), None);
+        let long_sum = format!("{}1", "1+".repeat(MAX_EXPRESSION_TOKENS));
+        assert_eq!(eval(&long_sum, &[]), None);
+        assert_eq!(eval("2 + (3 * -(4 - 5))", &[]), Some(5.));
+    }
+
+    #[test]
+    fn gridhaus_magnet_spec_copy_matches_current_carcass_or_refuses_modified_recipe() {
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut doc = crate::gridhaus::template();
+            let old_params: Vec<_> = doc.params().iter().filter(|line| !["stack_ports","magnet_diameter","magnet_depth"].iter().any(|name| line.contains(name))).cloned().collect();
+            doc.set_params(old_params.clone());
+            let history = doc.history_depth();
+            let old = doc.bodies().to_vec();
+            let legacy = crate::gridhaus::magnet_report(&doc).unwrap();
+            assert!(legacy.contains("Side sockets: 4\nTop/bottom sockets: 0\nTotal sockets: 4"));
+            assert!(legacy.contains("Pocket diameter: 6.3 mm\nBlind depth: 4.2 mm"));
+            assert_eq!(doc.params(),old_params); assert_eq!(doc.bodies(),old); assert_eq!(doc.history_depth(),history);
+            let mut params = Params::read(&doc);
+            params.set_ui("width",240.); params.set_ui("height",160.); params.set_ui("stack_ports",1.);
+            params.set_ui("magnet_diameter",6.1); params.set_ui("magnet_depth",3.2);
+            params.commit(&mut doc,&kernel,"Configure pockets").unwrap();
+            let actual = kernel.evaluate(&doc.bodies()[0]);
+            let actual = actual.as_ref().as_ref().unwrap();
+            let cylinders = actual.facts.cylinders.iter().filter(|c| (c.radius-3.05).abs()<1e-6);
+            assert_eq!(cylinders.clone().filter(|c| c.dx.abs()>0.99).count(),8);
+            assert_eq!(cylinders.filter(|c| c.dz.abs()>0.99).count(),8);
+            let report = crate::gridhaus::magnet_report(&doc).unwrap();
+            assert!(report.contains("Side sockets: 8\nTop/bottom sockets: 8\nTotal sockets: 16"));
+            assert!(report.contains("Pocket diameter: 6.1 mm\nBlind depth: 3.2 mm\nMagnets if filling one per socket: 16"));
+            let cache = crate::template_meshes::TemplateMeshes::default();
+            let mut panel = Panel::default(); let ctx = egui::Context::default();
+            let frame = |panel:&mut Panel,doc:&Document,events| ctx.run(egui::RawInput {
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.,700.))), events,..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx,|ui| panel.gridhaus_ui(ui,doc,&kernel,&Params::read(doc),&cache)).inner);
+            fn find(shape:&egui::Shape)->Option<egui::Pos2> {match shape {
+                egui::Shape::Text(t) if t.galley.job.text=="Copy current magnet pocket spec" => Some(t.pos+t.galley.size()/2.),
+                egui::Shape::Vec(s)=>s.iter().find_map(find),_=>None,
+            }}
+            let click = |panel:&mut Panel,doc:&Document| {
+                let out=frame(panel,doc,vec![]); let pos=out.shapes.iter().find_map(|s|find(&s.shape)).unwrap();
+                let press=|pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                frame(panel,doc,vec![egui::Event::PointerMoved(pos),press(true)]);
+                frame(panel,doc,vec![press(false)]).platform_output.copied_text
+            };
+            let count=kernel.cached_shapes(); let history=doc.history_depth(); let before=doc.bodies().to_vec(); let lines=doc.params().to_vec();
+            assert_eq!(click(&mut panel,&doc),report);
+            assert_eq!(kernel.cached_shapes(),count); assert_eq!(doc.history_depth(),history); assert_eq!(doc.bodies(),before); assert_eq!(doc.params(),lines);
+            let id=doc.id_at(0).unwrap();
+            doc.modify(id,before[0].moved(&cad_model::Motion::translation([1.,0.,0.])).unwrap()).unwrap();
+            let changed=doc.history_depth();
+            assert!(click(&mut panel,&doc).is_empty()); assert!(panel.error.as_deref().unwrap().contains("changed outside"));
+            assert_eq!(doc.history_depth(),changed);
+            assert!(doc.undo()); assert_eq!(click(&mut panel,&doc),report);
+            let mut info=doc.body_info(id); info.name="Renamed carcass".into(); doc.set_body_info(id,info);
+            assert!(click(&mut panel,&doc).is_empty()); assert!(panel.error.as_deref().unwrap().contains("missing, renamed, or duplicated"));
+        }
+    }
+
+    #[test]
+    fn legacy_gridhaus_stack_checkbox_builds_same_geometry_as_sync_and_is_one_undo() {
+        use std::time::{Duration, Instant};
+        for engine in [cad_plop::Engine::Occt, cad_plop::Engine::Plop] {
+            let kernel = Kernel::with_engine(engine);
+            let mut doc = crate::gridhaus::template();
+            let raw_params: Vec<_> = doc.params().iter().filter(|line| !["stack_ports", "magnet_diameter", "magnet_depth"].iter().any(|name| line.contains(name))).cloned().collect();
+            doc.set_params(raw_params.clone());
+            let extra = doc.add_all(vec![Body::new([150., 0., 0.], [2.; 3]).unwrap()])[0];
+            let mut info = doc.body_info(extra);
+            info.name = "GRIDHAUS drawer prototype".into();
+            info.visible = false;
+            doc.set_body_info(extra, info.clone());
+            let old = doc.bodies().to_vec();
+            let ids: Vec<_> = doc.ids().collect();
+            let old_anim = doc.animation().clone();
+            let history = doc.history_depth();
+            let current = Params::read(&doc);
+            assert_eq!(current.ui_value("stack_ports"), Some(0.));
+            assert_eq!(current.ui_value("magnet_diameter"), Some(6.3));
+            assert_eq!(current.ui_value("magnet_depth"), Some(4.2));
+            assert_eq!(doc.params(), raw_params);
+            assert_eq!(doc.history_depth(), history);
+            assert_eq!(doc.bodies(), old);
+            let mut bytes = Vec::new();
+            cad_io::encode(&doc, &mut bytes).unwrap();
+            let mut sync = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(sync.params(), raw_params);
+            let mut desired = Params::read(&sync);
+            desired.set_ui("stack_ports", 1.);
+            desired.commit(&mut sync, &kernel, "Stack ports").unwrap();
+            let mut cache = crate::template_meshes::TemplateMeshes::default();
+            cache.install(old.iter().map(|body| {
+                let exact = kernel.evaluate(body);
+                (body.clone(), (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone())
+            }).collect());
+            let ctx = egui::Context::default();
+            let mut panel = Panel::default();
+            let frame = |panel: &mut Panel, doc: &Document, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 700.))), events, ..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx, |ui| panel.gridhaus_ui(ui, doc, &kernel, &Params::read(doc), &cache)).inner);
+            fn find(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Stack magnet ports" => Some(t.pos + t.galley.size() / 2.),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let output = frame(&mut panel, &doc, vec![]);
+            let pos = output.shapes.iter().find_map(|s| find(&s.shape)).unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut panel, &doc, vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(&mut panel, &doc, vec![press(false)]);
+            assert!(panel.template_busy());
+            assert_eq!(doc.bodies(), old);
+            assert_eq!(doc.params(), raw_params);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let prepared = loop {
+                let (prepared, error) = panel.poll_template(&mut doc);
+                assert!(error.is_none(), "{error:?}");
+                if let Some(prepared) = prepared { break prepared; }
+                assert!(Instant::now() < deadline, "worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(prepared.len(), 1, "only carcass changes");
+            assert_eq!(prepared[0].0, doc.bodies()[0]);
+            assert!(!panel.template_busy());
+            assert_eq!(doc.bodies(), sync.bodies());
+            assert_eq!(doc.params(), sync.params());
+            assert_eq!(doc.animation(), &old_anim);
+            assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+            assert_eq!(doc.body_info(extra), info);
+            assert_eq!(doc.bodies()[1..], old[1..]);
+            assert_eq!(doc.history_depth(), history + 1);
+            let changed = doc.bodies().to_vec();
+            assert!(doc.undo());
+            assert_eq!(doc.bodies(), old);
+            assert_eq!(doc.params(), raw_params);
+            assert_eq!(Params::read(&doc).ui_value("stack_ports"), Some(0.));
+            assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+            assert_eq!(doc.body_info(extra), info);
+            assert!(doc.redo());
+            assert_eq!(doc.bodies(), changed);
+            assert_eq!(Params::read(&doc).ui_value("stack_ports"), Some(1.));
+            let mut bytes = Vec::new();
+            cad_io::encode(&doc, &mut bytes).unwrap();
+            let roundtrip = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(roundtrip.bodies(), doc.bodies());
+            assert_eq!(roundtrip.params(), doc.params());
+        }
     }
 
     #[test]
@@ -1024,6 +1263,109 @@ mod tests {
             Feature::Fillet { radius, .. } => radius,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn restored_version_discards_pending_size_work_even_when_recipe_matches() {
+        let (doc, kernel) = rounded_block();
+        let id = doc.id_at(0).unwrap();
+        // A saved version with the same geometry, parameters and IDs but a
+        // different body name passes the background geometry equality guard.
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        let mut restored = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let mut info = restored.body_info(id);
+        info.name = "Restored version".into();
+        restored.set_body_info(id, info);
+        assert_eq!(restored.bodies(), doc.bodies());
+        assert_eq!(restored.params(), doc.params());
+        assert_eq!(restored.ids().collect::<Vec<_>>(), doc.ids().collect::<Vec<_>>());
+        let mut requested = Params::read(&doc);
+        requested.set_ui("round", 3.5);
+
+        // Demonstrate the old behaviour with a real linked worker: the result
+        // applies to the replacement, despite the user choosing the old version.
+        let mut unsafe_panel = Panel::default();
+        unsafe_panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
+        unsafe_panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        let mut accidental = cad_io::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        accidental.set_body_info(id, restored.body_info(id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unsafe_panel.template_busy() {
+            let (_, error) = unsafe_panel.poll_template(&mut accidental);
+            assert!(error.is_none(), "{error:?}");
+            assert!(std::time::Instant::now() < deadline, "size worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(radius(&accidental), 3.5);
+
+        let mut panel = Panel::default();
+        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
+        assert!(panel.template_busy());
+        panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        panel.editing = Some(("round".into(), 6.));
+        panel.pending = Some(("round".into(), requested.clone()));
+        panel.grid_draft = Some(requested);
+        // History restore now discards the entire old-scene size state.
+        panel.discard_scene_work();
+        assert!(!panel.template_busy());
+        assert!(panel.editing.is_none() && panel.pending.is_none() && panel.grid_draft.is_none());
+        let before = restored.history_depth();
+        let (meshes, error) = panel.poll_template(&mut restored);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(radius(&restored), 2.);
+        assert_eq!(restored.history_depth(), before);
+        assert_eq!(restored.body_info(id).name, "Restored version");
+    }
+
+    #[test]
+    fn engine_change_discards_ready_size_jobs_but_preserves_unsent_fields() {
+        let (mut doc, kernel) = rounded_block();
+        let mut requested = Params::read(&doc);
+        requested.set_ui("round", 3.5);
+        let mut panel = Panel::default();
+        panel.start_change(&doc, requested.clone(), "Corner".into(), &kernel, None);
+        panel.linked_job.as_mut().unwrap().queue_ready_result_for_test();
+        panel.new_name = "unsent_size".into();
+        panel.new_value = 7.;
+        panel.editing = Some(("round".into(), 6.));
+        panel.pending = Some(("round".into(), requested));
+        let before = doc.history_depth();
+        assert!(panel.cancel_engine_work());
+        assert!(!panel.template_busy() && panel.pending.is_none());
+        assert_eq!(panel.editing, Some(("round".into(), 6.)));
+        assert_eq!((&panel.new_name[..], panel.new_value), ("unsent_size", 7.));
+        assert!(panel.error.as_deref().unwrap().contains("Retry"));
+        let (meshes, error) = panel.poll_template(&mut doc);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(radius(&doc), 2.);
+        assert_eq!(doc.history_depth(), before);
+
+        let mut grid = crate::gridhaus::template();
+        let old = grid.bodies().to_vec();
+        let before = grid.history_depth();
+        let mut cache = crate::template_meshes::TemplateMeshes::default();
+        cache.install(grid.bodies().iter().map(|body| {
+            let exact = kernel.evaluate(body);
+            (body.clone(), (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone())
+        }).collect());
+        let mut requested = Params::read(&grid);
+        requested.set_ui("open", 0.5);
+        let mut panel = Panel::default();
+        panel.grid_draft = Some(requested.clone());
+        panel.start_change(&grid, requested, "Open".into(), &kernel, Some(&cache));
+        assert!(panel.template_busy());
+        assert!(panel.cancel_engine_work());
+        assert!(panel.grid_draft.is_none());
+        let (meshes, error) = panel.poll_template(&mut grid);
+        assert!(meshes.is_none() && error.is_none());
+        assert_eq!(grid.bodies(), old.as_slice());
+        assert_eq!(grid.history_depth(), before);
+        let mut unsent_draft = Params::read(&grid);
+        unsent_draft.set_ui("open", 0.25);
+        panel.grid_draft = Some(unsent_draft);
+        assert!(!panel.cancel_engine_work());
+        assert_eq!(panel.grid_draft.unwrap().ui_value("open"), Some(0.25));
     }
 
     #[test]

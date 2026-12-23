@@ -117,7 +117,21 @@ impl Modeling {
             return;
         }
         if let Some(tool) = &mut self.shape_tool {
-            tool.press(pos, view, doc, self.snap);
+            if tool.direct_pipe_active() {
+                let (viewport, reach) = self.reach;
+                self.measure_hover = pipe_point(pos, view, display, doc, kernel, viewport, reach);
+                self.error = match self.measure_hover {
+                    Some((point, _)) => tool.select_direct_pipe_point(point).err(),
+                    None if pipe_pose_active(view, display) => Some("Return to the normal model view before picking pipe points.".into()),
+                    None => Some("Pick a visible unlocked snap point, flat face or the ground.".into()),
+                };
+            } else if tool.kind() == ShapeKind::Pipe {
+                if let Some((index, _)) = curve_near(pos, view, doc, self.reach.0) {
+                    self.error = tool.select_pipe_path(doc, index).err();
+                }
+            } else {
+                tool.press(pos, view, doc, self.snap);
+            }
             return;
         }
         if self.sketching() {
@@ -681,7 +695,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_split_body(doc, id);
+                self.choose_split_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::DraftPick | Tool::Draft { .. } => {
@@ -729,7 +743,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_pattern_body(doc, id);
+                self.choose_pattern_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::ShellPick | Tool::Shell { .. } => {
@@ -831,7 +845,7 @@ impl Modeling {
 
     /// Apply the tool. A new undo step is named after the tool's message
     /// ("Moved by (5, 0, 0) mm"), for the History panel.
-    pub fn commit(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
+    pub fn commit(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
         let depth = doc.history_depth();
         let before = self.status.take();
         self.commit_step(doc, kernel);
@@ -842,7 +856,7 @@ impl Modeling {
         }
     }
 
-    fn commit_step(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
+    fn commit_step(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
         // Letting go of the fillet size handle only sets the size: Enter applies.
         if let Some(GripDrag::Size { .. }) = self.grip_drag {
             self.grip_drag = None;
@@ -876,42 +890,67 @@ impl Modeling {
             self.selected_curve = Some(index);
             return;
         }
-        if let Some((id, pieces)) = self.split_pieces(doc) {
-            let result = pieces.and_then(|(low, high)| {
-                for piece in [&low, &high] {
-                    kernel
-                        .check(piece)
-                        .map_err(|_| "The plane must cut through the body".to_string())?;
+        if let Some((id, pieces)) = self.split_pieces(doc, kernel) {
+            let result = pieces.and_then(|plan| {
+                plan.validate(kernel)?;
+                if let Some(pin) = plan.pin {
+                    let source = doc.body_info(id);
+                    let (other, pin_id) = doc.split_with_pin(id, plan.low, plan.high, pin).map_err(str::to_owned)?;
+                    // Keep the original half's name unchanged, so Undo also
+                    // restores the original live body's existing metadata.
+                    for (new_id, suffix) in [(other, "other half"), (pin_id, "alignment pin")] {
+                        let mut info = doc.body_info(new_id);
+                        info.name = format!("{} · {suffix}", source.name);
+                        info.layer = source.layer;
+                        doc.set_body_info(new_id, info);
+                    }
+                    Ok("Split into two socketed bodies and a separate pin")
+                } else {
+                    doc.split(id, plan.low, plan.high).map_err(str::to_owned)?;
+                    Ok("Split into two bodies")
                 }
-                doc.split(id, low, high).map_err(str::to_owned)
             });
             match result {
-                Ok(_) => {
+                Ok(message) => {
                     self.cancel();
                     self.committed = Some(id);
-                    self.status = Some("Split into two bodies".into());
+                    self.status = Some(message.into());
                 }
                 Err(e) => self.error = Some(e),
             }
             return;
         }
-        if let Some(copies) = self.pattern_copies(doc) {
-            let source = match self.tool {
-                Tool::Pattern { id } => Some(id),
-                _ => None,
-            };
+        if let (Tool::Pattern { id: source }, Some(copies)) = (self.tool, self.pattern_copies(doc, kernel)) {
             let result = copies.and_then(|copies| {
                 for copy in &copies {
                     kernel.check(copy)?;
                 }
-                Ok(doc.add_all(copies))
+                let source_info = doc.body_info(source);
+                // Like Duplicate, keep the source's layer except for PCB
+                // members: copied shapes are plain parts, not live board pieces.
+                let layer = if crate::board::is_board_piece(doc, source) {
+                    cad_model::PARTS_LAYER
+                } else {
+                    source_info.layer
+                };
+                let mut names: std::collections::HashSet<_> = doc.ids()
+                    .map(|id| doc.body_info(id).name).collect();
+                let ids = doc.add_all(copies);
+                let mut serial = 1;
+                for &copy in &ids {
+                    let name = loop {
+                        let name = format!("{} copy {serial}", source_info.name);
+                        serial += 1;
+                        if names.insert(name.clone()) { break name; }
+                    };
+                    doc.set_body_info(copy, cad_model::ItemInfo { name, visible: true, layer });
+                }
+                Ok(ids)
             });
             match result {
                 Ok(ids) => {
                     for &copy in &ids {
-                        if let Some(source) = source {
-                            doc.copy_texture(source, copy);
-                        }
+                        doc.copy_texture(source, copy);
                     }
                     self.status = Some(format!(
                         "Made {} cop{}",
@@ -972,7 +1011,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some(candidate) = self.new_body(doc) {
+        if let Some(candidate) = self.new_body(doc, kernel) {
             let result = candidate.and_then(|body| {
                 kernel.check(&body)?;
                 let id = doc.next_body_id();
@@ -989,7 +1028,7 @@ impl Modeling {
             }
             return;
         }
-        if let Some((id, candidate)) = self.candidate(doc) {
+        if let Some((id, candidate)) = self.checked_candidate(doc, kernel) {
             let result = candidate.and_then(|body| {
                 kernel.check(&body)?;
                 doc.modify(id, body).map_err(str::to_owned)

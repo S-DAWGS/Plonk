@@ -302,6 +302,41 @@ impl Solid {
     }
 }
 
+/// Export already omits repeated-index triangles. Certify the same indexed
+/// surface for print analysis only when every omitted triangle had an exactly
+/// repeated source corner (not one collapsed by quantization). Keep all raw
+/// positions, faces and topology diagnostics unchanged.
+fn export_equivalent_seams(corners: &[f64], welded: &Welded) -> Option<Rc<Vec<[usize; 3]>>> {
+    if welded.manifold || welded.collapsed_edges == 0 || welded.unmatched_edges != 0
+        || welded.dropped_triangles != 0 || welded.triangles.len() != welded.source.len()
+        || welded.vertices.iter().flatten().any(|v| !v.is_finite()) { return None; }
+    let mut used = vec![false; welded.vertices.len()];
+    let mut kept = Vec::with_capacity(welded.triangles.len());
+    let mut edges = HashMap::<(usize, usize), (u8, i8, usize)>::new();
+    let mut parents = Vec::new();
+    for (&[a,b,c], &source) in welded.triangles.iter().zip(&welded.source) {
+        if [a,b,c].iter().any(|&i| i >= used.len()) { return None; }
+        if a == b || b == c || c == a {
+            let start = source.checked_mul(9)?;
+            let raw = corners.get(start..start.checked_add(9)?)?;
+            if !raw.iter().all(|p| p.is_finite()) || !(raw[..3] == raw[3..6] || raw[3..6] == raw[6..] || raw[6..] == raw[..3]) { return None; }
+            continue;
+        }
+        for i in [a,b,c] { used[i] = true; }
+        let id = kept.len();
+        kept.push([a,b,c]); parents.push(id);
+        for (u,v) in [(a,b),(b,c),(c,a)] {
+            let edge = edges.entry((u.min(v), u.max(v))).or_insert((0,0,id));
+            if edge.0 == 2 { return None; }
+            if edge.0 == 1 { cad_model::mesh_shell::join(&mut parents, edge.2, id); }
+            edge.0 += 1; edge.1 += if u < v {1} else {-1};
+        }
+    }
+    if kept.is_empty() || used.iter().any(|&u| !u) || edges.values().any(|&(n,d,_)| n != 2 || d != 0) { return None; }
+    let summary = cad_model::mesh_shell::summarize(&mut parents, kept.iter().map(|t| t.map(|i| welded.vertices[i])));
+    (summary.issue.is_none() && summary.volume.is_finite() && summary.volume > 0.).then(|| Rc::new(kept))
+}
+
 /// Loose triangles from the bridge, welded by the chosen engine.
 fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> {
     let triangles = data.corners.len() / 9;
@@ -323,6 +358,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
         ));
     }
     let welded = weld_with(&data.corners, engine)?;
+    let seam_surface = export_equivalent_seams(&data.corners, &welded);
     let planes = data
         .faces
         .iter()
@@ -359,6 +395,7 @@ fn mesh_from(data: bridge::MeshData, engine: Engine) -> Result<TriMesh, String> 
         unmatched_edges: welded.unmatched_edges,
         overused_edges: welded.overused_edges,
         collapsed_edges: welded.collapsed_edges,
+        seam_surface,
     })
 }
 
@@ -501,6 +538,16 @@ pub struct TriMesh {
     pub unmatched_edges: usize,
     pub overused_edges: usize,
     pub collapsed_edges: usize,
+    seam_surface: Option<Rc<Vec<[usize; 3]>>>,
+}
+
+impl TriMesh {
+    /// The exact export-equivalent analysis surface; callers still require
+    /// valid source solid facts. Raw display mesh and diagnostics are unchanged.
+    pub fn checked_print_triangles(&self) -> Option<&[[usize; 3]]> {
+        if self.manifold { Some(&self.mesh.triangles) }
+        else { self.seam_surface.as_ref().map(|t| t.as_slice()) }
+    }
 }
 
 /// A planar face: a point on it and its outward unit normal.
@@ -912,6 +959,70 @@ struct Cached {
     used: u64,
 }
 
+/// A rigid translation that preserves coordinates at the existing signed weld
+/// grid's precision. Shared by the exact-kernel cache and prepared-mesh caches.
+pub struct CheckedTranslation {
+    motion: cad_model::Motion,
+    shift: Point,
+}
+
+impl CheckedTranslation {
+    fn error() -> String {
+        "Translation cannot preserve geometry at these coordinates.".to_string()
+    }
+
+    pub fn new(shift: Point) -> Result<Self, String> {
+        if shift.iter().any(|v| !v.is_finite()) {
+            return Err(Self::error());
+        }
+        Ok(Self { motion: cad_model::Motion::translation(shift), shift })
+    }
+
+    /// A positive-size recipe must not become unrepresentable after moving it.
+    pub fn body(&self, body: &Body) -> Result<Body, String> {
+        let moved = body.moved(&self.motion).map_err(str::to_owned)?;
+        for i in 0..3 {
+            let origin = moved.origin()[i];
+            let end = origin + moved.size()[i];
+            if !origin.is_finite() || !end.is_finite() || (body.size()[i] > 0. && end <= origin) {
+                return Err(Self::error());
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Check reconstruction of the source and the requested displacement,
+    /// within the existing mesh weld precision and signed key domain.
+    pub fn point(&self, point: Point) -> Result<Point, String> {
+        const WELD_PRECISION_MM: f64 = 1e-8;
+        const WELD_GRID_PER_MM: f64 = 1e8;
+        let moved = self.motion.point(point);
+        if (0..3).any(|i| {
+            let grid = moved[i] * WELD_GRID_PER_MM;
+            // Both welders index points on this signed i64 grid. The upper
+            // f64 boundary rounds to 2^63 (exclusive); spacing at either
+            // boundary exceeds one integer.
+            !point[i].is_finite() || !moved[i].is_finite() || !grid.is_finite()
+                || grid < i64::MIN as f64 || grid >= i64::MAX as f64
+                || ((moved[i] - self.shift[i]) - point[i]).abs() > WELD_PRECISION_MM
+                || ((moved[i] - point[i]) - self.shift[i]).abs() > WELD_PRECISION_MM
+        }) {
+            return Err(Self::error());
+        }
+        Ok(moved)
+    }
+
+    /// Reject any collapsed positive extent, in addition to point precision.
+    pub fn bounds(&self, lower: Point, upper: Point) -> Result<(Point, Point), String> {
+        let moved_lower = self.point(lower)?;
+        let moved_upper = self.point(upper)?;
+        if (0..3).any(|i| upper[i] > lower[i] && moved_upper[i] <= moved_lower[i]) {
+            return Err(Self::error());
+        }
+        Ok((moved_lower, moved_upper))
+    }
+}
+
 /// Evaluates body recipes with Open CASCADE and caches each distinct recipe.
 #[derive(Default)]
 pub struct OcctKernel {
@@ -965,38 +1076,35 @@ impl OcctKernel {
     /// Move an evaluated solid without repeating its cuts, fillets or meshing.
     /// The returned recipe and its exact solid remain available for editing and export.
     pub fn translated(&self, body: &Body, shift: Point) -> Result<Body, String> {
-        let motion = cad_model::Motion::translation(shift);
-        let moved = body.moved(&motion).map_err(str::to_owned)?;
+        let translation = CheckedTranslation::new(shift)?;
+        let moved = translation.body(body)?;
         let key = recipe(&moved);
         if self.cache.borrow().contains_key(&key) {
             return Ok(moved);
         }
         let source = self.evaluate(body);
         let source = source.as_ref().as_ref().map_err(Clone::clone)?;
-        let solid = source.solid()?.placed(&motion.placement())?;
         let mut facts = source.facts.clone();
-        facts.lower = motion.point(facts.lower);
-        facts.upper = motion.point(facts.upper);
+        (facts.lower, facts.upper) = translation.bounds(facts.lower, facts.upper)?;
         for cylinder in &mut facts.cylinders {
-            cylinder.x += shift[0];
-            cylinder.y += shift[1];
-            cylinder.z += shift[2];
+            [cylinder.x, cylinder.y, cylinder.z] = translation.point([cylinder.x, cylinder.y, cylinder.z])?;
         }
         let mut mesh = source.mesh.clone();
         let mut points = (*mesh.mesh).clone();
         for point in &mut points.vertices {
-            *point = motion.point(*point);
+            *point = translation.point(*point)?;
         }
         mesh.mesh = Rc::new(points);
         for plane in mesh.planes.iter_mut().flatten() {
-            plane.origin = motion.point(plane.origin);
+            plane.origin = translation.point(plane.origin)?;
         }
         let mut edges = source.edges.clone();
         for edge in &mut edges {
             for point in &mut edge.points {
-                *point = motion.point(*point);
+                *point = translation.point(*point)?;
             }
         }
+        let solid = source.solid()?.placed(&translation.motion.placement())?;
         let shape = Evaluated { solid: Some(solid), facts, mesh, edges };
         self.cache.borrow_mut().insert(key, Cached {
             shape: Rc::new(Ok(shape)), used: self.frame.get(),
@@ -1244,7 +1352,7 @@ impl OcctKernel {
                 mesh: TriMesh {
                     mesh: Rc::new(Mesh { faces: vec![Surface::Other], triangle_faces: vec![FaceId(0); count], vertices, triangles }),
                     planes: vec![None], manifold: closed && facets.oriented,
-                    unmatched_edges: facets.unmatched_edges, overused_edges: facets.overused_edges, collapsed_edges: 0,
+                    unmatched_edges: facets.unmatched_edges, overused_edges: facets.overused_edges, collapsed_edges: 0, seam_surface: None,
                 },
                 edges: Vec::new(),
             });
@@ -1661,6 +1769,30 @@ pub fn search_largest(
 mod tests {
     use super::*;
     use cad_model::Cylinder;
+
+    #[test]
+    fn exact_seam_analysis_does_not_accept_weld_loss_open_or_inward_surfaces() {
+        let (o,x,y,z) = ([0.;3],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]);
+        let tetra = [[o,y,x],[o,x,z],[o,z,y],[x,y,z]];
+        for engine in [Engine::Occt, Engine::Plop] {
+            let check = |triangles: Vec<[Point;3]>| {
+                let raw: Vec<_> = triangles.into_iter().flatten().flatten().collect();
+                let welded = weld_with(&raw, engine).unwrap();
+                let result = export_equivalent_seams(&raw, &welded);
+                (welded, result)
+            };
+            let (raw, verified) = check(tetra.into_iter().chain([[o,x,o]]).collect());
+            assert!(!raw.manifold && raw.collapsed_edges > 0);
+            assert_eq!(verified.unwrap().as_slice(), &raw.triangles[..4]);
+            for extra in [[o,x,[0.,1e-10,0.]], [o,o,[2.,2.,2.]]] {
+                assert!(check(tetra.into_iter().chain([extra]).collect()).1.is_none());
+            }
+            assert!(check(tetra[..3].iter().copied().chain([[o,x,o]]).collect()).1.is_none());
+            assert!(check(tetra.into_iter().map(|t| [t[0],t[2],t[1]]).chain([[o,x,o]]).collect()).1.is_none());
+            let inward = tetra.into_iter().map(|t| [t[0],t[2],t[1]].map(|p| p.map(|v| 3. + v*0.5)));
+            assert!(check(tetra.into_iter().chain(inward).chain([[o,x,o]]).collect()).1.is_none());
+        }
+    }
     use std::f64::consts::PI;
 
     const EXPECTED: f64 = 1600.0 - 32.0 * PI;
@@ -2505,6 +2637,91 @@ mod tests {
             .moved(&cad_model::Motion::rotation(2, 90., joined.centre()))
             .unwrap();
         assert!((volume(&moved).unwrap() - v).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cached_translation_must_not_claim_valid_geometry_when_world_extent_collapses() {
+        let body = Body::new([0.; 3], [1.; 3]).unwrap();
+        let offset = [1e16, 0., 0.];
+        let recipe = body.moved(&cad_model::Motion::translation(offset)).unwrap();
+        assert!(Body::new(recipe.origin(), recipe.size()).is_err(), "saved box cannot be reconstructed with a collapsed x extent");
+        for engine in [Engine::Occt, Engine::Plop] {
+            let warm = OcctKernel::with_engine(engine);
+            let cold = OcctKernel::with_engine(engine);
+            assert!(warm.evaluate(&body).as_ref().as_ref().unwrap().facts.valid);
+            let rebuilt = cold.evaluate(&recipe);
+            assert!(rebuilt.is_err(), "{engine:?} cold evaluator must reject collapsed box");
+            let cached = warm.cached_shapes();
+            assert!(warm.translated(&body, offset).is_err(), "{engine:?} invalid rigid cache placement");
+            assert_eq!(warm.cached_shapes(), cached, "no translated result inserted");
+            assert!(warm.translated(&body, [f64::INFINITY, 0., 0.]).is_err());
+            assert_eq!(warm.cached_shapes(), cached);
+            // A normal practical translation retains the source topology,
+            // actual volume and ordinary reconstructed bounds.
+            let shift = [10_000.125, -250.125, 1.125];
+            let moved = warm.translated(&body, shift).unwrap();
+            let placed = warm.evaluate(&moved);
+            let placed = placed.as_ref().as_ref().unwrap();
+            let original = warm.evaluate(&body);
+            let original = original.as_ref().as_ref().unwrap();
+            let rebuilt = cold.evaluate(&moved);
+            let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+            assert!(placed.facts.valid && rebuilt.facts.valid);
+            assert!((placed.facts.volume - rebuilt.facts.volume).abs() < 1e-6);
+            assert_eq!(placed.mesh.mesh.triangles, original.mesh.mesh.triangles);
+            for (old, new) in original.mesh.mesh.vertices.iter().zip(&placed.mesh.mesh.vertices) {
+                assert_eq!(*new, std::array::from_fn(|i| old[i] + shift[i]));
+            }
+            // A broad solid still has representable overall extent at x=1e16,
+            // but small curved features' mesh coordinates may be lost.
+            let drilled = Body::new([0.; 3], [100., 100., 10.]).unwrap().drill_through([0.5, 0.5], 2.).unwrap();
+            assert!(warm.evaluate(&drilled).as_ref().as_ref().unwrap().facts.valid);
+            let cached = warm.cached_shapes();
+            assert!(warm.translated(&drilled, offset).is_err());
+            assert_eq!(warm.cached_shapes(), cached, "no distorted curved mesh result inserted");
+        }
+    }
+
+    #[test]
+    fn cached_translation_agrees_with_cold_meshing_at_weld_key_limit() {
+        let body = Body::new([0.; 3], [1.; 3]).unwrap();
+        // The 1mm extent is still representable in f64, but multiplying
+        // world positions by the weld grid scale exceeds i64.
+        for engine in [Engine::Occt, Engine::Plop] {
+            let warm = OcctKernel::with_engine(engine);
+            let cold = OcctKernel::with_engine(engine);
+            assert!(warm.evaluate(&body).as_ref().as_ref().unwrap().facts.valid);
+            for x in [1e12, -1e12] {
+                let offset = [x, 0., 0.];
+                let recipe = body.moved(&cad_model::Motion::translation(offset)).unwrap();
+                assert!(Body::new(recipe.origin(), recipe.size()).is_ok());
+                let rebuilt = cold.evaluate(&recipe);
+                let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+                // The existing cold evaluator still has an out-of-range weld
+                // limitation; do not let cached placement hide its result.
+                assert!(rebuilt.facts.valid && !rebuilt.mesh.manifold);
+                assert!(rebuilt.mesh.collapsed_edges > 0);
+                let cached = warm.cached_shapes();
+                assert!(warm.translated(&body, offset).is_err());
+                assert_eq!(warm.cached_shapes(), cached);
+                let fallback = warm.evaluate(&recipe);
+                let fallback = fallback.as_ref().as_ref().unwrap();
+                assert_eq!(fallback.mesh.manifold, rebuilt.mesh.manifold);
+                assert_eq!(fallback.mesh.collapsed_edges, rebuilt.mesh.collapsed_edges);
+                assert_eq!(fallback.mesh.mesh.vertices.len(), rebuilt.mesh.mesh.vertices.len());
+            }
+            // This large but in-domain integer translation does not impose an
+            // arbitrary cap on otherwise representable, weldable coordinates.
+            let offset = [1e9, 0., 0.];
+            let recipe = warm.translated(&body, offset).unwrap();
+            let placed = warm.evaluate(&recipe);
+            let placed = placed.as_ref().as_ref().unwrap();
+            let rebuilt = cold.evaluate(&recipe);
+            let rebuilt = rebuilt.as_ref().as_ref().unwrap();
+            assert!(placed.mesh.manifold && rebuilt.mesh.manifold);
+            assert_eq!(placed.mesh.mesh.vertices.len(), rebuilt.mesh.mesh.vertices.len());
+            assert_eq!(placed.mesh.mesh.triangles.len(), rebuilt.mesh.mesh.triangles.len());
+        }
     }
 
     #[test]

@@ -102,7 +102,11 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn replace_with(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
-    let parent = parent_dir(path);
+    let temporary = parent_dir(path).join(format!(".{}.tmp", unique_name()));
+    replace_with_temp(path, &temporary, write)
+}
+
+fn replace_with_temp(path: &Path, temporary: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     let permissions = match fs::metadata(path) {
         Ok(meta) if !meta.is_file() || meta.permissions().readonly() =>
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The destination is not a writable file")),
@@ -110,18 +114,19 @@ fn replace_with(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let temporary = parent.join(format!(".{}.tmp", unique_name()));
+    // Only remove a temporary file that this write actually created.
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temporary)?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+        let mut file = file;
         write(&mut file)?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
-        fs::rename(&temporary, path)
+        fs::rename(temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -272,7 +277,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        held_here().retain(|held| *held != self.path);
+        // A subprocess may have inherited the open descriptor. Release the
+        // lock explicitly before removing the same-process lease record.
+        let mut held = held_here();
+        self._lock.release();
+        held.retain(|path| *path != self.path);
     }
 }
 
@@ -725,6 +734,42 @@ mod tests {
     }
 
     #[test]
+    fn colliding_temporary_file_is_not_removed_or_overwritten() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let destination = scratch.path().join("scene.cadscene");
+        let temporary = scratch.path().join(".other-writer.tmp");
+        fs::write(&destination, b"last good scene").unwrap();
+        fs::write(&temporary, b"other writer data").unwrap();
+        let error = replace_with_temp(&destination, &temporary, |_| {
+            panic!("a collision must not start writing")
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"last good scene");
+        assert_eq!(fs::read(&temporary).unwrap(), b"other writer data");
+    }
+
+    #[test]
+    fn concurrent_recovery_writers_get_unique_names() {
+        let workers = 8;
+        let gate = Arc::new(std::sync::Barrier::new(workers));
+        let mut threads = Vec::new();
+        for _ in 0..workers {
+            let gate = gate.clone();
+            threads.push(std::thread::spawn(move || {
+                gate.wait();
+                (0..2048).map(|_| unique_name()).collect::<Vec<_>>()
+            }));
+        }
+        let mut names = std::collections::HashSet::new();
+        for thread in threads {
+            for name in thread.join().unwrap() {
+                assert!(names.insert(name), "concurrent recovery names collided");
+            }
+        }
+        assert_eq!(names.len(), workers * 2048);
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn another_windows_live_autosave_is_offered_only_after_it_quits_or_crashes() {
         let root = std::env::temp_dir().join(unique_name());
@@ -777,6 +822,26 @@ mod tests {
         offered[0].discard().unwrap();
         assert!(!path.exists() && !lock_path(&path).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn released_autosave_lease_is_not_held_by_a_forked_child() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Forked.cadscene");
+        fs::write(&path, b"original").unwrap();
+        let lease = Lease::take(&path).unwrap().unwrap();
+        let (blocked, elsewhere, released) = crate::scratch::with_inherited_fds(|| {
+            let blocked = Lease::take(&path).unwrap().is_none();
+            drop(lease);
+            let elsewhere = held_elsewhere(&path);
+            let released = Lease::take(&path).unwrap();
+            (blocked, elsewhere, released)
+        });
+        assert!(blocked, "another writer must not get a live lease");
+        assert!(!elsewhere, "released autosave must be available for recovery while inherited descriptor is alive");
+        assert!(released.is_some(), "a new lease must be available after release");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 
     #[test]

@@ -70,6 +70,8 @@ pub fn rc_step_response(
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// At least one modeled source exists; this doesn't mean every part is powered.
+    pub has_supply: bool,
     /// Volts on each net, from GND.
     pub volts: BTreeMap<String, f64>,
     pin_volts: BTreeMap<(String, String), f64>,
@@ -211,6 +213,22 @@ impl Circuit {
         self.names.len() - 1
     }
 
+    /// An unwired pin needs a private solver node, never a connection to a
+    /// public net with the same spelling. Keep the familiar diagnostic name
+    /// when free; otherwise use a deterministic unused internal suffix.
+    fn private_node(&mut self, base: &str, reserved: &BTreeSet<&str>) -> Node {
+        if !self.index.contains_key(base) && !reserved.contains(base) {
+            return self.node(base);
+        }
+        for n in 2.. {
+            let name = format!("{base}#{n}");
+            if !self.index.contains_key(&name) && !reserved.contains(name.as_str()) {
+                return self.node(&name);
+            }
+        }
+        unreachable!("finite schematic has a free private node name")
+    }
+
     fn add(&mut self, owner: Option<usize>, kind: Kind) {
         self.elements.push(Element { owner, kind });
     }
@@ -235,12 +253,15 @@ pub fn test(schematic: &Schematic, pressed: &BTreeSet<String>) -> Result<Report,
     if let Some(issue) = schematic
         .erc()
         .into_iter()
-        .find(|i| i.rule == Rule::ShortedOutputs)
+        .find(|i| matches!(i.rule, Rule::ShortedOutputs | Rule::ConflictingNetNames))
     {
-        return Err(format!(
-            "{}. Two supplies wired straight together fight each other, so the test can't run.",
-            issue.detail
-        ));
+        return Err(match issue.rule {
+            Rule::ShortedOutputs => format!(
+                "{}. Two supplies wired straight together fight each other, so the test can't run.",
+                issue.detail
+            ),
+            _ => format!("{} Resolve conflicting net names before testing.", issue.detail),
+        });
     }
     let (circuit, ground, pins) = build(schematic, pressed)?;
     let solution = solve(&circuit, ground)?;
@@ -302,12 +323,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
             pins.insert(pin, n);
         }
     }
+    // Even a label without any current terminals belongs to the sheet,
+    // not to an internal solver node created for an unwired pin.
+    let reserved: BTreeSet<_> = s.labels.values().map(String::as_str).collect();
     let mut pin = |c: &mut Circuit, reference: &str, number: &str| -> Node {
         let key = (reference.to_owned(), number.to_owned());
         if let Some(&n) = pins.get(&key) {
             return n;
         }
-        let n = c.node(&format!("N${reference}.{number}"));
+        let n = c.private_node(&format!("N${reference}.{number}"), &reserved);
         pins.insert(key, n);
         n
     };
@@ -318,7 +342,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
         let r = sym.reference.as_str();
         let value = sym.value.as_str();
         let me = Some(i);
-        match sym.part.as_str() {
+        // Explicit coverage notes, without inventing any additional device
+        // behavior or repeating a warning per pin.
+        let part = sym.part.as_str();
+        if matches!(part, "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" | "Fuse_Inline" | "XL4015_Buck") {
+            c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
+        } else if !simulated(part) && !sym.pins().is_empty() {
+            c.note(r, Level::Note, format!("{r} ({value}) isn't simulated yet, so the test leaves it out."));
+        }
+        match part {
             "R_0805" | "R_0603" | "R_Axial" => match parse_si(value) {
                 Some(ohms) if ohms > 0. => {
                     let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
@@ -507,12 +539,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                 c.add(None, Kind::Resistor { a, b, ohms: STRAP });
             }
-            "PCA9685_Servo" | "TB6612_Pololu" | "MOSFET_30A" | "MOSFET_D4184" | "DS18B20_Probe"
-            | "A3144" | "Servo_MG90S" | "Motor_JGA25-370" | "Pump_R385" | "Heater_12V" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             "USB_C_Power" => {
                 let (p, m) = (pin(&mut c, r, "A9"), pin(&mut c, r, "A12"));
                 c.add(me, Kind::Source { p, m, volts: 5. });
@@ -540,6 +566,8 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 if let Some(volts) = parse_volts(value) {
                     let (p, m) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                     c.add(me, Kind::Source { p, m, volts });
+                } else {
+                    c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
                 }
             }
             "Button_6mm" => {
@@ -555,11 +583,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                     },
                 );
             }
-            "SOT-23" | "SOIC-8" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             _ => {}
         }
     }
@@ -1081,7 +1104,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
                     "unpowered".into()
                 } else if chip {
                     let pin = if sym.part == "RPi_Pico" { "VSYS" } else { "5V" };
-                    format!("running · {} on {pin}", volts_text(vin))
+                    format!("power model · {} on {pin}", volts_text(vin))
                 } else {
                     format!("{} → {} · {}", volts_text(vin), volts_text(vout), amps_text(amps))
                 }
@@ -1201,6 +1224,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
         .map(|(n, name)| (name.clone(), v(n)))
         .collect();
     Report {
+        has_supply: powered,
         volts,
         pin_volts: pins
             .iter()
@@ -1349,6 +1373,26 @@ pub fn simulated(part: &str) -> bool {
             | "XL4015_Buck"
             | "Fuse_Inline"
     )
+}
+
+/// Plain-language coverage of the existing circuit test, not a new model
+/// or a guarantee of electrical correctness.
+pub fn model_scope(part: &str) -> &'static str {
+    match part {
+        "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" =>
+            "Power model only: estimated load; GPIO and firmware aren't modeled.",
+        "Fuse_Inline" =>
+            "Continuity only: a closed link; fuse rating and tripping aren't checked.",
+        "XL4015_Buck" =>
+            "Approximate DC regulator; efficiency, ripple and startup aren't modeled.",
+        "JST_PH_2" | "TerminalBlock_2" =>
+            "Supply model only when the value specifies voltage; otherwise the connector is left out.",
+        "C_0805" | "C_0603" =>
+            "DC voltage rating only; capacitance and transients aren't modeled.",
+        "MountingHole_M3" => "Mechanical part; no electrical model needed.",
+        _ if simulated(part) => "Simplified DC model, not a complete device test.",
+        _ => "This part isn't simulated.",
+    }
 }
 
 pub fn setup_for(part: &str) -> Setup {
@@ -2014,6 +2058,49 @@ mod tests {
     }
 
     #[test]
+    fn isolated_solver_pins_never_alias_an_explicit_net_name() {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = "12V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.place("R_0805", [60, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        s.symbols[2].value = "1k".into();
+        for (r, n, net) in [
+            ("J1", "1", "VCC"), ("J1", "2", "GND"),
+            ("R1", "1", "VCC"), ("R2", "1", "N$R1.2"), ("R2", "2", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        // R1.2 has no wire or label. The literal label on R2.1 is a
+        // legitimate separate single-pin net, not a connection to R1.
+        // Reserve the first fallback suffix with an otherwise isolated
+        // sheet annotation, which has no solver terminal of its own.
+        s.labels.insert([200, 0], "N$R1.2#2".into());
+        let before = s.clone();
+        let nets = s.netlist();
+        assert!(s.erc().iter().any(|i| i.rule == Rule::UnconnectedPin && i.at == pin(&s, "R1", "2")));
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        assert_eq!(nets.nets.iter().find(|(name, _)| name == "N$R1.2").unwrap().1, vec![("R2".into(), "1".into())]);
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        println!("named net {:.3} V, R1 {:.6} A, R2 {:.6} A", report.volts["N$R1.2"], report.part("R1").unwrap().amps, report.part("R2").unwrap().amps);
+        assert!(report.volts["N$R1.2"].abs() < 1e-6, "isolated R2 must not be fed by R1");
+        assert!(report.part("R1").unwrap().amps.abs() < 1e-6);
+        assert!(report.part("R2").unwrap().amps.abs() < 1e-6);
+        let (circuit, _, pins) = build(&s, &BTreeSet::new()).unwrap();
+        let isolated = pins[&("R1".into(), "2".into())];
+        let named = pins[&("R2".into(), "1".into())];
+        assert_ne!(isolated, named);
+        assert_eq!(circuit.names[isolated], "N$R1.2#3");
+        assert_eq!(circuit.names[named], "N$R1.2");
+        assert!(!circuit.index.contains_key("N$R1.2#2"));
+        assert!((report.volts["N$R1.2#3"] - 12.).abs() < 1e-3);
+        assert_eq!(circuit.names[pins[&("J1".into(), "3".into())]], "N$J1.3");
+        assert_eq!(s, before);
+        assert_eq!(s.netlist(), nets);
+    }
+
+    #[test]
     fn reads_values() {
         assert_eq!(parse_si("330 Ω, 5%"), Some(330.));
         assert_eq!(parse_si("4k7"), Some(4700.));
@@ -2247,7 +2334,8 @@ mod tests {
         let report = test(&s, &BTreeSet::new()).unwrap();
         assert!((report.volts["PICO_3V3"] - 3.3).abs() < 1e-6);
         assert!(report.part("D1").unwrap().amps > 0.002);
-        assert!(report.part("U1").unwrap().summary.starts_with("running"));
+        assert!(report.part("U1").unwrap().summary.starts_with("power model"));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("GPIO and firmware")));
     }
 
     #[test]
@@ -2277,6 +2365,32 @@ mod tests {
             let out = bench(info.id, &value, Bench::default());
             assert_eq!(out.is_err(), setup_for(info.id) == Setup::None, "{}: {out:?}", info.id);
         }
+    }
+
+    #[test]
+    fn model_coverage_notes_explain_omitted_electrical_parts_without_mechanical_noise() {
+        let mut s = Schematic::default();
+        for (part, x) in [
+            ("JST_PH_2", 0), ("TerminalBlock_2", 30), ("PinHeader_1x06", 60), ("MountingHole_M3", 90),
+        ] {
+            s.place(part, [x, 0]).unwrap();
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(!report.has_supply && report.parts.is_empty());
+        for reference in ["J1", "J2"] {
+            assert!(report.findings.iter().any(|f| f.reference == reference && f.text.contains("Supply model only")));
+        }
+        assert!(report.findings.iter().any(|f| f.reference == "J3" && f.text.contains("isn't simulated")));
+        assert!(!report.findings.iter().any(|f| f.reference == "H1"));
+        assert_eq!(report.worst(), Level::Note);
+        s.symbols[0].value = "3.7V".into();
+        label(&mut s, "J1", "1", "BAT");
+        label(&mut s, "J1", "2", "GND");
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(report.has_supply);
+        assert!((report.volts["BAT"] - 3.7).abs() < 1e-6);
+        assert!(report.part("J1").is_some());
+        assert!(!report.findings.iter().any(|f| f.reference == "J1" && f.text.contains("Supply model only")));
     }
 
     #[test]
@@ -2320,6 +2434,10 @@ mod tests {
         assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6, "{report:?}");
         assert_eq!(report.part("U2").unwrap().level, Level::Good, "{report:?}");
         assert!(report.findings.iter().any(|f| f.text.contains("M1") && f.text.contains("isn't simulated")));
+        assert!(report.has_supply);
+        assert!(report.findings.iter().any(|f| f.reference == "F1" && f.text.contains("tripping")));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("efficiency, ripple")));
+        assert!(report.findings.iter().any(|f| f.reference == "U2" && f.text.contains("GPIO and firmware")));
         // A buck set to 5 V on the bench.
         let buck = bench("XL4015_Buck", "5V", Bench { supply: 12., load_amps: 1., ..Bench::default() }).unwrap();
         assert!(buck.findings.iter().all(|f| f.level != Level::Bad), "{:?}", buck.findings);

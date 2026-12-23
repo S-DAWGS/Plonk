@@ -218,6 +218,19 @@ pub struct Pcb {
     pub rules: Rules,
 }
 
+impl Pcb {
+    /// The same board, ignoring how the KiCad file it came from was laid out.
+    pub fn same_design(&self, other: &Pcb) -> bool {
+        self.outline == other.outline
+            && self.thickness_mm == other.thickness_mm
+            && self.nets == other.nets
+            && self.footprints == other.footprints
+            && self.tracks == other.tracks
+            && self.vias == other.vias
+            && self.rules == other.rules
+    }
+}
+
 impl Default for Pcb {
     fn default() -> Self {
         Self {
