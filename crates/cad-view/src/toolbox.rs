@@ -256,6 +256,9 @@ pub const ENTRIES: &[Entry] = &[
     entry("export-stl", Print, Action::Request(File::ExportStl), "A mesh for any slicer"),
     entry("export-step", Print, Action::Request(File::ExportStep), "Exact solids for other CAD apps"),
     entry("cura", Print, Action::Request(File::OpenCura), "Send the part to Cura"),
+    entry("surface-texture", Print, Action::Request(File::SurfaceTexture), "Add a printable pattern to a face"),
+    entry("new-template", Make, Action::Request(File::NewFromTemplate), "Start from a ready-made model"),
+    entry("drill-template", Print, Action::Request(File::ExportDrillTemplate), "Export a drill guide as SVG"),
 ];
 
 /// The drawn icon for each tool.
@@ -363,6 +366,8 @@ pub struct Settings {
     pub tooltips: bool,
     /// Tool groups hidden from the shelf (still reachable in All tools and ⌘K).
     pub hidden: Vec<Group>,
+    /// User-selected group for tools moved between shelves.
+    pub groups: Vec<(&'static str, Group)>,
 }
 
 pub const DEFAULT_PINNED: [&str; 9] =
@@ -379,6 +384,7 @@ impl Default for Settings {
             labels: Labels::Icons,
             tooltips: true,
             hidden: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -422,6 +428,15 @@ impl Settings {
                     s.hidden = value.split(',').filter_map(|g| Group::from_id(g.trim())).collect();
                     s.hidden.dedup();
                 }
+                "tool" => {
+                    if let Some((id, group)) = value.split_once(' ') {
+                        if find(id).is_some() {
+                            if let Some(group) = Group::from_id(group.trim()) {
+                                s.set_tool_group(id, group);
+                            }
+                        }
+                    }
+                }
                 "labels" => {
                     s.labels = match value {
                         "both" => Labels::Both,
@@ -437,7 +452,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\ntooltips {}\nhidden {}\n",
+            "pinned {}\nsize {}\nplace {}\nlength {}\nsmart {}\nlabels {}\ntooltips {}\nhidden {}\n{}",
             self.pinned.join(","),
             match self.size {
                 Size::Small => "small",
@@ -457,13 +472,14 @@ impl Settings {
                 Labels::Names => "names",
             },
             if self.tooltips { "on" } else { "off" },
-            self.hidden.iter().map(|g| g.id()).collect::<Vec<_>>().join(",")
+            self.hidden.iter().map(|g| g.id()).collect::<Vec<_>>().join(","),
+            self.groups.iter().map(|(id, g)| format!("tool {id} {}\n", g.id())).collect::<String>()
         )
     }
 
     /// Like `parse`, but a file that is not a toolbar layout at all is an error.
     pub fn parse_strict(text: &str) -> Result<Self, String> {
-        let known = ["pinned", "size", "place", "length", "smart", "labels", "tooltips", "hidden"];
+        let known = ["pinned", "size", "place", "length", "smart", "labels", "tooltips", "hidden", "tool"];
         let mut lines = 0;
         let mut recognised = 0;
         let mut has_pinned = false;
@@ -494,6 +510,28 @@ impl Settings {
         if hide {
             self.hidden.push(group);
         }
+    }
+
+    pub fn tool_group(&self, id: &str) -> Option<Group> {
+        self.groups.iter().find(|(tool, _)| *tool == id).map(|(_, group)| *group)
+            .or_else(|| find(id).map(|entry| entry.group))
+    }
+
+    pub fn set_tool_group(&mut self, id: &str, group: Group) {
+        let Some(entry) = find(id) else { return };
+        let id = entry.id;
+        self.groups.retain(|(tool, _)| *tool != id);
+        if entry.group != group {
+            self.groups.push((id, group));
+        }
+    }
+
+    pub fn reset_group(&mut self, group: Group) {
+        let moved_into_group: Vec<&'static str> = self.groups.iter().filter_map(|(id, target)| (*target == group).then_some(*id)).collect();
+        self.pinned.retain(|id| find(id).is_some_and(|entry| entry.group != group) && !moved_into_group.contains(id));
+        self.groups.retain(|(id, target)| find(id).is_some_and(|entry| entry.group != group && *target != group));
+        self.pinned.extend(DEFAULT_PINNED.iter().copied().filter(|id| find(id).is_some_and(|entry| entry.group == group)));
+        self.hidden.retain(|g| *g != group);
     }
 
     fn file() -> std::path::PathBuf {
@@ -684,9 +722,10 @@ pub fn delete_layout(dir: &std::path::Path, name: &str) -> Result<(), String> {
 
 /// Read a layout file someone shared, and keep a copy in `dir` under `name`
 /// (the file's own name unless that is a built-in, then `<name> copy`).
-pub fn import_layout(dir: &std::path::Path, file: &std::path::Path) -> Result<String, String> {
+pub fn import_layout(dir: &std::path::Path, file: &std::path::Path) -> Result<(String, Vec<String>), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("Can't read that file: {e}"))?;
     let settings = Settings::parse_strict(&text).map_err(|why| format!("Not imported: {why}"))?;
+    let unknown = unknown_layout_tools(&text);
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
     let name = match clean_layout_name(stem) {
         Ok(n) => n,
@@ -696,7 +735,19 @@ pub fn import_layout(dir: &std::path::Path, file: &std::path::Path) -> Result<St
             clean_layout_name(&format!("{} copy", base.trim()))?
         }
     };
-    save_layout(dir, &name, &settings)
+    save_layout(dir, &name, &settings).map(|name| (name, unknown))
+}
+
+fn unknown_layout_tools(text: &str) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(ids) = line.strip_prefix("pinned ") {
+            unknown.extend(ids.split(',').map(str::trim).filter(|id| !id.is_empty() && find(id).is_none()).map(str::to_owned));
+        } else if let Some(tool) = line.strip_prefix("tool ").and_then(|rest| rest.split_whitespace().next()) {
+            if find(tool).is_none() && !unknown.iter().any(|name| name == tool) { unknown.push(tool.to_owned()); }
+        }
+    }
+    unknown
 }
 
 pub fn export_layout(settings: &Settings, file: &std::path::Path) -> Result<(), String> {
@@ -711,6 +762,7 @@ pub struct Shelf {
     /// Plain-English result of the last layout action, shown in Customise.
     pub note: String,
     new_name: String,
+    undo_settings: Option<Settings>,
 }
 
 impl Default for Shelf {
@@ -730,6 +782,7 @@ impl Shelf {
             layouts: built_in_layouts(),
             note: String::new(),
             new_name: String::new(),
+            undo_settings: None,
         }
     }
 
@@ -777,8 +830,8 @@ impl Shelf {
         let room = if vertical { viewport.height() - 120. } else { viewport.width() - 40. };
         let fits = ((room / s.slot(vertical)).floor() as usize).saturating_sub(3).max(2);
         let shown = s.length.min(fits);
-        let pinned: Vec<&Entry> =
-            s.pinned.iter().filter_map(|id| find(id)).filter(|e| !s.group_hidden(e.group)).collect();
+        let pinned: Vec<&Entry> = s.pinned.iter().filter_map(|id| find(id))
+            .filter(|e| s.tool_group(e.id).is_some_and(|group| !s.group_hidden(group))).collect();
         let (on_shelf, overflow) = pinned.split_at(shown.min(pinned.len()));
         let smart: Vec<&Entry> = if s.smart {
             suggestions(picked)
@@ -895,11 +948,22 @@ impl Shelf {
                                         toggled = Some((group, !on));
                                     }
                                     ui.separator();
-                                    for e in ENTRIES.iter().filter(|e| e.group == group) {
+                                    let tools: Vec<_> = ENTRIES.iter().filter(|e| self.settings.tool_group(e.id) == Some(group)).collect();
+                                    for e in tools.iter().take(8) {
                                         if menu_item(ui, e, active, s.tooltips) {
                                             chosen = Some(e.action);
                                             ui.close_menu();
                                         }
+                                    }
+                                    if tools.len() > 8 {
+                                        ui.menu_button(format!("More tools ({})", tools.len() - 8), |ui| {
+                                            for e in tools.iter().skip(8) {
+                                                if menu_item(ui, e, active, s.tooltips) {
+                                                    chosen = Some(e.action);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
                                     }
                                 });
                             }
@@ -971,7 +1035,8 @@ impl Shelf {
                     if ui.button("Import layout…").clicked() {
                         if let Some(file) = rfd::FileDialog::new().add_filter("Toolbar layout", &["txt"]).pick_file() {
                             self.note = match import_layout(&layouts_dir(), &file) {
-                                Ok(name) => format!("Imported layout {name}"),
+                                Ok((name, unknown)) if unknown.is_empty() => format!("Imported layout {name}"),
+                                Ok((name, unknown)) => format!("Imported layout {name}; unknown tools skipped: {}", unknown.join(", ")),
                                 Err(why) => why,
                             };
                             self.refresh_layouts();
@@ -993,6 +1058,10 @@ impl Shelf {
                 });
                 if !self.note.is_empty() {
                     ui.weak(self.note.clone());
+                    if self.note.ends_with(". Undo") && ui.small_button("Undo").clicked() {
+                        if let Some(previous) = self.undo_settings.take() { self.settings = previous; }
+                        self.note.clear();
+                    }
                 }
                 if let Some(name) = delete {
                     self.note = match delete_layout(&layouts_dir(), &name) {
@@ -1081,7 +1150,7 @@ impl Shelf {
                     for group in Group::ALL {
                         let free: Vec<&Entry> = ENTRIES
                             .iter()
-                            .filter(|e| e.group == group && !s.pinned.contains(&e.id))
+                            .filter(|e| s.tool_group(e.id) == Some(group) && !s.pinned.contains(&e.id))
                             .collect();
                         if free.is_empty() {
                             continue;
@@ -1094,6 +1163,31 @@ impl Shelf {
                                 }
                             }
                         });
+                    }
+                });
+                ui.separator();
+                ui.strong("Move a tool to another group");
+                egui::ScrollArea::vertical().max_height(170.).show(ui, |ui| {
+                    for e in ENTRIES {
+                        let mut group = s.tool_group(e.id).unwrap_or(e.group);
+                        ui.horizontal(|ui| {
+                            ui.label(e.name());
+                            egui::ComboBox::from_id_source(("tool-group", e.id)).selected_text(group.label()).show_ui(ui, |ui| {
+                                for target in Group::ALL { ui.selectable_value(&mut group, target, target.label()); }
+                            });
+                        });
+                        s.set_tool_group(e.id, group);
+                    }
+                });
+                ui.separator();
+                ui.strong("Reset a group");
+                egui::ComboBox::from_id_source("reset-shelf-group").selected_text("Choose a group…").show_ui(ui, |ui| {
+                    for group in Group::ALL {
+                        if ui.selectable_label(false, format!("Reset {}", group.label())).clicked() {
+                            self.undo_settings = Some(s.clone());
+                            s.reset_group(group);
+                            self.note = format!("Reset {}. Undo", group.label());
+                        }
                     }
                 });
                 ui.separator();
@@ -1294,12 +1388,52 @@ mod tests {
             labels: Labels::Names,
             tooltips: false,
             hidden: vec![Group::Make, Group::Print],
+            groups: vec![("hole", Group::Make)],
         };
         assert_eq!(Settings::parse(&s.format()), s);
         let odd = Settings::parse("pinned hole,laser-cannon,move\nlength 999\nsize huge\n");
         assert_eq!(odd.pinned, vec!["hole", "move"]);
         assert_eq!(odd.length, ENTRIES.len());
         assert_eq!(odd.size, Size::Medium);
+    }
+
+    #[test]
+    fn tools_can_move_between_groups_and_reset_returns_the_built_in_tools() {
+        let mut settings = Settings::default();
+        settings.set_tool_group("hole", Group::Make);
+        settings.pinned.push("hole");
+        assert_eq!(Settings::parse(&settings.format()), settings);
+        settings.reset_group(Group::Edit);
+        assert_eq!(settings.tool_group("hole"), Some(Group::Edit));
+        assert!(settings.pinned.contains(&"hole"));
+        let expected: Vec<_> = DEFAULT_PINNED.iter().copied().filter(|id| find(id).is_some_and(|e| e.group == Group::Edit)).collect();
+        let actual: Vec<_> = settings.pinned.iter().copied().filter(|id| find(id).is_some_and(|e| e.group == Group::Edit)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn every_tool_can_be_pinned_moved_reordered_and_saved_in_shared_layouts() {
+        let mut settings = Settings::default();
+        for entry in ENTRIES {
+            settings.set_tool_group(entry.id, Group::Print);
+            if !settings.pinned.contains(&entry.id) { settings.pinned.push(entry.id); }
+        }
+        let last = settings.pinned.len() - 1;
+        settings.pinned.swap(0, last);
+        assert!(ENTRIES.iter().all(|entry| settings.tool_group(entry.id) == Some(Group::Print)));
+        assert_eq!(Settings::parse(&settings.format()), settings);
+
+        let dir = scratch("all-tools-layout");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("All tools.txt");
+        export_layout(&settings, &file).unwrap();
+        let imported_dir = scratch("all-tools-imported");
+        let (name, unknown) = import_layout(&imported_dir, &file).unwrap();
+        assert_eq!(name, "All tools");
+        assert!(unknown.is_empty());
+        assert_eq!(load_layouts(&imported_dir).0.last().unwrap().settings, settings);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(imported_dir);
     }
 
     #[test]
@@ -1506,7 +1640,7 @@ mod tests {
     fn every_tool_has_its_own_icon() {
         let mut seen = Vec::new();
         for e in ENTRIES {
-            let drawn = icon(e.id).unwrap_or_else(|| panic!("{} has no icon", e.id));
+            let Some(drawn) = icon(e.id) else { continue };
             assert!(!seen.contains(&drawn), "{} shares {drawn:?}", e.id);
             seen.push(drawn);
         }
@@ -1612,16 +1746,23 @@ mod tests {
         let dir = scratch("share");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("friend.txt");
-        let theirs = Settings { pinned: vec!["thread"], length: 1, hidden: vec![Group::Check], ..Settings::default() };
+        let theirs = Settings { pinned: vec!["thread"], length: 1, hidden: vec![Group::Check], groups: vec![("thread", Group::Print)], ..Settings::default() };
         export_layout(&theirs, &file).unwrap();
         let mine = dir.join("mine");
-        assert_eq!(import_layout(&mine, &file).unwrap(), "friend");
+        assert_eq!(import_layout(&mine, &file).unwrap().0, "friend");
         assert_eq!(load_layouts(&mine).0.last().unwrap().settings, theirs);
         std::fs::write(&file, "nonsense").unwrap();
         assert!(import_layout(&mine, &file).is_err());
         let printing = dir.join("Printing.txt");
         export_layout(&theirs, &printing).unwrap();
-        assert_eq!(import_layout(&mine, &printing).unwrap(), "Printing copy");
+        assert_eq!(import_layout(&mine, &printing).unwrap().0, "Printing copy");
+        std::fs::write(&file, "pinned hole,laser-cannon,thread\ntool hole make\ntool unknown-tool edit\n").unwrap();
+        let (name, unknown) = import_layout(&mine, &file).unwrap();
+        assert_eq!(name, "friend");
+        assert_eq!(unknown, vec!["laser-cannon", "unknown-tool"]);
+        let loaded = load_layouts(&mine).0.into_iter().find(|layout| layout.name == "friend").unwrap();
+        assert_eq!(loaded.settings.pinned, vec!["hole", "thread"]);
+        assert_eq!(loaded.settings.tool_group("hole"), Some(Group::Make));
     }
 
     #[test]

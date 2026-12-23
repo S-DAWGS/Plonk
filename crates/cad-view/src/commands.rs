@@ -318,7 +318,7 @@ const COMMANDS: &[Command] = &[
     command(Request(File::Redo), "Redo", "Y", "history"),
     command(Request(File::Open), "Open…", "⌘O", "load file scene"),
     command(Request(File::ClearRecentFiles), "Clear Recent Files", "", "remove history recent opened files menu"),
-    command(Request(File::NewFromTemplate), "New from Template…", "", "new starter template gallery blank mounting plate open box create project"),
+    command(Request(File::NewFromTemplate), "New from Template…", "", "new starter template gallery blank example begin mounting plate open box create project"),
     command(Request(File::Save), "Save", "⌘S", "file scene"),
     command(Request(File::SaveAs), "Save As…", "⇧⌘S", "file scene"),
     command(
