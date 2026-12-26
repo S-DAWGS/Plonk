@@ -1,8 +1,8 @@
 # Live workspace control
 
-This development build accepts local requests on Unix when launched with
-`PLONK_SOCKET`. Launch a separate blank instance for testing. The installed
-app and ordinary launches do not listen by default.
+Plonk accepts local requests on Unix when launched with
+`PLONK_SOCKET`. Launch a separate blank instance for testing. Opening the
+installed app the ordinary way does not listen.
 
 From the repository root on macOS, run
 

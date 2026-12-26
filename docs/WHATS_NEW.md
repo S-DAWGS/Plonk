@@ -7,6 +7,20 @@ the "Show me" button runs it. Edit this file, rebuild, and the window shows your
 
 ## Interface
 
+### Start from a template
+Pick a ready-made design such as a box, a hinged door or a drawer, then change its sizes with sliders.
+Try it: File → New from Template…, choose one and move a slider.
+Show me: New from Template…
+
+### Undo goes back one step
+Undo while a tool is open now takes back what that tool shows, not the step before it.
+Try it: Make a box, start a fillet, then press ⌘Z. The box stays.
+
+### Move your whole workspace
+Save your theme, shortcuts, toolbar and panel settings as one text file, and load them on another Mac.
+Try it: Press ⌘, then click Export workspace… at the bottom.
+Show me: Settings…
+
 ### Calm Mode
 Hide every panel and toolbar so only your model is left.
 Try it: Press the \ key. Press it again to bring everything back.
@@ -41,11 +55,6 @@ Whatever is in a menu can also be found by typing its name in the command palett
 Try it: Press ⌘K and type "theme", then choose Sakura.
 Show me: Theme: Sakura
 
-### One name for every command
-Toolbox, menus, ⌘K and the guide now all use the same names.
-Try it: Press ⌘K and type "pull face".
-Show me: Pull
-
 ### Floating and docked panels
 Panels can float, dock left or right, or hide.
 Try it: Click ⋯ on Layers and choose Float, then drag it.
@@ -76,6 +85,11 @@ Try it: Press 3, click a flat face and read the Inspector.
 
 ## Printing
 
+### Print textures
+Give a part one of nine surface patterns, with a live preview. The pattern goes into the exported print file.
+Try it: Select one body, press ⌘K and type "texture".
+Show me: Surface Texture…
+
 ### Overhang map
 Colour the faces by angle so you can see where a print needs support.
 Try it: Open 3D Print → Prepare and look at the overhang estimate.
@@ -100,10 +114,6 @@ Show me: Slice & Export…
 Pick PLA, PETG, ABS or Nylon for temperature and drying reminders, and check the grams left on your spool.
 Try it: Open 3D Print → Prepare and choose PETG.
 Show me: 3D Print
-
-### Brim estimate
-Compare the extra filament a brim needs against no brim.
-Try it: Open 3D Print → Prepare and try the Brim setting.
 
 ### Generators for makers
 Battery holders for AA, AAA, 18650 and CR2032 cells, and rows of cable clips.
@@ -222,7 +232,3 @@ Show me: Export Parts Report (CSV)…
 Switch between Open CASCADE and Plop, Plonk's own engine in early testing. Everything looks the same.
 Try it: View → Geometry Engine → Plop (Experimental).
 Show me: Geometry Engine: Plop (Experimental)
-
-### Faster and tidier
-The Simulation panel and rebuilds are a little quicker, and malformed files are handled safely.
-Try it: Nothing to click. It just works.

@@ -6,7 +6,7 @@ A small local [MCP](https://modelcontextprotocol.io) server that lets an MCP cli
 - Talks to Plonk through the Unix socket at the absolute path in **`PLONK_SOCKET`**.
 - Has three tools and nothing else. It cannot run commands, cannot read or write files, and does not listen on the network.
 
-> **Status:** live smoke test passed on 23 Dec 2026 against the Plonk live-control bridge (branch `feature/live-control`). It ran a separate development build on a blank document, not the installed app.
+> **Status:** live smoke test passed on 26 Dec 2026 against a separate copy of the packaged app, on a blank document.
 
 ## Tools
 
@@ -36,12 +36,12 @@ npm ci
 
 ### Socket path
 
-Plonk only listens when it is **launched with `PLONK_SOCKET` set**. The installed app and normal launches don't listen. There is no fixed path: you choose one for each launch, and the MCP server must get the **same absolute path**.
+Plonk only listens when it is **launched with `PLONK_SOCKET` set**. Opening the app the normal way doesn't listen. There is no fixed path: you choose one for each launch, and the MCP server must get the **same absolute path**.
 
 The bridge requires the socket's directory to be owned by you with mode exactly `0700`, and the socket must not exist yet. It creates the socket with mode `0600`. Make a new private directory for each launch, as the bridge docs (`docs/live-control.md`) say:
 
 ```bash
-# from the Plonk repo root (live-control build)
+# from the Plonk repo root
 export PLONK_SOCKET="$(mktemp -d /tmp/plonk.XXXXXXXX)/live.sock"
 echo "$PLONK_SOCKET"          # e.g. /tmp/plonk.u55Hfavd/live.sock
 target/release/cad-view
@@ -110,7 +110,7 @@ A real MCP SDK client starts the server over stdio. The server talks to a fake P
 
 Runs **inspect → add_box → inspect → undo → inspect** against the real running Plonk.
 
-1. Launch a separate live-control build of Plonk with `PLONK_SOCKET` set (see Socket path) and a **new, blank, disposable document**. To be sure it starts blank and can't touch your real data, launch it with a temporary `HOME` (`HOME=$(mktemp -d) target/release/cad-view`). Its body count must be 0, or the test stops without changing anything.
+1. Launch a separate copy of Plonk with `PLONK_SOCKET` set (see Socket path) and a **new, blank, disposable document**. To be sure it starts blank and can't touch your real data, launch it with a temporary `HOME` (`HOME=$(mktemp -d) target/release/cad-view`). Its body count must be 0, or the test stops without changing anything.
 2. Don't touch Plonk while it runs: `undo` undoes whatever edit came last.
 3. Run:
 
@@ -123,9 +123,8 @@ It stops at the first surprise and never repeats a mutation. If `add_box` doesn'
 
 ## Limitations
 
-- Live testing so far covers only the five-step smoke sequence on a blank document in a development build of `14bb71e`. Not tested live: the error paths (busy UI, the bridge's own 3 s and 5 s timeouts, refused edits during recovery or in Electronics), lost replies, and the installed app (which has no bridge).
+- Live testing so far covers only the five-step smoke sequence on a blank document. Not tested live: the error paths (busy UI, the bridge's own 3 s and 5 s timeouts, refused edits during recovery or in Electronics) and lost replies.
 - The bridge refuses edits while a recovery prompt is showing or while the Electronics tab is open ("finish recovery or leave Electronics before editing"). That shows up as `Plonk refused add_box: …`.
-- Plonk's undo has a known bug in other builds: it can go one step too far (box, then fillet, then Undo removes the box). It's being fixed separately. The smoke test only does a single box and a single undo, so it can't show this bug.
 - `undo` can't target "my last edit". It undoes the latest edit in the workspace, whoever made it. A hand edit made between `add_box` and `undo` would be the one undone.
 - Reply results are passed through as Plonk sends them. Only `body_count` is known so far, so there is no output schema.
 - No sanity cap on box sizes beyond "finite and > 0". Plonk is expected to reject absurd values.
