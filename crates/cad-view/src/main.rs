@@ -122,7 +122,7 @@ enum AppEvent {
     Control(
         live_control::Request,
         std::sync::mpsc::SyncSender<serde_json::Value>,
-        std::time::Instant,
+        live_control::Ticket,
         live_control::Permit,
     ),
     /// A validated native menu command.
@@ -492,8 +492,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         #[cfg(unix)]
-        if let Event::UserEvent(AppEvent::Control(request, reply, deadline, _permit)) = event {
-            if std::time::Instant::now() < deadline {
+        if let Event::UserEvent(AppEvent::Control(request, reply, ticket, _permit)) = event {
+            // Claiming wins the race against the client's timeout, so a request
+            // reported as timed out is never applied afterwards.
+            if ticket.claim() {
                 if request.edits_document() && (!recovery.is_empty() || electronics.tab.is_some()) {
                     let _ = reply.try_send(request.reject("finish recovery or leave Electronics before editing"));
                     return;

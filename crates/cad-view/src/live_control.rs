@@ -117,7 +117,7 @@ mod socket {
         },
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
             mpsc, Arc,
         },
         time::{Duration, Instant},
@@ -133,6 +133,45 @@ mod socket {
     impl Drop for Permit {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
+        }
+    }
+
+    const WAITING: u8 = 0;
+    const CLAIMED: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    /// Decides once, for both threads, whether a request runs or times out.
+    /// The UI thread must `claim` before applying; the socket thread must
+    /// `expire` before reporting a timeout. Only one of the two can succeed,
+    /// so a client told "UI timed out" never sees that edit applied later.
+    pub(crate) struct Ticket {
+        state: Arc<AtomicU8>,
+        deadline: Instant,
+    }
+
+    impl Ticket {
+        fn new(deadline: Instant) -> (Self, Self) {
+            let state = Arc::new(AtomicU8::new(WAITING));
+            (
+                Ticket { state: state.clone(), deadline },
+                Ticket { state, deadline },
+            )
+        }
+
+        /// UI side: true means apply the request and send its reply.
+        pub(crate) fn claim(&self) -> bool {
+            Instant::now() < self.deadline
+                && self
+                    .state
+                    .compare_exchange(WAITING, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+        }
+
+        /// Socket side: true means the UI never started, so a timeout is the truth.
+        fn expire(&self) -> bool {
+            self.state
+                .compare_exchange(WAITING, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         }
     }
 
@@ -203,7 +242,12 @@ mod socket {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            serve(stream, |event| events.send_event(event).is_ok(), &pending)
+                            serve(
+                                stream,
+                                |event| events.send_event(event).is_ok(),
+                                &pending,
+                                UI_TIMEOUT,
+                            )
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(25));
@@ -276,13 +320,15 @@ mod socket {
             serve(
                 server,
                 |event| {
-                    let AppEvent::Control(request, sender, _, _permit) = event else {
+                    let AppEvent::Control(request, sender, ticket, _permit) = event else {
                         panic!()
                     };
+                    assert!(ticket.claim());
                     sender.send(apply(request, &mut doc).0).unwrap();
                     true
                 },
                 &pending,
+                UI_TIMEOUT,
             );
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
@@ -296,10 +342,82 @@ mod socket {
         }
     }
 
+    /// Sends one add_box through `serve` with a 50 ms limit. The fake UI thread
+    /// waits `ui_delay` before claiming and `apply_delay` before replying.
+    /// Returns the client's reply and the body count afterwards.
+    #[cfg(test)]
+    fn race(ui_delay: u64, apply_delay: u64) -> (Value, usize) {
+        let doc = Arc::new(std::sync::Mutex::new(Document::default()));
+        let pending = Arc::new(AtomicBool::new(false));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        writeln!(
+            client,
+            r#"{{"id":"r","op":"add_box","origin":[0,0,0],"size":[1,2,3]}}"#
+        )
+        .unwrap();
+        let ui_doc = doc.clone();
+        let mut ui = None;
+        serve(
+            server,
+            |event| {
+                let AppEvent::Control(request, sender, ticket, permit) = event else {
+                    panic!()
+                };
+                ui = Some(std::thread::spawn(move || {
+                    let _permit = permit;
+                    std::thread::sleep(Duration::from_millis(ui_delay));
+                    if ticket.claim() {
+                        std::thread::sleep(Duration::from_millis(apply_delay));
+                        let reply = apply(request, &mut ui_doc.lock().unwrap()).0;
+                        let _ = sender.try_send(reply);
+                    }
+                }));
+                true
+            },
+            &pending,
+            Duration::from_millis(50),
+        );
+        ui.unwrap().join().unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let count = doc.lock().unwrap().bodies().len();
+        (serde_json::from_str(&response).unwrap(), count)
+    }
+
+    #[test]
+    fn edit_started_before_the_limit_reports_its_real_result() {
+        // Claimed at ~0 ms, finished at ~150 ms: past the 50 ms limit.
+        let (reply, count) = race(0, 150);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn edit_reported_as_timed_out_is_never_applied() {
+        // The UI only gets to it at ~150 ms, after the client was told it timed out.
+        let (reply, count) = race(150, 0);
+        assert_eq!(reply["error"], "UI timed out", "{reply}");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn ticket_claim_and_expire_exclude_each_other() {
+        let later = Instant::now() + Duration::from_secs(60);
+        let (ui, socket) = Ticket::new(later);
+        assert!(ui.claim());
+        assert!(!socket.expire());
+        let (ui, socket) = Ticket::new(later);
+        assert!(socket.expire());
+        assert!(!ui.claim());
+        let (ui, _socket) = Ticket::new(Instant::now());
+        assert!(!ui.claim(), "past the deadline");
+    }
+
     fn serve(
         mut stream: UnixStream,
         dispatch: impl FnOnce(AppEvent) -> bool,
         pending: &Arc<AtomicBool>,
+        ui_timeout: Duration,
     ) {
         let reply = match read_line(&mut stream) {
             Ok(line) => {
@@ -328,13 +446,24 @@ mod socket {
                         }
                         let permit = Permit(pending.clone());
                         let (sender, receiver) = mpsc::sync_channel(1);
-                        let deadline = Instant::now() + UI_TIMEOUT;
-                        if !dispatch(AppEvent::Control(request, sender, deadline, permit)) {
+                        let (ui_ticket, ticket) = Ticket::new(Instant::now() + ui_timeout);
+                        if !dispatch(AppEvent::Control(request, sender, ui_ticket, permit)) {
                             failure(&id, "UI is unavailable")
                         } else {
-                            receiver
-                                .recv_timeout(UI_TIMEOUT)
-                                .unwrap_or_else(|_| failure(&id, "UI timed out"))
+                            match receiver.recv_timeout(ui_timeout) {
+                                Ok(reply) => reply,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    failure(&id, "UI is unavailable")
+                                }
+                                // Too late for the UI to start: report the timeout.
+                                Err(mpsc::RecvTimeoutError::Timeout) if ticket.expire() => {
+                                    failure(&id, "UI timed out")
+                                }
+                                // The UI already started this request: wait for its real result.
+                                Err(mpsc::RecvTimeoutError::Timeout) => receiver
+                                    .recv()
+                                    .unwrap_or_else(|_| failure(&id, "UI is unavailable")),
+                            }
                         }
                     }
                     Err(error) => failure(&id, &error),
@@ -351,7 +480,7 @@ mod socket {
 }
 
 #[cfg(unix)]
-pub(crate) use socket::{start, Permit};
+pub(crate) use socket::{start, Permit, Ticket};
 
 #[cfg(test)]
 mod tests {
