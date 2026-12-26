@@ -3,7 +3,7 @@
 A small local [MCP](https://modelcontextprotocol.io) server that lets an MCP client read and make simple edits to the document open in a **running Plonk app**.
 
 - Transport: **stdio** only, built on the official MCP TypeScript SDK (`@modelcontextprotocol/sdk`).
-- Talks to Plonk through the Unix socket at the absolute path in **`PLONK_SOCKET`**.
+- Talks to Plonk through a Unix socket: the one Plonk opens when **Live control** is on in its Settings, or the absolute path in `PLONK_SOCKET` if you set it.
 - Has three tools and nothing else. It cannot run commands, cannot read or write files, and does not listen on the network.
 
 > **Status:** live smoke test passed on 26 Dec 2026 against a separate copy of the packaged app, on a blank document.
@@ -22,7 +22,7 @@ A small local [MCP](https://modelcontextprotocol.io) server that lets an MCP cli
 - If a mutation's reply is lost (timeout, connection closed, malformed reply, wrong id), the tool returns an error saying Plonk *may or may not* have applied it, and tells the caller to run `plonk_inspect` before doing anything else.
 - If the request never left (socket missing, not set, unsafe), the error says nothing was sent.
 - App errors (`"ok":false`) come back as `Plonk refused <op>: <message>`.
-- Before connecting, the server checks that `PLONK_SOCKET` is an absolute path, fits in a Unix socket address (≤ 103 bytes), is a socket owned by you, and sits in a directory owned by you that nobody else can write to. This stops another account from planting a fake Plonk.
+- Before connecting, the server checks that the socket path is absolute, fits in a Unix socket address (≤ 103 bytes), is a socket owned by you, and sits in a directory owned by you that nobody else can write to. This stops another account from planting a fake Plonk.
 - stdout carries MCP messages only. All logs go to stderr.
 
 ## Setup
@@ -36,9 +36,20 @@ npm ci
 
 ### Socket path
 
-Plonk only listens when it is **launched with `PLONK_SOCKET` set**. Opening the app the normal way doesn't listen. There is no fixed path: you choose one for each launch, and the MCP server must get the **same absolute path**.
+Plonk listens only when you turn it on. The simple way:
 
-The bridge requires the socket's directory to be owned by you with mode exactly `0700`, and the socket must not exist yet. It creates the socket with mode `0600`. Make a new private directory for each launch, as the bridge docs (`docs/live-control.md`) say:
+1. In Plonk, press ⌘, and type "live control".
+2. Tick **Let local tools connect**. A "Live control on" sign stays in the window while it's on.
+
+Plonk then always uses the same path, and this server looks there by itself:
+
+```
+~/Library/Application Support/Plonk/live/plonk.sock
+```
+
+The switch is remembered, so it also works when you open Plonk from the Dock. While it's on, any program running under your account can connect, not only this server. Turn it off when you're done.
+
+To use another path for one launch, set `PLONK_SOCKET` for both Plonk and this server. This suits testing with a separate copy:
 
 ```bash
 # from the Plonk repo root
@@ -47,9 +58,9 @@ echo "$PLONK_SOCKET"          # e.g. /tmp/plonk.u55Hfavd/live.sock
 target/release/cad-view
 ```
 
-`mktemp -d` creates the directory with mode `0700`. Give the printed path to the MCP client as `PLONK_SOCKET`. This server also checks the path before connecting. It refuses anything that isn't an absolute path of at most 103 bytes, a socket owned by you, in a directory owned by you that others can't write to. The `/tmp/plonk.XXXXXXXX/live.sock` form is 29 bytes and passes. Use a fresh directory after Plonk quits abnormally, because a leftover socket stops the next launch from binding.
+With `PLONK_SOCKET`, the directory must be owned by you with mode exactly `0700`, and the socket must not exist yet. Use a fresh directory after Plonk quits abnormally, because a leftover socket there stops the next launch from binding. (With the switch, Plonk clears its own leftover.)
 
-Below, the path is shown as `/tmp/plonk.XXXXXXXX/live.sock`. Replace it with the one printed at launch.
+This server also checks the path before connecting. It refuses anything that isn't an absolute path of at most 103 bytes, a socket owned by you, in a directory owned by you that others can't write to.
 
 ### Any stdio MCP client
 
@@ -60,20 +71,19 @@ Most clients take a JSON entry like the one below. Use absolute paths. `~` and `
   "mcpServers": {
     "plonk": {
       "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/Plonk/tools/plonk-mcp/src/index.js"],
-      "env": {
-        "PLONK_SOCKET": "/tmp/plonk.XXXXXXXX/live.sock"
-      }
+      "args": ["/ABSOLUTE/PATH/TO/Plonk/tools/plonk-mcp/src/index.js"]
     }
   }
 }
 ```
 
+To use another socket, add `"env": { "PLONK_SOCKET": "/absolute/path/live.sock" }`.
+
 If the client can't find `node`, use the full path from `which node` as `command`.
 
 Optional: `PLONK_TIMEOUT_MS` (100 to 120000, default 10000) sets how long one call waits for connect plus reply.
 
-To try the server by hand, use the MCP Inspector (`npx @modelcontextprotocol/inspector node src/index.js`, with `PLONK_SOCKET` set in the environment).
+To try the server by hand, use the MCP Inspector (`npx @modelcontextprotocol/inspector node src/index.js`).
 
 ## Wire protocol
 
@@ -102,7 +112,8 @@ A real MCP SDK client starts the server over stdio. The server talks to a fake P
 - app errors
 - each lost-reply case: wrong id, not JSON, not UTF-8, missing `ok`, closed early, more than 64 KiB, timeout. Each checks there was no retry and that the "inspect first" advice appears
 - a reply of exactly 64 KiB passes and one byte more fails
-- socket config errors: not set, relative, missing, not a socket, too long, unsafe directory
+- the default path, with live control on and off
+- socket config errors: relative, missing, not a socket, too long, unsafe directory
 - stdout stays clean
 - a stateful round trip
 
@@ -110,7 +121,7 @@ A real MCP SDK client starts the server over stdio. The server talks to a fake P
 
 Runs **inspect → add_box → inspect → undo → inspect** against the real running Plonk.
 
-1. Launch a separate copy of Plonk with `PLONK_SOCKET` set (see Socket path) and a **new, blank, disposable document**. To be sure it starts blank and can't touch your real data, launch it with a temporary `HOME` (`HOME=$(mktemp -d) target/release/cad-view`). Its body count must be 0, or the test stops without changing anything.
+1. Launch a separate copy of Plonk with `PLONK_SOCKET` set (see Socket path) and a **new, blank, disposable document**. To be sure it starts blank and can't touch your real data, launch it with a temporary `HOME` (`HOME=$(mktemp -d /tmp/plonk.XXXXXXXX) target/release/cad-view`). Its body count must be 0, or the test stops without changing anything.
 2. Don't touch Plonk while it runs: `undo` undoes whatever edit came last.
 3. Run:
 

@@ -21,6 +21,11 @@ Save your theme, shortcuts, toolbar and panel settings as one text file, and loa
 Try it: Press ⌘, then click Export workspace… at the bottom.
 Show me: Settings…
 
+### Live control switch
+Let other programs on your Mac read the open document, add boxes and undo. It's off until you turn it on.
+Try it: Press ⌘, type "live control" and tick Let local tools connect.
+Show me: Settings…
+
 ### Calm Mode
 Hide every panel and toolbar so only your model is left.
 Try it: Press the \ key. Press it again to bring everything back.

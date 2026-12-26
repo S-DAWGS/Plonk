@@ -1,6 +1,8 @@
 //! Import and export the app's plain-text settings as one shareable file.
 use std::path::{Path, PathBuf};
 
+// live-control.txt is left out on purpose: a file from someone else must never
+// let programs into the document.
 const SETTINGS: &[&str] = &[
     "toolbar.txt", "panels.txt", "ui.txt", "inspector.txt", "shortcuts.txt", "theme.txt",
     "panel-opacity.txt", "touch-mode.txt", "engine.txt", "print-profile.txt", "print-cost.txt",

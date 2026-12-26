@@ -7,6 +7,7 @@
 //! run Customise toolbar     # a ⌘K command, by its exact title
 //! click Reset to default    # press the first visible text with this label
 //! key Escape                # Escape, Enter, Tab or a letter
+//! type dark                 # typed into whatever has the keyboard
 //! wait 10                   # extra frames
 //! shot toolbar-customise    # save <PLONK_UI_SHOTS>/toolbar-customise.png
 //! quit
@@ -24,6 +25,7 @@ pub enum Step {
     Run(String),
     Click(String),
     Key(String),
+    Type(String),
     Wait(u32),
     Shot(String),
     Quit,
@@ -51,6 +53,7 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "run" => Step::Run(need("a command title")?),
             "click" => Step::Click(need("a label")?),
             "key" => Step::Key(need("a key name")?),
+            "type" => Step::Type(need("some text")?),
             "shot" => Step::Shot(need("a file name")?),
             "wait" => Step::Wait(rest.parse().map_err(|_| format!("line {}: wait needs a number", n + 1))?),
             "quit" => Step::Quit,
@@ -172,6 +175,7 @@ pub fn before_frame(raw: &mut egui::RawInput) -> Option<crate::commands::Action>
             }
             None => eprintln!("UI script: unknown key `{name}`"),
         },
+        Step::Type(text) => raw.events.push(egui::Event::Text(text)),
         Step::Wait(frames) => script.settle = frames,
         Step::Shot(name) => script.shot = Some(folder().join(format!("{name}.png"))),
         Step::Quit => script.quit = true,
@@ -213,11 +217,12 @@ mod tests {
 
     #[test]
     fn script_lines_parse_into_steps() {
-        let steps = parse("# a comment\nrun Customise toolbar\n\nclick Reset to default\nkey Escape\nwait 12\nshot shelf-after\nquit\n").unwrap();
+        let steps = parse("# a comment\nrun Customise toolbar\n\nclick Reset to default\nkey Escape\ntype dark\nwait 12\nshot shelf-after\nquit\n").unwrap();
         assert_eq!(steps, vec![
             Step::Run("Customise toolbar".into()),
             Step::Click("Reset to default".into()),
             Step::Key("Escape".into()),
+            Step::Type("dark".into()),
             Step::Wait(12),
             Step::Shot("shelf-after".into()),
             Step::Quit,
