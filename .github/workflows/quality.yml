@@ -57,8 +57,16 @@ jobs:
           persist-credentials: false
       - name: Prefer Rustup tools
         run: |
-          test -x "$HOME/.cargo/bin/rustup"
-          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # The runner image has kept Rustup in either of these places.
+          for dir in "$HOME/.cargo/bin" "$(brew --prefix)/opt/rustup/bin"; do
+            if [ -x "$dir/rustup" ] && [ -x "$dir/cargo" ]; then
+              printf '%s\n' "$dir" >> "$GITHUB_PATH"
+              echo "Using Rustup in $dir"
+              exit 0
+            fi
+          done
+          echo "Rustup was not found in ~/.cargo/bin or Homebrew." >&2
+          exit 1
       - name: Verify prerequisites
         run: |
           test "$(uname -m)" = arm64
