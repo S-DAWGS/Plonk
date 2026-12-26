@@ -3,6 +3,7 @@
 // line, then closes. It never retries.
 
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { lstat, stat } from 'node:fs/promises';
 import { MAX_LINE_BYTES, PlonkError, decodeReply, encodeRequest } from './protocol.js';
@@ -10,6 +11,17 @@ import { MAX_LINE_BYTES, PlonkError, decodeReply, encodeRequest } from './protoc
 export const DEFAULT_TIMEOUT_MS = 10_000;
 // macOS sockaddr_un.sun_path is 104 bytes including the terminating NUL.
 const MAX_SOCKET_PATH_BYTES = 103;
+
+/**
+ * Where Plonk listens when Live control is turned on in its Settings.
+ * Must match fixed_path() in crates/cad-view/src/live_control.rs.
+ */
+export function defaultSocketPath({ platform = process.platform, home = os.homedir(), env = process.env } = {}) {
+  const data = platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support')
+    : env.XDG_DATA_HOME || path.join(home, '.local', 'share');
+  return path.join(data, 'Plonk', 'live', 'plonk.sock');
+}
 
 const configError = (message) => new PlonkError(message, { kind: 'config', delivered: 'no' });
 
@@ -35,7 +47,7 @@ export async function checkSocketPath(socketPath) {
   } catch (err) {
     if (err.code === 'ENOENT') {
       throw new PlonkError(
-        `No Plonk socket at ${socketPath}. Is Plonk running with its local bridge turned on?`,
+        `No Plonk socket at ${socketPath}. Open Plonk and turn on Live control in its Settings.`,
         { kind: 'connect', delivered: 'no' },
       );
     }

@@ -3,7 +3,7 @@
 // line goes to stderr.
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { DEFAULT_TIMEOUT_MS } from './client.js';
+import { DEFAULT_TIMEOUT_MS, defaultSocketPath } from './client.js';
 import { createPlonkServer } from './server.js';
 
 // Keep stray console output off stdout, which belongs to MCP.
@@ -22,10 +22,8 @@ function readTimeout() {
   return n;
 }
 
-const socketPath = process.env.PLONK_SOCKET;
-if (!socketPath) {
-  console.error('plonk-mcp: PLONK_SOCKET is not set; every tool call will fail until it is.');
-}
+// PLONK_SOCKET wins; without it, use the path Plonk's own switch listens on.
+const socketPath = process.env.PLONK_SOCKET || defaultSocketPath();
 
 const server = createPlonkServer({ socketPath, timeoutMs: readTimeout() });
 await server.connect(new StdioServerTransport());

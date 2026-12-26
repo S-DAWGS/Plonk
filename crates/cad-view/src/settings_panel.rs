@@ -31,6 +31,18 @@ pub enum Id {
     PrinterWatts,
     ElectricityPrice,
     Autosave,
+    LiveControl,
+}
+
+/// What the Live control row shows, and what the person asked for.
+#[derive(Default)]
+pub struct Connection {
+    pub on: bool,
+    /// Started with `PLONK_SOCKET`, so the switch can't turn it on again.
+    pub from_launch: bool,
+    pub path: String,
+    pub problem: Option<String>,
+    pub want: Option<bool>,
 }
 
 pub struct Row {
@@ -67,6 +79,7 @@ pub const ROWS: &[Row] = &[
     row(Id::PrinterWatts, "Printing", "Printer power", "What your printer draws while printing, in watts.", "electricity watt cost"),
     row(Id::ElectricityPrice, "Printing", "Electricity price", "Your tariff in SGD per kWh, for the cost estimate.", "sgd money tariff cost kwh"),
     row(Id::Autosave, "Files", "Autosave", "Plonk keeps a recovery copy every 2 minutes while you have unsaved changes. Fixed; find copies under File > Open Autosave.", "backup recover crash save"),
+    row(Id::LiveControl, "Connections", "Live control", "Let tools on this Mac read the open document, add boxes and undo. While it's on, any program running under your account can do that, so turn it on only when you need it.", "mcp socket connect local automation script remote"),
 ];
 
 /// Rows matching `query`: every word must appear in the name, explanation,
@@ -89,6 +102,7 @@ pub struct Live<'a> {
     pub profile: &'a mut PrintProfile,
     pub cost: &'a mut CostSettings,
     pub engine: Engine,
+    pub connection: &'a mut Connection,
 }
 
 /// Put one setting back to its default and save it where it is normally saved.
@@ -118,6 +132,7 @@ pub fn reset(id: Id, ctx: &Context, live: &mut Live) -> Option<Engine> {
         Id::PrinterWatts => live.cost.printer_watts = cost.printer_watts,
         Id::ElectricityPrice => live.cost.price_per_kwh = cost.price_per_kwh,
         Id::Autosave => {}
+        Id::LiveControl => live.connection.want = Some(false),
     }
     save(id, live);
     None
@@ -245,6 +260,7 @@ impl Window {
                         }
                     }
                     if ui.button("Reset everything to default").clicked() {
+                        live.connection.want = Some(false);
                         match crate::workspace_file::reset(&settings_folder()) {
                             Ok(path) => self.message = Some(format!("Settings reset. Backup: {}. Restart Plonk to apply defaults.", path.display())),
                             Err(e) => self.message = Some(format!("Couldn't reset settings: {e}")),
@@ -369,6 +385,24 @@ fn control(ui: &mut egui::Ui, id: Id, ctx: &Context, live: &mut Live, want: &mut
             ui.label("Every 2 min");
             false
         }
+        Id::LiveControl => {
+            let connection = &mut *live.connection;
+            let mut on = connection.on;
+            let enabled = on || !connection.from_launch;
+            if ui.add_enabled(enabled, egui::Checkbox::new(&mut on, "Let local tools connect")).changed() {
+                connection.want = Some(on);
+            }
+            if connection.from_launch {
+                ui.weak("Set by PLONK_SOCKET for this launch only.");
+            }
+            if let Some(problem) = &connection.problem {
+                ui.colored_label(egui::Color32::LIGHT_RED, problem);
+            }
+            if ui.small_button("Copy socket path").on_hover_text(&connection.path).clicked() {
+                ui.output_mut(|o| o.copied_text = connection.path.clone());
+            }
+            false
+        }
     };
     if changed {
         save(id, live);
@@ -396,6 +430,7 @@ mod tests {
         assert!(names("dark").contains(&"Theme")); // keyword
         assert!(names("PETG").contains(&"Material"));
         assert!(names("sgd").contains(&"Filament price"));
+        assert_eq!(names("mcp"), ["Live control"]);
         assert!(names("zzzz-nothing").is_empty());
     }
 
@@ -416,7 +451,9 @@ mod tests {
         let mut shelf = Toolbar { place: Place::Left, length: 3, ..Toolbar::default() };
         let mut profile = PrintProfile { material: 1, supports: Supports::Everywhere, ..PrintProfile::default() };
         let mut cost = CostSettings { price_per_kg: 99., ..CostSettings::default() };
+        let mut connection = Connection { on: true, ..Connection::default() };
         let mut live = Live {
+            connection: &mut connection,
             grid: &mut grid,
             snap: &mut snap,
             shelf: &mut shelf,
@@ -428,6 +465,8 @@ mod tests {
             assert_eq!(reset(id, &ctx, &mut live), None);
         }
         assert_eq!(reset(Id::Engine, &ctx, &mut live), Some(Engine::Occt));
+        reset(Id::LiveControl, &ctx, &mut live);
+        assert_eq!(live.connection.want, Some(false));
         crate::theme::set_touch_mode(&ctx, true);
         reset(Id::TouchMode, &ctx, &mut live);
         assert!(!crate::theme::touch_mode(&ctx));

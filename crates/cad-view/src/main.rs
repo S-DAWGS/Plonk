@@ -42,7 +42,7 @@ mod gear;
 mod mold;
 mod render_studio;
 mod line_pass;
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod live_control;
 mod sketch_solid;
 mod toolbox;
@@ -282,13 +282,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let events = event_builder.build()?;
     let native_events = events.create_proxy();
     #[cfg(unix)]
-    let mut live_control = match live_control::start(native_events.clone()) {
-        Ok(control) => control,
-        Err(error) => {
-            eprintln!("Plonk live control could not start: {error}");
-            None
-        }
+    let mut live_control = {
+        let events = native_events.clone();
+        live_control::Switch::launch(
+            recovery::application_data(),
+            std::env::var_os("PLONK_SOCKET").map(Into::into),
+            !smoke,
+            move || {
+                let events = events.clone();
+                Box::new(move |event| events.send_event(event).is_ok())
+            },
+        )
     };
+    #[cfg(unix)]
+    if let Some(problem) = live_control.problem() {
+        eprintln!("{problem}");
+    }
     #[cfg(target_os = "macos")]
     let finder_setup_error = mac_menu::install_open_documents(native_events.clone()).err();
     #[cfg(target_os = "macos")]
@@ -394,6 +403,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seen_shown = [true, true];
     let mut modeling = modeling::Modeling::default();
     modeling.status = schematic_note;
+    #[cfg(unix)]
+    if let Some(problem) = live_control.problem() {
+        modeling.status = Some(problem.into());
+    }
     #[cfg(target_os = "macos")]
     if let Some(error) = finder_setup_error {
         eprintln!("{error}");
@@ -447,7 +460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // unsaved work (saved to its file, or a backup when untitled).
         if let Event::LoopExiting = event {
             #[cfg(unix)]
-            drop(live_control.take());
+            live_control.close();
             if !smoke {
                 if !checked_close {
                     let board = electronics.pcb_recovery_contents();
@@ -1530,6 +1543,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         calm::set_detail(ctx, look.detail);
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
+                        #[cfg(unix)]
+                        if live_control.on()
+                            && live_control::sign(ctx, ctx.available_rect().center_bottom() - egui::vec2(0., 14.))
+                        {
+                            live_control.set(false);
+                        }
                         roadmap::show(ctx, &mut show_roadmap);
                     });
                     ui_shot::after_frame(&ctx, &output);
@@ -1583,7 +1602,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let displayed_autosave = files.autosave_status().clone();
                 let mut raw = ui.take_egui_input(&window);
                 let script_pick = ui_shot::before_frame(&mut raw);
+                let mut connection = settings_panel::Connection::default();
+                #[cfg(unix)]
+                {
+                    connection.on = live_control.on();
+                    connection.from_launch = live_control.from_launch();
+                    connection.path = live_control.path().display().to_string();
+                    connection.problem = live_control.problem().map(str::to_owned);
+                }
                 let mut output = ctx.run(raw, |ctx| {
+                    #[cfg(unix)]
+                    if connection.on {
+                        // Bottom centre, above calm mode's hint or a shelf placed there.
+                        let above = if look.calm {
+                            48.
+                        } else if shelf.settings.place == toolbox::Place::Bottom {
+                            112.
+                        } else {
+                            16.
+                        };
+                        let area = if look.calm { ctx.screen_rect() } else { workspace };
+                        if live_control::sign(ctx, area.center_bottom() - egui::vec2(0., above)) {
+                            connection.want = Some(false);
+                        }
+                    }
                     if !recovery.is_empty() {
                         workspace = ctx.screen_rect();
                         recovery_choice = recovery.prompt(ctx, recovery_error.as_deref());
@@ -1602,6 +1644,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             profile: &mut print_panel.profile,
                             cost: &mut print_panel.cost,
                             engine: kernel.engine(),
+                            connection: &mut connection,
                         },
                     ) {
                         if engine_setting::choose(&mut kernel, engine) {
@@ -1998,6 +2041,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
                 ui_shot::after_frame(&ctx, &output);
+                #[cfg(unix)]
+                if let Some(on) = connection.want {
+                    live_control.set(on);
+                    window.request_redraw();
+                }
                 ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                 if let Some(choice) = plane_choice {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());

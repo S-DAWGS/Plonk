@@ -392,6 +392,10 @@ Press ⌘, (or Plonk > Settings…, or ⌘K and type "settings") to open one win
 
 Use Export workspace… to save the current settings files together as one text file with sections such as `[toolbar.txt]`. Import workspace… writes known sections back to the settings folder, skips and lists unknown sections, and saves a backup first. Restart Plonk after importing so every setting reloads. Reset everything to default backs up the saved settings and custom themes before removing them; restart Plonk to apply the defaults. Open settings folder reveals the folder in Finder.
 
+### Live control
+
+Live control lets other programs on your Mac read the open document, add boxes and undo, for example through the server in `tools/plonk-mcp`. It's off until you turn it on: press ⌘, type "live control" and tick **Let local tools connect**. A "Live control on" sign with a **Turn off** button stays in the window while it's on. Any program running under your account can use it, so turn it off when you're done. Plonk remembers the choice, and Export workspace… leaves it out. More in [live-control.md](live-control.md).
+
 ## Make your own colour theme
 
 Open Settings (⌘,), find Theme in the Look group and click Edit Theme… (or press ⌘K and type "edit theme"). Change Background, Panel, Text, Accent, Selection, Grid, Viewport background, Warning, Error or the model face colours with the colour pickers; the app updates as you go. A small orange warning appears if the text is hard to read on the panel or background (contrast below 4.5:1). Type a name and click Save as… to keep it.

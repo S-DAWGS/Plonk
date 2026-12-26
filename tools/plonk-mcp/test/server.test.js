@@ -4,11 +4,12 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { defaultSocketPath } from '../src/client.js';
 import { makePrivateDir, startFakePlonk, statefulPlonk } from './fake-plonk.js';
 
 const SERVER = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -200,11 +201,49 @@ describe('socket configuration errors', () => {
     }
   };
 
-  test('PLONK_SOCKET not set', async () => {
-    const res = await call({ PLONK_SOCKET: '' });
-    assert.equal(res.isError, true);
-    assert.match(text(res), /PLONK_SOCKET is not set/);
-    assert.match(text(res), /Nothing was sent/);
+  // A home folder of its own, so these never reach a Plonk that is really open.
+  // It sits in /tmp because the whole socket path must stay under 104 bytes.
+  const withHome = async (run) => {
+    const home = await mkdtemp('/tmp/pmcp-');
+    try {
+      await run(home, defaultSocketPath({ home, env: {} }));
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  };
+
+  test('PLONK_SOCKET not set, live control off', async () => {
+    await withHome(async (home, expected) => {
+      const res = await call({ PLONK_SOCKET: '', HOME: home, XDG_DATA_HOME: '' });
+      assert.equal(res.isError, true);
+      assert.ok(text(res).includes(expected), text(res));
+      assert.match(text(res), /turn on Live control/);
+      assert.match(text(res), /Nothing was sent/);
+    });
+  });
+
+  test("PLONK_SOCKET not set, live control on: uses Plonk's own path", async () => {
+    await withHome(async (home, expected) => {
+      const dir = path.dirname(expected);
+      await mkdir(dir, { recursive: true });
+      await chmod(dir, 0o700);
+      const fake = await startFakePlonk({ dir });
+      try {
+        assert.equal(fake.socketPath, expected);
+        const res = await call({ PLONK_SOCKET: '', HOME: home, XDG_DATA_HOME: '' }, 'plonk_inspect');
+        assert.notEqual(res.isError, true, text(res));
+        assert.equal(fake.requests.length, 1);
+      } finally {
+        await fake.close();
+      }
+    });
+  });
+
+  test('the default path on macOS', () => {
+    assert.equal(
+      defaultSocketPath({ platform: 'darwin', home: '/Users/someone' }),
+      '/Users/someone/Library/Application Support/Plonk/live/plonk.sock',
+    );
   });
 
   test('relative PLONK_SOCKET', async () => {
@@ -217,7 +256,7 @@ describe('socket configuration errors', () => {
     try {
       const res = await call({ PLONK_SOCKET: path.join(dir, 'nope.sock') });
       assert.equal(res.isError, true);
-      assert.match(text(res), /No Plonk socket at .*Is Plonk running/);
+      assert.match(text(res), /No Plonk socket at .*turn on Live control/);
       assert.match(text(res), /Nothing was sent/);
     } finally {
       await rm(dir, { recursive: true, force: true });
