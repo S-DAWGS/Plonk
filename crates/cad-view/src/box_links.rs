@@ -316,7 +316,7 @@ mod tests {
     use cad_fit::enclosure::{Fastening, Screw};
     use cad_model::{BodyId, FaceId};
 
-    fn volume(doc: &Document, kernel: &OcctKernel, id: BodyId) -> f64 {
+    fn volume(doc: &Document, kernel: &crate::test_engine::TestKernel, id: BodyId) -> f64 {
         kernel
             .evaluate(&doc.bodies()[doc.index_of(id).unwrap()])
             .as_ref()
@@ -326,7 +326,7 @@ mod tests {
             .volume
     }
 
-    fn face_at(doc: &Document, kernel: &OcctKernel, id: BodyId, n: DVec3, p: DVec3) -> Target {
+    fn face_at(doc: &Document, kernel: &crate::test_engine::TestKernel, id: BodyId, n: DVec3, p: DVec3) -> Target {
         let mesh = kernel.evaluate(&doc.bodies()[doc.index_of(id).unwrap()]);
         let mesh = &mesh.as_ref().as_ref().unwrap().mesh;
         let index = mesh
@@ -353,7 +353,7 @@ mod tests {
             pcb.footprints
                 .push(cad_pcb::library::part(name, reference, at, 0.).unwrap());
         }
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "example").unwrap();
         let placed = Motion::rotation(2, 38., [0.; 3]).then(&Motion::translation([40., -10., 13.]));

@@ -6,6 +6,8 @@
 //! - **Lid holes**: clearance holes in the lid, right above the bosses.
 //! - **Lid lip**: a rim under the lid that drops inside the box opening.
 //! - **Vents**: a row of rounded slots through a wall.
+//! - **Mounting slot**: a single rounded slot at a chosen spot on a face.
+//! - **Snap-fit clip**: a cantilever hook that stands off a wall and catches a lid.
 //! - **Cut-outs**: a USB-C cable opening, a round cable hole or a rectangle.
 //!
 //! Sizes that depend on the printer (clearance holes, the lip's gap) come from
@@ -307,6 +309,75 @@ pub fn lip(
     Ok(union(ring))
 }
 
+/// Where a printed PLA beam starts to risk cracking: bending strain, in percent.
+pub const PLA_STRAIN_LIMIT_PCT: f64 = 4.;
+
+/// A cantilever snap hook: a beam `length` × `thickness` × `width` standing off
+/// the face, with a hook of overhang `hook` (mm) across its tip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapFit {
+    pub length: f64,
+    pub thickness: f64,
+    pub width: f64,
+    pub hook: f64,
+}
+
+impl Default for SnapFit {
+    fn default() -> Self {
+        Self {
+            length: 8.,
+            thickness: 1.2,
+            width: 5.,
+            hook: 0.8,
+        }
+    }
+}
+
+impl SnapFit {
+    /// Estimated bending strain (%) when the tip is pushed back by the hook's
+    /// overhang.
+    pub fn strain_percent(&self) -> f64 {
+        snap_strain_percent(self.length, self.thickness, self.hook)
+    }
+
+    /// True when the strain is above what printed PLA takes.
+    pub fn too_strained(&self) -> bool {
+        self.strain_percent() > PLA_STRAIN_LIMIT_PCT
+    }
+}
+
+/// Bending strain (%) of a rectangular cantilever deflected by `deflection`
+/// at its tip: ε = 1.5 · t · h / L².
+pub fn snap_strain_percent(length: f64, thickness: f64, deflection: f64) -> f64 {
+    150. * thickness * deflection / (length * length)
+}
+
+/// A snap hook standing off `face` at `at` (mm from its middle). The beam's
+/// thickness runs along `u`, its width along `v`, and the hook points along `+u`.
+/// The hook block is as long (along the normal) as the beam is thick.
+pub fn snap_fit(face: &FacePlane, at: [f64; 2], snap: &SnapFit) -> Result<Vec<Feature>, String> {
+    let SnapFit {
+        length: l,
+        thickness: t,
+        width: w,
+        hook: h,
+    } = *snap;
+    if !above(l, 2. * t) || !above(t, 0.4) || !above(w, 1.) || !above(h, 0.1) {
+        return Err("A clip needs a beam longer than twice its thickness (at least 0.4 mm), 1 mm wide, with a hook over 0.1 mm".into());
+    }
+    let (n, u, v) = (vec(face.normal), vec(face.u), vec(face.v));
+    let base = vec(face.at(at));
+    // Start half a millimetre inside the face so the beam fuses with it.
+    let beam_outline = rounded_rectangle(base - n * 0.5, u, v, [t, w], 0., n);
+    let beam = prism(&beam_outline, n, l + 0.5)?;
+    // The hook sits at the tip, overlapping the beam by 0.2 mm so they fuse.
+    let reach = h + 0.2;
+    let centre = base + u * (t / 2. - 0.2 + reach / 2.) + n * (l - t / 2.) - v * (w / 2.);
+    let hook_outline = rounded_rectangle(centre, u, n, [reach, t], 0., v);
+    let hook = prism(&hook_outline, v, w)?;
+    Ok(vec![union(beam), union(hook)])
+}
+
 /// A row of rounded slots through a wall, across its middle.
 pub fn vents(
     face: &FacePlane,
@@ -334,6 +405,34 @@ pub fn vents(
             cut(face, [a, 0.], [width, length], width / 2., depth)
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// A rounded mounting slot, centred at `at` mm from the face's middle.
+pub fn mounting_slot(
+    face: &FacePlane,
+    at: [f64; 2],
+    width: f64,
+    length: f64,
+    direction: SlotDirection,
+    depth: f64,
+) -> Result<Feature, String> {
+    if !above(width, 0.2) || !above(length, width) || !length.is_finite() {
+        return Err("The slot needs a width over 0.2 mm and a length greater than its width".into());
+    }
+    let size = match direction {
+        SlotDirection::Horizontal => [length, width],
+        SlotDirection::Vertical => [width, length],
+    };
+    if (0..2).any(|i| !at[i].is_finite() || at[i].abs() + size[i] / 2. > face.half[i]) {
+        return Err("Move the slot or make it smaller so it fits on the face".into());
+    }
+    cut(face, at, size, width / 2., depth)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -371,6 +470,75 @@ pub fn cutout(
     if !(above(w, 0.2) && above(h, 0.2)) {
         return Err("The opening needs a size".into());
     }
+    cut(face, at, [w, h], r, depth)
+}
+
+/// A standard connector opening, sized for the socket itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    UsbC,
+    MicroUsb,
+    UsbA,
+    BarrelJack,
+    Audio35,
+}
+
+impl Port {
+    pub const ALL: [Port; 5] = [
+        Port::UsbC,
+        Port::MicroUsb,
+        Port::UsbA,
+        Port::BarrelJack,
+        Port::Audio35,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Port::UsbC => "USB-C",
+            Port::MicroUsb => "Micro-USB",
+            Port::UsbA => "USB-A",
+            Port::BarrelJack => "DC barrel jack",
+            Port::Audio35 => "3.5 mm audio",
+        }
+    }
+
+    /// Plug size (width, height, corner radius) in mm, before clearance.
+    pub fn table(self) -> (f64, f64, f64) {
+        match self {
+            Port::UsbC => (8.94, 3.26, 3.26 / 2.),
+            Port::MicroUsb => (7.5, 2.5, 0.5),
+            Port::UsbA => (12.5, 5.12, 0.),
+            Port::BarrelJack => (8., 8., 4.),
+            Port::Audio35 => (6., 6., 3.),
+        }
+    }
+}
+
+/// Width (along u), height (along v) and corner radius of a port's opening:
+/// the table size plus `clearance` on every side, turned 90 degrees if `rotated`.
+pub fn port_outline(port: Port, clearance: f64, rotated: bool) -> (f64, f64, f64) {
+    let (w, h, r) = port.table();
+    let (w, h, r) = (w + 2. * clearance, h + 2. * clearance, r + clearance);
+    if rotated {
+        (h, w, r)
+    } else {
+        (w, h, r)
+    }
+}
+
+/// A connector opening through a wall, `at` mm from the face's middle.
+pub fn port_cutout(
+    face: &FacePlane,
+    at: [f64; 2],
+    port: Port,
+    clearance: f64,
+    rotated: bool,
+    depth: f64,
+) -> Result<Feature, String> {
+    if !clearance.is_finite() || !(0. ..=5.).contains(&clearance) {
+        return Err("Clearance should be between 0 and 5 mm".into());
+    }
+    let (w, h, r) = port_outline(port, clearance, rotated);
     cut(face, at, [w, h], r, depth)
 }
 
@@ -498,6 +666,7 @@ mod tests {
     use crate::{check, demo, Part};
     use cad_model::{Document, Tessellator};
     use cad_occt::OcctKernel;
+    use glam::DQuat;
     use std::f64::consts::PI;
 
     const PLA: Allowance = Allowance {
@@ -637,6 +806,55 @@ mod tests {
     }
 
     #[test]
+    fn snap_strain_matches_the_beam_formula() {
+        // 1.5 · 1.2 · 0.8 / 64 = 2.25 %.
+        let snap = SnapFit::default();
+        assert!((snap.strain_percent() - 2.25).abs() < 1e-12);
+        assert!(!snap.too_strained());
+        // Stubby and thick goes past PLA's limit: 1.5 · 2 · 1 / 25 = 12 %.
+        assert!((snap_strain_percent(5., 2., 1.) - 12.).abs() < 1e-12);
+        assert!(SnapFit {
+            length: 5.,
+            thickness: 2.,
+            hook: 1.,
+            ..snap
+        }
+        .too_strained());
+        // Doubling the length quarters the strain.
+        assert!((snap_strain_percent(16., 1.2, 0.8) - 0.5625).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_snap_hook_adds_its_beam_and_hook_and_reaches_out_by_its_length() {
+        let kernel = OcctKernel::default();
+        let block = Body::extrude_rectangle([0.; 3], 60., 40., 25.).unwrap();
+        let top = FacePlane {
+            centre: [30., 20., 25.],
+            normal: [0., 0., 1.],
+            u: [1., 0., 0.],
+            v: [0., 1., 0.],
+            half: [30., 20.],
+        };
+        let snap = SnapFit::default();
+        let clipped = with(&block, snap_fit(&top, [5., -3.], &snap).unwrap());
+        let added =
+            snap.length * snap.thickness * snap.width + snap.hook * snap.thickness * snap.width;
+        let grew = volume(&kernel, &clipped) - volume(&kernel, &block);
+        assert!((grew - added).abs() / added < 0.005, "{grew} vs {added}");
+        let highest = |b: &Body| {
+            kernel
+                .shared_mesh(b)
+                .vertices
+                .iter()
+                .map(|p| p[2])
+                .fold(f64::MIN, f64::max)
+        };
+        assert!((highest(&clipped) - highest(&block) - snap.length).abs() < 1e-6);
+        // A beam that's too short for its thickness is refused.
+        assert!(snap_fit(&top, [0., 0.], &SnapFit { length: 2., ..snap }).is_err());
+    }
+
+    #[test]
     fn vents_and_a_usb_c_opening_cut_the_wall() {
         let kernel = OcctKernel::default();
         let (doc, _) = demo::switch_enclosure();
@@ -673,5 +891,151 @@ mod tests {
             (lost - PI * 9. * 2.).abs() / (PI * 9. * 2.) < 0.005,
             "{lost}"
         );
+    }
+
+    #[test]
+    fn mounting_slot_has_the_requested_size_and_direction_on_flat_and_tilted_faces() {
+        let kernel = OcctKernel::default();
+        let thickness = 2.;
+        let offset = [5., -3.];
+        for angle in [0., 0.6] {
+            let rotation = DQuat::from_rotation_x(angle);
+            let normal = rotation * DVec3::Z;
+            let centre = DVec3::new(8., -4., 10.);
+            let corners = [[-15., -15.], [15., -15.], [15., 15.], [-15., 15.]]
+                .map(|[x, y]| (centre + rotation * DVec3::new(x, y, -thickness)).to_array());
+            let outline: [Curve; 4] = std::array::from_fn(|i| Curve::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            });
+            let panel = prism(&outline, normal, thickness).unwrap();
+            let evaluated = kernel.evaluate(&panel);
+            let solid = evaluated.as_ref().as_ref().unwrap();
+            let (index, plane) = solid
+                .mesh
+                .planes
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| {
+                    p.filter(|p| vec(p.normal).dot(normal) > 0.99)
+                        .map(|p| (i, p))
+                })
+                .unwrap();
+            let face = FacePlane::of(&solid.mesh.mesh, FaceId(index), plane.normal).unwrap();
+
+            for (direction, half) in [
+                (SlotDirection::Horizontal, [6., 2.]),
+                (SlotDirection::Vertical, [2., 6.]),
+            ] {
+                let cut = mounting_slot(&face, offset, 4., 12., direction, thickness).unwrap();
+                let Feature::Boolean { body: tool, .. } = &cut else {
+                    panic!("Expected a slot cutting tool");
+                };
+                let removed = panel
+                    .with_feature(Feature::Boolean {
+                        op: BooleanOp::Intersect,
+                        body: tool.clone(),
+                    })
+                    .unwrap();
+                let slotted = panel.with_feature(cut).unwrap();
+                let lost = volume(&kernel, &panel) - volume(&kernel, &slotted);
+                let expected = ((12. - 4.) * 4. + PI * 2_f64.powi(2)) * thickness;
+                assert!(
+                    (lost - expected).abs() < 0.005 * expected,
+                    "{lost} vs {expected}"
+                );
+
+                let evaluated = kernel.evaluate(&removed);
+                let mesh = &evaluated.as_ref().as_ref().unwrap().mesh.mesh;
+                let mut low = DVec3::splat(f64::INFINITY);
+                let mut high = DVec3::splat(f64::NEG_INFINITY);
+                // Measure the removed material in the panel's own frame.
+                for vertex in &mesh.vertices {
+                    let local = rotation.inverse() * (vec(*vertex) - centre);
+                    low = low.min(local);
+                    high = high.max(local);
+                }
+                let expected_low = DVec3::new(offset[0] - half[0], offset[1] - half[1], -thickness);
+                let expected_high = DVec3::new(offset[0] + half[0], offset[1] + half[1], 0.);
+                assert!(
+                    low.abs_diff_eq(expected_low, 0.02),
+                    "{angle} {direction:?}: {low}"
+                );
+                assert!(
+                    high.abs_diff_eq(expected_high, 0.02),
+                    "{angle} {direction:?}: {high}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mounting_slot_rejects_invalid_dimensions_and_offsets() {
+        let face = floor();
+        let slot = |at, width, length, depth| {
+            mounting_slot(&face, at, width, length, SlotDirection::Horizontal, depth)
+        };
+        assert!(slot([0., 0.], 0., 12., 2.).is_err());
+        assert!(slot([0., 0.], 4., 4., 2.).is_err());
+        assert!(slot([0., 0.], 4., f64::INFINITY, 2.).is_err());
+        assert!(slot([23., 0.], 4., 12., 2.).is_err());
+        assert!(slot([0., f64::NAN], 4., 12., 2.).is_err());
+        assert!(slot([0., 0.], 4., 12., 0.).is_err());
+    }
+
+    #[test]
+    fn port_table_and_outline() {
+        assert_eq!(port_outline(Port::UsbC, 0.3, false), (9.54, 3.86, 1.93));
+        let (w, h, _) = port_outline(Port::UsbA, 0.3, true);
+        assert!((w - 5.72).abs() < 1e-9 && (h - 13.1).abs() < 1e-9);
+        let (w, h, r) = port_outline(Port::BarrelJack, 0.3, false);
+        assert_eq!((w, h, r), (8.6, 8.6, 4.3));
+        assert!(Port::ALL.iter().all(|p| p.table().0 > 0.));
+    }
+
+    #[test]
+    fn usb_c_port_cuts_the_wall_and_undoes() {
+        let kernel = OcctKernel::default();
+        let (mut doc, _) = demo::switch_enclosure();
+        let id = doc.id_at(0).unwrap();
+        let base = doc.bodies()[0].clone();
+        let right = FacePlane {
+            centre: [60., 20., 12.5],
+            normal: [1., 0., 0.],
+            u: [0., 1., 0.],
+            v: [0., 0., 1.],
+            half: [20., 12.5],
+        };
+        let feature = port_cutout(&right, [0., 3.], Port::UsbC, 0.3, false, 2.).unwrap();
+        let opened = base.with_feature(feature).unwrap();
+        let (w, h) = (8.94 + 0.6, 3.26 + 0.6);
+        let area = (w - h) * h + PI * h * h / 4.;
+        let lost = volume(&kernel, &base) - volume(&kernel, &opened);
+        assert!((lost - area * 2.).abs() / (area * 2.) < 0.005, "{lost}");
+        // The hole's rim on the outside face spans the opening's box.
+        let mesh = kernel.shared_mesh(&opened);
+        let rim: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|p| (p[0] - 60.).abs() < 1e-6 && (p[1] - 20.).abs() < 9. && (p[2] - 12.5).abs() < 9.)
+            .collect();
+        let span = |i: usize| {
+            let lo = rim.iter().map(|p| p[i]).fold(f64::MAX, f64::min);
+            let hi = rim.iter().map(|p| p[i]).fold(f64::MIN, f64::max);
+            hi - lo
+        };
+        assert!((span(1) - w).abs() < 0.01, "{}", span(1));
+        assert!((span(2) - h).abs() < 0.01, "{}", span(2));
+        // Rotated swaps the box.
+        let turned = port_outline(Port::UsbC, 0.3, true);
+        assert_eq!((turned.0, turned.1), (h, w));
+        assert!(port_cutout(&right, [0., 0.], Port::UsbC, -1., false, 2.).is_err());
+
+        // One undo step puts the body back.
+        let before = doc.history_depth();
+        doc.modify(id, opened).unwrap();
+        assert_eq!(doc.history_depth(), before + 1);
+        doc.undo();
+        assert_eq!(doc.bodies()[0], base);
     }
 }

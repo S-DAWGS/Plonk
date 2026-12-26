@@ -1,8 +1,8 @@
 //! Snapping to existing geometry: edge end points, edge midpoints and the centres of
-//! circular edges, plus alignment guides. All points come from OCCT edge topology.
+//! circular edges, plus alignment guides. All points come from the engine's edges.
 use crate::{camera::View, modeling::Snap};
-use cad_model::{Curve, Document, FaceId, Mesh, Point};
-use cad_occt::{EdgeKind, OcctKernel};
+use cad_model::{Curve, Document, FaceId, Mesh, Point, Surface};
+use cad_plop::{EdgeKind, Plop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
@@ -39,22 +39,32 @@ pub struct Snapped {
     pub guides: Vec<(Point, Point)>,
 }
 
-/// Snap targets of every body, from its cached OCCT edges.
-pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
+/// Snap targets of every body, from the engine's edges.
+pub fn targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
+    targets_with_access(doc, kernel, false)
+}
+
+/// Direct construction picks use only visible, unlocked, evaluated geometry.
+/// Ordinary measurement/sketch snapping retain their established behavior.
+pub(crate) fn editable_targets(doc: &Document, kernel: &dyn Plop) -> Vec<Target> {
+    targets_with_access(doc, kernel, true)
+}
+
+fn targets_with_access(doc: &Document, kernel: &dyn Plop, editable_only: bool) -> Vec<Target> {
     let mut out = Vec::new();
     // Hidden bodies and sketches offer no snap points.
     let shown: Vec<_> = doc
         .ids()
         .zip(doc.bodies())
-        .filter(|(id, _)| doc.is_body_shown(*id))
+        .filter(|(id, _)| doc.is_body_shown(*id) && (!editable_only || !doc.is_body_locked(*id)))
         .map(|(_, b)| b)
         .collect();
     for body in shown.iter().copied() {
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(body) else {
             continue;
         };
-        for edge in &solid.edges {
+        if editable_only && !kernel.facts(body).is_ok_and(|f| f.valid) { continue; }
+        for edge in &edges {
             let points = &edge.points;
             let (first, last) = (points[0], points[points.len() - 1]);
             match edge.kind {
@@ -110,13 +120,13 @@ pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
     }
     // The middle of every flat face (centre of its bounding box).
     for body in shown.iter().copied() {
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(mesh) = kernel.mesh(body) else {
             continue;
         };
-        for (face, plane) in solid.mesh.planes.iter().enumerate() {
-            if plane.is_some() {
-                if let Some((low, high)) = face_bounds(&solid.mesh.mesh, FaceId(face)) {
+        if editable_only && !kernel.facts(body).is_ok_and(|f| f.valid) { continue; }
+        for (face, surface) in mesh.faces.iter().enumerate() {
+            if *surface == Surface::Plane {
+                if let Some((low, high)) = face_bounds(&mesh, FaceId(face)) {
                     let point = [0, 1, 2].map(|i| 0.5 * (low[i] + high[i]));
                     out.push(Target {
                         point,
@@ -127,7 +137,9 @@ pub fn targets(doc: &Document, kernel: &OcctKernel) -> Vec<Target> {
         }
     }
     // Sketch curves snap like edges: line ends and midpoints, circle and arc centres.
-    for curve in &doc.visible_curves() {
+    for (index, curve) in doc.curves().iter().enumerate() {
+        let Some(id) = doc.curve_sketch(index) else { continue; };
+        if !doc.is_sketch_shown(id) || (editable_only && doc.is_sketch_locked(id)) { continue; }
         match *curve {
             Curve::Line { a, b } => {
                 out.push(Target {
@@ -355,6 +367,23 @@ fn circumcentre(a: Point, b: Point, c: Point) -> Option<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_steps_round_positive_and_negative_coordinates() {
+        for (step, expected) in [(0.5, 2.5), (1., 3.), (2., 2.), (5., 5.)] {
+            let snap = Snap { step, ..Snap::default() };
+            assert_eq!(snap.apply(2.6), expected, "positive at {step} mm");
+            assert_eq!(snap.apply(-2.6), -expected, "negative at {step} mm");
+        }
+    }
+
+    #[test]
+    fn disabled_grid_keeps_the_raw_coordinate() {
+        let snap = Snap { on: false, step: 2., ..Snap::default() };
+        assert!(!snap.active());
+        assert_eq!(snap.apply(2.6), 2.6);
+        assert_eq!(snap.apply(-2.6), -2.6);
+    }
     use crate::camera::Camera;
     use cad_model::{Body, Feature};
 
@@ -379,7 +408,7 @@ mod tests {
 
     #[test]
     fn targets_include_corners_midpoints_and_hole_centres() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let all = targets(&block(), &kernel);
         let has = |p: Point, k: SnapKind| {
             all.iter()
@@ -408,7 +437,7 @@ mod tests {
 
     #[test]
     fn near_a_corner_the_point_jumps_onto_it() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
         let all = targets(&doc, &kernel);
@@ -437,7 +466,7 @@ mod tests {
 
     #[test]
     fn aligning_with_two_midpoints_centres_a_hole_on_the_top_face() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc =
             Document::from_bodies(vec![Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap()]);
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
@@ -495,7 +524,7 @@ mod tests {
     fn hidden_points_off_the_plane_are_ignored() {
         // Over the top face, right next to where the hidden back vertical edge's
         // midpoint (0, 10, 4) appears on screen: no jump, no alignment with it.
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = block();
         let view = View::new(doc.bodies(), &Camera::default(), 832. / 624.);
         let all = targets(&doc, &kernel);

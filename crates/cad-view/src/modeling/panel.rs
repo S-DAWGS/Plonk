@@ -11,6 +11,28 @@ fn recovery_copy_age(at: std::time::Instant) -> String {
     }
 }
 
+fn measurement_tsv(from: Point, to: Point) -> String {
+    let [dx, dy, dz] = std::array::from_fn(|i| to[i] - from[i]);
+    format!("{:.3}\t{dx:.3}\t{dy:.3}\t{dz:.3}", distance(from, to))
+}
+
+fn copy_measurement(ui: &mut egui::Ui, points: Option<(Point, Point)>) {
+    let id = ui.make_persistent_id("copied measurement");
+    let Some((from, to)) = points else {
+        ui.data_mut(|data| data.remove::<(Point, Point)>(id));
+        return;
+    };
+    let copied = ui.data(|data| data.get_temp::<(Point, Point)>(id)) == Some((from, to));
+    if ui.small_button(if copied { "Copied" } else { "Copy" })
+        .on_hover_text("Copy distance and signed X, Y and Z offsets in mm")
+        .clicked()
+    {
+        ui.output_mut(|output| output.copied_text = measurement_tsv(from, to));
+        ui.data_mut(|data| data.insert_temp(id, (from, to)));
+        ui.ctx().request_repaint();
+    }
+}
+
 impl Modeling {
     /// The extrusion's operation picker, and for Join, Cut or Intersect the body
     /// it works on. The preview and Apply below the tool cover the result.
@@ -60,7 +82,7 @@ impl Modeling {
             Tool::Extrude { .. } => "Move vertically and click to extrude  ·  Tab to type dimensions",
             Tool::PickFace => "Drag any flat face to push or pull it",
             Tool::DragFace { .. } => "Release to apply  ·  Tab to type the distance  ·  Esc to cancel",
-            Tool::HolePick => "Click a planar face to place a through-hole",
+            Tool::HolePick => "Click a planar face to place a round hole",
             Tool::Hole(_) => "Click to reposition, or enter the centre  ·  Enter to drill",
             Tool::FilletPick { .. } if self.chamfer => "Click a highlighted straight edge to bevel",
             Tool::FilletPick { .. } => "Click a highlighted straight edge",
@@ -164,7 +186,9 @@ impl Modeling {
                         }
                         #[cfg(not(target_os = "macos"))]
                         ui.menu_button("File", |ui| {
+                            use crate::menu_commands::{EXPORTS, IMPORTS};
                             for (label, action) in [
+                                ("New from Template…", Request::NewFromTemplate),
                                 ("Open…", Request::Open),
                                 ("Save", Request::Save),
                                 ("Save As…", Request::SaveAs),
@@ -172,12 +196,24 @@ impl Modeling {
                                 ("Import STL…", Request::ImportStl),
                                 ("Export STL…", Request::ExportStl),
                                 ("Export 3MF…", Request::Export3mf),
+                                ("Export Parts Report (CSV)…", Request::ExportPartsReport),
                                 ("Export STEP…", Request::ExportStep),
                             ] {
                                 if ui.button(label).clicked() {
                                     self.ask(action);
                                     ui.close_menu();
                                 }
+                            }
+                            ui.separator();
+                            for (title, table) in [("Import", IMPORTS), ("Export", EXPORTS)] {
+                                ui.menu_button(title, |ui| {
+                                    for &(label, action) in table {
+                                        if ui.button(label).clicked() {
+                                            self.ask(action);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             }
                         });
                     });
@@ -333,6 +369,7 @@ impl Modeling {
                 ShapeKind::Loft => A::Loft,
                 ShapeKind::Sweep => A::Sweep,
                 ShapeKind::Pipe => A::Pipe,
+                ShapeKind::DripLip => A::DripLip,
             },
             Tool::DragHandle { .. } => return None,
         })
@@ -538,12 +575,36 @@ impl Modeling {
             Tool::SketchRect { plane, .. } => {
                 ui.label(format!("Plane   {}", plane_label(*plane)));
             }
-            Tool::SketchPolygon { plane, .. } => {
+            Tool::SketchPolygon { plane, centre } => {
                 ui.label(format!("Plane   {}", plane_label(*plane)));
                 ui.horizontal(|ui| {
                     ui.label("Sides");
                     ui.add(egui::DragValue::new(&mut self.polygon_sides).clamp_range(3..=64));
                 });
+                if let (Some(centre), Some(plane)) = (*centre, *plane) {
+                    numeric(ui, "Radius", &mut self.sketch_radius, true);
+                    if ui.button("Add polygon").clicked() || enter {
+                        let reference = if plane.normal[0].abs() < 0.9 {
+                            [1., 0., 0.]
+                        } else {
+                            [0., 1., 0.]
+                        };
+                        let direction = cross(plane.normal, reference);
+                        let length = distance([0.; 3], direction);
+                        let corner = [0, 1, 2].map(|i| {
+                            centre[i] + self.sketch_radius * direction[i] / length
+                        });
+                        if let Some(corners) = polygon_corners(
+                            centre,
+                            corner,
+                            plane.normal,
+                            self.polygon_sides,
+                        ) {
+                            let label = format!("a {}-sided polygon", self.polygon_sides);
+                            self.add_shape(doc, corners, &label);
+                        }
+                    }
+                }
             }
             Tool::PatternPick => {
                 ui.label("Click the body to mirror or repeat");
@@ -576,11 +637,12 @@ impl Modeling {
                         ui.selectable_value(&mut self.split_axis, k, *name);
                     }
                 });
-                let bounds = doc.index_of(id).map(|i| doc.bodies()[i].bounds());
+                let bounds = doc.index_of(id).and_then(|i| split_pin::source_bounds(kernel, &doc.bodies()[i]).ok());
                 if let Some((low, high)) = bounds {
                     let axis = self.split_axis;
                     if axis != before {
                         self.split_at = round(0.5 * (low[axis] + high[axis]));
+                        self.split_pin.centre_on((low, high));
                     }
                     numeric(
                         ui,
@@ -594,10 +656,28 @@ impl Modeling {
                         round(high[axis])
                     ));
                 }
-                if let Some((_, Ok(_))) = self.split_pieces(doc) {
-                    if ui.button("Split").clicked() || enter {
-                        self.commit(doc, kernel);
+                ui.checkbox(&mut self.split_pin.enabled, "Separate alignment pin");
+                if self.split_pin.enabled {
+                    numeric(ui, "Pin Ø", &mut self.split_pin.diameter, true);
+                    numeric(ui, "Pin length", &mut self.split_pin.length, true);
+                    numeric(ui, "Socket Ø minus pin Ø", &mut self.split_pin.clearance, false);
+                    numeric(ui, "Extra depth per end", &mut self.split_pin.extra_depth, true);
+                    numeric(ui, "Minimum material around socket", &mut self.split_pin.wall, true);
+                    for axis in 0..3 {
+                        if axis != self.split_axis {
+                            numeric(ui, &format!("Pin centre {}", AXES[axis]), &mut self.split_pin.centre[axis], false);
+                        }
                     }
+                    ui.weak("One blind round socket in each half and a separate upright pin beside the source. Arrange it in the slicer. Clearance is diametral; negative means interference. Print a fit sample first. Geometry is checked when applied, not strength or actual fit.");
+                }
+                match self.split_pieces(doc, kernel) {
+                    Some((_, Ok(_))) => {
+                        if ui.button("Split").clicked() || enter {
+                            self.commit(doc, kernel);
+                        }
+                    }
+                    Some((_, Err(error))) => { ui.colored_label(Color32::LIGHT_RED, error); }
+                    None => {}
                 }
             }
             Tool::DraftPick => {
@@ -665,11 +745,17 @@ impl Modeling {
                         ui.selectable_value(&mut p.axis, k, *name);
                     }
                 });
-                let bounds = doc.index_of(id).map(|i| doc.bodies()[i].bounds());
+                let bounds = pattern_bounds(doc, kernel, id);
                 if p.axis != before {
-                    if let Some((low, high)) = bounds {
-                        p.at = high[p.axis];
-                        p.spacing = round(high[p.axis] - low[p.axis] + 5.);
+                    if let Some(bounds) = bounds {
+                        p.at = bounds.1[p.axis];
+                        p.spacing = default_pattern_spacing(bounds, p.axis);
+                    }
+                    if p.axis2 == p.axis {
+                        p.axis2 = (p.axis + 1) % 3;
+                        if let Some(bounds) = bounds {
+                            p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                        }
                     }
                 }
                 match p.kind {
@@ -681,7 +767,7 @@ impl Modeling {
                                     p.at = low[p.axis];
                                 }
                                 if ui.small_button("Middle").clicked() {
-                                    p.at = 0.5 * (low[p.axis] + high[p.axis]);
+                                    p.at = 0.5 * low[p.axis] + 0.5 * high[p.axis];
                                 }
                                 if ui.small_button("High side").clicked() {
                                     p.at = high[p.axis];
@@ -692,12 +778,16 @@ impl Modeling {
                     PatternKind::Grid => {
                         if p.axis2 == p.axis {
                             p.axis2 = (p.axis + 1) % 3;
+                            if let Some(bounds) = bounds {
+                                p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                            }
                         }
                         ui.horizontal(|ui| {
                             ui.label("Count");
                             ui.add(egui::DragValue::new(&mut p.count).clamp_range(1..=50));
                         });
                         numeric(ui, "Spacing", &mut p.spacing, false);
+                        let before2 = p.axis2;
                         ui.horizontal(|ui| {
                             ui.label("And along");
                             for (k, name) in AXES.iter().enumerate() {
@@ -706,6 +796,11 @@ impl Modeling {
                                 }
                             }
                         });
+                        if p.axis2 != before2 {
+                            if let Some(bounds) = bounds {
+                                p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Count");
                             ui.add(egui::DragValue::new(&mut p.count2).clamp_range(1..=50));
@@ -731,10 +826,13 @@ impl Modeling {
                         }
                     }
                 }
+                if matches!(p.kind, PatternKind::Row | PatternKind::Grid) {
+                    ui.weak("Initial spacing uses this body's overall size + 5 mm. Other parts are not checked.");
+                }
                 ui.checkbox(&mut p.join, "Join into one body")
                     .on_hover_text("Union the copies with the original (they must touch)");
                 if !self.pattern.join {
-                    match self.pattern_copies(doc) {
+                    match self.pattern_copies(doc, kernel) {
                         Some(Ok(copies)) => {
                             let errors: Vec<String> = copies
                                 .iter()
@@ -820,13 +918,21 @@ impl Modeling {
             }
             Tool::Shell { normal, .. } => {
                 ui.label(format!("Open face   {}", facing(*normal)));
+                if let Some(direction) = crate::shape_tools::format_face_normal(*normal) {
+                    ui.horizontal(|ui| {
+                        ui.label("Normal");
+                        ui.add(egui::Label::new(direction.clone()).selectable(true));
+                        if ui.small_button("Copy").clicked() {
+                            ui.output_mut(|output| output.copied_text = direction);
+                        }
+                    });
+                }
                 numeric(ui, "Wall", &mut self.thickness, true);
             }
             Tool::ExtrudePick => {
-                ui.label(format!(
-                    "Closed shapes   {}",
-                    closed_loops(&doc.visible_curves()).len()
-                ));
+                let curves = doc.visible_curves();
+                ui.label(format!("Closed shapes   {}", closed_loops(&curves).len()));
+                ui.label(format!("Total perimeter   {:.3} mm", closed_loop_perimeter(&curves)));
             }
             Tool::SketchExtrude { distance, .. } => {
                 let hosted = matches!(self.extrude, Some((_, Some(_))));
@@ -840,7 +946,7 @@ impl Modeling {
                 numeric(ui, "Distance", distance, false);
                 self.extrude_op_ui(ui, doc);
                 {
-                    match self.new_body(doc) {
+                    match self.new_body(doc, kernel) {
                         Some(Ok(body)) => match kernel.evaluate(&body).as_ref() {
                             Ok(e) => {
                                 ui.label(format!("Preview {:.3} mm³", e.facts.volume));
@@ -907,6 +1013,7 @@ impl Modeling {
                         ui.label("Click the first point");
                     }
                 }
+                copy_measurement(ui, first.zip(*second));
                 if first.is_some() && ui.button("Clear").clicked() {
                     *first = None;
                     *second = None;
@@ -1007,7 +1114,7 @@ impl Modeling {
         let mut error = None;
         // Move is validated when the drag is committed, not at every cursor position.
         let moving = matches!(self.tool, Tool::Move { .. }) && self.dragging();
-        if let Some((id, candidate)) = (!moving).then(|| self.candidate(doc)).flatten() {
+        if let Some((id, candidate)) = (!moving).then(|| self.checked_candidate(doc, kernel)).flatten() {
             match candidate.and_then(|body| {
                 kernel
                     .evaluate(&body)
@@ -1029,7 +1136,7 @@ impl Modeling {
                         if self.hint.is_none_or(|(k, _)| k != key) {
                             self.hint = Some((
                                 key,
-                                kernel.largest_round(
+                                kernel.suggest_round(
                                     &doc.bodies()[doc.index_of(id).unwrap()],
                                     &edges,
                                     self.chamfer,
@@ -1038,12 +1145,16 @@ impl Modeling {
                             ));
                         }
                         match self.hint {
-                            Some((_, Some(r))) => ui.add(
-                                egui::Label::new(format!(
-                                    "Largest that works: {r:.9} mm. Press Max to use it."
-                                ))
-                                .wrap(true),
-                            ),
+                            Some((_, Some(r))) => {
+                                if ui.button(format!("Try {r:.1} mm instead")).clicked() {
+                                    *self.size_mut() = r;
+                                    self.error = None;
+                                }
+                                ui.add(
+                                    egui::Label::new("Or press Max for the largest size that works.")
+                                        .wrap(true),
+                                )
+                            }
                             _ => {
                                 ui.add(egui::Label::new("No size works on these edges").wrap(true))
                             }
@@ -1052,10 +1163,95 @@ impl Modeling {
                 }
             }
         }
+        if matches!(self.tool,
+            Tool::SketchLine { .. } | Tool::SketchCircle { .. } | Tool::SketchArc { .. }
+            | Tool::SketchRect { .. } | Tool::SketchPolygon { .. } | Tool::SketchSpline { .. })
+        {
+            for (index, profile) in closed_loops(&doc.visible_curves()).iter().enumerate() {
+                ui.weak(format!(
+                    "Closed sketch {}   Area {:.3} mm² · Perimeter {:.3} mm",
+                    index + 1, profile.area(), profile.perimeter(),
+                ));
+            }
+        }
         if self.active() && ui.button("Cancel   Esc").clicked() {
             self.cancel();
         }
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measurement_pastes_as_four_mm_values() {
+        assert_eq!(measurement_tsv([1., 2., 3.], [4., 6., 3.]), "5.000\t3.000\t4.000\t0.000");
+        assert_eq!(measurement_tsv([4., 6., 3.], [1., 2., 3.]), "5.000\t-3.000\t-4.000\t0.000");
+    }
+
+    #[test]
+    fn copy_button_requires_two_picked_points_and_copies_the_values() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::default();
+        let kernel = crate::test_engine::kernel();
+        let mut model = Modeling::default();
+        model.measure_tool();
+        let a = [0.; 3];
+        let b = [3., 4., 0.];
+        let mut draw = |first, second, events| {
+            model.tool = Tool::Measure { first, second };
+            model.measure_hover = Some((b, None));
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| model.controls(ui, &mut doc, &kernel));
+            })
+        };
+        let label_pos = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() / 2.),
+                _ => None,
+            })
+        };
+        assert!(label_pos(&draw(None, None, vec![]), "Copy").is_none());
+        let preview = draw(Some(a), None, vec![]);
+        assert!(label_pos(&preview, "5 mm").is_some());
+        assert!(label_pos(&preview, "Copy").is_none());
+
+        let done = draw(Some(a), Some(b), vec![]);
+        let pos = label_pos(&done, "Copy").expect("a finished measurement can be copied");
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(Some(a), Some(b), vec![egui::Event::PointerMoved(pos), click(true)]);
+        let copied = draw(Some(a), Some(b), vec![click(false)]);
+        assert_eq!(copied.platform_output.copied_text, "5.000\t3.000\t4.000\t0.000");
+        assert!(label_pos(&draw(Some(a), Some(b), vec![]), "Copied").is_some());
+        assert!(label_pos(&draw(Some(a), None, vec![]), "Copied").is_none());
+    }
+
+    #[test]
+    fn sketch_panel_shows_closed_profile_area_and_perimeter_only() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::default();
+        doc.sketch(vec![
+            Curve::Line { a: [0., 0., 0.], b: [12., 0., 0.] },
+            Curve::Line { a: [12., 0., 0.], b: [12., 5., 0.] },
+            Curve::Line { a: [12., 5., 0.], b: [0., 5., 0.] },
+            Curve::Line { a: [0., 5., 0.], b: [0., 0., 0.] },
+            Curve::Line { a: [20., 0., 0.], b: [22., 0., 0.] },
+        ]).unwrap();
+        let kernel = crate::test_engine::kernel();
+        let mut model = Modeling { tool: Tool::SketchLine { plane: None }, ..Modeling::default() };
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { model.controls(ui, &mut doc, &kernel); });
+        });
+        let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|text| text.contains("Area 60.000 mm² · Perimeter 34.000 mm")), "{labels:?}");
+        assert_eq!(labels.iter().filter(|text| text.contains("Closed sketch")).count(), 1);
     }
 }
 

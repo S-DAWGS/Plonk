@@ -5,6 +5,44 @@
 //!   round, and the preview follows.
 use super::*;
 
+/// The largest fillet or chamfer size, up to `upper` mm, that the engine builds on
+/// all `edges` of `base` together, found by bisection to 1e-7 mm. Each try is a
+/// full build with the same checks as applying it. `None` when not even a tiny
+/// size works.
+pub(super) fn largest_round(
+    plop: &dyn Plop,
+    base: &Body,
+    edges: &[[Point; 3]],
+    bevel: bool,
+    upper: f64,
+) -> Option<f64> {
+    let works = |size: f64| {
+        base.drawn()
+            .with_feature(Feature::Round {
+                edges: edges.to_vec(),
+                size,
+                bevel,
+            })
+            .is_ok_and(|body| plop.check(&body).is_ok())
+    };
+    if !upper.is_finite() || upper <= 0. {
+        return None;
+    }
+    if works(upper) {
+        return Some(upper);
+    }
+    let (mut low, mut high) = (0., upper);
+    while high - low > 1e-7 {
+        let mid = 0.5 * (low + high);
+        if works(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    (low > 0. && works(low)).then_some(low)
+}
+
 /// A handle of the gizmo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Grip {
@@ -230,7 +268,7 @@ impl Modeling {
         pos: [f32; 2],
         view: View,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
     ) -> bool {
         let Some(grip) = self.grip_hover else {
             return false;
@@ -422,12 +460,12 @@ impl Modeling {
     }
 
     /// The largest fillet or chamfer size the kernel accepts on the chosen edges.
-    fn largest_size(&self, doc: &Document, kernel: &OcctKernel) -> Option<f64> {
+    fn largest_size(&self, doc: &Document, kernel: &dyn Plop) -> Option<f64> {
         let (id, edges) = self.fillet_edges()?;
         let body = &doc.bodies()[doc.index_of(id)?];
         let (low, high) = body.bounds();
         let upper = (0..3).map(|i| high[i] - low[i]).fold(0., f64::max);
-        kernel.largest_round(body, &edges, self.chamfer, upper)
+        largest_round(kernel, body, &edges, self.chamfer, upper)
     }
 
     /// The handle to draw lit: the one held, else the one under the cursor.
@@ -579,6 +617,39 @@ mod tests {
 
     use crate::camera::{project_bodies, Camera};
 
+    /// An engine that builds a round only up to 3 mm, like a kernel that fails on big ones.
+    struct Limit3;
+    impl Plop for Limit3 {
+        fn mesh(&self, body: &Body) -> Result<std::rc::Rc<cad_model::Mesh>, String> {
+            for feature in body.features() {
+                if let Feature::Round { size, .. } = feature {
+                    if *size > 3. {
+                        return Err("too big".into());
+                    }
+                }
+            }
+            Ok(std::rc::Rc::new(cad_model::Tessellator::tessellate(&cad_model::BoxKernel, body)))
+        }
+        fn facts(&self, _: &Body) -> Result<cad_plop::Facts, String> {
+            Err("unused".into())
+        }
+        fn edges(&self, _: &Body) -> Result<Vec<cad_plop::Edge>, String> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn largest_round_asks_the_engine_and_finds_its_limit() {
+        let block = Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap();
+        let edge = [[0., 0., 8.], [20., 0., 8.], [10., 0., 8.]];
+        let found = largest_round(&Limit3, &block, &[edge], false, 8.).unwrap();
+        assert!((found - 3.).abs() < 1e-6, "{found}");
+        // When the cap already works it is returned as is.
+        assert_eq!(largest_round(&Limit3, &block, &[edge], false, 2.), Some(2.));
+        // A bad cap gives nothing.
+        assert_eq!(largest_round(&Limit3, &block, &[edge], false, 0.), None);
+    }
+
     const VIEWPORT: [f32; 2] = [1500., 1000.];
 
     fn at(view: View, p: Point) -> [f32; 2] {
@@ -587,7 +658,7 @@ mod tests {
     }
 
     fn block() -> (Document, OcctKernel, View, Projection, BodyId) {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);

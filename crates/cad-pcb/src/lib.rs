@@ -15,6 +15,8 @@
 //! counter-clockwise.
 pub mod kicad;
 pub mod library;
+pub mod references;
+pub mod trace_width;
 mod sexpr;
 
 pub type Xy = [f64; 2];
@@ -90,6 +92,7 @@ pub struct Pad {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Footprint {
+    pub(crate) source: Vec<kicad::Slot>,
     /// "U1", "J2", "R5".
     pub reference: String,
     /// "ESP32-C3", "10k".
@@ -97,6 +100,8 @@ pub struct Footprint {
     /// What the part does in this project ("Fixer pump"), or empty. Kept in
     /// KiCad files as a "Used for" property.
     pub purpose: String,
+    /// The LCSC part number for assembly, or empty.
+    pub lcsc: String,
     /// KiCad library and name, "Connector_USB:USB_C_Receptacle_GCT_USB4105".
     pub lib_id: String,
     pub at: Xy,
@@ -145,6 +150,17 @@ impl Footprint {
     }
 }
 
+/// Minimum spacing between two component courtyards, measured between their
+/// board-space axis-aligned bounds. Overlapping courtyards have a zero gap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CourtyardGap {
+    pub first: String,
+    pub second: String,
+    pub gap_mm: f64,
+    pub first_point: Xy,
+    pub second_point: Xy,
+}
+
 /// A copper line on one side of the board.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Track {
@@ -191,6 +207,7 @@ impl Default for Rules {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pcb {
+    pub(crate) source: kicad::BoardSource,
     pub outline: Vec<Edge>,
     pub thickness_mm: f64,
     /// Net 0 is always the unconnected net, named "".
@@ -199,6 +216,19 @@ pub struct Pcb {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
     pub rules: Rules,
+}
+
+impl Pcb {
+    /// The same board, ignoring how the KiCad file it came from was laid out.
+    pub fn same_design(&self, other: &Pcb) -> bool {
+        self.outline == other.outline
+            && self.thickness_mm == other.thickness_mm
+            && self.nets == other.nets
+            && self.footprints == other.footprints
+            && self.tracks == other.tracks
+            && self.vias == other.vias
+            && self.rules == other.rules
+    }
 }
 
 impl Default for Pcb {
@@ -213,6 +243,7 @@ impl Default for Pcb {
             tracks: Vec::new(),
             vias: Vec::new(),
             rules: Rules::default(),
+            source: kicad::BoardSource::default(),
         }
     }
 }
@@ -225,6 +256,54 @@ pub struct Netlist {
 }
 
 impl Pcb {
+    /// Component pairs whose courtyard gap is below `minimum_mm`, nearest first.
+    /// Footprints without a courtyard are skipped. Rotated courtyards are
+    /// compared using their board-space bounding boxes.
+    pub fn courtyard_gaps_below(&self, minimum_mm: f64) -> Vec<CourtyardGap> {
+        if !minimum_mm.is_finite() || minimum_mm < 0. {
+            return Vec::new();
+        }
+        let mut gaps = Vec::new();
+        for (i, first) in self.footprints.iter().enumerate() {
+            let Some(a) = first.bounds().filter(|_| first.courtyard.is_some()) else {
+                continue;
+            };
+            for second in &self.footprints[i + 1..] {
+                let Some(b) = second.bounds().filter(|_| second.courtyard.is_some()) else {
+                    continue;
+                };
+                let mut pa = [0.; 2];
+                let mut pb = [0.; 2];
+                for axis in 0..2 {
+                    if a.1[axis] < b.0[axis] {
+                        pa[axis] = a.1[axis];
+                        pb[axis] = b.0[axis];
+                    } else if b.1[axis] < a.0[axis] {
+                        pa[axis] = a.0[axis];
+                        pb[axis] = b.1[axis];
+                    } else {
+                        let overlap_mid =
+                            (a.0[axis].max(b.0[axis]) + a.1[axis].min(b.1[axis])) * 0.5;
+                        pa[axis] = overlap_mid;
+                        pb[axis] = overlap_mid;
+                    }
+                }
+                let gap_mm = (pa[0] - pb[0]).hypot(pa[1] - pb[1]);
+                if gap_mm < minimum_mm {
+                    gaps.push(CourtyardGap {
+                        first: first.reference.clone(),
+                        second: second.reference.clone(),
+                        gap_mm,
+                        first_point: pa,
+                        second_point: pb,
+                    });
+                }
+            }
+        }
+        gaps.sort_by(|a, b| a.gap_mm.total_cmp(&b.gap_mm));
+        gaps
+    }
+
     /// A rectangular board with its lower-left corner at the origin.
     pub fn rectangle(width: f64, height: f64) -> Self {
         let corners = [[0., 0.], [width, 0.], [width, height], [0., height]];
@@ -421,6 +500,58 @@ mod tests {
         assert!((one[0] - 10.).abs() < 1e-9 && one[1] < 5., "{one:?}");
         let (lo, hi) = r.bounds().unwrap();
         assert!(hi[1] - lo[1] > hi[0] - lo[0], "turned: taller than wide");
+    }
+
+    #[test]
+    fn courtyard_spacing_finds_separated_touching_and_overlapping_parts() {
+        let mut pcb = Pcb::rectangle(30., 20.);
+        let mut first = resistor("R1", [5., 5.], 0.);
+        first.courtyard = Some(([-1., -1.], [1., 1.]));
+        let mut separated = resistor("R2", [7.5, 5.], 0.);
+        separated.courtyard = first.courtyard;
+        let mut touching = resistor("R3", [9., 5.], 0.);
+        touching.courtyard = first.courtyard;
+        let mut overlapping = resistor("R4", [6., 5.], 0.);
+        overlapping.courtyard = first.courtyard;
+        pcb.footprints = vec![first, separated, touching, overlapping];
+
+        let gaps = pcb.courtyard_gaps_below(2.1);
+        assert_eq!(
+            gaps.iter()
+                .find(|g| g.first == "R1" && g.second == "R2")
+                .unwrap()
+                .gap_mm,
+            0.5
+        );
+        assert_eq!(
+            gaps.iter()
+                .find(|g| g.first == "R1" && g.second == "R3")
+                .unwrap()
+                .gap_mm,
+            2.
+        );
+        assert_eq!(
+            gaps.iter()
+                .find(|g| g.first == "R1" && g.second == "R4")
+                .unwrap()
+                .gap_mm,
+            0.
+        );
+        assert_eq!(gaps.first().unwrap().gap_mm, 0.);
+        assert!(pcb.courtyard_gaps_below(2.).iter().all(|g| g.gap_mm < 2.));
+    }
+
+    #[test]
+    fn courtyard_spacing_skips_missing_courtyards_and_bad_thresholds() {
+        let mut pcb = Pcb::rectangle(30., 20.);
+        let mut first = resistor("R1", [5., 5.], 0.);
+        first.courtyard = Some(([-1., -1.], [1., 1.]));
+        let mut second = resistor("R2", [5., 5.], 0.);
+        second.courtyard = None;
+        pcb.footprints = vec![first, second];
+        assert!(pcb.courtyard_gaps_below(1.).is_empty());
+        assert!(pcb.courtyard_gaps_below(f64::NAN).is_empty());
+        assert!(pcb.courtyard_gaps_below(-1.).is_empty());
     }
 
     #[test]

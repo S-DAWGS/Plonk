@@ -4,28 +4,126 @@ use cad_model::{
 };
 use std::io::{self, Write};
 
+mod csv;
+pub use csv::csv_field;
+mod parts_report;
+pub use parts_report::{write_parts_report, PartRow, PLA_DENSITY_G_CM3};
+mod drill_template;
+mod excellon;
+pub use excellon::{read_excellon, ExcellonHole, ExcellonImport};
 mod dxf;
 mod limits;
+mod manifest;
+pub use manifest::write_body_manifest;
 pub use limits::{
     read_scene, read_scene_with, read_text_limited, Limits, MAX_BOOLEAN_DEPTH, MAX_SCENE_BYTES,
     MAX_STEP_BYTES,
 };
 mod dxf_read;
-pub use dxf_read::{read_dxf, DxfImport};
+pub use dxf_read::{read_dxf, read_dxf_layer, read_dxf_layer_with_scale, read_dxf_with_scale, DxfImport, DxfUnitHint};
+mod svg_read;
+pub use svg_read::{read_svg, SvgImport};
 mod profile_solid;
 mod stl;
 mod stl_import;
-pub use stl_import::{import_stl, import_stl_with_budget};
+pub use stl_import::{import_stl, import_stl_with_budget, imported_mesh_bounds};
+mod svg;
 mod threemf;
 pub use threemf::{write_3mf, ThreeMf};
+pub use drill_template::write_drill_template_svg;
+pub use drill_template::write_hole_coordinates_csv;
 pub use dxf::{plane_axes, write_face_dxf, DxfSummary};
+pub use svg::{write_profile_svg, SvgSummary};
 mod workplane;
+mod csv_points;
+pub use csv_points::{read_xy_csv, MAX_XY_CSV_BYTES};
 pub use stl::{
     check_stl, open_mesh_name, prepare_stl, prepare_stl_checked, read_stl, write_stl, StlCheck,
     StlPrepareError,
 };
 
 pub const DEMO: &str = include_str!("../../../examples/bracket.cadscene");
+
+/// A conservative suggestion from mesh dimensions. This never changes geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrientationHint {
+    ZTallest,
+    ZNotTallest,
+    Ambiguous,
+}
+
+/// Compare axis-aligned bounds, treating near-equal dimensions as ambiguous.
+pub fn orientation_hint(size: [f64; 3]) -> OrientationHint {
+    if size.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return OrientationHint::Ambiguous;
+    }
+    let mut axes = size;
+    axes.sort_by(f64::total_cmp);
+    if axes[2] / axes[1] < 1.25 {
+        OrientationHint::Ambiguous
+    } else if size[2] == axes[2] {
+        OrientationHint::ZTallest
+    } else {
+        OrientationHint::ZNotTallest
+    }
+}
+
+#[cfg(test)]
+mod orientation_hint_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_tall_flat_and_ambiguous_bounds() {
+        assert_eq!(orientation_hint([10., 12., 30.]), OrientationHint::ZTallest);
+        assert_eq!(orientation_hint([30., 12., 10.]), OrientationHint::ZNotTallest);
+        assert_eq!(orientation_hint([10., 11., 12.]), OrientationHint::Ambiguous);
+        assert_eq!(orientation_hint([0., 10., 30.]), OrientationHint::Ambiguous);
+        assert_eq!(orientation_hint([f64::NAN, 10., 30.]), OrientationHint::Ambiguous);
+    }
+}
+
+/// Write closed sketch contours as a 1:1 SVG drawing in millimetres.
+pub fn write_sketch_svg(curves: &[Curve], label: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let profiles = cad_model::closed_loops(curves);
+    if profiles.is_empty() {
+        return Err("This sketch has no closed outline to export.".into());
+    }
+    let mut paths = Vec::new();
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for profile in profiles {
+        let (u, v) = dxf::plane_axes(profile.normal);
+        let points: Vec<[f64; 2]> = profile.curves.iter().flat_map(|curve| curve.samples())
+            .map(|p| [p[0]*u[0]+p[1]*u[1]+p[2]*u[2], p[0]*v[0]+p[1]*v[1]+p[2]*v[2]])
+            .collect();
+        if points.is_empty() { continue; }
+        for p in &points {
+            min_x = min_x.min(p[0]); min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]); max_y = max_y.max(p[1]);
+        }
+        paths.push(points);
+    }
+    if paths.is_empty() || ![min_x,min_y,max_x,max_y].iter().all(|v| v.is_finite()) {
+        return Err("This sketch has no exportable outline.".into());
+    }
+    let width = (max_x-min_x).max(0.001);
+    let height = (max_y-min_y).max(0.001);
+    let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.6}mm\" height=\"{height:.6}mm\" viewBox=\"0 0 {width:.6} {height:.6}\">\n<title>");
+    for c in label.chars() { match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"), '\'' => out.push_str("&apos;"), _ => out.push(c) } }
+    out.push_str("</title>\n<g fill=\"none\" stroke=\"black\" stroke-width=\"0.1\">\n");
+    for points in paths {
+        out.push_str("<path d=\"");
+        for (i,p) in points.iter().enumerate() {
+            let x=p[0]-min_x; let y=max_y-p[1];
+            let _ = write!(out, "{} {:.6} {:.6}", if i==0 {"M"} else {"L"}, x, y);
+            if i+1 < points.len() { out.push(' '); }
+        }
+        out.push_str(" Z\"/>\n");
+    }
+    out.push_str("</g>\n</svg>\n");
+    Ok(out)
+}
 const FACES: &str = "cadscene 14 mm";
 /// Version 15 adds `study` lines: Motion Studio joints and Fit Check entries.
 const STUDY: &str = "cadscene 15 mm";
@@ -36,6 +134,9 @@ const PCB: &str = "cadscene 17 mm";
 /// drive, and sketch constraints.
 const V18: &str = "cadscene 18 mm";
 const V19: &str = "cadscene 19 mm";
+/// Version 20 adds `sch |…` lines: the schematic's `.cassch` file, verbatim.
+const V20: &str = "cadscene 20 mm";
+const V21: &str = "cadscene 21 mm";
 const SHAPING: &str = "cadscene 13 mm";
 const SWEEP: &str = "cadscene 12 mm";
 const WORKPLANES: &str = "cadscene 11 mm";
@@ -64,8 +165,10 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     // STEP text across every imported body so far.
     let mut step_bytes = 0usize;
     let mut mesh_triangles = 0usize;
-    let mut lines = text.lines();
-    let version = match lines.next() {
+    let mut lines = text.split_terminator('\n');
+    let header = lines.next();
+    let crlf = header.is_some_and(|line| line.ends_with('\r'));
+    let version = match header.map(|line| line.strip_suffix('\r').unwrap_or(line)) {
         Some(HEADER) => 1,
         Some(EXTENDED) => 2,
         Some(RELATIVE) => 3,
@@ -85,9 +188,11 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         Some(PCB) => 17,
         Some(V18) => 18,
         Some(V19) => 19,
+        Some(V20) => 20,
+        Some(V21) => 21,
         _ => {
             return Err(format!(
-                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18} or {V19}"
+                "expected {HEADER}, {EXTENDED}, {RELATIVE}, {SKETCH}, {FEATURES}, {CURVES}, {SOLIDS}, {OUTLINE}, {COMBINED}, {PROFILE_SOLIDS}, {WORKPLANES}, {SWEEP}, {SHAPING}, {FACES}, {STUDY}, {ANIMATION}, {PCB}, {V18}, {V19}, {V20} or {V21}"
             ));
         }
     };
@@ -105,14 +210,33 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     let mut importing: Option<([f64; 18], usize, String)> = None;
     let mut study: Vec<String> = Vec::new();
     let mut pcb: Vec<String> = Vec::new();
+    let mut schematic: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
     let mut keyframes = Vec::new();
+    let mut textures = Vec::new();
     let mut lines = lines.enumerate();
     while let Some((index, line)) = lines.next() {
         // Board lines keep their own spacing: they are a file inside the file.
-        if version >= 17 && importing.is_none() {
+        if version >= 17 {
             if let Some(rest) = line.trim_start().strip_prefix("pcb |") {
+                // LF scenes can contain a board that uses CRLF.
+                let rest = if crlf {
+                    rest.strip_suffix('\r').unwrap_or(rest)
+                } else {
+                    rest
+                };
                 pcb.push(rest.to_string());
+                continue;
+            }
+        }
+        if version >= 20 {
+            if let Some(rest) = line.trim_start().strip_prefix("sch |") {
+                let rest = if crlf {
+                    rest.strip_suffix('\r').unwrap_or(rest)
+                } else {
+                    rest
+                };
+                schematic.push(rest.to_string());
                 continue;
             }
         }
@@ -120,20 +244,27 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if version >= 18 && importing.is_none() {
+        // STEP text lines all start with `|`, so these can't be mistaken for it.
+        if version >= 21 {
+            if let Some(rest) = line.strip_prefix("texture ") {
+                textures.push((index + 2, rest));
+                continue;
+            }
+        }
+        if version >= 18 {
             if let Some(rest) = line.strip_prefix("param ") {
                 params.push(rest.trim().to_string());
                 continue;
             }
         }
         // Motion and fit setup: kept as text for the app to read.
-        if version >= 15 && importing.is_none() {
+        if version >= 15 {
             if let Some(rest) = line.strip_prefix("study ") {
                 study.push(rest.trim().to_string());
                 continue;
             }
         }
-        if version >= 16 && importing.is_none() && nested.is_empty() {
+        if version >= 16 && nested.is_empty() {
             if let Some(rest) = line.strip_prefix("keyframe ") {
                 keyframes.push((index + 2, rest));
                 continue;
@@ -612,10 +743,23 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
     doc.set_study(study);
     let params = params
         .iter()
-        .filter_map(|line| map_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
+        .filter_map(|line| map_param_bodies(line, |p| doc.id_at(p).map(|id| id.number())))
         .collect();
     doc.set_params(params);
     doc.set_pcb(pcb);
+    doc.set_schematic(schematic);
+    for (lineno, line) in textures {
+        let (body, settings) = line
+            .split_once(' ')
+            .ok_or_else(|| format!("line {lineno}: expected texture, body number and settings"))?;
+        let id = body
+            .parse()
+            .ok()
+            .and_then(|n| doc.id_at(n))
+            .ok_or_else(|| format!("line {lineno}: texture for a body that isn't there"))?;
+        let texture = cad_model::Texture::parse(settings).map_err(|e| format!("line {lineno}: {e}"))?;
+        doc.set_texture(id, Some(texture));
+    }
     for (line, record) in keyframes {
         let error = || format!("line {line}: expected keyframe BODY TIME_MS X Y Z RX RY RZ");
         let mut fields = record.split_whitespace();
@@ -659,6 +803,14 @@ pub fn decode_with(text: &str, limits: &Limits) -> Result<Document, String> {
 fn imported_body(v: [f64; 18], line: usize, text: String) -> Result<Body, String> {
     if text.trim().is_empty() {
         return Err(format!("line {line}: import needs | STEP lines after it"));
+    }
+    if v.iter().any(|n| !n.is_finite())
+        || v[3..6].iter().any(|n| *n <= 0.)
+        || (0..3).any(|i| !(v[i] + v[i + 3]).is_finite())
+    {
+        return Err(format!(
+            "line {line}: import needs finite bounds and placement, and a positive size"
+        ));
     }
     let Body::Imported { block, step, .. } =
         Body::imported(text, [v[0], v[1], v[2]], [v[3], v[4], v[5]])
@@ -944,6 +1096,19 @@ fn map_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String
     words.map(|w| w.join(" "))
 }
 
+/// [`map_bodies`] for a `param` line. Text after the first `|` (a template's
+/// title, a slider's label and help) is kept exactly as written: only the
+/// words before it can name bodies.
+fn map_param_bodies(line: &str, map: impl Fn(usize) -> Option<usize>) -> Option<String> {
+    match line.split_once('|') {
+        Some((words, text)) => {
+            let words = map_bodies(words, map)?;
+            Some(if words.is_empty() { format!("|{text}") } else { format!("{words} |{text}") })
+        }
+        None => map_bodies(line, map),
+    }
+}
+
 pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
     doc.check_mesh_budget(0)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -965,7 +1130,11 @@ pub fn encode(doc: &Document, mut out: impl Write) -> io::Result<()> {
             Some("removeface" | "offsetface")
         )
     });
-    let header = if doc.bodies().iter().any(Body::is_mesh) {
+    let header = if doc.has_textures() {
+        V21
+    } else if !doc.schematic().is_empty() {
+        V20
+    } else if doc.bodies().iter().any(Body::is_mesh) {
         V19
     } else if !doc.params().is_empty() || rest.lines().any(|line| line.starts_with("thread ")) {
         V18
@@ -1066,6 +1235,11 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
             )?;
         }
     }
+    for (index, id) in doc.ids().enumerate() {
+        if let Some(texture) = doc.texture(id) {
+            writeln!(out, "texture {index} {}", texture.encode())?;
+        }
+    }
     if outline {
         for (id, members) in doc.sketches() {
             let info = doc.sketch_info(id);
@@ -1085,8 +1259,11 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
     for line in doc.pcb() {
         writeln!(out, "pcb |{line}")?;
     }
+    for line in doc.schematic() {
+        writeln!(out, "sch |{line}")?;
+    }
     for line in doc.params() {
-        let by_position = map_bodies(line, |n| {
+        let by_position = map_param_bodies(line, |n| {
             doc.body_numbered(n).and_then(|id| doc.index_of(id))
         });
         if let Some(line) = by_position {
@@ -1118,9 +1295,11 @@ fn encode_lines(doc: &Document, mut out: impl Write) -> io::Result<()> {
 pub fn write_obj(doc: &Document, kernel: &impl Tessellator, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "# millimetres; Z up")?;
     let mut offset = 1;
-    for (index, body) in doc.bodies().iter().enumerate() {
+    for (index, (id, body)) in doc.ids().zip(doc.bodies()).enumerate() {
         writeln!(out, "o Body_{}", index + 1)?;
-        let mesh = kernel.tessellate(body);
+        let mesh = doc
+            .print_mesh(id, kernel.tessellate(body))
+            .map_err(io::Error::other)?;
         for [x, y, z] in &mesh.vertices {
             writeln!(out, "v {x} {y} {z}")?;
         }
@@ -1134,6 +1313,25 @@ pub fn write_obj(doc: &Document, kernel: &impl Tessellator, mut out: impl Write)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sketch_svg_is_closed_scaled_in_mm_and_escapes_label() {
+        let mut doc = Document::default();
+        let curves = vec![
+            Curve::Line { a: [0.,0.,0.], b: [12.,0.,0.] },
+            Curve::Line { a: [12.,0.,0.], b: [12.,5.,0.] },
+            Curve::Line { a: [12.,5.,0.], b: [0.,5.,0.] },
+            Curve::Line { a: [0.,5.,0.], b: [0.,0.,0.] },
+        ];
+        doc.load_sketch(curves.clone(), None);
+        let svg = write_sketch_svg(&curves, "A <B & C>").unwrap();
+        assert!(svg.contains("width=\"12.000000mm\" height=\"5.000000mm\""));
+        assert!(svg.contains("viewBox=\"0 0 12.000000 5.000000\""));
+        assert!(svg.contains("A &lt;B &amp; C&gt;"));
+        assert_eq!(svg.matches("<path ").count(), 1);
+        assert!(svg.contains(" Z\"/>"));
+        let open = vec![Curve::Line { a: [0.,0.,0.], b: [1.,0.,0.] }];
+        assert!(write_sketch_svg(&open, "Open").unwrap_err().contains("no closed outline"));
+    }
     #[test]
     fn scene_round_trip_and_index_offset() {
         let mut doc = decode(DEMO).unwrap();
@@ -1202,7 +1400,7 @@ mod tests {
                 .unwrap_err()
                 .contains("line 2"));
         }
-        assert!(decode("cadscene 20 mm").is_err());
+        assert!(decode("cadscene 22 mm").is_err());
         let features = format!("{FEATURES}\nbox 0 0 0 1 1 1\nhole 0.5 0.5 1 0 0 -1 0.2");
         assert!(decode(&features).unwrap_err().contains("drawn bodies"));
         assert!(decode(&format!("{FEATURES}\nhole 0 0 0 0 0 1 1")).is_err());
@@ -1307,6 +1505,45 @@ mod tests {
     }
 
     #[test]
+    fn template_and_slider_text_is_kept_exactly() {
+        let lines = vec![
+            "template | Mounting plate | Four holes, fits \\#8 screws  (two spaces)".to_owned(),
+            "value width 80".to_owned(),
+            "ui width 4 20 0.5 cm 8 | Width | How wide | not a new field \\#3".to_owned(),
+            "constraint horizontal 3".to_owned(),
+        ];
+        let mut doc = Document::default();
+        doc.add(Body::new([0.; 3], [5., 5., 5.]).unwrap());
+        doc.set_params(lines.clone());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("param template | Mounting plate | Four holes"), "{text}");
+        let loaded = decode(&text).unwrap();
+        assert_eq!(loaded.params(), lines.as_slice());
+        let mut again = Vec::new();
+        encode(&loaded, &mut again).unwrap();
+        assert_eq!(String::from_utf8(again).unwrap(), text);
+    }
+
+    #[test]
+    fn a_scene_without_template_lines_saves_byte_for_byte() {
+        for stored in [
+            include_str!("../../../examples/bracket.cadscene"),
+            include_str!("../../../examples/mounting-block.cadscene"),
+            include_str!("../../../examples/switch-enclosure.cadscene"),
+        ] {
+            let doc = decode(stored).unwrap();
+            let mut first = Vec::new();
+            encode(&doc, &mut first).unwrap();
+            let mut second = Vec::new();
+            encode(&decode(std::str::from_utf8(&first).unwrap()).unwrap(), &mut second).unwrap();
+            assert_eq!(first, second);
+            assert_eq!(decode(std::str::from_utf8(&first).unwrap()).unwrap().params(), doc.params());
+        }
+    }
+
+    #[test]
     fn animation_round_trip_preserves_keys_and_study() {
         let text = "cadscene 16 mm\nbox 1 2 3 10 10 10\nstudy slider 0 1 0 0 0 7.5\nkeyframe 0 2000 1 2 3 0 0 90\nkeyframe 0 0 0 0 0 0 0 0\n";
         let doc = decode(text).unwrap();
@@ -1328,7 +1565,7 @@ mod tests {
         let mut doc = decode("cadscene 15 mm\nbox 0 0 0 10 10 10\n").unwrap();
         let board = vec![
             "(kicad_pcb".to_string(),
-            "\t(net 1 \"GND\")  ".to_string(),
+            "\t(net 1 \"GND\")  \r".to_string(),
             ")".to_string(),
         ];
         doc.set_pcb(board.clone());
@@ -1336,11 +1573,79 @@ mod tests {
         encode(&doc, &mut text).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.starts_with("cadscene 17 mm\n"), "{text}");
-        assert!(text.contains("\npcb |\t(net 1 \"GND\")  \n"), "{text}");
+        assert!(text.contains("\npcb |\t(net 1 \"GND\")  \r\n"), "{text}");
         let back = decode(&text).unwrap();
-        // Tabs and trailing spaces survive: the board is kept verbatim.
+        // Tabs, trailing spaces and CRLF survive inside an LF scene.
         assert_eq!(back.pcb(), board);
         assert_eq!(back.bodies().len(), 1);
+    }
+
+    #[test]
+    fn textures_ride_along_in_version_21() {
+        let mut doc = decode("cadscene\n").unwrap_or_default();
+        doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
+        doc.add(Body::new([20., 0., 0.], [10.; 3]).unwrap());
+        let id = doc.id_at(1).unwrap();
+        let texture = cad_model::Texture::preset(cad_model::texture::Pattern::Knurl);
+        doc.change_texture(id, Some(texture.clone()));
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with(V21), "{text}");
+        let back = decode(&text).unwrap();
+        assert_eq!(back.texture(back.id_at(1).unwrap()), Some(&texture));
+        assert_eq!(back.texture(back.id_at(0).unwrap()), None);
+        assert!(doc.undo());
+        assert_eq!(doc.texture(id), None);
+        assert!(doc.redo());
+        assert_eq!(doc.texture(id), Some(&texture));
+        assert!(decode("cadscene 21 mm\nbox 0 0 0 1 1 1\ntexture 4 fuzzy\n").is_err());
+    }
+
+    #[test]
+    fn an_imported_solid_keeps_its_texture_and_parameters() {
+        let step = std::sync::Arc::new("ISO-10303-21;\nEND-ISO-10303-21;\n".to_string());
+        let body = Body::imported((*step).clone(), [0.; 3], [5.; 3]);
+        let mut doc = Document::from_bodies(vec![body]);
+        let id = doc.id_at(0).unwrap();
+        doc.set_texture(id, Some(cad_model::Texture::default()));
+        doc.set_params(vec!["wall 2".into()]);
+        doc.set_pcb(vec!["(kicad_pcb)".into()]);
+        doc.set_schematic(vec!["cassch 1".into()]);
+        let mut bytes = Vec::new();
+        encode(&doc, &mut bytes).unwrap();
+        let back = decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(back.params(), ["wall 2".to_string()]);
+        assert_eq!(back.pcb(), doc.pcb());
+        assert_eq!(back.schematic(), doc.schematic());
+        assert!(back.texture(back.id_at(0).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_schematic_rides_along_in_version_20() {
+        let mut doc = decode("cadscene 17 mm\nbox 0 0 0 10 10 10\n").unwrap();
+        doc.set_pcb(vec!["(kicad_pcb".to_string(), ")".to_string()]);
+        let schematic = vec![
+            "cassch 1".to_string(),
+            "symbol R_0805 R1 0 0  10k ".to_string(),
+            "wire 0 0 10 0".to_string(),
+        ];
+        doc.set_schematic(schematic.clone());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with("cadscene 20 mm\n"), "{text}");
+        assert!(text.contains("\nsch |symbol R_0805 R1 0 0  10k \n"), "{text}");
+        let back = decode(&text).unwrap();
+        // Spacing survives, and the board and body are still there.
+        assert_eq!(back.schematic(), schematic);
+        assert_eq!(back.pcb(), doc.pcb());
+        assert_eq!(back.bodies().len(), 1);
+        // Without a schematic the scene keeps its older header.
+        doc.set_schematic(Vec::new());
+        let mut text = Vec::new();
+        encode(&doc, &mut text).unwrap();
+        assert!(String::from_utf8(text).unwrap().starts_with("cadscene 17 mm\n"));
     }
 
     #[test]
@@ -1487,6 +1792,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn imported_scene_rejects_invalid_bounds_and_non_finite_placement() {
+        assert!(decode("cadscene 9 mm\nimport 0 0").is_err());
+        assert!(decode("cadscene 9 mm\nimport garbage").is_err());
+        for (bounds, shift) in [
+            ("NaN 0 0 1 1 1", "0"),
+            ("0 0 0 inf 1 1", "0"),
+            ("0 0 0 0 1 1", "0"),
+            ("0 0 0 -1 1 1", "0"),
+            ("1e308 0 0 1e308 1 1", "0"),
+            ("0 0 0 1 1 1", "inf"),
+        ] {
+            let scene = format!(
+                "cadscene 9 mm\nimport {bounds} 1 0 0 0 1 0 0 0 1 {shift} 0 0\n| STEP\n"
+            );
+            assert!(decode(&scene).unwrap_err().starts_with("line 2:"));
+        }
+    }
+
     /// Files with sketches are written as version 8; reading one back gives the same
     /// bodies and curves.
     fn assert_reopens(doc: &Document, bytes: &[u8]) {
@@ -1575,5 +1899,70 @@ mod tests {
         let mut bytes = Vec::new();
         encode(&doc, &mut bytes).unwrap();
         assert_eq!(std::str::from_utf8(&bytes).unwrap(), text);
+    }
+
+    fn example_scenes(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                example_scenes(&path, found);
+            } else if path.extension().is_some_and(|e| e == "cadscene") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn every_scene_version_shipped_in_examples_still_opens_and_round_trips() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        example_scenes(&root.join("examples"), &mut files);
+        example_scenes(&root.join("render-fixtures"), &mut files);
+        let mut versions = std::collections::BTreeSet::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            let version: u32 = text.lines().next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+            versions.insert(version);
+            let doc = decode(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let mut bytes = Vec::new();
+            encode(&doc, &mut bytes).unwrap();
+            let again = decode(std::str::from_utf8(&bytes).unwrap())
+                .unwrap_or_else(|e| panic!("{} re-read: {e}", path.display()));
+            assert_eq!(doc.bodies(), again.bodies(), "{}", path.display());
+        }
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18] {
+            assert!(versions.contains(&old), "no example scene of version {old}: {versions:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_or_damaged_scenes_never_panic() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        example_scenes(&root.join("examples"), &mut files);
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Cut at every line, and in the middle of the last line kept.
+            let mut end = 0;
+            for line in text.split_inclusive('\n') {
+                end += line.len();
+                let _ = decode(&text[..end]);
+                let mid = (0..=end - line.len() / 2).rev().find(|&i| text.is_char_boundary(i)).unwrap();
+                let _ = decode(&text[..mid]);
+            }
+            // A damaged number on every line.
+            for (n, line) in text.lines().enumerate().skip(1) {
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                lines[n] = format!("{} nan -", line);
+                let _ = decode(&lines.join("\n"));
+            }
+        }
+        for bad in ["", "\n", "cadscene", "cadscene x mm", "cadscene 99 mm\nbox 1 2 3 4 5 6\n", "cadscene 1 mm\nbox a b c d e f\n"] {
+            let _ = decode(bad);
+        }
+        assert!(decode("").is_err());
+        assert!(decode("cadscene x mm").is_err());
+        assert!(decode("cadscene 99 mm\n").is_err());
+        assert!(decode("cadscene 1 mm\nbox a b c d e f\n").is_err());
     }
 }

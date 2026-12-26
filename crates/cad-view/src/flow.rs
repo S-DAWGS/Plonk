@@ -5,7 +5,8 @@ use crate::{
     simulation::input,
 };
 use cad_model::{Body, BodyId, Document, Point};
-use cad_occt::OcctKernel;
+use cad_sim::external::fan_sweep_l_min;
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 use glam::DVec3;
 
@@ -127,15 +128,34 @@ pub struct Preview {
     visible: bool,
     message: Option<&'static str>,
     trajectories: Option<Trajectories>,
+    clearance: Option<(Inlet, Option<f64>)>,
 }
 
 impl Preview {
-    pub fn show(&mut self, ui: &mut egui::Ui, doc: &Document, selected: Option<BodyId>) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        selected: Option<BodyId>,
+        kernel: &dyn cad_plop::Plop,
+    ) {
         let inlet = self
             .inlet
             .get_or_insert_with(|| default_inlet(doc, selected));
-        ui.heading("Inlet conditions");
+        crate::units::section_header(ui, "Inlet conditions");
         ui.weak("See where incoming air or water first contacts your part.");
+        ui.weak("Quick fan check (air): compare a gentle and a stronger setting.");
+        ui.horizontal(|ui| {
+            if ui.button("Gentle · 1.5 m/s").clicked() {
+                inlet.speed = 1.5;
+            }
+            if ui.button("Strong · 3 m/s").clicked() {
+                inlet.speed = 3.;
+            }
+        });
+        if let Ok([gentle, strong]) = fan_sweep_l_min(inlet.diameter, [1.5, 3.]) {
+            ui.label(format!("Estimated inlet airflow: {gentle:.1} vs {strong:.1} L/min"));
+        }
         ui.add_space(6.);
         egui::ComboBox::from_id_source("inlet-fluid")
             .selected_text(match self.fluid {
@@ -221,7 +241,80 @@ impl Preview {
                 "Direction [{:+.2}, {:+.2}, {:+.2}] · Animation slowed",
                 direction.x, direction.y, direction.z
             ));
+            let distance = match self.clearance {
+                Some((cached, distance)) if cached == *inlet => distance,
+                _ => {
+                    let distance = centreline_hit(doc, kernel, *inlet);
+                    self.clearance = Some((*inlet, distance));
+                    distance
+                }
+            };
+            if let Some(distance) = distance.filter(|distance| *distance <= inlet.length) {
+                if nearby_obstruction(distance, inlet.diameter) {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        format!("Nearby obstruction: {} ahead", crate::units::mm(distance)),
+                    );
+                } else {
+                    ui.weak(format!("Clear for at least {}", crate::units::mm(inlet.length.min(distance))));
+                }
+            } else {
+                ui.weak(format!("Clear for at least {}", crate::units::mm(inlet.length)));
+            }
         }
+    }
+
+    /// The traced paths as a saveable sheet: the inlet, then one row per lane.
+    pub(crate) fn sheet(&self, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, Sheet};
+        let paths = self.trajectories.as_ref()?;
+        let inlet = self.inlet.as_ref()?;
+        let blocked = paths.lanes.iter().filter(|(_, stop)| *stop < inlet.length - 1e-6).count();
+        let shortest = paths.lanes.iter().map(|(_, stop)| *stop).fold(f64::INFINITY, f64::min);
+        let rows = paths
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(i, (start, stop))| {
+                vec![
+                    (i + 1).to_string(),
+                    num(start.x, 2),
+                    num(start.y, 2),
+                    num(start.z, 2),
+                    num(*stop, 2),
+                    if *stop < inlet.length - 1e-6 { "hits the part" } else { "clear" }.into(),
+                ]
+            })
+            .collect();
+        Some(
+            Sheet::new("Inlet")
+                .input_text("Fluid", match self.fluid {
+                    Fluid::Air => "Air",
+                    Fluid::Water => "Water",
+                })
+                .input("Inlet X", inlet.source[0], 2, "mm")
+                .input("Inlet Y", inlet.source[1], 2, "mm")
+                .input("Inlet Z", inlet.source[2], 2, "mm")
+                .input("Yaw", inlet.yaw_deg, 1, "°")
+                .input("Pitch", inlet.pitch_deg, 1, "°")
+                .input("Speed", inlet.speed, 2, "m/s")
+                .input("Inlet diameter", inlet.diameter, 2, "mm")
+                .input("Path length", inlet.length, 1, "mm")
+                .result("Paths traced", paths.lanes.len() as f64, 0, "")
+                .result("Paths that hit the part", blocked as f64, 0, "")
+                .result("Shortest clear distance", shortest, 2, "mm")
+                .verdict(verdict)
+                .points("Incoming paths", &["Path", "Start X (mm)", "Start Y (mm)", "Start Z (mm)", "Travels (mm)", "Result"], rows),
+        )
+    }
+
+    /// One plain line once the incoming paths have been traced.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        let paths = self.trajectories.as_ref()?;
+        Some(crate::sim_hub::Verdict::new(
+            crate::sim_hub::Level::Ok,
+            format!("OK: traced {} incoming paths", paths.lanes.len()),
+        ))
     }
 
     pub fn is_picking(&self) -> bool {
@@ -296,7 +389,7 @@ impl Preview {
     pub fn lines(
         &mut self,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         view: View,
         time: f64,
     ) -> Vec<Line> {
@@ -313,6 +406,7 @@ impl Preview {
         if !self.trajectories.as_ref().is_some_and(|cache| {
             cache.inlet == geometry && bodies().eq(cache.scene.iter().map(|(id, body)| (*id, body)))
         }) {
+            self.clearance = None;
             let mut lanes: Vec<_> = geometry
                 .lanes()
                 .into_iter()
@@ -321,11 +415,9 @@ impl Preview {
             let direction = inlet.direction();
             let scene: Vec<_> = bodies().map(|(id, body)| (id, body.clone())).collect();
             for (_, body) in &scene {
-                let evaluated = kernel.evaluate(body);
-                let Ok(solid) = evaluated.as_ref() else {
+                let Ok(mesh) = kernel.mesh(body) else {
                     continue;
                 };
-                let mesh = &solid.mesh.mesh;
                 for indices in &mesh.triangles {
                     let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
                     for (start, stop) in &mut lanes {
@@ -392,6 +484,31 @@ impl Preview {
     }
 }
 
+fn nearby_obstruction(distance: f64, diameter: f64) -> bool {
+    distance.is_finite() && diameter.is_finite() && distance >= 0. && diameter > 0. && distance <= diameter
+}
+
+fn centreline_hit(doc: &Document, kernel: &dyn cad_plop::Plop, inlet: Inlet) -> Option<f64> {
+    let origin = DVec3::from_array(inlet.source);
+    let direction = inlet.direction();
+    let mut nearest: Option<f64> = None;
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        if !doc.is_body_shown(id) {
+            continue;
+        }
+        let Ok(mesh) = kernel.mesh(body) else { continue };
+        for indices in &mesh.triangles {
+            let triangle = indices.map(|i| DVec3::from_array(mesh.vertices[i]));
+            if let Some(distance) = ray_hit(origin, direction, triangle) {
+                if distance <= inlet.length && nearest.is_none_or(|current| distance < current) {
+                    nearest = Some(distance);
+                }
+            }
+        }
+    }
+    nearest
+}
+
 fn default_inlet(doc: &Document, selected: Option<BodyId>) -> Inlet {
     let (low, high) = selected
         .and_then(|id| doc.index_of(id))
@@ -442,7 +559,7 @@ mod tests {
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [10.; 3]).unwrap());
         doc.add(Body::new([0., -3., 0.], [10., 2., 10.]).unwrap());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut inlet = default_inlet(&doc, None);
         inlet.source = [5., -10., 5.];
         let mut preview = Preview {
@@ -459,5 +576,41 @@ mod tests {
         doc.delete(doc.id_at(1).unwrap());
         preview.lines(&doc, &kernel, view, 2.);
         assert!((preview.trajectories.as_ref().unwrap().lanes[0].1 - 10.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inlet_clearance_flags_nearby_wall_and_leaves_open_path_clear() {
+        let kernel = crate::test_engine::kernel();
+        let mut inlet = Inlet {
+            source: [5., 0., 5.],
+            yaw_deg: 90.,
+            pitch_deg: 0.,
+            speed: 1.,
+            diameter: 4.,
+            length: 30.,
+        };
+        let mut wall = Document::default();
+        wall.add(Body::new([0., 2., 0.], [10., 3., 10.]).unwrap());
+        let distance = centreline_hit(&wall, &kernel, inlet).unwrap();
+        assert!((distance - 2.).abs() < 1e-6);
+        assert!(nearby_obstruction(distance, inlet.diameter));
+
+        inlet.source = [5., -20., 5.];
+        let mut open = Document::default();
+        open.add(Body::new([0., 0., 0.], [10., 10., 10.]).unwrap());
+        let distance = centreline_hit(&open, &kernel, inlet).unwrap();
+        assert!(!nearby_obstruction(distance, inlet.diameter));
+
+        let empty = Document::default();
+        assert_eq!(centreline_hit(&empty, &kernel, inlet), None);
+    }
+
+    #[test]
+    fn clearance_threshold_rejects_invalid_values_and_includes_boundary() {
+        assert!(nearby_obstruction(4., 4.));
+        assert!(!nearby_obstruction(4.01, 4.));
+        assert!(!nearby_obstruction(-1., 4.));
+        assert!(!nearby_obstruction(f64::NAN, 4.));
+        assert!(!nearby_obstruction(1., 0.));
     }
 }

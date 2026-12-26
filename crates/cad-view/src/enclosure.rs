@@ -1,15 +1,19 @@
-//! Enclosure tools panel: screw bosses, lid holes, a lid lip, vents and cable
-//! cut-outs, added to the selected body in one click (and one undo step each).
+//! Enclosure tools panel: screw bosses, lid holes, a lid lip, vents, mounting
+//! slots and cable cut-outs. Each click makes one undoable edit.
 //!
 //! The geometry lives in `cad_fit::enclosure`; this module picks the face, fills
 //! in sensible sizes and applies the result.
 #[path = "box_links.rs"]
 mod box_links;
+mod nut_pocket;
 
-use cad_fit::enclosure::{self, Boss, Cutout, FacePlane, Fastening, Screw};
+use cad_fit::enclosure::{
+    self, Boss, Cutout, FacePlane, Fastening, Port, Screw, SlotDirection, SnapFit, PLA_STRAIN_LIMIT_PCT,
+};
 use cad_fit::Allowance;
 use cad_model::{Body, BodyId, Document, FaceId, Feature, Tessellator};
 use cad_occt::OcctKernel;
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 use glam::DVec3;
 
@@ -40,15 +44,25 @@ pub struct EnclosurePanel {
     vent_count: usize,
     vent_width: f64,
     vent_length: f64,
+    slot_width: f64,
+    slot_length: f64,
+    slot_offset: [f64; 2],
+    slot_direction: SlotDirection,
+    snap: SnapFit,
     opening: Opening,
+    port: Port,
+    port_clearance: f64,
+    port_rotated: bool,
     round: f64,
     rectangle: [f64; 2],
+    connector: String,
     /// Where the opening sits, from the face's middle (mm along its u and v).
     offset: [f64; 2],
     /// How deep cuts go; `None` means the wall's thickness.
     depth: Option<f64>,
     message: Option<Result<String, String>>,
     board_links: box_links::Panel,
+    nut_pocket: nut_pocket::Panel,
 }
 
 impl Default for EnclosurePanel {
@@ -65,14 +79,52 @@ impl Default for EnclosurePanel {
             vent_count: 5,
             vent_width: 2.,
             vent_length: 12.,
+            slot_width: 4.,
+            slot_length: 12.,
+            slot_offset: [0., 0.],
+            slot_direction: SlotDirection::Horizontal,
+            snap: SnapFit::default(),
             opening: Opening::UsbC,
+            port: Port::UsbC,
+            port_clearance: 0.3,
+            port_rotated: false,
             round: 6.,
             rectangle: [10., 5.],
+            connector: "JST_PH_2".into(),
             offset: [0., 0.],
             depth: None,
             message: None,
             board_links: box_links::Panel::default(),
+            nut_pocket: nut_pocket::Panel::default(),
         }
+    }
+}
+
+/// Smallest per-side margin between centred rectangular sizes. Negative means
+/// the footprint is too large on at least one axis.
+fn opening_clearance(footprint: [f64; 2], opening: [f64; 2]) -> Option<f64> {
+    if footprint.iter().chain(opening.iter()).any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    Some(((opening[0] - footprint[0]) / 2.).min((opening[1] - footprint[1]) / 2.))
+}
+
+#[cfg(test)]
+mod connector_fit_tests {
+    use super::opening_clearance;
+
+    #[test]
+    fn connector_fit_reports_exact_fit_clearance_and_interference() {
+        assert_eq!(opening_clearance([7., 5.], [7., 5.]), Some(0.));
+        assert_eq!(opening_clearance([7., 5.], [9., 7.]), Some(1.));
+        assert_eq!(opening_clearance([7., 5.], [9., 4.]), Some(-0.5));
+    }
+
+    #[test]
+    fn connector_fit_rejects_invalid_dimensions() {
+        assert_eq!(opening_clearance([0., 5.], [9., 7.]), None);
+        assert_eq!(opening_clearance([7., 5.], [f64::NAN, 7.]), None);
+        assert_eq!(opening_clearance([7., 5.], [f64::INFINITY, 7.]), None);
     }
 }
 
@@ -97,7 +149,7 @@ impl EnclosurePanel {
         allowance: Allowance,
         material: &str,
     ) {
-        ui.heading("Enclosure tools");
+        crate::units::section_header(ui, "Enclosure Tools");
         let target = selected_face.and_then(|(body, face)| target(doc, kernel, body, face));
         let name = |id: BodyId| doc.body_info(id).name;
         match &target {
@@ -116,7 +168,7 @@ impl EnclosurePanel {
         }
         // Changes are collected while the panel is drawn and applied at the end.
         let mut apply: Option<(BodyId, Result<Vec<Feature>, String>, String)> = None;
-        let mut lid_holes: Option<(BodyId, Result<Vec<Feature>, String>)> = None;
+        let mut add_bosses = None;
 
         egui::CollapsingHeader::new("Screw bosses")
             .default_open(true)
@@ -190,56 +242,38 @@ impl EnclosurePanel {
                             Where::Corners => t.face.corners(inset),
                             Where::Centre => vec![[0., 0.]],
                         };
-                        let count = spots.len();
-                        apply = Some((
-                            t.body,
-                            enclosure::bosses(&t.face, &spots, &boss, allowance),
-                            format!(
-                                "Added {count} {} boss{}",
-                                self.screw.label(),
-                                if count == 1 { "" } else { "es" }
-                            ),
-                        ));
-                        // Lid holes right above each post.
-                        if let Some(lid) = self.lid.filter(|id| doc.index_of(*id).is_some()) {
-                            let n = DVec3::from_array(t.face.normal);
-                            let tops: Vec<_> = spots
-                                .iter()
-                                .map(|s| (DVec3::from_array(t.face.at(*s)) + n * height).to_array())
-                                .collect();
-                            let holes =
-                                enclosure::lid_holes(&tops, t.face.normal, self.screw, allowance);
-                            lid_holes = Some((lid, holes));
-                        }
+                        add_bosses = Some((t, spots, boss));
                     }
                 }
             });
 
-        egui::CollapsingHeader::new("Lid lip").show(ui, |ui| {
-            ui.label(RichText::new(format!(
-                "A rim under the lid that drops inside the box, {:.2} mm from the walls ({material}).",
-                enclosure::lip_gap(allowance)
-            )).weak());
-            ui.horizontal(|ui| {
-                ui.label("Width");
-                ui.add(egui::DragValue::new(&mut self.lip_width).speed(0.05).suffix(" mm").clamp_range(0.6..=5.0));
-                ui.label("Depth");
-                ui.add(egui::DragValue::new(&mut self.lip_depth).speed(0.05).suffix(" mm").clamp_range(0.5..=10.0));
-            });
-            let lid = self.lid;
-            let base = target.as_ref().map(|t| t.body);
-            match (base, lid) {
-                (Some(base), Some(lid)) if base != lid => {
-                    if ui.button(format!("Add lip to {}", name(lid))).clicked() {
-                        let bodies = (body(doc, base), body(doc, lid));
-                        let feature = enclosure::lip(&bodies.0, &bodies.1, self.lip_width, self.lip_depth, allowance);
-                        apply = Some((lid, feature.map(|f| vec![f]), "Added a lid lip".into()));
+        crate::calm::advanced(ui, "enc-lip", |ui| {
+            egui::CollapsingHeader::new("Lid lip").show(ui, |ui| {
+                ui.label(RichText::new(format!(
+                    "A rim under the lid that drops inside the box, {:.2} mm from the walls ({material}).",
+                    enclosure::lip_gap(allowance)
+                )).weak());
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(egui::DragValue::new(&mut self.lip_width).speed(0.05).suffix(" mm").clamp_range(0.6..=5.0));
+                    ui.label("Depth");
+                    ui.add(egui::DragValue::new(&mut self.lip_depth).speed(0.05).suffix(" mm").clamp_range(0.5..=10.0));
+                });
+                let lid = self.lid;
+                let base = target.as_ref().map(|t| t.body);
+                match (base, lid) {
+                    (Some(base), Some(lid)) if base != lid => {
+                        if ui.button(format!("Add lip to {}", name(lid))).clicked() {
+                            let bodies = (body(doc, base), body(doc, lid));
+                            let feature = enclosure::lip(&bodies.0, &bodies.1, self.lip_width, self.lip_depth, allowance);
+                            apply = Some((lid, feature.map(|f| vec![f]), "Added a lid lip".into()));
+                        }
+                    }
+                    _ => {
+                        ui.label(RichText::new("Pick a face on the box, and choose the lid under Drill lid.").weak());
                     }
                 }
-                _ => {
-                    ui.label(RichText::new("Pick a face on the box, and choose the lid under Drill lid.").weak());
-                }
-            }
+            });
         });
 
         let wall = target.as_ref().map_or(2., |t| t.wall);
@@ -277,6 +311,98 @@ impl EnclosurePanel {
                     apply = Some((t.body, cut, format!("Cut {} vent slots", self.vent_count)));
                 }
             }
+        });
+
+        crate::calm::advanced(ui, "enc-slot", |ui| {
+            egui::CollapsingHeader::new("Mounting slot").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_width)
+                            .speed(0.05)
+                            .suffix(" mm")
+                            .clamp_range(0.5..=200.0),
+                    );
+                    ui.label("Overall length");
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_length)
+                            .speed(0.1)
+                            .suffix(" mm")
+                            .clamp_range(0.5..=200.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.slot_direction,
+                        SlotDirection::Horizontal,
+                        "Horizontal",
+                    );
+                    ui.selectable_value(
+                        &mut self.slot_direction,
+                        SlotDirection::Vertical,
+                        "Vertical",
+                    );
+                });
+                ui.label("Offset from face centre");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_offset[0])
+                            .speed(0.1)
+                            .prefix("Horizontal ")
+                            .suffix(" mm"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.slot_offset[1])
+                            .speed(0.1)
+                            .prefix("Vertical ")
+                            .suffix(" mm"),
+                    );
+                });
+                if let Some(t) = target.as_ref() {
+                    if ui.button("Cut mounting slot").clicked() {
+                        let cut = enclosure::mounting_slot(
+                            &t.face,
+                            self.slot_offset,
+                            self.slot_width,
+                            self.slot_length,
+                            self.slot_direction,
+                            depth,
+                        );
+                        apply = Some((t.body, cut.map(|f| vec![f]), "Cut a mounting slot".into()));
+                    }
+                }
+            });
+        });
+        crate::calm::advanced(ui, "enc-snap", |ui| {
+            egui::CollapsingHeader::new("Snap-fit clip").show(ui, |ui| {
+                ui.label(RichText::new("A cantilever hook standing off the picked wall, to catch a lid.").weak());
+                ui.horizontal(|ui| {
+                    for (label, value, low) in [
+                        ("Length", &mut self.snap.length, 3.0),
+                        ("Thick", &mut self.snap.thickness, 0.4),
+                        ("Width", &mut self.snap.width, 1.0),
+                        ("Hook", &mut self.snap.hook, 0.2),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(value).speed(0.05).suffix(" mm").clamp_range(low..=50.0));
+                    }
+                });
+                let strain = self.snap.strain_percent();
+                let text = format!("Bending strain at full deflection: {strain:.1}% (ε = 1.5·t·h / L²)");
+                if self.snap.too_strained() {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 191, 0),
+                        format!("{text}. Above {PLA_STRAIN_LIMIT_PCT:.0}% PLA may crack: make it longer or thinner, or the hook smaller."),
+                    );
+                } else {
+                    ui.label(RichText::new(text).weak());
+                }
+                if let Some(t) = target.as_ref() {
+                    if ui.button("Add clip").clicked() {
+                        apply = Some((t.body, enclosure::snap_fit(&t.face, self.offset, &self.snap), "Added a snap-fit clip".into()));
+                    }
+                }
+            });
         });
 
         egui::CollapsingHeader::new("Cable openings").show(ui, |ui| {
@@ -352,6 +478,75 @@ impl EnclosurePanel {
             }
         });
 
+        egui::CollapsingHeader::new("Connector fit").show(ui, |ui| {
+            ui.label(RichText::new("Compare a library connector's board courtyard with the rectangular opening.").weak());
+            egui::ComboBox::from_id_source("enclosure_connector")
+                .selected_text(cad_pcb::library::PARTS.iter().find(|p| p.id == self.connector).map_or("Choose connector", |p| p.title))
+                .show_ui(ui, |ui| {
+                    for part in cad_pcb::library::PARTS.iter().filter(|p| p.category == cad_pcb::library::Category::Connectors) {
+                        ui.selectable_value(&mut self.connector, part.id.to_string(), part.title);
+                    }
+                });
+            if let Some(fp) = cad_pcb::library::part(&self.connector, "J1", [0., 0.], 0.) {
+                if let Some((lo, hi)) = fp.bounds() {
+                    let footprint = [hi[0] - lo[0], hi[1] - lo[1]];
+                    if let Some(clearance) = opening_clearance(footprint, self.rectangle) {
+                        if clearance >= 0. {
+                            ui.label(format!("Footprint {:.2} × {:.2} mm · opening {:.2} × {:.2} mm · {:.2} mm clearance per side", footprint[0], footprint[1], self.rectangle[0], self.rectangle[1], clearance));
+                        } else {
+                            ui.colored_label(Color32::LIGHT_RED, format!("Interference: footprint {:.2} × {:.2} mm exceeds opening {:.2} × {:.2} mm by up to {:.2} mm per side", footprint[0], footprint[1], self.rectangle[0], self.rectangle[1], -clearance));
+                        }
+                    } else {
+                        ui.colored_label(Color32::LIGHT_RED, "Enter positive dimensions for both sizes.");
+                    }
+                } else {
+                    ui.label("This connector has no footprint bounds.");
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("Port cutout").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for port in Port::ALL {
+                    ui.selectable_value(&mut self.port, port, port.label());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Clearance");
+                ui.add(
+                    egui::DragValue::new(&mut self.port_clearance)
+                        .speed(0.02)
+                        .suffix(" mm")
+                        .clamp_range(0.0..=2.0),
+                );
+                ui.checkbox(&mut self.port_rotated, "Rotate 90°");
+            });
+            let (w, h, _) = enclosure::port_outline(self.port, self.port_clearance, self.port_rotated);
+            ui.label(RichText::new(format!("Opening {w:.2} × {h:.2} mm, at the offset below.")).weak());
+            ui.horizontal(|ui| {
+                ui.label("Offset");
+                ui.add(egui::DragValue::new(&mut self.offset[0]).speed(0.1).suffix(" mm"));
+                ui.add(egui::DragValue::new(&mut self.offset[1]).speed(0.1).suffix(" mm"));
+            });
+            if let Some(t) = target.as_ref() {
+                if ui.button("Cut port").clicked() {
+                    let cut = enclosure::port_cutout(
+                        &t.face,
+                        self.offset,
+                        self.port,
+                        self.port_clearance,
+                        self.port_rotated,
+                        depth,
+                    );
+                    apply = Some((
+                        t.body,
+                        cut.map(|f| vec![f]),
+                        format!("Cut a {} port", self.port.label()),
+                    ));
+                }
+            }
+        });
+
         let mut cut_depth = depth;
         ui.horizontal(|ui| {
             ui.label("Cut depth");
@@ -376,12 +571,12 @@ impl EnclosurePanel {
             }
         });
 
-        if let Some((id, features, done)) = apply {
-            let mut result = apply_features(doc, kernel, id, features, &done);
-            if let (Ok(_), Some((lid, holes))) = (&result, lid_holes) {
-                result = apply_features(doc, kernel, lid, holes, "the lid holes")
-                    .map(|_| format!("{done}, and drilled the lid to match"));
-            }
+        if let Some((t, spots, boss)) = add_bosses {
+            self.message = Some(apply_bosses(doc, kernel, t, &spots, &boss, allowance, self.lid));
+        } else if let Some((id, features, done)) = apply {
+            self.message = Some(apply_features(doc, kernel, id, features, &done));
+        }
+        if let Some(result) = self.nut_pocket.ui(ui, doc, target.as_ref(), kernel, allowance) {
             self.message = Some(result);
         }
         if let Some(result) = self.board_links.ui(
@@ -415,25 +610,73 @@ fn body(doc: &Document, id: BodyId) -> Body {
     doc.bodies()[doc.index_of(id).expect("live body")].clone()
 }
 
+fn apply_bosses(
+    doc: &mut Document,
+    kernel: &OcctKernel,
+    target: &Target,
+    spots: &[[f64; 2]],
+    boss: &Boss,
+    allowance: Allowance,
+    lid: Option<BodyId>,
+) -> Result<String, String> {
+    if lid == Some(target.body) {
+        return Err("Choose a different body for the lid".into());
+    }
+    let features = enclosure::bosses(&target.face, spots, boss, allowance)?;
+    let base = build_with_features(doc, kernel, target.body, features, "the bosses")?;
+    let mut changes = vec![(target.body, base)];
+    let mut done = format!(
+        "Added {} {} boss{}",
+        spots.len(),
+        boss.screw.label(),
+        if spots.len() == 1 { "" } else { "es" }
+    );
+    if let Some(lid) = lid {
+        let n = DVec3::from_array(target.face.normal);
+        let tops: Vec<_> = spots
+            .iter()
+            .map(|s| (DVec3::from_array(target.face.at(*s)) + n * boss.height).to_array())
+            .collect();
+        let holes = enclosure::lid_holes(&tops, target.face.normal, boss.screw, allowance)?;
+        let drilled = build_with_features(doc, kernel, lid, holes, "the lid holes")?;
+        changes.push((lid, drilled));
+        done.push_str(", and drilled the lid to match");
+    }
+    doc.modify_all(changes).map_err(str::to_owned)?;
+    Ok(done)
+}
+
 /// Add `features` to body `id` as one undo step, if the kernel can build it.
 fn apply_features(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     id: BodyId,
     features: Result<Vec<Feature>, String>,
     what: &str,
 ) -> Result<String, String> {
-    let mut changed = body(doc, id);
-    for feature in features? {
+    let changed = build_with_features(doc, kernel, id, features?, what)?;
+    doc.modify(id, changed).map_err(str::to_owned)?;
+    Ok(what.to_string())
+}
+
+fn build_with_features(
+    doc: &Document,
+    kernel: &dyn Plop,
+    id: BodyId,
+    features: Vec<Feature>,
+    what: &str,
+) -> Result<Body, String> {
+    let index = doc
+        .index_of(id)
+        .ok_or_else(|| format!("Couldn't add {what}: the body no longer exists"))?;
+    let mut changed = doc.bodies()[index].clone();
+    for feature in features {
         changed = changed.with_feature(feature).map_err(str::to_owned)?;
     }
     kernel
-        .evaluate(&changed)
-        .as_ref()
-        .as_ref()
+        .check(&changed)
         .map_err(|e| format!("Couldn't add {what}: {e}"))?;
-    doc.modify(id, changed).map_err(str::to_owned)?;
-    Ok(what.to_string())
+    Ok(changed)
 }
 
 /// The selected face as a [`Target`], if it's flat.
@@ -472,7 +715,7 @@ mod tests {
     use super::*;
 
     /// The demo base's inside floor, found the way a click would find it.
-    fn floor(doc: &Document, kernel: &OcctKernel) -> (BodyId, FaceId) {
+    fn floor(doc: &Document, kernel: &crate::test_engine::TestKernel) -> (BodyId, FaceId) {
         let base = doc.id_at(0).unwrap();
         let evaluated = kernel.evaluate(&doc.bodies()[0]);
         let solid = evaluated.as_ref().as_ref().unwrap();
@@ -489,9 +732,17 @@ mod tests {
         (base, FaceId(face))
     }
 
+    fn screw_boss(height: f64) -> Boss {
+        Boss {
+            screw: Screw::M3,
+            fastening: Fastening::SelfTap,
+            height,
+        }
+    }
+
     #[test]
-    fn bosses_and_lid_holes_go_in_as_undoable_steps() {
-        let kernel = OcctKernel::default();
+    fn bosses_and_lid_holes_undo_together() {
+        let kernel = crate::test_engine::kernel();
         let (mut doc, _) = cad_fit::demo::switch_enclosure();
         let (base, face) = floor(&doc, &kernel);
         let t = target(&doc, &kernel, base, face).expect("the floor is flat");
@@ -500,51 +751,109 @@ mod tests {
         assert!((t.reach - 23.).abs() < 1e-6, "{}", t.reach);
 
         let allowance = Allowance::default();
-        let boss = Boss {
-            screw: Screw::M3,
-            fastening: Fastening::SelfTap,
-            height: t.reach,
-        };
+        let boss = screw_boss(t.reach);
         let spots = t.face.corners(boss.outside(allowance) / 2. + 1.);
+        let lid = doc.id_at(1).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+
+        apply_bosses(&mut doc, &kernel, &t, &spots, &boss, allowance, Some(lid)).unwrap();
+
+        assert_eq!(doc.history_depth(), history + 1);
+        assert_eq!(
+            doc.bodies()[0].features().len(),
+            before[0].features().len() + 8
+        );
+        assert_eq!(
+            doc.bodies()[1].features().len(),
+            before[1].features().len() + 4
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
+    fn failed_lid_cut_leaves_both_bodies_unchanged() {
+        let kernel = crate::test_engine::kernel();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
+        let lid = doc.id_at(1).unwrap();
+        // Move the lid sideways so the drill can't reach it.
+        let far_lid = Body::extrude_rectangle([100., 0., 25.], 60., 40., 2.).unwrap();
+        doc.modify(lid, far_lid).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+
+        let error = apply_bosses(
+            &mut doc,
+            &kernel,
+            &t,
+            &[[0., 0.]],
+            &screw_boss(t.reach),
+            Allowance::default(),
+            Some(lid),
+        )
+        .unwrap_err();
+
+        assert!(error.starts_with("Couldn't add the lid holes:"), "{error}");
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
+    fn mounting_slot_undo_restores_the_body() {
+        let kernel = crate::test_engine::kernel();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
+        let before = doc.bodies().to_vec();
+        let history = doc.history_depth();
+        let cut = enclosure::mounting_slot(
+            &t.face,
+            [5., -3.],
+            4.,
+            12.,
+            SlotDirection::Horizontal,
+            t.wall,
+        );
+
+        apply_features(
+            &mut doc,
+            &kernel,
+            base,
+            cut.map(|f| vec![f]),
+            "Cut a mounting slot",
+        )
+        .unwrap();
+
+        assert_eq!(doc.history_depth(), history + 1);
+        assert_eq!(
+            doc.bodies()[0].features().len(),
+            before[0].features().len() + 1
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.bodies(), before);
+        assert_eq!(doc.history_depth(), history);
+    }
+
+    #[test]
+    fn a_snap_clip_is_one_undo_step() {
+        let kernel = crate::test_engine::kernel();
+        let (mut doc, _) = cad_fit::demo::switch_enclosure();
+        let (base, face) = floor(&doc, &kernel);
+        let t = target(&doc, &kernel, base, face).unwrap();
         let before = doc.history_depth();
         apply_features(
             &mut doc,
             &kernel,
             base,
-            enclosure::bosses(&t.face, &spots, &boss, allowance),
-            "bosses",
+            enclosure::snap_fit(&t.face, [0., 0.], &SnapFit::default()),
+            "clip",
         )
         .unwrap();
-        let lid = doc.id_at(1).unwrap();
-        let tops: Vec<_> = spots
-            .iter()
-            .map(|s| {
-                let p = t.face.at(*s);
-                [p[0], p[1], p[2] + t.reach]
-            })
-            .collect();
-        apply_features(
-            &mut doc,
-            &kernel,
-            lid,
-            enclosure::lid_holes(&tops, t.face.normal, Screw::M3, allowance),
-            "holes",
-        )
-        .unwrap();
-        assert_eq!(doc.history_depth(), before + 2);
-        assert_eq!(
-            doc.bodies()[0].features().len(),
-            cad_fit::demo::switch_enclosure().0.bodies()[0]
-                .features()
-                .len()
-                + 8
-        );
-
-        // Something the kernel can't build leaves the body alone.
-        let bad = apply_features(&mut doc, &kernel, base, Err("nope".into()), "x");
-        assert!(bad.is_err());
-        assert_eq!(doc.history_depth(), before + 2);
-        doc.undo();
+        assert_eq!(doc.history_depth(), before + 1);
         doc.undo();
         assert_eq!(
             doc.bodies()[0],

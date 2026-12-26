@@ -1,11 +1,15 @@
 mod align;
 mod animation;
+mod calm;
+mod ui_shot;
+mod panel_dock;
 mod ar_export;
 mod benchbrick_plumbing;
 mod board;
 mod board_editor;
 mod camera;
 mod commands;
+mod shortcuts;
 mod diagnostics;
 mod display;
 mod display_mesh;
@@ -13,35 +17,60 @@ mod document_save;
 mod enclosure;
 mod exploded;
 mod engine_setting;
+mod settings_panel;
+mod workspace_file;
+mod whats_new;
+mod texture_panel;
 mod files;
+mod templates;
+mod template_meshes;
+mod template_jobs;
+mod template_motion;
+mod gridhaus;
 mod fit_check;
 mod flow;
 mod history;
 mod inspector;
+mod inspector_groups;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod menu_commands;
 mod mesh_import;
 mod modeling;
+mod battery_holder;
+mod gear;
 mod mold;
 mod render_studio;
 mod line_pass;
+#[cfg(unix)]
+mod live_control;
 mod sketch_solid;
 mod toolbox;
+mod units;
 mod constraints;
 mod params;
+#[cfg(test)]
+mod starter_templates;
 mod calibration;
 mod orient;
+mod measured_scale;
+mod overhang;
 mod text;
 mod motion_studio;
 mod outliner;
 #[cfg(test)]
 mod plop_seam_tests;
 #[cfg(test)]
+mod test_engine;
+#[cfg(test)]
 mod weld_speed_tests;
+#[cfg(test)]
+mod perf_timing_tests;
 mod part_tester;
 mod print;
 mod print_preview;
+mod print_cost;
+mod print_finish;
 mod print_profile;
 #[cfg(target_os = "macos")]
 mod recent_menu;
@@ -54,6 +83,11 @@ mod schematic;
 mod scratch;
 mod selection;
 mod shape_tools;
+mod sim_job;
+mod sim_setup;
+mod sim_export;
+mod sim_hub;
+mod sim_trust;
 mod simulation;
 mod snapping;
 mod snapshot;
@@ -84,6 +118,13 @@ use winit::{
 
 /// Choices from the native Mac menu bar, delivered to the event loop.
 enum AppEvent {
+    #[cfg(unix)]
+    Control(
+        live_control::Request,
+        std::sync::mpsc::SyncSender<serde_json::Value>,
+        live_control::Ticket,
+        live_control::Permit,
+    ),
     /// A validated native menu command.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(MenuCommand),
@@ -95,6 +136,7 @@ enum AppEvent {
     #[cfg(target_os = "macos")]
     FinderOpen(PathBuf),
     StlLoaded(u64, mesh_import::LoadedBatch),
+    TemplateReady(u64, u64, PathBuf, Result<template_meshes::PreparedScene, String>),
 }
 
 #[cfg(target_os = "macos")]
@@ -165,6 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).is_some_and(|a| a == "--render") {
         return offscreen::run_cli().map_err(Into::into);
     }
+    ui_shot::start();
     recovery::carry_over_old_data();
     let mut args = env::args_os().skip(1).peekable();
     let smoke = args.peek().is_some_and(|arg| arg == "--smoke");
@@ -174,11 +217,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut opened = args.next().map(PathBuf::from);
     let mut electronics = board_editor::Workspace::default();
     let mut was_electronics = false;
-    if opened
+    let opened_schematic = opened
         .as_ref()
         .and_then(|p| p.extension())
-        .is_some_and(|ext| ext == "cassch")
-    {
+        .is_some_and(|ext| ext == "cassch");
+    if opened_schematic {
         electronics.open_schematic(opened.take().unwrap());
     }
     if args.next().is_some() {
@@ -219,6 +262,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut files = files::Files::new(opened, snapshot_dir.clone(), &doc);
     files.use_diagnostics(diagnostics.clone());
+    let schematic_note = if opened_schematic {
+        None
+    } else {
+        electronics.use_scene_schematic(&mut doc, files.path.as_deref())
+    };
     let mut recovery = files::RecoveryQueue::open(&files);
     let mut recovery_error = None;
     let mut display_mode = DisplayMode::default();
@@ -233,6 +281,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let events = event_builder.build()?;
     let native_events = events.create_proxy();
+    #[cfg(unix)]
+    let mut live_control = match live_control::start(native_events.clone()) {
+        Ok(control) => control,
+        Err(error) => {
+            eprintln!("Plonk live control could not start: {error}");
+            None
+        }
+    };
     #[cfg(target_os = "macos")]
     let finder_setup_error = mac_menu::install_open_documents(native_events.clone()).err();
     #[cfg(target_os = "macos")]
@@ -240,6 +296,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let mut native_menu = None;
     let mut recent_to_open = None;
+    let mut gallery = templates::Gallery::default();
+    let mut template_to_open: Option<template_meshes::ReadyScene> = None;
+    let mut template_ticket = 0u64;
+    let mut template_meshes = template_meshes::TemplateMeshes::default();
+    let mut template_motion = template_motion::Player::default();
+    let mut show_template_sizes = false;
     // Where each File → Open Autosave item points, in menu order.
     #[cfg(target_os = "macos")]
     let mut autosave_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -286,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = pollster::block_on(render::Renderer::new(window.clone()))?;
     let mut camera = Camera::default();
     let mut plane_view = display::PlaneView::default();
+    let mut pinned_view = display::PinnedView::default();
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut ui = egui_winit::State::new(
@@ -296,9 +359,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     );
     let mut inspector = inspector::Inspector::default();
+    inspector.use_saved_layout();
     let mut constraint_panel = constraints::Panel::default();
     let mut shelf = toolbox::Shelf::default();
+    let mut settings_window = settings_panel::Window::default();
     let mut render_panel = render_studio::Panel::default();
+    let mut shortcut_panel = shortcuts::Panel::load();
+    let mut key_pending: Option<Action> = None;
     let mut threads = threads::Panel::default();
     let mut scans = scan::Scans::default();
     let mut mode = Mode::default();
@@ -309,12 +376,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_panel.use_diagnostics(diagnostics.clone());
     // The material and quality chosen last time.
     print_panel.profile = print_profile::PrintProfile::load();
+    print_panel.load_beds();
+    print_panel.cost = print_cost::CostSettings::load();
     let mut outliner = outliner::Outliner::default();
     let mut touch_bar = touch::Bar::default();
     let mut show_roadmap = false;
+    let mut whats_new = whats_new::Window::default();
+    let mut texture_panel = texture_panel::Panel::default();
+    whats_new.open_if_new(&recovery::application_data());
+    let mut whats_new_pick: Option<commands::Action> = None;
     let mut show_layers = true;
     let mut show_inspector = true;
+    // Calm mode and Simple/Full detail, saved in ui.txt.
+    let mut look = calm::Ui::load(&recovery::application_data());
+    // Where Layers, Inspector and Simulation sit, saved in panels.txt.
+    let mut dock = panel_dock::Layout::load(&recovery::application_data());
+    let mut seen_shown = [true, true];
     let mut modeling = modeling::Modeling::default();
+    modeling.status = schematic_note;
     #[cfg(target_os = "macos")]
     if let Some(error) = finder_setup_error {
         eprintln!("{error}");
@@ -326,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Evaluates bodies with Open CASCADE and caches solid and mesh per shape.
     // The engine is the one saved last time: Open CASCADE (the default) or the
     // experimental Plop. View > Geometry Engine makes a fresh kernel to switch.
-    let mut kernel = cad_occt::OcctKernel::with_engine(engine_setting::load());
+    let mut kernel = engine_setting::make_kernel(engine_setting::load());
     // Each shown shape's triangles and edges, kept between frames for the GPU.
     let mut display_meshes = display_mesh::DisplayMeshes::default();
     let mut cursor: Option<(f64, f64)> = None;
@@ -339,6 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut panning: Option<(f64, f64)> = None;
     let mut boxing: Option<(f64, f64)> = None;
     let mut displayed = camera::Projection::default();
+    let mut displayed_generation = None;
     let mut workspace = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
     let mut preview_error = None;
     // The pick under the pointer in the current selection mode.
@@ -366,9 +446,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Closing the window, ⌘Q and Quit from the Dock all end here: keep
         // unsaved work (saved to its file, or a backup when untitled).
         if let Event::LoopExiting = event {
+            #[cfg(unix)]
+            drop(live_control.take());
             if !smoke {
                 if !checked_close {
                     let board = electronics.pcb_recovery_contents();
+                    electronics.sync_schematic(&mut doc);
+                    let schematic = (!doc.schematic().is_empty()).then(|| doc.schematic().join("\n") + "\n");
                     let projected = electronics.sync_board(&mut doc, &kernel);
                     if projected.is_err() {
                         diagnostics.record(Diagnostic::new(Operation::ElectronicsSync, Outcome::Error));
@@ -379,7 +463,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         None
                     };
-                    electronics.preserve_on_exit(&files, separate_board);
+                    let separate_schematic = if saved.is_err() { schematic } else { None };
+                    electronics.preserve_on_exit(&files, separate_board, separate_schematic);
                     if saved.is_err() {
                         diagnostics.record(Diagnostic::new(Operation::Recovery, Outcome::Error));
                     }
@@ -403,6 +488,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
                 let _ = diagnostics.flush_for(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        #[cfg(unix)]
+        if let Event::UserEvent(AppEvent::Control(request, reply, ticket, _permit)) = event {
+            // Claiming wins the race against the client's timeout, so a request
+            // reported as timed out is never applied afterwards.
+            if ticket.claim() {
+                if request.edits_document() && (!recovery.is_empty() || electronics.tab.is_some()) {
+                    let _ = reply.try_send(request.reject("finish recovery or leave Electronics before editing"));
+                    return;
+                }
+                let (response, changed) = live_control::apply(request, &mut doc);
+                if changed {
+                    modeling.cancel();
+                    inspector.reset(&doc);
+                    reload_study = true;
+                    window.request_redraw();
+                }
+                let _ = reply.try_send(response);
             }
             return;
         }
@@ -438,14 +543,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 MenuRoute::Theme => theme::colours::menu(&ctx, command.tag()),
-                MenuRoute::OpenSchematic => electronics.tab = Some(board_editor::Tab::Schematic),
-                MenuRoute::OpenBoard => electronics.tab = Some(board_editor::Tab::Board),
+                MenuRoute::OpenSchematic => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                    electronics.tab = Some(board_editor::Tab::Schematic);
+                }
+                MenuRoute::OpenBoard => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                    electronics.tab = Some(board_editor::Tab::Board);
+                }
                 MenuRoute::OpenDesign => electronics.tab = None,
                 MenuRoute::Roadmap => show_roadmap = true,
+                MenuRoute::WhatsNew => whats_new.open = true,
                 MenuRoute::ElectronicsFile => {
-                    if electronics.tab == Some(board_editor::Tab::Board)
-                        && matches!(command, Menu::Save | Menu::SaveAs)
-                    {
+                    if matches!(command, Menu::Save | Menu::SaveAs) {
+                        // ⌘S saves the scene, with the board and schematic inside.
+                        electronics.sync_schematic(&mut doc);
                         match electronics.sync_board(&mut doc, &kernel) {
                             Ok(_) => {
                                 if let Some(status) = files.save(&doc, command == Menu::SaveAs) {
@@ -485,6 +597,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::ImportStl => Some(Request::ImportStl),
                 Menu::ExportStl => Some(Request::ExportStl),
                 Menu::Export3mf => Some(Request::Export3mf),
+                Menu::ExportManifest => Some(Request::ExportManifest),
+                Menu::ExportPartsReport => Some(Request::ExportPartsReport),
                 Menu::ExportStep => Some(Request::ExportStep),
                 Menu::Undo => Some(Request::Undo),
                 Menu::Redo => Some(Request::Redo),
@@ -499,9 +613,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Duplicate => Some(Request::Duplicate),
                 Menu::SaveVersion => Some(Request::SaveVersion),
                 Menu::SelectAll => Some(Request::SelectAll),
+                Menu::ShowPrint => Some(Request::PrintWorkspace),
+                Menu::SurfaceTexture => Some(Request::SurfaceTexture),
                 _ => None,
             };
             if let Some(request) = request {
+                if request == Request::Open { template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open); }
                 modeling.ask(request);
             }
             match command {
@@ -527,14 +644,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Menu::Perspective => camera.perspective = true,
                 Menu::ToggleTransparency => theme::toggle_transparency(&ctx),
                 Menu::CustomiseToolbar => shelf.customising = true,
+                Menu::CalmMode => {
+                    look.toggle_calm();
+                    let _ = look.save(&recovery::application_data());
+                }
+                Menu::ResetPanels => {
+                    dock.reset();
+                    show_layers = true;
+                    show_inspector = true;
+                }
+                Menu::DetailSimple | Menu::DetailFull => {
+                    look.detail = if command == Menu::DetailSimple {
+                        calm::Detail::Simple
+                    } else {
+                        calm::Detail::Full
+                    };
+                    let _ = look.save(&recovery::application_data());
+                }
+                Menu::Settings => settings_window.open(),
                 Menu::ExportRender => render_panel.open = true,
+                Menu::KeyboardShortcuts => shortcut_panel.open = true,
                 Menu::EngineOcct | Menu::EnginePlop => {
                     let engine = if command == Menu::EnginePlop {
                         cad_plop::Engine::Plop
                     } else {
                         cad_plop::Engine::Occt
                     };
-                    if engine_setting::choose(&mut kernel, engine) {
+                    if engine_setting::choose_with_templates(
+                        &mut kernel, engine, &mut template_meshes, &mut template_ticket,
+                        &mut template_to_open, &mut outliner,
+                    ) {
                         modeling.status = Some(match engine_setting::save(engine) {
                             Ok(()) => format!("Geometry engine: {}", engine_setting::label(engine)),
                             Err(error) => format!(
@@ -554,6 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "macos")]
         if let Event::UserEvent(AppEvent::FinderOpen(path)) = event {
             if finder_opens.enqueue(path, files.path.as_deref()) {
+                template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                 if electronics.tab.is_some() {
                     electronics.set_status("A Finder scene is waiting. Return to 3D Design to open it.".into());
                 }
@@ -566,6 +706,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             modeling.cancel();
             modeling.status = Some(scans.import_paths(&paths, &mut doc, &mut camera));
             show_inspector = true;
+            window.request_redraw();
+            return;
+        }
+        if let Event::UserEvent(AppEvent::TemplateReady(ticket, scene, path, result)) = event {
+            let blocked = !recovery.is_empty() || electronics.tab.is_some()
+                || electronics.pcb_recovery_contents().is_some();
+            match template_meshes::check_open(ticket, scene, template_ticket, scene_generation, blocked) {
+                Ok(()) => match result {
+                    Ok(prepared) => {
+                        template_to_open = Some(template_meshes::ReadyScene { ticket, scene, path, prepared });
+                    }
+                    Err(error) => modeling.status = Some(format!("Couldn't prepare template: {error}")),
+                },
+                Err(template_meshes::OpenRejected::Superseded) => {}
+                Err(template_meshes::OpenRejected::WorkspaceChanged) => {
+                    let status = "Template opening cancelled because recovery or the electronics workspace is active. Return to 3D Design and try again.".to_owned();
+                    if electronics.tab.is_some() { electronics.set_status(status); }
+                    else { modeling.status = Some(status); }
+                }
+            }
             window.request_redraw();
             return;
         }
@@ -611,16 +771,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let request = match action {
+                FileCommand::NewFromTemplate => {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                    gallery.open();
+                    window.request_redraw();
+                    None
+                }
                 FileCommand::ExportDxf => Some(Request::ExportFaceDxf),
+                FileCommand::ExportSketchSvg => Some(Request::ExportSketchSvg),
+                FileCommand::ExportDrillTemplate
+                    if electronics.tab.is_some() || print_panel.workspace => None,
+                FileCommand::ExportDrillTemplate => Some(Request::ExportDrillTemplate),
+                FileCommand::ExportSketchOutlineSvg => Some(Request::ExportSketchOutlineSvg),
                 FileCommand::ImportDxf => Some(Request::ImportDxf),
+                FileCommand::ImportCsv => Some(Request::ImportCsv),
+                FileCommand::ImportSvg => Some(Request::ImportSvg),
                 FileCommand::ImportKicad => Some(Request::ImportKicad),
                 FileCommand::ExportKicad => Some(Request::ExportKicad),
                 FileCommand::Recent(index) => {
-                    recent_to_open = files.recent().get(index).cloned();
+                    if let Some(path) = files.recent().get(index).cloned() {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                        recent_to_open = Some(path);
+                    }
                     None
                 }
                 FileCommand::Autosave(index) => {
                     if let Some(path) = autosave_paths.get(index) {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         recovery = files::RecoveryQueue::open_at(&files, path);
                         recovery_error = None;
                         if recovery.is_empty() {
@@ -683,7 +860,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(&event, WindowEvent::KeyboardInput { event, .. }
             if event.state == ElementState::Pressed && !event.repeat && event.logical_key == Key::Named(NamedKey::F8))
         {
-            electronics.tab = if electronics.tab.is_some() { None } else { Some(board_editor::Tab::Schematic) };
+            electronics.tab = if electronics.tab.is_some() { None } else {
+                template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                Some(board_editor::Tab::Schematic)
+            };
             window.request_redraw();
             return;
         }
@@ -703,6 +883,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | WindowEvent::TouchpadMagnify { .. }
             )
         {
+            window.request_redraw();
+            return;
+        }
+        // A failed presentation after opening another scene can leave the old
+        // pixels on screen. Do not apply pointer picks or gestures to new BodyIds
+        // until a frame from this document has actually been presented. Egui has
+        // already received the event, so menus and recovery controls still work.
+        if !viewport_frame_current(displayed_generation, scene_generation)
+            && matches!(&event, WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. })
+        {
+            if let WindowEvent::CursorMoved { position, .. } = &event {
+                cursor = Some((position.x, position.y));
+            }
             window.request_redraw();
             return;
         }
@@ -764,12 +957,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 if exploded.open {
-                    // Orbit is still available; scene picks and editing are not.
-                    gesture = if state == ElementState::Pressed && !response.consumed {
-                        cursor.map(|point| (point, false))
+                    // Identify the actual posed part without enabling normal
+                    // scene picks or editing. A drag still only orbits.
+                    if state == ElementState::Pressed {
+                        gesture = (!response.consumed).then_some(cursor).flatten().map(|point| (point, false));
                     } else {
-                        None
-                    };
+                        let clicked = gesture.take().is_some_and(|(_, dragged)| !dragged)
+                            && !response.consumed && viewport_frame_current(displayed_generation, scene_generation);
+                        if let Some(point) = cursor.filter(|&(x, y)| workspace.contains(egui::pos2(x as f32 / pixels, y as f32 / pixels))) {
+                            exploded.inspect_pick(&displayed, clip(point), clicked);
+                            window.request_redraw();
+                        }
+                    }
                     return;
                 }
                 if state == ElementState::Pressed
@@ -891,7 +1090,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 inspector.toggle_body(&doc, body);
                             }
                         } else {
-                            let ids = modeling::bodies_in_box(a, b, view, &doc, &kernel);
+                            let ids = modeling::bodies_in_box(a, b, &displayed, &doc);
                             inspector.add_bodies(&doc, &ids);
                         }
                     }
@@ -900,6 +1099,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !response.consumed {
                         if let Some((x, y)) = cursor {
                             let pos = clip((x, y));
+                            if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace
+                                && matches!(mode, Mode::Body | Mode::Face) {
+                                if let Some((id, _)) = camera::pick(&displayed, pos) {
+                                    if template_motion.toggle(&doc, id, std::time::Instant::now()) {
+                                        inspector.select_body(&doc, id);
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                }
+                            }
                             if simulation.showing_stress() && simulation.stress.picking() {
                                 if let Some((last_view, last_workspace)) = displayed_view {
                                     if last_workspace == workspace {
@@ -1099,6 +1308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 if !response.consumed
                     && !palette.is_open()
+                    && !shortcut_panel.recording()
                     && held.alt_key()
                     && !held.super_key()
                     && !held.control_key()
@@ -1160,7 +1370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if held.super_key() && key.eq_ignore_ascii_case("k") {
                     gesture = None;
                     palette.toggle();
-                } else if !palette.is_open() && !response.consumed {
+                } else if !palette.is_open() && !response.consumed && !shortcut_panel.recording() {
                     if animator.open && !held.super_key() {
                         if key == " " {
                             animator.toggle_play(&doc, ctx.input(|input| input.time));
@@ -1172,6 +1382,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             window.request_redraw();
                             return;
                         }
+                    }
+                    // Backslash: calm mode, hide or show every panel.
+                    if key == "\\" && !held.super_key() && !held.control_key() && !held.alt_key() {
+                        look.toggle_calm();
+                        let _ = look.save(&recovery::application_data());
+                        window.request_redraw();
+                        return;
                     }
                     // Space starts the last tool again, when no
                     // tool is running.
@@ -1206,6 +1423,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.request_redraw();
                         return;
                     }
+                    // The user's own shortcuts come first, then the defaults.
+                    let user_key = if held.alt_key() {
+                        use winit::keyboard::PhysicalKey;
+                        match event.physical_key {
+                            PhysicalKey::Code(code) => {
+                                let name = format!("{code:?}");
+                                name.strip_prefix("Key")
+                                    .or_else(|| name.strip_prefix("Digit"))
+                                    .map(str::to_string)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let user_combo = shortcuts::Combo::new(
+                        user_key.as_deref().unwrap_or(key),
+                        held.super_key(),
+                        held.shift_key(),
+                        held.alt_key(),
+                    );
+                    if let Some(action) = shortcut_panel.map().lookup_user(&user_combo) {
+                        key_pending = Some(action);
+                        window.request_redraw();
+                        return;
+                    }
                     let new_mode = match (held.super_key(), key) {
                         (false, "1") => Some(Mode::Sketch),
                         (false, "2") => Some(Mode::Edge),
@@ -1217,6 +1460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         change_mode(&mut mode, new_mode, &mut modeling, &mut inspector, &doc);
                     } else if let Some(action) =
                         commands::shortcut(key, held.super_key(), held.shift_key())
+                            .filter(|action| !shortcut_panel.map().overridden(*action))
                     {
                         execute(
                             action,
@@ -1237,6 +1481,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 let frame_start = std::time::Instant::now();
+                // Schematic edits live in the scene, so the unsaved dot, ⌘S,
+                // autosave and save on quit all include them.
+                electronics.sync_schematic(&mut doc);
+                if let Some(meshes) = outliner.poll_template(&mut doc) {
+                    template_motion.reset();
+                    template_meshes.extend(meshes);
+                }
+                if outliner.template_busy() {
+                    window.request_redraw();
+                }
                 if frame_start >= memory_log_at {
                     memory_log_at = frame_start + std::time::Duration::from_secs(15);
                     diagnostics.record(Diagnostic::new(Operation::PeakMemory, Outcome::Ok));
@@ -1245,6 +1499,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // keep the edited board open instead of losing it on the next visit.
                 if electronics.tab.is_some() != was_electronics {
                     if electronics.tab.is_some() {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                         electronics.use_scene_board(&doc);
                     } else {
                         match electronics.sync_board(&mut doc, &kernel) {
@@ -1259,21 +1514,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     was_electronics = electronics.tab.is_some();
                 }
                 if electronics.tab.is_some() && recovery.is_empty() {
+                    #[cfg(target_os = "macos")]
+                    if let Some(menu) = native_menu.as_ref() {
+                        menu.show_drill_template(false);
+                    }
                     params::publish(&doc);
-                    let new_title = electronics.title();
+                    let new_title = files.title(files.unsaved(&doc));
                     if new_title != title {
                         title = new_title;
                         window.set_title(&title);
                     }
-                let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                let mut raw = ui.take_egui_input(&window);
+                    let _ = ui_shot::before_frame(&mut raw);
+                    let mut output = ctx.run(raw, |ctx| {
+                        calm::set_detail(ctx, look.detail);
                         theme::colours::editor(ctx);
                         electronics.show(ctx, files.path.as_deref());
                         roadmap::show(ctx, &mut show_roadmap);
                     });
+                    ui_shot::after_frame(&ctx, &output);
                     ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
+                    let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                    if repaint.is_zero() {
+                        window.request_redraw();
+                    } else if let Some(wake) = std::time::Instant::now().checked_add(repaint) {
+                        target.set_control_flow(ControlFlow::WaitUntil(wake));
+                    }
                     let result = renderer.draw(
                         &camera::Projection::default(), display_mode, ctx.screen_rect(), &ctx, output,
                     );
+                    if ui_shot::quit() {
+                        target.exit();
+                    }
                     observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
                         frame_start, &result, doc.bodies().len(), 0);
                     match result {
@@ -1298,8 +1570,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 kernel.forget_unused();
                 let mut render_view = view;
+                let command_scene_generation = scene_generation;
                 let mut selected_command = None;
                 let mut plane_choice = None;
+                let mut pin_choice = None;
                 let mut shelf_pick = None;
                 let mut recovery_choice = None;
                 let mut reopen_recovery = false;
@@ -1307,22 +1581,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Sizes (wall, gap…) are understood in every number box.
                 params::publish(&doc);
                 let displayed_autosave = files.autosave_status().clone();
-                let mut output = ctx.run(ui.take_egui_input(&window), |ctx| {
+                let mut raw = ui.take_egui_input(&window);
+                let script_pick = ui_shot::before_frame(&mut raw);
+                let mut output = ctx.run(raw, |ctx| {
                     if !recovery.is_empty() {
                         workspace = ctx.screen_rect();
                         recovery_choice = recovery.prompt(ctx, recovery_error.as_deref());
                         return;
                     }
                     theme::colours::editor(ctx);
+                    if let Some(message) = files.show_dxf_layer_picker(ctx, &mut doc) {
+                        modeling.status = Some(message);
+                    }
+                    if let Some(engine) = settings_window.show(
+                        ctx,
+                        &mut settings_panel::Live {
+                            grid: &mut modeling.grid,
+                            snap: &mut modeling.snap,
+                            shelf: &mut shelf.settings,
+                            profile: &mut print_panel.profile,
+                            cost: &mut print_panel.cost,
+                            engine: kernel.engine(),
+                        },
+                    ) {
+                        if engine_setting::choose(&mut kernel, engine) {
+                            modeling.status = Some(match engine_setting::save(engine) {
+                                Ok(()) => format!("Geometry engine: {}", engine_setting::label(engine)),
+                                Err(error) => format!("Geometry engine: {} for now; couldn't save the choice: {error}", engine_setting::label(engine)),
+                            });
+                        }
+                    }
                     roadmap::show(ctx, &mut show_roadmap);
                     render_panel.ui(ctx, &doc, &camera, true);
+                    let chosen_bodies = inspector.all(&doc);
+                    if let Some(message) = texture_panel.ui(ctx, &mut doc, &cad_plop::Shown(&kernel), &chosen_bodies, inspector.selected_face()) {
+                        modeling.status = Some(message);
+                    }
+                    shortcut_panel.ui(ctx);
+                    if let Some(action) = whats_new.ui(ctx) {
+                        whats_new_pick = Some(action);
+                    }
                     // Preview or Save asked for a picture: draw it with Plonk's
                     // own offscreen renderer.
+                    if let Some(request) = simulation.take_png_request() {
+                        let message = sim_export::run_png(&request, ctx, &doc, &camera, |job| render_studio::render(job, &kernel));
+                        simulation.finish_png(message);
+                    }
                     if let Some(job) = render_panel.take_job() {
                         let result = render_studio::render(&job, &kernel);
                         render_panel.finish(ctx, result);
                     }
-                    if print_panel.open || print_panel.busy() {
+                    if (print_panel.open && !look.calm) || print_panel.busy() {
                         start_slice =
                             print_panel.draw(ctx, &doc, &kernel, &inspector.all(&doc));
                     }
@@ -1330,14 +1639,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         animator.open = false;
                         animator.stop();
                     }
-                    let controls = modeling.toolbar(
-                        ctx,
-                        simulation.open,
-                        animator.open,
-                        print_panel.workspace,
-                        [show_layers, show_inspector],
-                        [doc.can_undo(), doc.can_redo()],
-                    );
+                    calm::set_detail(ctx, look.detail);
+                    let controls = if look.calm {
+                        calm::hint(ctx);
+                        Default::default()
+                    } else {
+                        modeling.toolbar(
+                            ctx,
+                            simulation.open,
+                            animator.open,
+                            print_panel.workspace,
+                            [show_layers, show_inspector],
+                            [doc.can_undo(), doc.can_redo()],
+                        )
+                    };
                     if controls.layers {
                         show_layers = !show_layers;
                     }
@@ -1348,7 +1663,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         simulation.open = false;
                         simulation.inlet.cancel_pick();
                     }
-                    reopen_recovery = modeling.status_bar(ctx, preview_error.as_deref(), &displayed_autosave);
+                    reopen_recovery = !look.calm
+                        && modeling.status_bar(ctx, preview_error.as_deref(), &displayed_autosave);
                     // Before the tool panel: Enter in the Tab box applies this frame.
                     modeling.quick_box(ctx, &mut doc, &kernel, workspace);
                     if animator.open {
@@ -1357,28 +1673,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let studio =
                         (motion.open || fits.open || enclosure_tools.open) && !simulation.open;
                     // The 3D Print workspace has its own side panel.
+                    // Turning a hidden panel on from the menu brings it back where it was.
+                    if show_layers && !seen_shown[0] {
+                        dock.reveal(panel_dock::Panel::Layers);
+                    }
+                    if show_inspector && !seen_shown[1] {
+                        dock.reveal(panel_dock::Panel::Inspector);
+                        dock.reveal(panel_dock::Panel::Simulation);
+                    }
+                    seen_shown = [show_layers, show_inspector];
+                    let side_panel = if simulation.open {
+                        panel_dock::Panel::Simulation
+                    } else {
+                        panel_dock::Panel::Inspector
+                    };
                     if !print_panel.workspace
+                        && !look.calm
+                        && !dock.is_hidden(side_panel)
                         && (show_inspector
                             || simulation.open
                             || modeling.active()
                             || studio
                             || animator.open)
                     {
-                        egui::SidePanel::right(if simulation.open {
-                            "simulation-inspector"
-                        } else {
-                            "model-inspector"
-                        })
-                        .default_width(if simulation.open || studio {
-                            275.
-                        } else {
-                            205.
-                        })
-                        .width_range(185. ..=365.)
-                        .resizable(true)
-                        .show_separator_line(false)
-                        .frame(theme::sidebar_frame(ctx))
-                        .show(ctx, |ui| {
+                        panel_dock::show(
+                            ctx,
+                            &mut dock,
+                            side_panel,
+                            if simulation.open || studio { 275. } else { 205. },
+                            185. ..=365.,
+                            theme::sidebar_frame(ctx),
+                            |ui| {
                             if !simulation.open && !animator.open {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.;
@@ -1422,6 +1747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         preview_error = None;
                                         simulation.material = print_panel.profile.material;
                                         simulation.stress.set_print_profile(print_panel.profile);
+                                        simulation.set_scene_name(files.scene_name());
                                         simulation.show(ui, &doc, inspector.selected(), &kernel);
                                     } else if animator.open {
                                         mode = Mode::Body;
@@ -1472,15 +1798,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     } else if modeling.active() {
                                         ui.heading("Tool");
                                         ui.separator();
+                                        sketch_solid::area_readout(ui, &doc.visible_curves());
                                         preview_error = modeling.controls(ui, &mut doc, &kernel);
                                     } else {
                                         preview_error = None;
                                         ui.heading("Inspector");
                                         ui.separator();
+                                        sketch_solid::area_readout(ui, &doc.visible_curves());
                                         if let Some(curve) = modeling.selected_curve {
                                             constraint_panel.ui(ui, &mut doc, &kernel, curve, modeling.paired_curve);
                                         }
                                         inspector.draw(ui, &mut doc, &kernel);
+                                        if let Some(request) = inspector.take_request() { modeling.ask(request); }
+                                        if inspector.take_open_sizes() { outliner.tab = outliner::Tab::Params; }
                                         if threads.show(
                                             ui,
                                             &mut doc,
@@ -1492,18 +1822,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         scans.inspector(ui, &mut doc, &kernel);
                                     }
                                 });
-                        });
+                            },
+                        );
                     }
                     let old_plane = doc.active_workplane().map(|p| (p.axis(), p.offset()));
                     // 3D Print keeps one slim side panel: no layers list.
-                    if let Some(id) = (show_layers && !print_panel.workspace)
+                    if let Some(id) = (look.shows(show_layers) && !dock.is_hidden(panel_dock::Panel::Layers) && !print_panel.workspace)
                         .then(|| {
-                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref())
+                            outliner.draw(ctx, &mut doc, &kernel, inspector.selected(), files.path.as_deref(), &mut dock, &template_meshes)
                         })
                         .flatten()
                     {
                         modeling.cancel();
                         inspector.select_body(&doc, id);
+                    }
+                    if dock.is_changed() && !ctx.input(|i| i.pointer.any_down()) {
+                        let _ = dock.take_changed();
+                        let _ = dock.save(&recovery::application_data());
+                    }
+                    if !animator.open && !modeling.active() && !simulation.open && !print_panel.workspace {
+                        template_motion.ui(ctx, &doc, workspace.right_top() + egui::vec2(-155., 12.), std::time::Instant::now());
+                    }
+                    if let Some(path) = gallery.show(ctx) {
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                        let ticket = template_ticket;
+                        let scene = scene_generation;
+                        let engine = kernel.engine();
+                        let proxy = native_events.clone();
+                        modeling.status = Some("Preparing template…".into());
+                        std::thread::spawn(move || {
+                            let result = template_meshes::prepare_scene(&path, engine);
+                            let _ = proxy.send_event(AppEvent::TemplateReady(ticket, scene, path, result));
+                        });
                     }
                     if let Some(message) = outliner.status.take() {
                         modeling.status = Some(message);
@@ -1515,10 +1865,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         reload_study = true;
                     }
                     if let Some(version) = outliner.restore.take() {
-                        let restored = restore_version(&mut doc, files.path.as_deref(), &version);
+                        template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
+                        let restored = restore_version_and_reset_previews(
+                            &mut doc, files.path.as_deref(), &version,
+                            &mut exploded, &mut animator, &mut motion, &mut fits,
+                            &mut electronics,
+                        );
                         if restored.is_ok() {
                             // A different scene: drop any STL import still loading for the old one.
-                            scene_generation = scene_generation.wrapping_add(1);
+                            advance_scene(&mut scene_generation, &mut pinned_view);
+                            // Show the restored version's schematic, not the one from before.
+                            electronics.use_scene_schematic(&mut doc, None);
+                            outliner.version_restored();
+                            reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, false);
+                            reset_print_scene_if_replaced(true, &mut print_panel, &mut start_slice);
                         }
                         modeling.status = Some(restored.unwrap_or_else(|error| error));
                         modeling.cancel();
@@ -1538,7 +1898,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(supported) = drop_hover {
                         mesh_import::drop_hint(ctx, workspace, supported);
                     }
-                    if !simulation.open && !animator.open && !print_panel.workspace {
+                    if !simulation.open && !animator.open && !print_panel.workspace && !look.calm {
                         let picked = toolbox::Picked {
                             body: inspector.selected().is_some(),
                             face: inspector.selected_face().is_some(),
@@ -1560,7 +1920,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         exploded = exploded::Preview::default();
                     }
                     let visible = doc.ids().filter(|&id| doc.is_body_shown(id)).count();
-                    exploded.show(ctx, visible);
+                    if exploded.open {
+                        let parts: Vec<_> = doc.ids().filter(|&id| doc.is_body_shown(id)).map(|id| (id, doc.body_info(id).name)).collect();
+                        exploded.show_parts(ctx, &parts);
+                    }
                     plumbing.show(ctx);
                     let timeline_visible = simulation.timeline(ctx, workspace);
 
@@ -1580,12 +1943,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
-                    modeling.overlay(ctx, &doc, workspace, render_view, timeline_visible);
+                    modeling.overlay(ctx, &doc, &kernel, workspace, render_view, timeline_visible);
                     simulation.heat_overlay(ctx, workspace, render_view);
                     scans.draw(ctx, workspace, render_view, &doc);
 
-                    let (picked_view, picked_plane) = if palette.is_open() {
-                        (None, None)
+                    let (picked_view, picked_plane, picked_pin) = if palette.is_open() {
+                        (None, None, None)
                     } else {
                         display_mode.toolbar(ctx, workspace);
                         if let Some(axis) = modeling
@@ -1602,9 +1965,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 range,
                             );
                         }
-                        display::camera_bar(ctx, workspace, &camera, &mut plane_view)
+                        display::camera_bar(ctx, workspace, &camera, &mut plane_view, &pinned_view)
                     };
                     plane_choice = picked_plane;
+                    pin_choice = picked_pin;
 
                     let touch_command = match touch_bar.show(ctx, workspace, modeling.active()) {
                         Some(touch::Key::Values) => {
@@ -1626,15 +1990,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let palette_was_open = palette.is_open();
-                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick);
+                    palette.layouts = shelf.layout_names();
+                    palette.themes = theme::custom::list_in(&theme::custom::themes_dir());
+                    selected_command = palette.show(ctx).or(picked_view).or(touch_command).or(shelf_pick).or(key_pending.take()).or(whats_new_pick.take()).or(script_pick);
                     if palette_was_open && !palette.is_open() {
                         ctx.request_repaint();
                     }
                 });
+                ui_shot::after_frame(&ctx, &output);
                 ui.handle_platform_output(&window, std::mem::take(&mut output.platform_output));
                 if let Some(choice) = plane_choice {
                     let status = plane_view.apply(&mut camera, choice, || window.request_redraw());
                     modeling.status = Some(status.into());
+                }
+                match pin_choice {
+                    Some(display::PinChoice::Pin) => {
+                        pinned_view.pin(&camera, &plane_view);
+                        modeling.status = Some("View pinned".into());
+                        window.request_redraw();
+                    }
+                    Some(display::PinChoice::Recall) => {
+                        if pinned_view.recall(&mut camera, &mut plane_view) {
+                            modeling.status = Some("Returned to the pinned view".into());
+                            window.request_redraw();
+                        }
+                    }
+                    None => {}
+                }
+                // A toolbar opening action is consumed below; discard any older
+                // prepared template before it gets a chance to replace the scene.
+                if explicit_scene_open_pending(&modeling, selected_command) || reopen_recovery {
+                    template_meshes::invalidate_open(&mut template_ticket, &mut template_to_open);
                 }
                 let recovered_or_opened = if let Some(choice) = recovery_choice {
                     // Recovery swaps the scene board, but leaves the separately saved schematic alone.
@@ -1669,6 +2055,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     window.request_redraw();
                     false
+                } else if let Some(ready) = template_to_open.take() {
+                    let blocked = !recovery.is_empty() || electronics.tab.is_some()
+                        || electronics.pcb_recovery_contents().is_some();
+                    match ready.into_current(template_ticket, scene_generation, blocked) {
+                        Ok((path, prepared, meshes)) => {
+                            let (opened, status) = files.open_prepared_copy(&mut doc, &path, prepared);
+                            if opened {
+                                template_meshes.install(meshes);
+                                show_template_sizes = true;
+                            }
+                            if status.is_some() { modeling.status = status; }
+                            opened
+                        }
+                        Err(template_meshes::OpenRejected::Superseded) => false,
+                        Err(template_meshes::OpenRejected::WorkspaceChanged) => {
+                            let status = "Template opening cancelled because recovery or the electronics workspace is active. Return to 3D Design and try again.".to_owned();
+                            if electronics.tab.is_some() { electronics.set_status(status); }
+                            else { modeling.status = Some(status); }
+                            false
+                        }
+                    }
                 } else if let Some(path) = recent_to_open.take() {
                     let (opened, status) = files.open_path(&mut doc, path);
                     if status.is_some() {
@@ -1698,18 +2105,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     false
                 };
                 if recovered_or_opened {
-                    scene_generation = scene_generation.wrapping_add(1);
+                    reset_scene_simulations_if_replaced(true, &mut simulation, &mut template_motion, &mut template_meshes, show_template_sizes);
+                    reset_print_scene_if_replaced(true, &mut print_panel, &mut start_slice);
+                    advance_scene(&mut scene_generation, &mut pinned_view);
                     electronics.reset_scene_board(&doc);
+                                if let Some(note) = electronics.use_scene_schematic(&mut doc, files.path.as_deref()) {
+                                    modeling.status = Some(note);
+                                }
                     reload_study = true;
                     new_scene = true;
                     scans = scan::Scans::default();
                     modeling.cancel();
                     inspector.select(&doc, None);
                     camera = Camera::default();
+                    plane_view = display::PlaneView::default();
                     outliner = outliner::Outliner::default();
-                    simulation = simulation::Panel::default();
+                    // This path previously closed the simulation panel;
+                    // keep that behavior without discarding independent pipe
+                    // calculator settings or the material preference.
+                    simulation.open = false;
                     window.request_redraw();
                 }
+                if std::mem::take(&mut show_template_sizes) {
+                    outliner.tab = outliner::Tab::Params;
+                    show_layers = true;
+                }
+                discard_queued_scene_commands(command_scene_generation != scene_generation, &mut modeling, &mut selected_command);
                 if let Some(action) = selected_command {
                     if let Action::Display(mode) = action {
                         display_mode = mode;
@@ -1717,6 +2138,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_mode = display_mode.next();
                     } else if action == Action::CustomiseToolbar {
                         shelf.customising = true;
+                    } else if matches!(action, Action::CalmMode | Action::DetailSimple | Action::DetailFull) {
+                        match action {
+                            Action::CalmMode => look.toggle_calm(),
+                            Action::DetailSimple => look.detail = calm::Detail::Simple,
+                            _ => look.detail = calm::Detail::Full,
+                        }
+                        let _ = look.save(&recovery::application_data());
+                    } else if let Action::UserTheme(k) = action {
+                        theme::custom::use_index(&ctx, k as usize);
+                    } else if let Action::SwitchLayout(k) = action {
+                        shelf.apply_layout(k as usize);
+                    } else if let Action::Menu(command) = action {
+                        let _ = native_events.send_event(AppEvent::Menu(command));
+                    } else if action == Action::Settings {
+                        settings_window.open();
+                    } else if action == Action::KeyboardShortcuts {
+                        shortcut_panel.open = true;
                     } else if action == Action::ExportRender {
                         render_panel.open = true;
                     } else if action == Action::Thread {
@@ -1747,20 +2185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     window.request_redraw();
                 }
-                if let Some((id, motion, name)) = print_panel.turn.take() {
-                    let turned = doc
-                        .index_of(id)
-                        .map(|i| doc.bodies()[i].moved(&motion))
-                        .transpose()
-                        .and_then(|body| body.ok_or("The part is gone"))
-                        .and_then(|body| doc.modify(id, body));
-                    modeling.status = Some(match turned {
-                        Ok(()) => {
-                            doc.name_last_step(name.clone());
-                            name
-                        }
-                        Err(error) => format!("Couldn't turn it: {error}"),
-                    });
+                if let Some(message) = apply_queued_print_turn(&mut doc, &mut print_panel) {
+                    modeling.status = Some(message);
                     window.request_redraw();
                 }
                 if start_slice {
@@ -1778,12 +2204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(request) = modeling.take_request() {
                     let message = match request {
                         Request::Undo | Request::Redo => {
-                            modeling.cancel();
-                            if request == Request::Undo {
-                                doc.undo();
-                            } else {
-                                doc.redo();
-                            }
+                            modeling.undo_or_redo(&mut doc, &kernel, request == Request::Undo);
                             // Joints and fit checks may have changed back too.
                             reload_study = true;
                             inspector.reset(&doc);
@@ -1791,21 +2212,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Request::Open => {
                             let (opened, message) = files.open(&mut doc);
+                            reset_scene_simulations_if_replaced(opened, &mut simulation, &mut template_motion, &mut template_meshes, false);
+                            reset_print_scene_if_replaced(opened, &mut print_panel, &mut start_slice);
                             if opened {
-                                scene_generation = scene_generation.wrapping_add(1);
+                                advance_scene(&mut scene_generation, &mut pinned_view);
                                 electronics.reset_scene_board(&doc);
+                                if let Some(note) = electronics.use_scene_schematic(&mut doc, files.path.as_deref()) {
+                                    modeling.status = Some(note);
+                                }
                                 reload_study = true;
                                 new_scene = true;
                                 scans = scan::Scans::default();
                                 modeling.cancel();
                                 inspector.select(&doc, None);
                                 camera = Camera::default();
+                                plane_view = display::PlaneView::default();
                                 outliner = outliner::Outliner::default();
-                                simulation.inlet = flow::Preview::default();
-                                simulation.wind = wind::Panel::default();
-                                simulation.stress = stress::Panel::default();
+
                             }
                             message
+                        }
+                        Request::ClearRecentFiles => files.clear_recent(),
+                        Request::NewFromTemplate => {
+                            gallery.open();
+                            None
                         }
                         Request::ExplodedView => {
                             modeling.cancel();
@@ -1901,6 +2331,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Request::ExportStl => files.export_stl(&doc, &kernel),
                         Request::Export3mf => files.export_3mf(&doc, &kernel),
+                        Request::ExportManifest => files.export_manifest(&doc),
+                        Request::ExportPartsReport => files.export_parts_report(&doc, &kernel),
                         Request::OpenCura => Some(
                             print_panel
                                 .open_in_cura(&doc, &inspector.all(&doc), &kernel)
@@ -1909,6 +2341,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::SlicePrint => {
                             print_panel.open = true;
                             exploded = exploded::Preview::default();
+                            None
+                        }
+                        Request::SurfaceTexture => {
+                            texture_panel.open = true;
                             None
                         }
                         Request::PrintWorkspace => {
@@ -1932,11 +2368,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ExportUsdz => {
                             files.export_usdz(&doc, &kernel, &inspector.all(&doc))
                         }
-                        Request::ExportFaceDxf => {
-                            let (message, problems) =
-                                files.export_face_dxf(&doc, &kernel, inspector.selected_face());
+                        Request::ExportFaceDxf | Request::ExportDrillTemplate | Request::ExportHoleCoordinatesCsv => {
+                            let (format, face) = if request == Request::ExportFaceDxf {
+                                (files::FaceExport::Dxf, inspector.selected_face())
+                            } else if request == Request::ExportHoleCoordinatesCsv {
+                                (files::FaceExport::HoleCoordinatesCsv, inspector.single_face())
+                            } else {
+                                (files::FaceExport::DrillTemplate, inspector.single_face())
+                            };
+                            let (message, problems) = files.export_face(
+                                &doc, &kernel, face, format,
+                            );
                             modeling.dxf_problems = problems;
                             message
+                        }
+                        Request::ExportSketchSvg => files.export_sketch_svg(&doc, modeling.selected_curve),
+                        Request::ExportSketchOutlineSvg => {
+                            files.export_sketch_outline_svg(&doc, modeling.selected_curve)
                         }
                         Request::ImportStep => files.import_step(&mut doc, &kernel),
                         Request::ImportStl if stl_loading =>
@@ -1944,7 +2392,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Request::ImportStl => files.choose_stl().map(|paths| start_stl_import(
                             paths, &doc, scene_generation, &mut stl_loading, &native_events,
                         )),
+                        Request::ImportObj => files.import_obj(&mut doc, &mut camera),
                         Request::ImportDxf => files.import_dxf(&mut doc),
+                        Request::ImportCsv => files.import_xy_csv(&mut doc),
+                        Request::ImportSvg => files.import_svg(&mut doc),
                         Request::ImportKicad => files.import_kicad(&mut doc, &kernel),
                         Request::ExportKicad => files.export_kicad(&doc),
                         Request::Duplicate => {
@@ -1970,6 +2421,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kernel.engine() == cad_plop::Engine::Plop,
                 ]);
                 #[cfg(target_os = "macos")]
+                if let Some(menu) = native_menu.as_ref() {
+                    menu.show_drill_template(
+                        !print_panel.workspace
+                            && recovery.is_empty()
+                            && inspector.single_face().is_some()
+                            && inspector.selected_surface() == Some(cad_model::Surface::Plane),
+                    );
+                }
+                #[cfg(target_os = "macos")]
                 if let Some(menu) = native_menu
                     .as_mut()
                     .filter(|menu| !menu.has_paths(files.recent()))
@@ -1986,10 +2446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // (not an undo step: nothing changed for the user).
                     doc.set_study(study.encode());
                     if new_scene {
-                        exploded = exploded::Preview::default();
-                        animator.reset();
-                        motion.reset();
-                        fits.reset();
+                        reset_scene_previews(&mut exploded, &mut animator, &mut motion, &mut fits);
                         new_scene = false;
                     }
                     reload_study = false;
@@ -2008,6 +2465,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     title = new_title;
                     window.set_title(&title);
                 }
+                if !viewport_frame_current(displayed_generation, scene_generation) {
+                    // Reset old-document picks and gestures even when the very
+                    // first new frame succeeds. A button release must never
+                    // finish a gesture that started on the previous document.
+                    displayed = camera::Projection::default();
+                    displayed_view = None;
+                    gesture = None;
+                    boxing = None;
+                    panning = None;
+                    modeling.box_rect = None;
+                    modeling.clear_placement_hover();
+                    hovered = None;
+                    hovered_edge = None;
+                    animator.end_drag();
+                }
                 // A new body being extruded has no id in the document yet; the
                 // preview gives it the next one.
                 let (mut shown, move_mesh) = if modeling.active() {
@@ -2024,9 +2496,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     )
                 } else if simulation.open || animator.open {
-                    (doc.ids().zip(doc.bodies().iter().cloned()).collect(), None)
+                    (
+                        doc.ids()
+                            .zip(doc.bodies())
+                            .filter(|&(id, _)| doc.is_body_shown(id))
+                            .map(|(id, body)| (id, body.clone()))
+                            .collect(),
+                        None,
+                    )
                 } else {
-                    (doc.ids().zip(inspector.preview(&doc)).collect(), None)
+                    (inspector.shown_preview(&doc), None)
                 };
                 // Hidden bodies and layers are not drawn (a new body's preview has no
                 // outliner entry yet and is always shown).
@@ -2037,7 +2516,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The toolpath preview stands in for the bodies it was sliced from.
                 shown.retain(|(id, _)| !print_panel.preview.hides(*id));
                 // 3D Print: the parts as they'll print (tilted); the model isn't changed.
-                shown = print_panel.displayed(shown);
+                shown = print_panel.displayed(shown, &doc, &inspector.all(&doc));
+                // Use the whole body for the balance point in section view.
+                let balance_dot = inspector.balance_dot(&shown, &kernel);
                 if let Some(axis) = modeling
                     .section
                     .filter(|_| !animator.open && !exploded.active(shown.len()))
@@ -2051,21 +2532,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 render_view = modeling.extrusion_view(render_view, &shown, &kernel);
-                render_view = modeling.move_depth_view(render_view, &shown, move_mesh);
-                let explosion = exploded.layout(&shown);
+                render_view = modeling.move_depth_view(render_view, &doc, &shown, move_mesh, &kernel);
+                let was_unavailable = exploded.geometry_unavailable();
+                let explosion = exploded.layout(&shown, &template_meshes.with_kernel(&kernel), &mut display_meshes);
+                if was_unavailable != exploded.geometry_unavailable() {
+                    window.request_redraw();
+                }
                 render_view = explosion.fit(render_view);
                 let chosen =
-                    if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
+                    if exploded.open {
+                        exploded.inspected().into_iter().collect()
+                    } else if inspector.selected_edge().is_none() && inspector.selected_face().is_none() {
                         inspector.all(&doc)
                     } else {
                         Vec::new()
                     };
-                let hovered = hovered.filter(|_| mode == hover_mode);
-                let hovered_edge = hovered_edge.filter(|_| mode == hover_mode);
+                let hovered = hovered.filter(|_| !exploded.open && mode == hover_mode);
+                let hovered_edge = hovered_edge.filter(|_| !exploded.open && mode == hover_mode);
                 // The viewport asks Plop's engine interface for meshes.
                 let mut points = camera::project_scene_styled(
                     shown.iter().map(|(id, body)| (*id, body)),
-                    &cad_plop::Shown(&kernel),
+                    &cad_plop::Shown(&template_meshes.with_kernel(&kernel)),
                     &mut display_meshes,
                     |id| {
                         if exploded.open {
@@ -2075,11 +2562,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             let view = simulation.model_view(render_view, id);
                             let view = modeling.placement_view(id, view);
-                            motion.model_view(
+                            let view = motion.model_view(
                                 modeling::Modeling::move_mesh_view(id, view, move_mesh),
                                 id,
                                 &study,
-                            )
+                            );
+                            if modeling.active() || simulation.open || print_panel.workspace { view }
+                            else { template_motion.view(view, &doc, id, std::time::Instant::now()) }
                         }
                     },
                     &chosen,
@@ -2088,6 +2577,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     display_mode == DisplayMode::Clay,
                 );
+                let turn = print_panel.turn(&doc, &inspector.all(&doc));
+                texture_panel.preview(&mut points, &shown, &doc, &cad_plop::Shown(&kernel), turn.as_ref());
+                if gridhaus::is_gridhaus(&doc) {
+                    for body in &mut points.bodies {
+                        body.brass_before_y = gridhaus::brass_limit(&doc, body.id);
+                    }
+                }
                 if modeling.grid {
                     let active = doc
                         .active_workplane()
@@ -2108,6 +2604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     let axis_colours = render::viewport_axis_colours(theme::colours::active());
                     points.background_grid = render_view.grid_on(bounds, axis, offset, axis_colours);
+                    theme::custom::recolour_grid(&mut points.background_grid, theme::colours::active());
                 }
                 // Locked bodies are drawn but can't be picked.
                 points.locked = doc.ids().filter(|&id| doc.is_body_locked(id)).collect();
@@ -2173,6 +2670,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 points
                     .lines
                     .extend(modeling.face_lines(&doc, &kernel, face, render_view));
+                if let Some(dot) = balance_dot.and_then(|(id, point)| {
+                    let body = points.bodies.iter().find(|body| body.id == id)?;
+                    balance_dot_shape(workspace, body.view.project(point))
+                }) {
+                    // Keep the dot visible through the solid and behind viewport controls.
+                    output.shapes.insert(0, dot);
+                }
                 if simulation.showing_stress() {
                     simulation.stress.decorate(&doc, &mut points, render_view);
                 }
@@ -2209,8 +2713,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (None, None)
                 };
                 let animation_at =
-                    (simulation.wants_redraw() || motion.animating() || animator.animating())
-                        .then(|| now + std::time::Duration::from_millis(33));
+                    (simulation.wants_redraw() || motion.animating() || animator.animating() || template_motion.animating(now))
+                        .then(|| now + std::time::Duration::from_millis(16));
                 let print_at = print_panel
                     .busy()
                     .then(|| now + std::time::Duration::from_millis(100));
@@ -2223,6 +2727,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .min();
                 target.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
                 let frame = renderer.draw(&points, display_mode, workspace, &ctx, output);
+                if ui_shot::quit() {
+                    target.exit();
+                }
                 observe_frame(&diagnostics, &mut frame_samples_at, &mut surface_log_at,
                     frame_start, &frame, doc.bodies().len(), points.triangle_count());
                 match frame {
@@ -2244,6 +2751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => {
                         displayed = points;
                         displayed_view = Some((render_view, workspace));
+                        displayed_generation = Some(scene_generation);
                     }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         renderer.resize(size.width, size.height);
@@ -2293,8 +2801,9 @@ fn confirm_window_close(
     files: &mut files::Files,
     doc: &mut Document,
     electronics: &mut board_editor::Workspace,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
 ) -> bool {
+    electronics.sync_schematic(doc);
     if let Err(error) = electronics.sync_board(doc, kernel) {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
@@ -2317,6 +2826,11 @@ fn movable(
         .filter(|&id| doc.is_body_shown(id) && !doc.is_body_locked(id))
 }
 
+fn advance_scene(generation: &mut u64, pinned_view: &mut display::PinnedView) {
+    *generation = generation.wrapping_add(1);
+    *pinned_view = display::PinnedView::default();
+}
+
 /// Swap the scene for a saved version, keeping what was there as a version
 /// first so nothing is lost. `Ok` means the scene was replaced.
 fn restore_version(
@@ -2337,6 +2851,150 @@ fn restore_version(
         "Restored \"{title}\" from {}. Your previous state is kept as a version. ⌘S to keep this.",
         versions::ago(version.saved)
     ))
+}
+
+fn explicit_scene_open_pending(modeling: &modeling::Modeling, selected: Option<Action>) -> bool {
+    modeling.has_scene_open_request()
+        || matches!(selected, Some(Action::Request(Request::Open | Request::NewFromTemplate)))
+}
+
+/// These requests open a new scene or change UI modes without applying the
+/// previous scene's geometry, selection, file path or history to the next one.
+fn request_survives_scene_replacement(request: Request) -> bool {
+    matches!(request, Request::Open | Request::NewFromTemplate | Request::CommandPalette
+        | Request::Simulation | Request::ExplodedView | Request::BenchbrickPlumbing
+        | Request::Animate | Request::PrintWorkspace | Request::MotionStudio
+        | Request::FitCheck | Request::Enclosure)
+}
+
+fn action_survives_scene_replacement(action: Action) -> bool {
+    match action {
+        Action::Request(request) => request_survives_scene_replacement(request),
+        // Display/navigation preferences and tools that start from a fresh
+        // unselected state, rather than editing a body or using old picks.
+        Action::Select | Action::Line | Action::Circle | Action::Arc | Action::Rectangle
+        | Action::SketchRectangle | Action::Polygon | Action::Spline | Action::Measure
+        | Action::ViewTop | Action::ViewBottom | Action::ViewFront | Action::ViewBack
+        | Action::ViewLeft | Action::ViewRight | Action::ViewIso | Action::Perspective
+        | Action::Grid | Action::Snap | Action::ResetView | Action::Display(_)
+        | Action::CycleDisplay | Action::Section | Action::CustomiseToolbar
+        | Action::ExportRender => true,
+        _ => false,
+    }
+}
+
+/// A native/toolbar/palette command can have been queued on the previous
+/// scene, before a prepared template, Finder, recent file, or restored
+/// version finishes replacing it in this same frame. Never apply an old
+/// edit, export, save or history step to the replacement by accident.
+fn discard_queued_scene_commands(replaced: bool, modeling: &mut modeling::Modeling, selected: &mut Option<Action>) {
+    if !replaced {
+        return;
+    }
+    let mut discarded = false;
+    if let Some(request) = modeling.take_request() {
+        if request_survives_scene_replacement(request) {
+            modeling.ask(request);
+        } else {
+            discarded = true;
+        }
+    }
+    if selected.is_some_and(|action| !action_survives_scene_replacement(action))
+        // A retained explicit open must not be overwritten by a different
+        // queued panel request when that palette action is executed below.
+        || (modeling.has_scene_open_request() && matches!(selected,
+            Some(Action::Request(request)) if !matches!(request, Request::Open | Request::NewFromTemplate)))
+    {
+        *selected = None;
+        discarded = true;
+    }
+    if discarded {
+        let notice = "Previous scene command cancelled because another scene opened.";
+        match &mut modeling.status {
+            Some(message) => { message.push_str("\n"); message.push_str(notice); }
+            None => modeling.status = Some(notice.into()),
+        }
+    }
+}
+
+// Print UI is drawn before asynchronous scene replacement in a frame.
+fn reset_print_scene_if_replaced(replaced: bool, panel: &mut print::Panel, start_slice: &mut bool) {
+    if replaced {
+        panel.reset_scene();
+        // The Slice & Save intent is held separately until the UI frame
+        // completes. Do not open a save dialog for the newly replaced model.
+        *start_slice = false;
+    }
+}
+
+fn apply_queued_print_turn(doc: &mut Document, panel: &mut print::Panel) -> Option<String> {
+    let (id, motion, name) = panel.turn.take()?;
+    let turned = doc.index_of(id)
+        .map(|i| doc.bodies()[i].moved(&motion))
+        .transpose()
+        .and_then(|body| body.ok_or("The part is gone"))
+        .and_then(|body| doc.modify(id, body));
+    Some(match turned {
+        Ok(()) => {
+            doc.name_last_step(name.clone());
+            name
+        }
+        Err(error) => format!("Couldn't turn it: {error}"),
+    })
+}
+
+/// Scene-bound analysis inputs, jobs, previews and cached geometry cannot
+/// follow their body IDs into a different document. A failed or cancelled
+/// open keeps the active scene; the gallery can retain its freshly prepared
+/// meshes, but not previews or simulations belonging to the old scene.
+fn reset_scene_simulations_if_replaced(
+    replaced: bool,
+    simulation: &mut simulation::Panel,
+    template_motion: &mut template_motion::Player,
+    template_meshes: &mut template_meshes::TemplateMeshes,
+    keep_prepared: bool,
+) {
+    if replaced {
+        simulation.reset_scene();
+        template_motion.reset();
+        if !keep_prepared {
+            template_meshes.clear();
+        }
+    }
+}
+
+/// Forget document-local preview poses, picks and results just as on File Open.
+fn reset_scene_previews(
+    exploded: &mut exploded::Preview,
+    animator: &mut animation::Editor,
+    motion: &mut motion_studio::MotionStudio,
+    fits: &mut fit_check::FitCheckPanel,
+) {
+    *exploded = exploded::Preview::default();
+    animator.reset();
+    motion.reset();
+    fits.reset();
+}
+
+/// Restore is another document replacement. A failed load must not discard
+/// the previews from the scene the user is still looking at.
+fn restore_version_and_reset_previews(
+    doc: &mut Document,
+    scene: Option<&std::path::Path>,
+    version: &versions::Version,
+    exploded: &mut exploded::Preview,
+    animator: &mut animation::Editor,
+    motion: &mut motion_studio::MotionStudio,
+    fits: &mut fit_check::FitCheckPanel,
+    electronics: &mut board_editor::Workspace,
+) -> Result<String, String> {
+    if electronics.pcb_recovery_contents().is_some() {
+        return Err("Save the current board before restoring a scene version.".into());
+    }
+    let status = restore_version(doc, scene, version)?;
+    reset_scene_previews(exploded, animator, motion, fits);
+    electronics.restore_scene_board(doc);
+    Ok(status)
 }
 
 /// Select every body that is shown and not locked.
@@ -2378,6 +3036,7 @@ fn duplicate(
         }
     }
     let copy = doc.add_all(vec![body.clone()])[0];
+    doc.copy_texture(id, copy);
     let mut info = doc.body_info(id);
     let name = info.name.clone();
     info.name = format!("{name} copy");
@@ -2422,7 +3081,7 @@ fn execute(
     inspector: &mut inspector::Inspector,
     doc: &mut cad_model::Document,
     camera: &mut Camera,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     snapshot_dir: &std::path::Path,
 ) {
     let depth = doc.history_depth();
@@ -2441,7 +3100,7 @@ fn execute_action(
     inspector: &mut inspector::Inspector,
     doc: &mut cad_model::Document,
     camera: &mut Camera,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     snapshot_dir: &std::path::Path,
 ) {
     if action.repeatable() {
@@ -2449,7 +3108,19 @@ fn execute_action(
     }
     match action {
         Action::Request(request) => modeling.ask(request),
-        Action::Display(_) | Action::CycleDisplay | Action::Thread | Action::CustomiseToolbar | Action::ExportRender => {} // Handled by the viewport event loop.
+        Action::Display(_)
+        | Action::CycleDisplay
+        | Action::Thread
+        | Action::CustomiseToolbar
+        | Action::ExportRender
+        | Action::CalmMode
+        | Action::DetailSimple
+        | Action::DetailFull
+        | Action::SwitchLayout(_)
+        | Action::UserTheme(_)
+        | Action::Menu(_)
+        | Action::Settings
+        | Action::KeyboardShortcuts => {} // Handled by the viewport event loop.
         Action::Select => modeling.cancel(),
         Action::Line
         | Action::Circle
@@ -2459,6 +3130,7 @@ fn execute_action(
         | Action::Loft
         | Action::Sweep
         | Action::Pipe
+        | Action::DripLip
         | Action::Rectangle
         | Action::SketchRectangle
         | Action::Polygon
@@ -2475,6 +3147,7 @@ fn execute_action(
                 Action::Loft => modeling.profile_solid(shape_tools::ShapeKind::Loft),
                 Action::Sweep => modeling.profile_solid(shape_tools::ShapeKind::Sweep),
                 Action::Pipe => modeling.profile_solid(shape_tools::ShapeKind::Pipe),
+                Action::DripLip => modeling.profile_solid(shape_tools::ShapeKind::DripLip),
                 Action::Rectangle => modeling.rectangle(),
                 Action::SketchRectangle => modeling.rect_sketch(),
                 Action::Polygon => modeling.polygon(),
@@ -2494,17 +3167,17 @@ fn execute_action(
             }
             modeling.use_selected_edges(doc, kernel, &edges);
         }
-        Action::Pattern => modeling.pattern(doc, movable(doc, inspector)),
+        Action::Pattern => modeling.pattern(doc, movable(doc, inspector), kernel),
         Action::Move => modeling.move_body(movable(doc, inspector)),
         Action::Center => {
             let selected = movable(doc, inspector);
             modeling.cancel();
             modeling.status = Some(match selected {
                 Some(id) => match center_body(doc, kernel, id) {
-                    Ok(()) => "Centered on the XY origin".into(),
-                    Err(error) => format!("Could not center body: {error}"),
+                    Ok(()) => "Centred on the XY origin".into(),
+                    Err(error) => format!("Could not centre body: {error}"),
                 },
-                None => "Select an unlocked body to center it.".into(),
+                None => "Select an unlocked body to centre it.".into(),
             });
             if let Some(id) = selected {
                 inspector.select_body(doc, id);
@@ -2603,7 +3276,7 @@ fn execute_action(
             modeling.face_tool(true);
         }
         Action::Corner => modeling.corner_tool(),
-        Action::Split => modeling.split_tool(doc, movable(doc, inspector)),
+        Action::Split => modeling.split_tool(doc, movable(doc, inspector), kernel),
         Action::Draft => {
             inspector.select(doc, None);
             modeling.draft_tool();
@@ -2655,6 +3328,18 @@ fn execute_action(
                 "Select the part to put text on, then Add text again".into()
             });
         }
+        Action::BatteryHolder => {
+            inspector.open_battery_holder();
+            modeling.status = Some("Set up the battery holder in the Inspector".into());
+        }
+        Action::Gear => {
+            inspector.open_gear();
+            modeling.status = Some("Set up the gear in the Inspector".into());
+        }
+        Action::CableClips => {
+            inspector.open_cable_clips();
+            modeling.status = Some("Set up cable clips in the Inspector".into());
+        }
         Action::Mold => {
             inspector.open_mold();
             modeling.status = Some(if inspector.selected().is_some() {
@@ -2700,7 +3385,7 @@ fn set_view(camera: &mut Camera, yaw: f32, pitch: f32) {
 
 fn center_body(
     doc: &mut Document,
-    kernel: &cad_occt::OcctKernel,
+    kernel: &engine_setting::Kernel,
     id: BodyId,
 ) -> Result<(), String> {
     let index = doc.index_of(id).ok_or("body no longer exists")?;
@@ -2726,8 +3411,32 @@ fn should_reset_exploded(
     other_preview || print_workspace || print_panel || motion
 }
 
+fn viewport_frame_current(displayed: Option<u64>, scene: u64) -> bool {
+    displayed == Some(scene)
+}
+
 fn allow_cached_move(section: bool, print_workspace: bool, exploded: bool, motion: bool) -> bool {
     !section && !print_workspace && !exploded && !motion
+}
+
+fn balance_dot_shape(
+    workspace: egui::Rect,
+    [x, y, depth]: [f32; 3],
+) -> Option<egui::epaint::ClippedShape> {
+    if !(-1. ..=1.).contains(&x) || !(-1. ..=1.).contains(&y) || !(0. ..=1.).contains(&depth) {
+        return None;
+    }
+    let center = workspace.center()
+        + egui::vec2(x * workspace.width() * 0.5, -y * workspace.height() * 0.5);
+    Some(egui::epaint::ClippedShape {
+        clip_rect: workspace,
+        shape: egui::Shape::Circle(egui::epaint::CircleShape {
+            center,
+            radius: 5.,
+            fill: egui::Color32::GOLD,
+            stroke: egui::Stroke::new(1.5, egui::Color32::from_gray(30)),
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -2740,6 +3449,65 @@ pub(crate) fn mesh_budget_fixture() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_dot_maps_to_the_viewport_and_stays_clipped() {
+        let workspace = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(200., 100.));
+        let dot = balance_dot_shape(workspace, [0.5, 0.5, 0.4]).unwrap();
+        assert_eq!(dot.clip_rect, workspace);
+        let egui::Shape::Circle(circle) = dot.shape else {
+            panic!("Expected a circle");
+        };
+        assert_eq!(circle.center, egui::pos2(160., 45.));
+        assert!(balance_dot_shape(workspace, [1.5, 0., 0.4]).is_none());
+        assert!(balance_dot_shape(workspace, [0., 0., -0.1]).is_none());
+    }
+
+    #[test]
+    fn opening_another_scene_clears_the_pinned_view() {
+        let mut generation = 0;
+        let mut camera = Camera::default();
+        let mut plane = display::PlaneView::default();
+        let mut pinned = display::PinnedView::default();
+        pinned.pin(&camera, &plane);
+
+        advance_scene(&mut generation, &mut pinned);
+
+        assert_eq!(generation, 1);
+        camera.zoom = 2.;
+        assert!(!pinned.recall(&mut camera, &mut plane));
+        assert_eq!(camera.zoom, 2.);
+    }
+
+    #[test]
+    fn viewport_frame_guard_rejects_reused_ids_until_new_scene_is_presented() {
+        let kernel = crate::engine_setting::Kernel::default();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let new = Document::from_bodies(vec![Body::new([20., 0., 0.], [8.; 3]).unwrap()]);
+        let id = old.id_at(0).unwrap();
+        assert_eq!(new.id_at(0), Some(id), "scene-local IDs can be reused");
+        let camera = Camera {
+            pitch: std::f32::consts::FRAC_PI_2,
+            yaw: 0.,
+            focus: Some(([0.; 3], 50.)),
+            ..Camera::default()
+        };
+        let view = camera::View::new(old.bodies(), &camera, 1.);
+        let old_frame = camera::project_bodies(old.ids().zip(old.bodies()), &kernel, view, None);
+        let new_frame = camera::project_bodies(new.ids().zip(new.bodies()), &kernel, view, None);
+        let clip = |world| { let [x, y, _] = view.project(world); [x, y] };
+        let old_cursor = clip([4., 4., 8.]);
+        let new_cursor = clip([24., 4., 8.]);
+        assert_eq!(camera::pick(&old_frame, old_cursor).map(|hit| hit.0), Some(id));
+        assert!(camera::pick(&new_frame, old_cursor).is_none());
+        assert!(!viewport_frame_current(None, 0));
+        assert!(viewport_frame_current(Some(0), 0));
+        // Scene 1 loaded, but presentation has not succeeded: the old pick is
+        // valid numerically in the new document yet must not be accepted.
+        assert!(!viewport_frame_current(Some(0), 1));
+        assert!(viewport_frame_current(Some(1), 1));
+        assert_eq!(camera::pick(&new_frame, new_cursor).map(|hit| hit.0), Some(id));
+    }
 
     #[test]
     fn viewport_preview_guards_exploded_yields_to_standalone_print() {
@@ -2870,11 +3638,28 @@ mod tests {
         assert_eq!(doc.bodies()[0], doc.bodies()[1]);
         let copy = doc.id_at(1).unwrap();
         assert_eq!(doc.body_info(copy).name, "Bracket copy");
+        assert_eq!(doc.texture(copy), None);
         assert_eq!(inspector.selected(), Some(copy));
         assert!(modeling.active());
         // One Undo takes the copy away again.
         doc.undo();
         assert_eq!(doc.bodies().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_keeps_the_print_texture_through_undo_and_redo() {
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        doc.set_texture(id, Some(cad_model::Texture::default()));
+        let mut inspector = inspector::Inspector::default();
+        let mut modeling = modeling::Modeling::default();
+        inspector.select_body(&doc, id);
+        duplicate(&mut doc, &mut inspector, &mut modeling);
+        let copy = doc.id_at(1).unwrap();
+        assert_eq!(doc.texture(copy), doc.texture(id));
+        assert!(doc.undo());
+        assert!(doc.redo());
+        assert_eq!(doc.texture(copy), doc.texture(id));
     }
 
     #[test]
@@ -2904,6 +3689,261 @@ mod tests {
     }
 
     #[test]
+    fn scene_replacement_discards_queued_old_modeling_actions_before_executing_on_new_document() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [5.; 3]).unwrap()]);
+        let new = Document::from_bodies(vec![Body::new([100., 20., 30.], [8.; 3]).unwrap()]);
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&new, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(new.id_at(0), old.id_at(0));
+
+        let mut modeling = modeling::Modeling::default();
+        // Native menu requests can be pending before redraw; the old scene's
+        // palette or shelf command is resolved in the UI before the swap.
+        modeling.ask(Request::ExportStl);
+        let mut selected = Some(Action::AddBlock);
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        discard_queued_scene_commands(failed.is_ok(), &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::AddBlock));
+        assert_eq!(modeling.take_request(), Some(Request::ExportStl));
+        modeling.ask(Request::ExportStl);
+
+        let loaded = document_save::open_scene(&path);
+        assert!(loaded.is_ok());
+        // The event loop cancels the scene's tool then dispatches what the
+        // old UI queued; cancel() itself does not remove a file request.
+        modeling.cancel();
+        discard_queued_scene_commands(loaded.is_ok(), &mut modeling, &mut selected);
+        let (mut doc, _) = loaded.unwrap();
+        let mut inspector = inspector::Inspector::default();
+        let mut camera = Camera::default();
+        let kernel = crate::engine_setting::Kernel::default();
+        if let Some(action) = selected {
+            execute(action, &mut modeling, &mut inspector, &mut doc, &mut camera, &kernel, scratch.path());
+        }
+        assert_eq!(doc.bodies(), new.bodies(), "old AddBlock command mutated the newly opened scene");
+        assert_eq!(doc.history_depth(), 0);
+        assert_eq!(modeling.take_request(), None, "old export was still about to run against the replacement scene");
+        assert!(modeling.status.as_deref().unwrap().contains("Previous scene command cancelled"));
+    }
+
+    #[test]
+    fn scene_replacement_discards_only_document_intents_and_keeps_explicit_scene_open() {
+        let mut modeling = modeling::Modeling::default();
+        for request in [Request::Save, Request::SaveAs, Request::SaveVersion, Request::Undo, Request::Redo,
+            Request::ExportStl, Request::Export3mf, Request::ExportStep, Request::SlicePrint,
+            Request::OpenCura, Request::ImportStl, Request::ImportKicad, Request::Duplicate, Request::SelectAll] {
+            modeling.ask(request);
+            let mut selected = None;
+            discard_queued_scene_commands(true, &mut modeling, &mut selected);
+            assert_eq!(modeling.take_request(), None, "old {request:?} crossed the scene replacement");
+        }
+        modeling.ask(Request::Simulation);
+        let mut selected = Some(Action::Grid);
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Simulation));
+        assert_eq!(selected, Some(Action::Grid));
+        modeling.ask(Request::Open);
+        let mut selected = Some(Action::Request(Request::SaveAs));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Open));
+        assert!(selected.is_none());
+        modeling.ask(Request::Open);
+        let mut selected = Some(Action::Request(Request::Simulation));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(modeling.take_request(), Some(Request::Open));
+        assert!(selected.is_none(), "retained explicit Open must not be overwritten by a panel request");
+        let mut selected = Some(Action::Line);
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::Line), "safe fresh tool selection survives");
+        let mut selected = Some(Action::Request(Request::NewFromTemplate));
+        discard_queued_scene_commands(true, &mut modeling, &mut selected);
+        assert_eq!(selected, Some(Action::Request(Request::NewFromTemplate)));
+    }
+
+    #[test]
+    fn explicit_palette_open_supersedes_an_older_prepared_template_before_consumption() {
+        let modeling = modeling::Modeling::default();
+        let mut ticket = 21;
+        let mut queued = Some(template_meshes::ReadyScene {
+            ticket, scene: 5, path: "older-template.cadscene".into(),
+            prepared: (Document::default(), Vec::new()),
+        });
+        // The palette command is not yet transferred to modeling.request,
+        // but is already a newer explicit choice made by the user.
+        let selected = Some(Action::Request(Request::Open));
+        if explicit_scene_open_pending(&modeling, selected) {
+            template_meshes::invalidate_open(&mut ticket, &mut queued);
+        }
+        assert!(queued.is_none(), "old prepared template could consume the scene before palette Open");
+        assert_ne!(ticket, 21);
+        assert!(explicit_scene_open_pending(&modeling, Some(Action::Request(Request::NewFromTemplate))));
+        assert!(!explicit_scene_open_pending(&modeling, Some(Action::Request(Request::Save))));
+    }
+
+    #[test]
+    fn scene_replacement_resets_queued_print_intents_before_the_old_turn_can_edit_new_body() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let old = Document::from_bodies(vec![Body::new([0.; 3], [5., 10., 15.]).unwrap()]);
+        let saved = Document::from_bodies(vec![Body::new([100., 20., 30.], [8., 6., 4.]).unwrap()]);
+        let id = old.id_at(0).unwrap();
+        assert_eq!(saved.id_at(0), Some(id));
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut panel = print::Panel::default();
+        // These are precisely the intents queued by the old print panel
+        // before a pending successful scene replacement is consumed.
+        panel.turn = Some((id, Motion::rotation(0, 90., old.bodies()[0].centre()), "Turned to print".into()));
+        panel.make_kit = true;
+        panel.request = Some(Request::Export3mf);
+        let mut start_slice = true;
+
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        reset_print_scene_if_replaced(failed.is_ok(), &mut panel, &mut start_slice);
+        assert!(panel.turn.is_some() && panel.make_kit && start_slice);
+        assert!(matches!(panel.request, Some(Request::Export3mf)));
+
+        let replaced = document_save::open_scene(&path);
+        assert!(replaced.is_ok());
+        reset_print_scene_if_replaced(replaced.is_ok(), &mut panel, &mut start_slice);
+        let (mut doc, _) = replaced.unwrap();
+        assert_eq!(doc.id_at(0), Some(id));
+        // Same mutation code as the event loop. Without a reset it applies
+        // the old pivot and ID to the newly opened, unrelated CAD solid.
+        let _ = apply_queued_print_turn(&mut doc, &mut panel);
+        assert_eq!(doc.bodies(), saved.bodies(), "queued old print turn edited the new scene");
+        assert_eq!(doc.history_depth(), 0);
+        assert!(!panel.make_kit && !start_slice);
+        assert!(panel.request.is_none());
+    }
+
+    #[test]
+    fn scene_replacement_resets_reused_id_template_pose_only_after_success() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let body = Body::new([0.; 3], [10.; 3]).unwrap();
+        let mut old = Document::from_bodies(vec![body.clone()]);
+        old.set_params(vec!["motion #0 slide 1 0 0 20".into()]);
+        let mut saved = Document::from_bodies(vec![body.clone()]);
+        saved.set_params(old.params().to_vec());
+        let id = old.id_at(0).unwrap();
+        let mut info = saved.body_info(id);
+        info.name = "Different scene, same part recipe".into();
+        saved.set_body_info(id, info);
+        let path = scratch.path().join("New.cadscene");
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut player = template_motion::Player::default();
+        let mut simulation = simulation::Panel::default();
+        simulation.open = true;
+        simulation.material = 1;
+        let kernel = crate::engine_setting::Kernel::default();
+        let exact = kernel.evaluate(&body);
+        let mesh = (*exact.as_ref().as_ref().unwrap().mesh.mesh).clone();
+        let mut meshes = template_meshes::TemplateMeshes::default();
+        meshes.install(vec![(body.clone(), mesh.clone())]);
+        let now = std::time::Instant::now();
+        assert!(player.toggle(&old, id, now));
+        let end = now + std::time::Duration::from_secs(2);
+        let view = camera::View::new(old.bodies(), &Camera::default(), 1.);
+        let centre = body.centre();
+        let baseline = view.project(centre);
+        let moved = player.view(view, &old, id, end).project(centre);
+        assert_ne!(baseline, moved);
+
+        let failed = document_save::open_scene(&scratch.path().join("missing.cadscene"));
+        assert!(failed.is_err());
+        reset_scene_simulations_if_replaced(failed.is_ok(), &mut simulation, &mut player, &mut meshes, false);
+        assert_eq!(player.view(view, &old, id, end).project(centre), moved);
+        assert!(meshes.cached(&body).is_some());
+        assert!(simulation.open && simulation.material == 1);
+
+        let loaded = document_save::open_scene(&path);
+        assert!(loaded.is_ok());
+        reset_scene_simulations_if_replaced(loaded.is_ok(), &mut simulation, &mut player, &mut meshes, false);
+        let (new, _) = loaded.unwrap();
+        assert_eq!(new.id_at(0), Some(id));
+        assert_eq!(new.bodies(), old.bodies());
+        assert_ne!(new.body_info(id).name, old.body_info(id).name);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| player.ui(ctx, &new, egui::Pos2::ZERO, end));
+        assert_eq!(player.view(view, &new, id, end).project(centre), baseline,
+            "a new document must not inherit the completed template pose of old identical geometry");
+        assert!(meshes.cached(&body).is_none());
+        assert!(simulation.open && simulation.material == 1);
+
+        // The gallery's verified prepared mesh is installed for the new
+        // document before this reset, so preserve it only on that path.
+        meshes.install(vec![(body.clone(), mesh)]);
+        reset_scene_simulations_if_replaced(true, &mut simulation, &mut player, &mut meshes, true);
+        assert!(meshes.cached(&body).is_some());
+    }
+
+    #[test]
+    fn version_restore_clears_reused_id_animation_draft_only_on_success() {
+        let scratch = scratch::Scratch::new(&env::temp_dir()).unwrap();
+        let saved = Document::from_bodies(vec![Body::new([20., 0., 0.], [4.; 3]).unwrap()]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&saved, &mut bytes).unwrap();
+        let path = scratch.path().join("Earlier.cadscene");
+        std::fs::write(&path, bytes).unwrap();
+        let version = |path| versions::Version {
+            path, name: "Earlier".into(), auto: false, saved: std::time::SystemTime::now(),
+        };
+        let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [8.; 3]).unwrap()]);
+        let id = doc.id_at(0).unwrap();
+        assert_eq!(saved.id_at(0), Some(id));
+        let view = camera::View::new(doc.bodies(), &Camera {
+            yaw: 0., pitch: std::f32::consts::FRAC_PI_2,
+            focus: Some(([0.; 3], 50.)), ..Camera::default()
+        }, 1.);
+        let mut animator = animation::Editor::default();
+        animator.open = true;
+        let [x, y, _] = view.project([4., 4., 4.]);
+        assert!(animator.begin_drag(&doc, id, view, [x, y]));
+        assert!(animator.drag(view, [x + 0.1, y]));
+        assert!(animator.end_drag());
+        let point = [20., 0., 0.];
+        let original = view.project(point);
+        let draft = animator.model_view(view, &doc, id).project(point);
+        assert_ne!(draft, original);
+        // Without a scene reset, the old draft also overrides the reused ID
+        // in the saved version. The geometry itself was not changed by the drag.
+        assert_eq!(animator.model_view(view, &saved, id).project(point), draft);
+        assert!(doc.animation().keys(id).is_empty());
+
+        let mut exploded = exploded::Preview::default();
+        exploded.toggle();
+        let mut motion = motion_studio::MotionStudio::default();
+        let mut fits = fit_check::FitCheckPanel::default();
+        let mut electronics = board_editor::Workspace::default();
+        assert!(restore_version_and_reset_previews(
+            &mut doc, None, &version(scratch.path().join("missing.cadscene")),
+            &mut exploded, &mut animator, &mut motion, &mut fits, &mut electronics,
+        ).is_err());
+        assert!(exploded.open);
+        assert_eq!(animator.model_view(view, &doc, id).project(point), draft);
+
+        assert!(restore_version_and_reset_previews(
+            &mut doc, None, &version(path), &mut exploded, &mut animator, &mut motion, &mut fits, &mut electronics,
+        ).is_ok());
+        assert_eq!(doc.id_at(0), Some(id));
+        assert_eq!(doc.bodies(), saved.bodies());
+        assert!(animator.open, "reset retains the open panel just like File Open");
+        assert!(!exploded.open);
+        assert_eq!(animator.model_view(view, &doc, id).project(point), original);
+        assert!(doc.animation().keys(id).is_empty());
+    }
+
+    #[test]
     fn duplicate_stops_at_the_mesh_scene_limit_without_changing_selection() {
         let mesh = mesh_budget_fixture();
         let mut doc = Document::from_bodies(vec![mesh; 4]);
@@ -2925,7 +3965,7 @@ mod tests {
         let original = Body::new([10., -4., 7.], [12., 6., 8.]).unwrap();
         let mut doc = Document::from_bodies(vec![original.clone()]);
         let id = doc.id_at(0).unwrap();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = engine_setting::make_kernel(cad_plop::Engine::Occt);
         center_body(&mut doc, &kernel, id).unwrap();
         assert_eq!(doc.bodies()[0].origin(), [-6., -3., 7.]);
         center_body(&mut doc, &kernel, id).unwrap();

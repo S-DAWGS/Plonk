@@ -30,20 +30,20 @@ pub enum Curve {
     },
 }
 
-fn sub(a: Point, b: Point) -> Point {
+pub(crate) fn sub(a: Point, b: Point) -> Point {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn dot(a: Point, b: Point) -> f64 {
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: Point, b: Point) -> Point {
+pub(crate) fn cross(a: Point, b: Point) -> Point {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-fn length(a: Point) -> f64 {
+pub(crate) fn length(a: Point) -> f64 {
     dot(a, a).sqrt()
 }
 
@@ -171,6 +171,19 @@ impl Curve {
             Self::Line { .. } | Self::Bezier { .. } => None,
             Self::Circle { radius, .. } => Some(*radius),
             Self::Arc { centre, start, .. } => Some(length(sub(*start, *centre))),
+        }
+    }
+
+    /// Curve length in millimetres. Circular arcs use their exact sweep; the
+    /// other supported curves use their straight or sampled path length.
+    pub fn length(&self) -> f64 {
+        match self {
+            Self::Line { a, b } => length(sub(*b, *a)),
+            Self::Circle { radius, .. } => TAU * radius,
+            Self::Arc { .. } => self.radius().unwrap() * self.sweep().unwrap(),
+            Self::Bezier { .. } => self.samples().windows(2)
+                .map(|pair| length(sub(pair[1], pair[0])))
+                .sum(),
         }
     }
 
@@ -310,6 +323,10 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Total outline perimeter in millimetres.
+    pub fn perimeter(&self) -> f64 {
+        self.curves.iter().map(Curve::length).sum()
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.curves.is_empty() {
             return Err("A profile needs at least one curve");
@@ -354,8 +371,14 @@ impl Profile {
 
     /// Enclosed area of the outline, projected onto its in-plane axes.
     pub fn area(&self) -> f64 {
+        if let [Curve::Circle { radius, .. }] = self.curves.as_slice() {
+            return std::f64::consts::PI * radius * radius;
+        }
         let [a, b] = self.axes();
         let pts = self.outline();
+        if pts.is_empty() {
+            return 0.;
+        }
         let mut twice = 0.;
         for (i, p) in pts.iter().enumerate() {
             let q = pts[(i + 1) % pts.len()];
@@ -463,6 +486,11 @@ pub fn closed_loops(curves: &[Curve]) -> Vec<Profile> {
         }
     }
     loops
+}
+
+/// Sum the perimeters of all closed outlines in a sketch curve set.
+pub fn closed_loop_perimeter(curves: &[Curve]) -> f64 {
+    closed_loops(curves).iter().map(Profile::perimeter).sum()
 }
 
 /// Smooth cubic pieces through `points` (Catmull-Rom tangents). With `closed`, the
@@ -596,9 +624,46 @@ mod tests {
         assert!((areas[0] - PI * 4.).abs() < 0.05, "{areas:?}");
         assert!((areas[1] - 100.).abs() < 1e-9);
         assert!((areas[2] - (40. + PI * 4.)).abs() < 0.05);
+        assert!((loops[0].perimeter() - TAU * 2.).abs() < 1e-12);
+        assert!((loops[1].perimeter() - 40.).abs() < 1e-12);
+        assert!((loops[2].perimeter() - (20. + TAU * 2.)).abs() < 1e-12);
         assert!(loops.iter().all(|l| l.normal == z));
         assert!(loops[1].contains([5., 5., 0.]) && !loops[1].contains([15., 5., 0.]));
         assert!(loops[2].contains([30.5, 2., 0.]) && !loops[2].contains([28.5, 0.5, 0.]));
+    }
+
+    #[test]
+    fn rectangle_and_circle_have_expected_area_and_perimeter() {
+        let rect = closed_loops(&[
+            Curve::Line {
+                a: [0., 0., 0.],
+                b: [12., 0., 0.],
+            },
+            Curve::Line {
+                a: [12., 0., 0.],
+                b: [12., 5., 0.],
+            },
+            Curve::Line {
+                a: [12., 5., 0.],
+                b: [0., 5., 0.],
+            },
+            Curve::Line {
+                a: [0., 5., 0.],
+                b: [0., 0., 0.],
+            },
+        ]);
+        assert_eq!(rect.len(), 1);
+        assert!((rect[0].area() - 60.).abs() < 1e-9);
+        assert!((rect[0].perimeter() - 34.).abs() < 1e-9);
+
+        let circle = closed_loops(&[Curve::Circle {
+            centre: [0.; 3],
+            normal: [0., 0., 1.],
+            radius: 3.,
+        }]);
+        assert_eq!(circle.len(), 1);
+        assert!((circle[0].area() - PI * 9.).abs() < 1e-12);
+        assert!((circle[0].perimeter() - TAU * 3.).abs() < 1e-12);
     }
 
     #[test]
@@ -659,5 +724,29 @@ mod tests {
             end: [0., 3., 0.],
         };
         assert!(off.validate().is_err());
+    }
+
+    #[test]
+    fn closed_outline_perimeters_cover_lines_circles_arcs_and_open_chains() {
+        let z = [0., 0., 1.];
+        let square = [
+            Curve::Line { a: [0., 0., 0.], b: [3., 0., 0.] },
+            Curve::Line { a: [3., 0., 0.], b: [3., 3., 0.] },
+            Curve::Line { a: [3., 3., 0.], b: [0., 3., 0.] },
+            Curve::Line { a: [0., 3., 0.], b: [0., 0., 0.] },
+        ];
+        assert!((closed_loop_perimeter(&square) - 12.).abs() < 1e-12);
+
+        let circle = [Curve::Circle { centre: [0.; 3], normal: z, radius: 2. }];
+        assert!((closed_loop_perimeter(&circle) - 2. * TAU).abs() < 1e-12);
+
+        let mixed = [
+            Curve::Arc { centre: [0.; 3], normal: z, start: [2., 0., 0.], end: [-2., 0., 0.] },
+            Curve::Line { a: [-2., 0., 0.], b: [2., 0., 0.] },
+        ];
+        assert!((closed_loop_perimeter(&mixed) - (2. * PI + 4.)).abs() < 1e-12);
+        let open = [Curve::Line { a: [0.; 3], b: [1., 0., 0.] }];
+        assert_eq!(closed_loop_perimeter(&open), 0.);
+        assert_eq!(closed_loop_perimeter(&[]), 0.);
     }
 }

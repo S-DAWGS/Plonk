@@ -24,6 +24,13 @@ impl Default for Calibration {
 
 static CURRENT: Mutex<Option<Calibration>> = Mutex::new(None);
 
+// A calibration-specific test can mimic a previously saved value without
+// touching actual preferences or racing other viewer tests.
+#[cfg(test)]
+thread_local! {
+    static TEST_CALIBRATION: std::cell::Cell<Option<Calibration>> = const { std::cell::Cell::new(None) };
+}
+
 fn file() -> std::path::PathBuf {
     crate::recovery::application_data().join("calibration.txt")
 }
@@ -58,17 +65,32 @@ fn format(c: Calibration) -> String {
 
 /// The saved calibration (read once, then kept).
 pub fn current() -> Calibration {
+    #[cfg(test)]
+    if let Some(c) = TEST_CALIBRATION.with(std::cell::Cell::get) {
+        return c;
+    }
     let mut slot = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     *slot.get_or_insert_with(|| std::fs::read_to_string(file()).map(|t| parse(&t)).unwrap_or_default())
 }
 
-pub fn set(c: Calibration) {
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
-    let path = file();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+fn save_to(slot: &mut Option<Calibration>, path: &std::path::Path, c: Calibration) -> std::io::Result<()> {
+    let text = format(c);
+    // The in-memory and on-disk values must agree; reject invalid input
+    // instead of silently writing a value that the parser would clamp.
+    if parse(&text) != c {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid calibration values"));
     }
-    let _ = std::fs::write(path, format(c));
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::recovery::replace_file(path, text.as_bytes())?;
+    *slot = Some(c);
+    Ok(())
+}
+
+fn set(c: Calibration) -> std::io::Result<()> {
+    let mut slot = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    save_to(&mut slot, &file(), c)
 }
 
 /// The fit allowance with your printer's tested gap: the per-side gap that
@@ -111,8 +133,7 @@ fn label(kernel: &cad_occt::OcctKernel, plate: Body, text: &str, x: f64, plate_w
 /// The test pieces: a plate of five holes with their gaps cut in, a peg to
 /// try in each, and a plate of five insert holes around the chart size.
 pub fn kit(kernel: &cad_occt::OcctKernel, insert: usize) -> Result<Vec<(String, Body)>, String> {
-    let chart = cad_fit::inserts::INSERTS[insert];
-    let adjust = current().insert_adjust;
+    let chart = *cad_fit::inserts::INSERTS.get(insert).ok_or("Unknown insert size.")?;
     let (w, d) = (70., 20.);
     // Fit plate, at the origin.
     let mut plate = Body::extrude_rectangle([0., 0., 0.], w, d, 4.)?.drawn();
@@ -137,7 +158,9 @@ pub fn kit(kernel: &cad_occt::OcctKernel, insert: usize) -> Result<Vec<(String, 
         inserts = inserts.with_feature(cad_fit::inserts::feature(
             [x, -30. + 14., ih],
             [0., 0., -1.],
-            chart.hole + adjust + step,
+            // The engraved steps and the saved adjustment are both relative
+            // to the original chart. Don't add an older calibration here.
+            chart.hole + step,
             chart.depth(),
         )?)?;
         let text = if *step == 0. { "0".to_owned() } else { std::format!("{:+.1}", step).replace("0.", ".") };
@@ -154,7 +177,7 @@ pub fn kit(kernel: &cad_occt::OcctKernel, insert: usize) -> Result<Vec<(String, 
         inserts = crate::text::apply(kernel, &inserts, &s)?;
     }
     for (name, body) in [("fit plate", &plate), ("peg", &peg), ("insert plate", &inserts)] {
-        kernel.evaluate(body).as_ref().as_ref().map_err(|e| std::format!("The {name} didn't build: {e}"))?;
+        cad_plop::Plop::check(kernel, body).map_err(|e| std::format!("The {name} didn't build: {e}"))?;
     }
     Ok(vec![
         ("Fit test: holes".into(), plate),
@@ -210,6 +233,7 @@ pub fn ui(ui: &mut egui::Ui) -> bool {
             c.fit_gap = None;
         }
     });
+    ui.weak("Insert test labels are always relative to the chart size, even after a previous calibration.");
     ui.horizontal_wrapped(|ui| {
         ui.label("Best insert hole");
         for step in STEPS {
@@ -220,8 +244,19 @@ pub fn ui(ui: &mut egui::Ui) -> bool {
             }
         }
     });
+    let error_id = egui::Id::new("printer-calibration-save-error");
     if c != before {
-        set(c);
+        let error = match set(c) {
+            Ok(()) => None,
+            Err(error) => {
+                c = before;
+                Some(std::format!("Could not save calibration: {error}. Previous settings retained."))
+            }
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(error_id, error));
+    }
+    if let Some(error) = ui.ctx().data(|data| data.get_temp::<Option<String>>(error_id)).flatten() {
+        ui.colored_label(egui::Color32::LIGHT_RED, error);
     }
     if let Some(gap) = c.fit_gap {
         ui.weak(std::format!(
@@ -244,9 +279,50 @@ mod tests {
     }
 
     #[test]
+    fn save_is_atomic_and_failed_writes_do_not_change_the_active_calibration() {
+        let folder = std::env::temp_dir().join(std::format!(
+            "plonk-calibration-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = folder.join("calibration.txt");
+        let before = Calibration { fit_gap: Some(0.3), insert_adjust: 0.2 };
+        let next = Calibration { fit_gap: Some(0.4), insert_adjust: -0.1 };
+        let mut active = None;
+        save_to(&mut active, &path, before).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        assert_eq!(active, Some(before));
+        assert_eq!(parse(std::str::from_utf8(&old).unwrap()), before);
+
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(save_to(&mut active, &path, next).is_err());
+        assert_eq!(active, Some(before));
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        save_to(&mut active, &path, next).unwrap();
+        assert_eq!(active, Some(next));
+        assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), next);
+        assert!(save_to(&mut active, &path, Calibration { fit_gap: Some(f64::NAN), ..next }).is_err());
+        assert_eq!(active, Some(next));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
     fn the_kit_builds_with_its_holes_and_labels() {
-        let kernel = cad_occt::OcctKernel::default();
-        let pieces = kit(&kernel, cad_fit::inserts::DEFAULT).unwrap();
+        let kernel = crate::test_engine::kernel();
+        // Reprinting after a +0.2 mm profile should not shift the newly
+        // engraved baseline. This override is local to this test thread.
+        let previous = Calibration { fit_gap: Some(0.3), insert_adjust: 0.2 };
+        let old = TEST_CALIBRATION.with(|c| c.replace(Some(previous)));
+        assert_eq!(current(), previous);
+        let result = kit(&kernel, cad_fit::inserts::DEFAULT);
+        TEST_CALIBRATION.with(|c| c.set(old));
+        let pieces = result.unwrap();
         assert_eq!(pieces.len(), 3);
         let facts = |b: &Body| {
             let e = kernel.evaluate(b);
@@ -257,5 +333,19 @@ mod tests {
         assert!(facts(&pieces[0].1).0 >= 5);
         assert!(facts(&pieces[2].1).0 >= 5);
         assert_eq!(facts(&pieces[1].1).1, 1);
+        use cad_model::{Surface, Tessellator};
+        let chart = cad_fit::inserts::INSERTS[cad_fit::inserts::DEFAULT];
+        let mesh = kernel.shared_mesh(&pieces[2].1);
+        // Actual OCCT cylindrical bores must agree with the chart offsets
+        // the user will select, regardless of previously saved calibration.
+        let bores = mesh.faces.iter().filter_map(|f| match f {
+            Surface::Cylinder { radius } => Some(2. * radius),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for step in STEPS {
+            let intended = chart.hole + step;
+            assert!(bores.iter().any(|d| (d - intended).abs() < 1e-7), "{bores:?} missing {intended}");
+        }
+        assert!(kit(&kernel, usize::MAX).is_err());
     }
 }

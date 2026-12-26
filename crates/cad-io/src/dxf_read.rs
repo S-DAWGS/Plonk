@@ -8,24 +8,35 @@ use cad_model::{Curve, Point};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DxfImport {
     pub curves: Vec<Curve>,
+    /// Layer names present on supported or skipped entities (missing names use `0`).
+    pub layers: Vec<String>,
     /// Entity names that couldn't be read, with how many of each.
     pub skipped: Vec<(String, usize)>,
     /// Millimetres per drawing unit.
     pub scale: f64,
+    /// The unit declared by `$INSUNITS`, when it is one we recognize.
+    pub unit_hint: Option<DxfUnitHint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DxfUnitHint { Inches, Feet, Millimetres, Centimetres, Metres, Microinches, Mils, UsSurveyFeet }
+
+impl DxfUnitHint {
+    pub fn scale(self) -> f64 {
+        match self { Self::Inches => 25.4, Self::Feet => 304.8, Self::Millimetres => 1., Self::Centimetres => 10., Self::Metres => 1000., Self::Microinches => 0.000_025_4, Self::Mils => 0.025_4, Self::UsSurveyFeet => 914.4 }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Inches => "inches", Self::Feet => "feet", Self::Millimetres => "millimetres", Self::Centimetres => "centimetres", Self::Metres => "metres", Self::Microinches => "microinches", Self::Mils => "mils", Self::UsSurveyFeet => "US survey feet" }
+    }
 }
 
 const UP: Point = [0., 0., 1.];
 
-fn units_scale(code: i64) -> f64 {
+fn units_hint(code: i64) -> Option<DxfUnitHint> {
     match code {
-        1 => 25.4,
-        2 => 304.8,
-        5 => 10.,
-        6 => 1000.,
-        8 => 0.000_025_4,
-        9 => 0.025_4,
-        10 => 914.4,
-        _ => 1.,
+        1 => Some(DxfUnitHint::Inches), 2 => Some(DxfUnitHint::Feet), 4 => Some(DxfUnitHint::Millimetres),
+        5 => Some(DxfUnitHint::Centimetres), 6 => Some(DxfUnitHint::Metres), 8 => Some(DxfUnitHint::Microinches),
+        9 => Some(DxfUnitHint::Mils), 10 => Some(DxfUnitHint::UsSurveyFeet), _ => None,
     }
 }
 
@@ -36,6 +47,9 @@ struct Entity<'a> {
 }
 
 impl Entity<'_> {
+    fn layer(&self) -> &str {
+        self.codes.iter().find(|(code, _)| *code == 8).map_or("0", |(_, value)| *value)
+    }
     fn number(&self, code: i32) -> Option<f64> {
         self.codes
             .iter()
@@ -93,12 +107,14 @@ fn polyline(vertices: &[(f64, f64, f64)], closed: bool, scale: f64, mirror: bool
         let left = [-(b[1] - a[1]) / chord, (b[0] - a[0]) / chord];
         let h = chord / 2. * (1. - bulge * bulge) / (2. * bulge);
         let centre = [mid[0] + left[0] * h, mid[1] + left[1] * h, 0.];
-        let (start, end) = if bulge > 0. { (a, b) } else { (b, a) };
+        // Keep vertex order for a sweepable chain. A clockwise bulge is
+        // counter-clockwise about -Z; swapping endpoints would draw the same
+        // arc but disconnect the ordered sketch from its neighbours.
         curves.push(Curve::Arc {
             centre,
-            normal: UP,
-            start,
-            end,
+            normal: if bulge > 0. { UP } else { [0., 0., -1.] },
+            start: a,
+            end: b,
         });
     }
     curves
@@ -106,8 +122,27 @@ fn polyline(vertices: &[(f64, f64, f64)], closed: bool, scale: f64, mirror: bool
 
 /// Read the drawing's entities (outside blocks) as curves on the XY plane.
 pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
+    read_dxf_with_scale(text, None)
+}
+
+/// Read a DXF, optionally using a caller-confirmed millimetres-per-unit scale.
+pub fn read_dxf_with_scale(text: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
+    read_dxf_for_layer(text, scale_override, None)
+}
+
+/// Read only entities on `layer`; absent DXF layer names belong to layer `0`.
+pub fn read_dxf_layer(text: &str, layer: &str) -> Result<DxfImport, String> {
+    read_dxf_layer_with_scale(text, layer, None)
+}
+
+/// Read only entities on `layer`, optionally using a caller-confirmed millimetres-per-unit scale.
+pub fn read_dxf_layer_with_scale(text: &str, layer: &str, scale_override: Option<f64>) -> Result<DxfImport, String> {
+    read_dxf_for_layer(text, scale_override, Some(layer))
+}
+
+fn read_dxf_for_layer(text: &str, scale_override: Option<f64>, selected_layer: Option<&str>) -> Result<DxfImport, String> {
     let mut groups = pairs(text).peekable();
-    let mut scale = 1.;
+    let mut unit_hint = None;
     let mut section = "";
     let mut entities: Vec<Entity<'_>> = Vec::new();
     while let Some(pair) = groups.next() {
@@ -123,7 +158,7 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
         if section == "HEADER" && code == 9 && value == "$INSUNITS" {
             if let Some(Ok((_, units))) = groups.peek() {
                 if let Ok(units) = units.parse::<i64>() {
-                    scale = units_scale(units);
+                    unit_hint = units_hint(units);
                 }
             }
         }
@@ -139,6 +174,13 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
         }
     }
 
+    let scale = scale_override.unwrap_or_else(|| unit_hint.map_or(1., DxfUnitHint::scale));
+    if !scale.is_finite() || scale <= 0. { return Err("DXF scale must be a positive finite number".into()); }
+
+    let mut layers: Vec<String> = entities.iter().filter(|e| !matches!(e.kind, "VERTEX" | "SEQEND"))
+        .map(|e| e.layer().to_string()).collect();
+    layers.sort();
+    layers.dedup();
     let mut curves = Vec::new();
     let mut skipped: Vec<(String, usize)> = Vec::new();
     let mut skip = |kind: &str| match skipped.iter_mut().find(|(k, _)| k == kind) {
@@ -149,6 +191,14 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
     while index < entities.len() {
         let e = &entities[index];
         index += 1;
+        let include = selected_layer.is_none_or(|layer| e.layer() == layer);
+        if !include {
+            if e.kind == "POLYLINE" {
+                while index < entities.len() && entities[index].kind == "VERTEX" { index += 1; }
+                if entities.get(index).is_some_and(|s| s.kind == "SEQEND") { index += 1; }
+            }
+            continue;
+        }
         let m = if e.mirrored() { -1. } else { 1. };
         let xy = |x: f64, y: f64| [m * x * scale, y * scale, 0.];
         match e.kind {
@@ -269,8 +319,10 @@ pub fn read_dxf(text: &str) -> Result<DxfImport, String> {
     }
     Ok(DxfImport {
         curves,
+        layers,
         skipped,
         scale,
+        unit_hint,
     })
 }
 
@@ -315,6 +367,7 @@ mod tests {
                     0\nENDSEC\n0\nEOF\n";
         let read = read_dxf(text).unwrap();
         assert_eq!(read.scale, 25.4);
+        assert_eq!(read.unit_hint, Some(DxfUnitHint::Inches));
         assert_eq!(read.skipped, vec![("TEXT".to_string(), 1)]);
         assert_eq!(read.curves.len(), 4);
         let inch: f64 = 25.4;
@@ -322,6 +375,83 @@ mod tests {
         let got = area(&read.curves)[0];
         assert!((got - expected).abs() / expected < 1e-3, "{got} {expected}");
         assert!(read.curves.iter().all(|c| c.validate().is_ok()));
+    }
+
+    #[test]
+    fn recognizes_millimetre_header_and_explicit_scale_wins() {
+        let text = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n0\n20\n0\n40\n2\n0\nENDSEC\n0\nEOF\n";
+        let mm = read_dxf(text).unwrap();
+        assert_eq!(mm.unit_hint, Some(DxfUnitHint::Millimetres));
+        assert_eq!(mm.scale, 1.);
+        let overridden = read_dxf_with_scale(text, Some(25.4)).unwrap();
+        assert_eq!(overridden.unit_hint, Some(DxfUnitHint::Millimetres));
+        assert_eq!(overridden.scale, 25.4);
+        let Curve::Circle { radius, .. } = overridden.curves[0] else { panic!() };
+        assert_eq!(radius, 50.8);
+    }
+
+    #[test]
+    fn rejects_invalid_scale_override_and_unknown_unit_is_unhinted() {
+        let text = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n40\n1\n0\nENDSEC\n0\nEOF\n";
+        assert_eq!(read_dxf(text).unwrap().unit_hint, None);
+        assert!(read_dxf_with_scale(text, Some(0.)).unwrap_err().contains("positive"));
+    }
+
+    #[test]
+    fn clockwise_bulges_preserve_open_tangent_paths_and_mirrored_direction() {
+        let bulge = -(std::f64::consts::PI / 8.).tan();
+        let points = [(-5., 0., 0.), (0., 0., bulge), (5., -5., 0.), (5., -10., 0.)];
+        for old in [false, true] {
+            for mirror in [false, true] {
+                let normal = if mirror { -1 } else { 1 };
+                let mut text = "0\nSECTION\n2\nENTITIES\n".to_owned();
+                text.push_str(&format!("0\n{}\n70\n0\n230\n{normal}\n", if old { "POLYLINE" } else { "LWPOLYLINE" }));
+                if !old {
+                    text.push_str("90\n4\n");
+                }
+                for (x, y, b) in points {
+                    if old {
+                        text.push_str("0\nVERTEX\n");
+                    }
+                    text.push_str(&format!("10\n{x}\n20\n{y}\n42\n{b}\n"));
+                }
+                if old {
+                    text.push_str("0\nSEQEND\n");
+                }
+                text.push_str("0\nENDSEC\n0\nEOF\n");
+                let got = read_dxf(&text).unwrap();
+                assert!(got.skipped.is_empty());
+                assert_eq!(got.curves.len(), 3);
+                for adjacent in got.curves.windows(2) {
+                    assert_eq!(adjacent[0].ends().unwrap().1, adjacent[1].ends().unwrap().0);
+                }
+                let sign = if mirror { -1. } else { 1. };
+                let (start, tangent) = cad_model::sweep_start(&got.curves).unwrap();
+                assert_eq!(start, [-5. * sign, 0., 0.]);
+                assert_eq!(tangent, [sign, 0., 0.]);
+                assert_eq!(got.curves[1].ends(), Some(([0., 0., 0.], [5. * sign, -5., 0.])));
+                assert!((got.curves[1].sweep().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+                let midpoint = got.curves[1].at(0.5);
+                assert!((midpoint[0] - sign * 5. / 2_f64.sqrt()).abs() < 1e-9);
+                assert!((midpoint[1] - (5. / 2_f64.sqrt() - 5.)).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn clockwise_closed_slots_still_close_with_correct_area() {
+        let vertices = [(0., 0., 0.), (2., 0., -1.), (2., -1., 0.), (0., -1., -1.)];
+        for mirror in [false, true] {
+            let curves = polyline(&vertices, true, 1., mirror);
+            assert_eq!(curves.len(), 4);
+            for (a, b) in curves.iter().zip(curves.iter().cycle().skip(1)) {
+                assert_eq!(a.ends().unwrap().1, b.ends().unwrap().0);
+            }
+            let loops = area(&curves);
+            assert_eq!(loops.len(), 1);
+            let expected = 2. + std::f64::consts::PI / 4.;
+            assert!((loops[0] - expected).abs() / expected < 1e-3, "{loops:?}");
+        }
     }
 
     #[test]
@@ -347,5 +477,24 @@ mod tests {
         assert!(read_dxf("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")
             .unwrap_err()
             .contains("no lines"));
+    }
+
+    #[test]
+    fn selecting_a_layer_keeps_its_entity_geometry() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n1\n20\n2\n11\n4\n21\n6\n0\nCIRCLE\n8\nNOTES\n10\n20\n20\n30\n40\n5\n0\nENDSEC\n0\nEOF\n";
+        let all = read_dxf(text).unwrap();
+        assert_eq!(all.layers, vec!["CUT", "NOTES"]);
+        let selected = read_dxf_layer(text, "CUT").unwrap();
+        assert_eq!(selected.curves.len(), 1);
+        assert_eq!(selected.curves[0], Curve::Line { a: [1., 2., 0.], b: [4., 6., 0.] });
+    }
+
+    #[test]
+    fn missing_entity_layer_name_uses_layer_zero() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
+        let read = read_dxf(text).unwrap();
+        assert_eq!(read.layers, vec!["0"]);
+        let selected = read_dxf_layer(text, "0").unwrap();
+        assert_eq!(selected.curves, read.curves);
     }
 }

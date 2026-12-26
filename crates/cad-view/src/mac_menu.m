@@ -80,6 +80,7 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuImportScan = 26,
     PlonkMenuExport3mf = 27,
     PlonkMenuCustomiseToolbar = 28,
+    PlonkMenuKeyboardShortcuts = 57,
     PlonkMenuExportRender = 29,
     PlonkMenuViewTop = 30,
     PlonkMenuViewBottom = 31,
@@ -98,12 +99,22 @@ typedef NS_ENUM(int, PlonkMenuTag) {
     PlonkMenuThemeMatcha = 44,
     PlonkMenuThemeHighContrast = 45,
     PlonkMenuThemeCustom = 46,
+    PlonkMenuExportManifest = 56,
+    PlonkMenuCalmMode = 60,
+    PlonkMenuDetailSimple = 61,
+    PlonkMenuDetailFull = 62,
+    PlonkMenuSettings = 63,
+    PlonkMenuResetPanels = 64,
     PlonkMenuEngineOcct = 50,
     PlonkMenuEnginePlop = 51,
+    PlonkMenuExportPartsReport = 52,
     PlonkMenuShowSchematic = 80,
     PlonkMenuShowBoard = 81,
     PlonkMenuShowDesign = 82,
     PlonkMenuRoadmap = 83,
+    PlonkMenuShowPrint = 85,
+    PlonkMenuWhatsNew = 86,
+    PlonkMenuSurfaceTexture = 87,
     PlonkMenuQuit = 90,
 };
 
@@ -151,6 +162,8 @@ void cascade_install_menu(void) {
         cmd | NSEventModifierFlagOption;
     standard(app, @"Show All", @selector(unhideAllApplications:), @"");
     [app addItem:NSMenuItem.separatorItem];
+    command(app, @"Settings…", @",", cmd, PlonkMenuSettings);
+    [app addItem:NSMenuItem.separatorItem];
     command(app, @"Quit Plonk", @"q", cmd, PlonkMenuQuit);
 
     NSMenu *file = submenu(bar, @"File");
@@ -161,18 +174,23 @@ void cascade_install_menu(void) {
     command(file, @"Save As…", @"s", cmd | shift, PlonkMenuSaveAs);
     command(file, @"Save Version…", @"s", cmd | NSEventModifierFlagOption, PlonkMenuSaveVersion);
     [file addItem:NSMenuItem.separatorItem];
-    command(file, @"Import STEP…", @"", 0, PlonkMenuImportStep);
-    command(file, @"Import STL…", @"", 0, PlonkMenuImportStl);
-    command(file, @"Import Scan…", @"", 0, PlonkMenuImportScan);
+    // recent_menu.rs adds the DXF, CSV, SVG and KiCad imports to this submenu at run time.
+    NSMenu *import = submenu(file, @"Import");
+    command(import, @"STEP…", @"", 0, PlonkMenuImportStep);
+    command(import, @"STL…", @"", 0, PlonkMenuImportStl);
+    command(import, @"Scan…", @"", 0, PlonkMenuImportScan);
     NSMenu *export = submenu(file, @"Export");
     command(export, @"STL…", @"", 0, PlonkMenuExportStl);
     command(export, @"3MF…", @"", 0, PlonkMenuExport3mf);
-    command(export, @"Render PNG…", @"", 0, PlonkMenuExportRender);
+    command(export, @"Body Name Manifest…", @"", 0, PlonkMenuExportManifest);
+    command(export, @"Render (PNG)…", @"", 0, PlonkMenuExportRender);
     command(export, @"STEP…", @"", 0, PlonkMenuExportStep);
     command(export, @"USDZ for iPhone AR…", @"", 0, PlonkMenuExportUsdz);
+    command(export, @"Parts Report (CSV)…", @"", 0, PlonkMenuExportPartsReport);
     [export addItem:NSMenuItem.separatorItem];
     command(export, @"Open in Cura", @"", 0, PlonkMenuOpenCura);
     command(export, @"Slice & Export…", @"", 0, PlonkMenuSlicePrint);
+    command(export, @"Surface Texture…", @"", 0, PlonkMenuSurfaceTexture);
 
     NSMenu *edit = submenu(bar, @"Edit");
     edit.autoenablesItems = NO;
@@ -183,13 +201,14 @@ void cascade_install_menu(void) {
     command(edit, @"Select All", @"a", cmd, PlonkMenuSelectAll);
 
     NSMenu *view = submenu(bar, @"View");
-    layers = command(view, @"Layers Sidebar", @"", 0, PlonkMenuToggleLayers);
+    layers = command(view, @"Layers", @"", 0, PlonkMenuToggleLayers);
     inspector = command(view, @"Inspector", @"", 0, PlonkMenuToggleInspector);
     [view addItem:NSMenuItem.separatorItem];
     grid = command(view, @"Show Grid", @"", 0, PlonkMenuToggleGrid);
     snap = command(view, @"Snap to Grid", @"", 0, PlonkMenuToggleSnap);
     command(view, @"Reset View", @"", 0, PlonkMenuResetView);
     command(view, @"Customise Toolbar…", @"", 0, PlonkMenuCustomiseToolbar);
+    command(view, @"Keyboard Shortcuts…", @"", 0, PlonkMenuKeyboardShortcuts);
     NSMenu *camera = [[NSMenu alloc] initWithTitle:@"Camera"];
     NSMenuItem *cameraItem = [[NSMenuItem alloc] initWithTitle:@"Camera" action:nil keyEquivalent:@""];
     cameraItem.submenu = camera;
@@ -206,18 +225,24 @@ void cascade_install_menu(void) {
     command(camera, @"Perspective", @"", 0, PlonkMenuPerspective);
     [view addItem:NSMenuItem.separatorItem];
     command(view, @"Animate", @"", 0, PlonkMenuAnimate);
+    command(view, @"3D Print", @"", 0, PlonkMenuShowPrint);
     command(view, @"Motion Studio", @"", 0, PlonkMenuMotionStudio);
     command(view, @"Fit Check", @"", 0, PlonkMenuFitCheck);
     command(view, @"Enclosure Tools", @"", 0, PlonkMenuEnclosure);
     [view addItem:NSMenuItem.separatorItem];
+    command(view, @"Calm Mode", @"", 0, PlonkMenuCalmMode);
+    command(view, @"Reset Panel Layout", @"", 0, PlonkMenuResetPanels);
+    NSMenu *detail = submenu(view, @"Detail");
+    command(detail, @"Simple", @"", 0, PlonkMenuDetailSimple);
+    command(detail, @"Full", @"", 0, PlonkMenuDetailFull);
     NSMenu *theme = submenu(view, @"Theme");
     command(theme, @"Dark", @"", 0, PlonkMenuThemeDark);
     command(theme, @"Light", @"", 0, PlonkMenuThemeLight);
-    command(theme, @"Midnight blue", @"", 0, PlonkMenuThemeMidnight);
+    command(theme, @"Midnight Blue", @"", 0, PlonkMenuThemeMidnight);
     command(theme, @"Sakura", @"", 0, PlonkMenuThemeSakura);
     command(theme, @"Matcha", @"", 0, PlonkMenuThemeMatcha);
-    command(theme, @"High contrast", @"", 0, PlonkMenuThemeHighContrast);
-    command(theme, @"Custom…", @"", 0, PlonkMenuThemeCustom);
+    command(theme, @"High Contrast", @"", 0, PlonkMenuThemeHighContrast);
+    command(theme, @"Edit Theme…", @"", 0, PlonkMenuThemeCustom);
     opacity = command(view, @"Reduce Transparency", @"", 0, PlonkMenuToggleTransparency);
     NSMenu *engine = submenu(view, @"Geometry Engine");
     occt = command(engine, @"Open CASCADE for CAD Solids", @"", 0, PlonkMenuEngineOcct);
@@ -229,7 +254,7 @@ void cascade_install_menu(void) {
     command(electronics, @"Schematic", @"", 0, PlonkMenuShowSchematic);
     command(electronics, @"Board Editor", @"", 0, PlonkMenuShowBoard);
     [electronics addItem:NSMenuItem.separatorItem];
-    command(electronics, @"3D Design", @"", 0, PlonkMenuShowDesign);
+    command(electronics, @"Back to 3D Design", @"", 0, PlonkMenuShowDesign);
 
     NSMenu *window = submenu(bar, @"Window");
     standard(window, @"Minimise", @selector(performMiniaturize:), @"m");
@@ -240,6 +265,7 @@ void cascade_install_menu(void) {
 
     NSMenu *help = submenu(bar, @"Help");
     command(help, @"Search Commands…", @"k", cmd, PlonkMenuCommandPalette);
+    command(help, @"What's New", @"", 0, PlonkMenuWhatsNew);
     command(help, @"Roadmap", @"", 0, PlonkMenuRoadmap);
     NSApp.helpMenu = help;
     NSApp.mainMenu = bar;

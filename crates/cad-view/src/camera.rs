@@ -5,6 +5,7 @@ use glam::{DMat3, DVec3, Quat, Vec3};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
@@ -54,6 +55,8 @@ pub struct ShownBody {
     pub hovered: Option<FaceId>,
     /// Selected face, tinted amber.
     pub selected_face: Option<FaceId>,
+    /// Local Y limit for the brass pull on a GRIDHAUS drawer.
+    pub brass_before_y: Option<f32>,
 }
 
 /// Everything the viewport draws in one frame.
@@ -152,6 +155,32 @@ impl Projection {
         }
     }
 
+    /// Bodies with any displayed vertex inside a clip-space selection box.
+    /// Include both GPU meshes (with their individual poses) and the screen-space
+    /// triangles used by X-ray and simulation. Overlay lines are not bodies.
+    pub fn bodies_in_box(&self, a: [f32; 2], b: [f32; 2]) -> std::collections::HashSet<BodyId> {
+        let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
+        let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+        let inside = |[x, y, depth]: [f32; 3]| {
+            (x0..=x1).contains(&x) && (y0..=y1).contains(&y) && (0. ..1.).contains(&depth)
+        };
+        let mut hits = std::collections::HashSet::new();
+        for body in &self.bodies {
+            if !self.locked.contains(&body.id) && body.mesh.has_projected_vertex(body.view, inside) {
+                hits.insert(body.id);
+            }
+        }
+        for (&(id, _), triangle) in self.owners.iter().zip(self.vertices.chunks_exact(3)) {
+            if !hits.contains(&id)
+                && !self.locked.contains(&id)
+                && triangle.iter().any(|&[x, y, depth, ..]| inside([x, y, depth]))
+            {
+                hits.insert(id);
+            }
+        }
+        hits
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.vertices.len() / 3
             + self
@@ -176,8 +205,9 @@ impl Projection {
                 view,
                 hovered,
                 selected_face,
+                brass_before_y,
             } = body;
-            for (face, triangle) in mesh.cpu_triangles(view, hovered, self.clay) {
+            for (face, triangle) in mesh.cpu_triangles(view, hovered, self.clay, brass_before_y) {
                 self.owners.push((id, face));
                 self.vertices.extend(triangle);
             }
@@ -265,6 +295,11 @@ impl View {
     pub fn posed(mut self, rotation: DMat3, shift: DVec3) -> Self {
         self.pose = Some((rotation, shift));
         self
+    }
+
+    /// Visual assembly/motion transforms are not committed CAD locations.
+    pub(crate) fn has_nonidentity_pose(self) -> bool {
+        self.pose.is_some_and(|(rotation, shift)| rotation != DMat3::IDENTITY || shift != DVec3::ZERO)
     }
 
     /// View units moved by a cursor move of `delta` in clip space, for panning.
@@ -658,6 +693,7 @@ pub fn project_scene_styled<'a>(
                 .filter(|(body, _)| *body == id)
                 .map(|(_, face)| face),
             selected_face: None,
+            brass_before_y: None,
         });
     }
     projection
@@ -800,7 +836,7 @@ mod tests {
     #[test]
     #[ignore = "timing, run by hand"]
     fn frame_cost() {
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = busy_scene();
         let camera = Camera::default();
         let view = View::new(doc.bodies(), &camera, 1.5);
@@ -1006,7 +1042,7 @@ mod tests {
                     ((y - 5.) / 10. * 0.53) as f32,
                 ]
             };
-            let kernel = cad_occt::OcctKernel::default();
+            let kernel = crate::test_engine::kernel();
             for _ in 0..3 {
                 let projection = vertices(doc.ids().zip(doc.bodies()), &kernel, &top, 1., None);
                 assert_eq!(
@@ -1038,7 +1074,7 @@ mod tests {
     fn angled_pick_reports_occt_faces_and_history_reuses_the_boolean() {
         let mut doc =
             cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let id = doc.id_at(0).unwrap();
         let mut inspector = crate::inspector::Inspector::default();
         let mut camera = Camera::default();

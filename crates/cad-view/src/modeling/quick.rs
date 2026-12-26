@@ -118,7 +118,7 @@ impl Modeling {
 
     /// Enter in the Tab box. Tools that draw by clicking finish the shape
     /// from the typed sizes; the rest apply as usual.
-    pub(super) fn apply_typed(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub(super) fn apply_typed(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
         let [w, d] = self.typed_size;
         match self.tool {
             Tool::Corner { start, end } => {
@@ -185,7 +185,7 @@ impl Modeling {
         &mut self,
         ctx: &egui::Context,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &crate::engine_setting::Kernel,
         workspace: egui::Rect,
     ) {
         if !self.has_quick_values() {
@@ -547,7 +547,7 @@ impl Modeling {
     }
 
     /// A click in the viewport while the box is open applies the typed values.
-    pub(super) fn click_applies(&mut self, doc: &mut Document, kernel: &OcctKernel) -> bool {
+    pub(super) fn click_applies(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) -> bool {
         if self.quick.take().is_none() {
             return false;
         }
@@ -630,6 +630,7 @@ fn keypad(ui: &mut egui::Ui) -> Option<Pad> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 mod tests {
     use super::*;
 
@@ -645,7 +646,7 @@ mod tests {
 
     #[test]
     fn tab_then_typing_moves_a_body_by_an_exact_amount() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let id = doc.id_at(0).unwrap();
@@ -709,7 +710,7 @@ mod tests {
         ctx: &egui::Context,
         model: &mut Modeling,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &crate::engine_setting::Kernel,
         events: Vec<egui::Event>,
     ) {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.));
@@ -721,7 +722,7 @@ mod tests {
 
     #[test]
     fn typing_a_negative_offset_changes_each_side_on_enter() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [12., 8., 6.]).unwrap()]);
         let mut model = Modeling::default();
         model.offset_solid_tool(doc.id_at(0));
@@ -742,7 +743,7 @@ mod tests {
 
     #[test]
     fn typing_a_number_opens_the_box_with_it_in_the_first_value() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let mut model = Modeling::default();
@@ -769,7 +770,7 @@ mod tests {
 
     #[test]
     fn typing_then_tab_replaces_the_next_value() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
@@ -799,7 +800,7 @@ mod tests {
 
     #[test]
     fn typing_a_whole_block_gives_exactly_those_sizes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         model.tool = Tool::Corner { start: [0., 0.], end: [1., 1.] };
@@ -830,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_rectangle_typed_goes_straight_on_to_its_height() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         model.tool = Tool::Corner { start: [1., 2.], end: [5., -3.] };
@@ -846,7 +847,7 @@ mod tests {
 
     #[test]
     fn sketch_shapes_come_from_typed_sizes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         let mut model = Modeling::default();
         let plane = Plane { origin: [0.; 3], normal: [0., 0., 1.] };
@@ -879,7 +880,7 @@ mod tests {
         }
         assert_eq!(typed, "-0.2");
 
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::extrude_rectangle([0.; 3], 20., 10., 8.).unwrap());
         let mut model = Modeling::default();

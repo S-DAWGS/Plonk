@@ -6,7 +6,6 @@
 //! so it's easy to find and drop into a box. The original KiCad file is kept
 //! with the scene, unchanged, and is what Export KiCad Board writes back.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Motion, Profile};
-use cad_occt::OcctKernel;
 use cad_pcb::{kicad, Footprint, PadKind, Pcb, Side, Xy};
 use glam::{DMat3, DVec3};
 
@@ -121,7 +120,7 @@ fn centre(pcb: &Pcb) -> Result<Xy, String> {
 }
 
 /// Build the board and its parts as bodies, centred on the origin.
-pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
+pub fn build(pcb: &Pcb, kernel: &dyn cad_plop::Plop) -> Result<Built, String> {
     let mut notes = Vec::new();
     let loops = outlines(pcb);
     if loops.is_empty() {
@@ -150,7 +149,7 @@ pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
         });
         // Keep only cut-outs the kernel can make; KiCad outlines can be messy.
         match cut {
-            Ok(cut) if kernel.evaluate(&cut).as_ref().is_ok() => board = cut,
+            Ok(cut) if kernel.check(&cut).is_ok() => board = cut,
             _ => outside += 1,
         }
     }
@@ -207,7 +206,7 @@ pub fn build(pcb: &Pcb, kernel: &OcctKernel) -> Result<Built, String> {
             board = drilled;
         }
     }
-    if kernel.evaluate(&board).as_ref().is_err() {
+    if kernel.check(&board).is_err() {
         notes.push("The holes couldn't be drilled, so the board is shown without them.".into());
         board = undrilled;
     }
@@ -315,7 +314,7 @@ pub(crate) fn is_board_layer(doc: &Document, layer: usize) -> bool {
 /// Add the whole board, every part joined to it, as one ordinary solid on
 /// the Parts layer, where it works with booleans, moves and exports like any
 /// other body. The live board stays as it is. Returns the new body and its name.
-pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(BodyId, String), String> {
+pub(crate) fn copy_as_one(doc: &mut Document, kernel: &dyn cad_plop::Plop) -> Result<(BodyId, String), String> {
     use cad_model::{BooleanOp, Feature};
     let mut pieces = pieces(doc).into_iter();
     let (_, board) = pieces.next().ok_or("There's no circuit board in this scene.")?;
@@ -326,11 +325,11 @@ pub(crate) fn copy_as_one(doc: &mut Document, kernel: &OcctKernel) -> Result<(Bo
             .map_err(str::to_owned)?;
         // A part that can't be joined (an odd 3D model) is left out rather
         // than spoiling the whole copy.
-        if kernel.evaluate(&joined).is_ok() {
+        if kernel.check(&joined).is_ok() {
             whole = joined;
         }
     }
-    kernel.evaluate(&whole).as_ref().as_ref().map_err(Clone::clone)?;
+    kernel.check(&whole)?;
     let name = "Circuit board (one part)".to_string();
     let id = doc.next_body_id();
     doc.add(whole);
@@ -355,6 +354,129 @@ pub(crate) fn is_board_piece(doc: &Document, id: BodyId) -> bool {
             .layers()
             .get(doc.body_info(id).layer)
             .is_some_and(|layer| layer.name == LAYER)
+}
+
+/// The board's up direction in the scene, read from the Board body's outline.
+fn up(doc: &Document) -> Option<DVec3> {
+    let id = substrate(doc)?;
+    match &doc.bodies()[doc.index_of(id)?] {
+        Body::Extruded { profile, .. } => DVec3::from_array(profile.normal).try_normalize(),
+        _ => None,
+    }
+}
+
+/// How a part on the board moves on its own, or None when the motion takes
+/// the whole board along: moving the Board itself, or a turn that would tilt
+/// the part off the board. A part only slides along the board, so any shift
+/// along the board's up is dropped.
+pub(crate) fn part_alone(doc: &Document, id: BodyId, motion: &Motion) -> Option<Motion> {
+    if !is_board_piece(doc, id) || substrate(doc) == Some(id) {
+        return None;
+    }
+    let up = up(doc)?;
+    if DVec3::from_array(motion.vector(up.to_array())).distance(up) > 1e-6 {
+        return None;
+    }
+    let centre = doc.bodies()[doc.index_of(id)?].centre();
+    let shift = DVec3::from_array(motion.point(centre)) - DVec3::from_array(centre);
+    let lift = up * shift.dot(up);
+    Some(motion.then(&Motion::translation((-lift).to_array())))
+}
+
+/// The parts that get a body, in the order `build` makes them.
+fn drawn_parts(pcb: &Pcb) -> Vec<usize> {
+    (0..pcb.footprints.len())
+        .filter(|&i| {
+            let fp = &pcb.footprints[i];
+            fp.height_mm > 0. && footprint_corners(fp).is_some()
+        })
+        .collect()
+}
+
+/// The footprint a part body was built from. Body names start with the
+/// part's reference ("U1 · Pump"), so that is tried first; if the name was
+/// changed or the reference is used twice, the body's place in the board
+/// layer (the order `build` made them) decides, when that still lines up.
+fn footprint_of(doc: &Document, pcb: &Pcb, id: BodyId) -> Option<usize> {
+    let drawn = drawn_parts(pcb);
+    let name = doc.body_info(id).name;
+    let reference = name.split(" · ").next().unwrap_or_default();
+    let named: Vec<usize> = drawn
+        .iter()
+        .copied()
+        .filter(|&i| pcb.footprints[i].reference == reference)
+        .collect();
+    if let [only] = named[..] {
+        return Some(only);
+    }
+    let parts: Vec<BodyId> = board_bodies(doc)
+        .into_iter()
+        .filter(|&b| Some(b) != substrate(doc))
+        .collect();
+    if parts.len() != drawn.len() {
+        return None;
+    }
+    let by_place = drawn[parts.iter().position(|&b| b == id)?];
+    (named.is_empty() || named.contains(&by_place)).then_some(by_place)
+}
+
+/// Rows and shift of a motion: p' = R p + t.
+fn matrix(motion: &Motion) -> (DMat3, DVec3) {
+    let p = motion.placement();
+    (
+        DMat3::from_cols_array(&std::array::from_fn(|i| p[i])).transpose(),
+        DVec3::new(p[9], p[10], p[11]),
+    )
+}
+
+/// Move or turn one part on the scene's board by `motion` (from `part_alone`).
+/// The part's place in the board's KiCad file changes and the board is rebuilt,
+/// as one undo step. Returns the part's new body and its reference; the same
+/// body, with nothing changed, when the motion only lifts it off the board.
+pub(crate) fn move_part(
+    doc: &mut Document,
+    kernel: &dyn cad_plop::Plop,
+    id: BodyId,
+    motion: &Motion,
+) -> Result<(BodyId, String), String> {
+    let mut pcb = scene_board(doc).ok_or("There's no circuit board in this scene.")?;
+    let index = footprint_of(doc, &pcb, id).ok_or("Couldn't tell which part this body is on the board.")?;
+    let frame = frame(doc, &pcb)?;
+    // The motion as seen from the board: board → scene, move, scene → board.
+    let (board, shift) = matrix(&frame.motion);
+    let (moved, by) = matrix(motion);
+    let back = board.transpose();
+    let to_board = |p: DVec3| back * (p - shift);
+    let fp = &mut pcb.footprints[index];
+    let at = DVec3::new(fp.at[0] - frame.centre[0], fp.at[1] - frame.centre[1], 0.);
+    let new_at = to_board(moved * (board * at + shift) + by);
+    let turn = back * moved * board;
+    let angle = turn.x_axis.y.atan2(turn.x_axis.x).to_degrees();
+    // Rounded so the file doesn't fill with 1e-12 noise.
+    let tidy = |v: f64| (v * 1e6).round() / 1e6 + 0.;
+    let at = [tidy(new_at.x + frame.centre[0]), tidy(new_at.y + frame.centre[1])];
+    // A typed "inf" or a huge number would write a board file that can't be
+    // read back, losing the board.
+    if !angle.is_finite() || !at.iter().all(|v| v.is_finite() && v.abs() < 10_000.) {
+        return Err("That would put the part too far away.".into());
+    }
+    let reference = fp.reference.clone();
+    let turned = angle.abs() > 1e-9;
+    // Only a lift off the board, which a part doesn't do: nothing changes.
+    if at == fp.at && !turned {
+        return Ok((id, reference));
+    }
+    fp.at = at;
+    if turned {
+        fp.rotation_deg = tidy((fp.rotation_deg + angle).rem_euclid(360.)) % 360.;
+    }
+    update(doc, kernel, &pcb)?;
+    // The rebuilt board has new bodies: find this part's.
+    let new = board_bodies(doc)
+        .into_iter()
+        .find(|&b| Some(b) != substrate(doc) && footprint_of(doc, &pcb, b) == Some(index))
+        .ok_or("The part couldn't be rebuilt.")?;
+    Ok((new, reference))
 }
 
 /// Recover the placement from the unchanged, ordered outline vertices in the
@@ -441,9 +563,8 @@ fn add_pieces(
 }
 
 #[cfg(test)]
-fn low_corner(kernel: &OcctKernel, body: &Body) -> Option<[f64; 3]> {
-    use cad_model::Tessellator;
-    let mesh = kernel.shared_mesh(body);
+fn low_corner(kernel: &dyn cad_plop::Plop, body: &Body) -> Option<[f64; 3]> {
+    let mesh = kernel.mesh(body).ok()?;
     (!mesh.vertices.is_empty()).then(|| {
         [0, 1, 2].map(|i| {
             mesh.vertices
@@ -462,7 +583,7 @@ pub fn scene_board(doc: &Document) -> Option<Pcb> {
 /// Put an edited board back into the scene: its KiCad file is replaced and its
 /// 3D bodies rebuilt, kept where the old board was (if it was moved into a box,
 /// the new one is too). Returns the message for the status bar.
-pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<String, String> {
+pub fn update(doc: &mut Document, kernel: &dyn cad_plop::Plop, pcb: &Pcb) -> Result<String, String> {
     let Built { pieces, notes } = build(pcb, kernel)?;
     let old = board_bodies(doc);
     let motion = match scene_board(doc) {
@@ -470,7 +591,10 @@ pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<Stri
         _ => Motion::translation([0.; 3]),
     };
     let parts = pieces.len() - 1;
-    let file = kicad::write(pcb).lines().map(str::to_string).collect();
+    let file = kicad::write(pcb)
+        .split_terminator('\n')
+        .map(str::to_string)
+        .collect();
     add_pieces(doc, &old, pieces, &motion, file)?;
     let mut message = format!(
         "Board updated in 3D: {parts} parts, {} tracks, {} vias",
@@ -488,11 +612,15 @@ pub fn update(doc: &mut Document, kernel: &OcctKernel, pcb: &Pcb) -> Result<Stri
 /// Returns the message for the status bar.
 pub fn import(
     doc: &mut Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     text: &str,
     name: &str,
 ) -> Result<String, String> {
-    let kicad::Import { pcb, notes } = kicad::read(text)?;
+    let kicad::Import {
+        pcb,
+        notes,
+        repaired_text,
+    } = kicad::read(text)?;
     let Built {
         pieces,
         notes: built,
@@ -513,7 +641,12 @@ pub fn import(
         &old,
         pieces,
         &motion,
-        text.lines().map(str::to_string).collect(),
+        repaired_text
+            .as_deref()
+            .unwrap_or(text)
+            .split_terminator('\n')
+            .map(str::to_string)
+            .collect(),
     )?;
     let (lo, hi) = pcb.bounds().unwrap_or(([0.; 2], [0.; 2]));
     let mut message = format!(
@@ -533,7 +666,7 @@ pub fn import(
     Ok(message)
 }
 
-/// The scene's board as a KiCad file, exactly as it was imported.
+/// The scene's current board as a KiCad file.
 pub fn export_text(doc: &Document) -> Option<String> {
     (!doc.pcb().is_empty()).then(|| {
         let mut text = doc.pcb().join("\n");
@@ -574,7 +707,7 @@ mod tests {
 
     #[test]
     fn a_board_becomes_bodies_that_evaluate() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let built = build(&sample(), &kernel).unwrap();
         // Board, USB-C, resistor, header, chip underneath (holes have no height).
         let names: Vec<_> = built.pieces.iter().map(|p| p.name.as_str()).collect();
@@ -641,7 +774,7 @@ mod tests {
 
     #[test]
     fn the_whole_board_copies_as_one_ordinary_part() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         import(&mut doc, &kernel, &kicad::write(&sample()), "demo").unwrap();
         let count = doc.bodies().len();
@@ -663,7 +796,7 @@ mod tests {
     fn importing_keeps_the_file_and_is_one_undo_step() {
         let text = kicad::write(&sample());
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let message = import(&mut doc, &kernel, &text, "demo.kicad_pcb").unwrap();
         assert!(message.contains("50.0 × 30.0 mm board"), "{message}");
         assert_eq!(doc.bodies().len(), 5);
@@ -680,8 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn importing_reports_renames_and_saves_them_with_the_scene() {
+        let mut pcb = sample();
+        pcb.footprints[0].reference = "R1".into();
+        pcb.footprints[2].reference = "R?".into();
+        let text = kicad::write(&pcb);
+        let mut doc = Document::default();
+        let kernel = crate::test_engine::kernel();
+        let message = import(&mut doc, &kernel, &text, "demo.kicad_pcb").unwrap();
+        assert!(message.contains("Renamed references: R1 → R1_2, R? → R2"), "{message}");
+        let exported = kicad::read(&export_text(&doc).unwrap()).unwrap();
+        assert!(exported.repaired_text.is_none());
+        assert!(exported.pcb.footprint("R1_2").is_some());
+        assert!(exported.pcb.footprint("R2").is_some());
+    }
+
+    #[test]
     fn an_edited_board_comes_back_where_it_was() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [5., 5., 5.]).unwrap());
         import(&mut doc, &kernel, &kicad::write(&sample()), "demo").unwrap();
@@ -731,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_board_keeps_its_rotation_after_reopening_and_editing() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         import(&mut doc, &kernel, &kicad::write(&sample()), "sample").unwrap();
         let motion = Motion::rotation(2, 133., [0.; 3])
@@ -780,7 +929,7 @@ mod tests {
     #[ignore]
     fn write_board_example() {
         let mut doc = Document::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         import(&mut doc, &kernel, &kicad::write(&sample()), "usb-led").unwrap();
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -798,7 +947,7 @@ mod tests {
     #[test]
     #[ignore]
     fn kicad_demos_build() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let root = std::path::Path::new("/Library/Application Support/kicad/demos");
         let mut walk = vec![root.to_path_buf()];
         while let Some(dir) = walk.pop() {

@@ -205,6 +205,20 @@ impl Schematic {
             .collect()
     }
 
+    /// The points on the same net as a pin, label or wire endpoint.
+    /// Use a wire's endpoint to pick a side at an unjoined crossing.
+    pub fn trace_net(&self, anchor: Point) -> BTreeSet<Point> {
+        let mut connected = self.connect();
+        let Some(net) = connected.net_of(anchor) else {
+            return BTreeSet::new();
+        };
+        connected
+            .points
+            .into_iter()
+            .filter_map(|(point, id)| (connected.sets.root(id) == net).then_some(point))
+            .collect()
+    }
+
     /// How each wire is painted: a picked colour for its net wins, then the
     /// automatic colour if that's on.
     pub fn wire_paint(&self) -> Vec<Paint> {
@@ -284,16 +298,41 @@ impl Schematic {
         }
     }
 
+    /// Positions the net graph treats as electrical vertices, whether or
+    /// not a dedicated junction dot is stored (e.g. a legacy label or pin).
+    fn connection_markers(&self) -> BTreeSet<Point> {
+        self.wires.iter().flatten().copied()
+            .chain(self.junctions.iter().copied())
+            .chain(self.labels.iter().filter(|(_, name)| !name.is_empty()).map(|(&at, _)| at))
+            .chain(self.symbols.iter().flat_map(|s| {
+                if rail(&s.part) { vec![s.at] } else { s.pins().iter().map(|pin| s.pin_at(pin)).collect() }
+            }))
+            .collect()
+    }
+
+    fn interior_crossing_at(&self, at: Point) -> bool {
+        let h = self.wires.iter().any(|w| horizontal(w) && at[1] == w[0][1] && inside(at[0], w[0][0], w[1][0]));
+        let v = self.wires.iter().any(|w| vertical(w) && at[0] == w[0][0] && inside(at[1], w[0][1], w[1][1]));
+        h && v
+    }
+
+    /// Labeling a coordinate on an unjoined crossing would turn it into
+    /// an electrical vertex and unintentionally short two wires together.
+    pub fn unjoined_crossing_at(&self, at: Point) -> bool {
+        self.interior_crossing_at(at) && !self.connection_markers().contains(&at)
+    }
+
     /// Places where wires cross without connecting, so the sheet can draw a
-    /// little bridge. Crossings with a junction dot are connections, not these.
+    /// little bridge. Any existing electrical vertex connects the crossing.
     pub fn crossings(&self) -> Vec<Crossing> {
+        let markers = self.connection_markers();
         let mut found = Vec::new();
         for (over, h) in self.wires.iter().enumerate().filter(|(_, w)| horizontal(w)) {
             for v in self.wires.iter().filter(|w| vertical(w)) {
                 let at = [v[0][0], h[0][1]];
                 if inside(at[0], h[0][0], h[1][0])
                     && inside(at[1], v[0][1], v[1][1])
-                    && !self.junctions.contains(&at)
+                    && !markers.contains(&at)
                 {
                     found.push(Crossing { at, over });
                 }
@@ -324,6 +363,13 @@ impl Schematic {
                 dots.insert(end);
             }
         }
+        // Old scenes may already have a label, pin, rail or another wire
+        // endpoint connecting two interior-crossing wires. Draw the same
+        // connection dot the electrical graph sees; do not alter the file.
+        dots.extend(self.connection_markers().into_iter().filter(|p| {
+            // Endpoints and explicit junctions were already handled above.
+            !ends.contains_key(p) && !self.junctions.contains(p) && self.interior_crossing_at(*p)
+        }));
         dots
     }
 
@@ -446,6 +492,38 @@ mod tests {
     }
 
     #[test]
+    fn trace_follows_power_symbols_and_labels_but_stops_at_unjoined_crossings() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [24, 0]).unwrap();
+        s.place("GND", [0, 0]).unwrap();
+        s.place("GND", [0, 20]).unwrap();
+        s.wire([0, 0], [20, 0]);
+        s.wire([10, -5], [10, 5]);
+        s.wire([0, 20], [20, 20]);
+        s.labels.insert([20, 20], "RETURN".into());
+        s.labels.insert([30, 20], "RETURN".into());
+
+        let expected = BTreeSet::from([[0, 0], [20, 0], [0, 20], [20, 20], [30, 20]]);
+        assert_eq!(s.trace_net([20, 0]), expected);
+        assert_eq!(s.trace_net([30, 20]), expected);
+        assert_eq!(
+            s.trace_net([10, -5]),
+            BTreeSet::from([[10, -5], [10, 5]])
+        );
+        assert!(s.trace_net([10, 0]).is_empty());
+        assert_eq!(s.trace_net([28, 0]), BTreeSet::from([[28, 0]]));
+
+        s.junctions.insert([10, 0]);
+        assert_eq!(
+            s.trace_net([20, 0]),
+            expected
+                .into_iter()
+                .chain([[10, -5], [10, 0], [10, 5]])
+                .collect()
+        );
+    }
+
+    #[test]
     fn every_join_gets_a_dot_but_crossings_and_corners_do_not() {
         let mut s = Schematic::default();
         s.wires.push([[0, 0], [20, 0]]);
@@ -459,6 +537,36 @@ mod tests {
         let nets = s.wire_nets();
         assert_eq!(nets[0], nets[1], "the T is joined, so it must show a dot");
         assert_ne!(nets[0], nets[2], "the crossing isn't, so it hops instead");
+    }
+
+    #[test]
+    fn crossings_and_dots_match_real_net_graph_for_legacy_connection_markers() {
+        let check_crossing = |s: &Schematic, at: Point, joined: bool| {
+            assert_eq!(s.unjoined_crossing_at(at), !joined);
+            assert_eq!(s.crossings().iter().any(|c| c.at == at), !joined);
+            assert_eq!(s.connection_dots().contains(&at), joined);
+            let nets = s.wire_nets();
+            assert_eq!(nets[0] == nets[1], joined);
+        };
+        let mut base = Schematic::default();
+        base.wire([-10, 0], [10, 0]);
+        base.wire([0, -10], [0, 10]);
+        check_crossing(&base, [0, 0], false);
+        let mut label = base.clone();
+        label.labels.insert([0, 0], "SIGNAL".into());
+        check_crossing(&label, [0, 0], true);
+        let mut rail = base.clone();
+        rail.place("GND", [0, 0]).unwrap();
+        check_crossing(&rail, [0, 0], true);
+        let mut endpoint = base.clone();
+        endpoint.wires.push([[0, 0], [5, 0]]);
+        check_crossing(&endpoint, [0, 0], true);
+        let mut pin = Schematic::default();
+        pin.place("R_0805", [0, 0]).unwrap();
+        let at = pin.symbols[0].pin_at(&pin.symbols[0].pins()[0]);
+        pin.wire([at[0]-2, at[1]], [at[0]+2, at[1]]);
+        pin.wire([at[0], at[1]-2], [at[0], at[1]+2]);
+        check_crossing(&pin, at, true);
     }
 
     #[test]

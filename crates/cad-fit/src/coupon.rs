@@ -44,44 +44,55 @@ fn round(v: f64) -> f64 {
 
 /// A coupon for `report`, with its front left corner at `corner`.
 pub fn coupon(report: &FitReport, corner: Point) -> Result<Coupon, String> {
-    let gaps = clearances(report.design.mm.max(0.));
+    if !report.design.mm.is_finite() || report.design.mm < 0. || corner.iter().any(|v| !v.is_finite()) {
+        return Err("Fit coupon needs a finite designed gap and placement.".into());
+    }
+    let gaps = clearances(report.design.mm);
+    if gaps.iter().any(|v| !v.is_finite()) {
+        return Err("The fit coupon gap is too large.".into());
+    }
     match report.kinds {
-        [FeatureKind::Boss { .. }, FeatureKind::Hole { diameter }]
-        | [FeatureKind::Hole { diameter }, FeatureKind::Boss { .. }] => {
-            Ok(pegs_and_holes(diameter, gaps, corner))
+        [FeatureKind::Boss { diameter: peg }, FeatureKind::Hole { diameter: hole }]
+        | [FeatureKind::Hole { diameter: hole }, FeatureKind::Boss { diameter: peg }] => {
+            if !peg.is_finite() || !hole.is_finite() || peg <= 0. || hole <= 0. {
+                return Err("Fit coupon needs positive, finite peg and hole diameters.".into());
+            }
+            if gaps.iter().any(|gap| hole / 2. - gap <= 1e-9) {
+                return Err("Five clearance steps would make a peg zero or negative in diameter. Check the mating placement or use Fit Test: Match a real part with smaller clearance steps.".into());
+            }
+            pegs_and_holes(hole, gaps, corner)
         }
-        [FeatureKind::Flat, FeatureKind::Flat] => Ok(tabs_and_slots(gaps, corner)),
+        [FeatureKind::Flat, FeatureKind::Flat] => tabs_and_slots(gaps, corner),
         _ => Err("Coupons need a boss and a hole, or two flat faces".into()),
     }
 }
 
 /// A plate with holes of the designed diameter, and a bar of pegs each a step
 /// thinner.
-fn pegs_and_holes(hole: f64, gaps: Vec<f64>, [x0, y0, z0]: Point) -> Coupon {
+fn pegs_and_holes(hole: f64, gaps: Vec<f64>, [x0, y0, z0]: Point) -> Result<Coupon, String> {
     let pitch = hole + 6.;
     let width = pitch * STEPS as f64;
     let depth = hole + 8.;
     let positions: Vec<f64> = (0..STEPS).map(|k| x0 + pitch * (k as f64 + 0.5)).collect();
-    let mut plate = block([x0, y0, z0], width, depth, PLATE_MM);
+    let mut plate = block([x0, y0, z0], width, depth, PLATE_MM)?;
     for x in &positions {
         plate = plate
             .with_feature(Feature::Hole {
                 centre: [*x, y0 + depth / 2., z0 + PLATE_MM],
                 direction: [0., 0., -1.],
                 diameter: hole,
-            })
-            .expect("hole inside the plate");
+            })?;
     }
     let bar_offset = depth + 5.;
     let (by, bar_depth) = (y0 + bar_offset, depth);
-    let mut bar = block([x0, by, z0], width, bar_depth, BAR_MM);
+    let mut bar = block([x0, by, z0], width, bar_depth, BAR_MM)?;
     for (x, gap) in positions.iter().zip(&gaps) {
         let peg = cylinder(
             [*x, by + bar_depth / 2., z0 + BAR_MM - 0.5],
             hole / 2. - gap,
             PEG_MM + 0.5,
-        );
-        bar = bar.with_feature(union(peg)).expect("peg on the bar");
+        )?;
+        bar = bar.with_feature(union(peg))?;
     }
     let description = format!(
         "Ø{hole:.2} holes; pegs left to right leave {} mm all round. The notched corner is the tightest.",
@@ -99,12 +110,12 @@ fn pegs_and_holes(hole: f64, gaps: Vec<f64>, [x0, y0, z0]: Point) -> Coupon {
 }
 
 /// A plate with slots, and a bar of 4 mm tabs; each slot is a step wider.
-fn tabs_and_slots(gaps: Vec<f64>, [x0, y0, z0]: Point) -> Coupon {
+fn tabs_and_slots(gaps: Vec<f64>, [x0, y0, z0]: Point) -> Result<Coupon, String> {
     let pitch = TAB_MM + 2. * gaps[STEPS - 1] + 6.;
     let width = pitch * STEPS as f64;
     let depth = 16.;
     let positions: Vec<f64> = (0..STEPS).map(|k| x0 + pitch * (k as f64 + 0.5)).collect();
-    let mut plate = block([x0, y0, z0], width, depth, PLATE_MM);
+    let mut plate = block([x0, y0, z0], width, depth, PLATE_MM)?;
     for (x, gap) in positions.iter().zip(&gaps) {
         let slot = TAB_MM + 2. * gap;
         plate = plate
@@ -113,20 +124,19 @@ fn tabs_and_slots(gaps: Vec<f64>, [x0, y0, z0]: Point) -> Coupon {
                 slot,
                 depth - 6.,
                 PLATE_MM + 2.,
-            )))
-            .expect("slot inside the plate");
+            )?))?;
     }
     let bar_offset = depth + 5.;
     let by = y0 + bar_offset;
-    let mut bar = block([x0, by, z0], width, depth, BAR_MM);
+    let mut bar = block([x0, by, z0], width, depth, BAR_MM)?;
     for x in &positions {
         let tab = block(
             [x - TAB_MM / 2., by + 4., z0 + BAR_MM - 0.5],
             TAB_MM,
             depth - 8.,
             PEG_MM + 0.5,
-        );
-        bar = bar.with_feature(union(tab)).expect("tab on the bar");
+        )?;
+        bar = bar.with_feature(union(tab))?;
     }
     let description = format!(
         "4 mm tabs; slots left to right leave {} mm each side. The notched corner is the tightest.",
@@ -152,19 +162,19 @@ fn finish(
     bar_offset: f64,
     [x0, y0, z0]: Point,
     description: String,
-) -> Coupon {
-    let notch = |y: f64| subtract(block([x0 - 1., y - 1., z0 - 1.], 3., 3., 20.));
-    let plate = plate.with_feature(notch(y0)).expect("notch in the plate");
-    let bar = bar
-        .with_feature(notch(y0 + bar_offset))
-        .expect("notch in the bar");
-    Coupon {
+) -> Result<Coupon, String> {
+    let notch = |y: f64| -> Result<Feature, String> {
+        Ok(subtract(block([x0 - 1., y - 1., z0 - 1.], 3., 3., 20.)?))
+    };
+    let plate = plate.with_feature(notch(y0)?)?;
+    let bar = bar.with_feature(notch(y0 + bar_offset)?)?;
+    Ok(Coupon {
         bodies: vec![plate, bar],
         clearances,
         positions,
         bar_offset,
         description,
-    }
+    })
 }
 
 fn list(gaps: &[f64]) -> String {
@@ -174,11 +184,11 @@ fn list(gaps: &[f64]) -> String {
         .join(", ")
 }
 
-fn block(origin: Point, w: f64, d: f64, h: f64) -> Body {
-    Body::extrude_rectangle(origin, w, d, h).expect("positive block")
+fn block(origin: Point, w: f64, d: f64, h: f64) -> Result<Body, String> {
+    Body::extrude_rectangle(origin, w, d, h).map_err(str::to_owned)
 }
 
-fn cylinder(base: Point, radius: f64, height: f64) -> Body {
+fn cylinder(base: Point, radius: f64, height: f64) -> Result<Body, String> {
     Body::extrude_profile(
         Profile {
             curves: vec![Curve::Circle {
@@ -190,7 +200,7 @@ fn cylinder(base: Point, radius: f64, height: f64) -> Body {
         },
         height,
     )
-    .expect("positive cylinder")
+    .map_err(str::to_owned)
 }
 
 fn union(body: Body) -> Feature {
@@ -292,6 +302,34 @@ mod tests {
         for (got, want) in gaps.iter().zip(&coupon.clearances) {
             assert!((got - want).abs() < 0.01, "{gaps:?}");
         }
+    }
+
+    #[test]
+    fn impossible_small_pegs_and_large_gaps_return_errors_not_panics() {
+        let mut report = FitReport {
+            design: crate::Clearance {
+                mm: 3.,
+                points: [[0.; 3]; 2],
+                parts: [crate::tests::body_id(0); 2],
+            },
+            overlapping: false,
+            kinds: [FeatureKind::Boss { diameter: 5.8 }, FeatureKind::Hole { diameter: 6.2 }],
+            predicted_mm: 3.,
+            verdict: crate::Verdict::Loose,
+        };
+        let why = coupon(&report, [0.; 3]).err().unwrap();
+        assert!(why.contains("peg zero or negative"), "{why}");
+        report.design.mm = 0.05;
+        report.kinds = [FeatureKind::Boss { diameter: 0.5 }, FeatureKind::Hole { diameter: 0.6 }];
+        assert!(coupon(&report, [0.; 3]).err().unwrap().contains("peg zero or negative"));
+        report.kinds = [FeatureKind::Boss { diameter: 5.8 }, FeatureKind::Hole { diameter: 6.2 }];
+        assert!(coupon(&report, [f64::MAX, 0., 0.]).is_err());
+        assert!(coupon(&report, [f64::INFINITY, 0., 0.]).is_err());
+        report.design.mm = f64::NAN;
+        assert!(coupon(&report, [0.; 3]).is_err());
+        report.design.mm = f64::MAX;
+        report.kinds = [FeatureKind::Flat, FeatureKind::Flat];
+        assert!(coupon(&report, [0.; 3]).is_err());
     }
 
     #[test]

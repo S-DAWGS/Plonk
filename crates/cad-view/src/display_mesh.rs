@@ -52,6 +52,12 @@ pub struct DisplayMesh {
 }
 
 impl DisplayMesh {
+    /// Extrema of the exact vertices retained for viewport drawing and picking.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        (self.low.is_finite() && self.high.is_finite() && self.low.cmple(self.high).all())
+            .then_some((self.low, self.high))
+    }
+
     pub fn new(mesh: &Mesh) -> Self {
         let points: Vec<DVec3> = mesh
             .vertices
@@ -154,6 +160,12 @@ impl DisplayMesh {
         self.triangles.len()
     }
 
+    /// Test the actual cached mesh at its displayed pose, without tessellating
+    /// the document again just because the user drew a selection box.
+    pub fn has_projected_vertex(&self, view: View, inside: impl Fn([f32; 3]) -> bool) -> bool {
+        self.points.iter().any(|p| inside(view.project(p.to_array())))
+    }
+
     /// The model edges as dark lines for this frame's camera.
     pub fn edge_lines(&self, view: View, out: &mut Vec<Line>) {
         out.extend(self.model_edges.iter().map(|&[a, b]| Line {
@@ -203,6 +215,7 @@ impl DisplayMesh {
         view: View,
         hovered: Option<FaceId>,
         clay: bool,
+        brass_before_y: Option<f32>,
     ) -> impl Iterator<Item = (FaceId, [[f32; 6]; 3])> + '_ {
         let palette = [2, 3, 4, 5].map(|i| Vec3::from(crate::theme::colours::active().linear(i)));
         let corners = self.corners.chunks_exact(3).zip(&self.triangles);
@@ -223,6 +236,9 @@ impl DisplayMesh {
                         clay,
                         &palette,
                     );
+                    if !clay && brass_before_y.is_some_and(|y| corner.position[1] < y) {
+                        color = Vec3::new(0.72, 0.45, 0.16) * (0.65 + 0.25 * corner.normal[2].abs());
+                    }
                     if hovered == Some(face) {
                         color = color * 1.12 + Vec3::splat(0.035);
                     }
@@ -267,6 +283,22 @@ impl DisplayMesh {
         }
         best
     }
+}
+
+/// Steepest downward-facing triangle angle from vertical, in degrees. A
+/// horizontal underside is 90°; a vertical wall is 0°. Upward faces and
+/// degenerate triangles do not need support and are ignored.
+pub(crate) fn steepest_overhang_angle(points: &[[f64; 3]], triangles: &[[usize; 3]]) -> Option<f64> {
+    triangles.iter().filter_map(|&[a, b, c]| {
+        let point = |i: usize| Some(glam::DVec3::from_array(*points.get(i)?));
+        let (a, b, c) = (point(a)?, point(b)?, point(c)?);
+        let normal = (b - a).cross(c - a);
+        let length = normal.length();
+        if !length.is_finite() || length <= f64::EPSILON || normal.z > 0. {
+            return None;
+        }
+        Some((-normal.z).atan2(normal.x.hypot(normal.y)).to_degrees())
+    }).reduce(f64::max)
 }
 
 /// Möller–Trumbore: how far along the ray it meets the triangle, edges included.

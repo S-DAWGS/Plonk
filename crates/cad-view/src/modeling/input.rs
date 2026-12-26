@@ -117,7 +117,21 @@ impl Modeling {
             return;
         }
         if let Some(tool) = &mut self.shape_tool {
-            tool.press(pos, view, doc, self.snap);
+            if tool.direct_pipe_active() {
+                let (viewport, reach) = self.reach;
+                self.measure_hover = pipe_point(pos, view, display, doc, kernel, viewport, reach);
+                self.error = match self.measure_hover {
+                    Some((point, _)) => tool.select_direct_pipe_point(point).err(),
+                    None if pipe_pose_active(view, display) => Some("Return to the normal model view before picking pipe points.".into()),
+                    None => Some("Pick a visible unlocked snap point, flat face or the ground.".into()),
+                };
+            } else if tool.kind() == ShapeKind::Pipe {
+                if let Some((index, _)) = curve_near(pos, view, doc, self.reach.0) {
+                    self.error = tool.select_pipe_path(doc, index).err();
+                }
+            } else {
+                tool.press(pos, view, doc, self.snap);
+            }
             return;
         }
         if self.sketching() {
@@ -129,7 +143,7 @@ impl Modeling {
             let plane = self
                 .sketch_plane()
                 .unwrap_or_else(|| sketch_plane_at(pos, display, doc, kernel));
-            let Some(point) = self.snapped_at(pos).map(|s| s.point).or_else(|| {
+            let Some(mut point) = self.snapped_at(pos).map(|s| s.point).or_else(|| {
                 snapping::on_plane(
                     pos,
                     view,
@@ -145,6 +159,16 @@ impl Modeling {
                 self.error = Some("Orbit so the sketch plane is not edge-on.".into());
                 return;
             };
+            if matches!(self.tool, Tool::SketchLine { .. } | Tool::SketchSpline { .. })
+                && self.sketch_points.len() >= 3
+            {
+                if let Some(&first) = self.sketch_points.first() {
+                    let (viewport, threshold) = self.reach;
+                    if endpoint_within_snap_reach(point, first, view, viewport, threshold) {
+                        point = first;
+                    }
+                }
+            }
             let same = |a: Point, b: Point| distance(a, b) < 1e-9;
             match self.tool {
                 Tool::SketchLine { .. } => {
@@ -671,7 +695,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_split_body(doc, id);
+                self.choose_split_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::DraftPick | Tool::Draft { .. } => {
@@ -719,7 +743,7 @@ impl Modeling {
                     }
                     return;
                 };
-                self.choose_pattern_body(doc, id);
+                self.choose_pattern_body(doc, id, kernel);
                 self.committed = Some(id);
             }
             Tool::ShellPick | Tool::Shell { .. } => {
@@ -819,9 +843,70 @@ impl Modeling {
         }
     }
 
+    /// The Undo and Redo buttons, menu items and ⌘Z.
+    ///
+    /// A tool that is still open (say the fillet panel before Enter) already
+    /// shows its result, so Undo treats that result as the newest step: it is
+    /// applied the way Enter would and then taken back, which leaves it ready
+    /// for Redo. Undo never skips past it to the step before. An open edit
+    /// that can't be made is simply closed. With nothing shown yet (a tool
+    /// that is only picking), Undo is the ordinary Undo.
+    pub fn undo_or_redo(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel, undo: bool) {
+        if !undo {
+            self.cancel();
+            doc.redo();
+            return;
+        }
+        let depth = doc.history_depth();
+        // A line still being clicked out is on screen too: finish it first.
+        let drawn_line = matches!(self.tool, Tool::SketchLine { .. }) && self.sketch_points.len() >= 2;
+        let shown = drawn_line || self.shows_an_edit(doc, kernel);
+        if shown {
+            let status = self.status.clone();
+            if drawn_line {
+                self.finish_line(doc);
+            } else {
+                self.commit(doc, kernel);
+            }
+            self.status = status;
+        }
+        let drawing = self.mid_gesture();
+        self.cancel();
+        if doc.history_depth() > depth || !shown && !drawing {
+            doc.undo();
+        }
+    }
+
+    /// Half-way through drawing (a box's base clicked, a circle's centre
+    /// placed): Undo stops that drawing and goes no further.
+    fn mid_gesture(&self) -> bool {
+        match self.tool {
+            Tool::Corner { .. } | Tool::Extrude { .. } => true,
+            Tool::SketchCircle { centre, .. } | Tool::SketchPolygon { centre, .. } => centre.is_some(),
+            Tool::SketchArc { centre, .. } => centre.is_some(),
+            Tool::SketchRect { start, .. } => start.is_some(),
+            Tool::SketchLine { .. } | Tool::SketchSpline { .. } => !self.sketch_points.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// True when the open tool shows a change the scene does not have yet.
+    fn shows_an_edit(&self, doc: &Document, kernel: &crate::engine_setting::Kernel) -> bool {
+        let now: Vec<_> = doc.ids().zip(doc.bodies()).map(|(id, b)| (id, b.clone())).collect();
+        if self.preview(doc, kernel).into_iter().any(|shown| !now.contains(&shown)) {
+            return true;
+        }
+        // A chosen edit that can't be made still counts: it is closed, not skipped.
+        matches!(
+            self.tool,
+            Tool::OffsetSolid { .. } | Tool::Fillet { .. } | Tool::Hole(_) | Tool::OffsetFace { .. }
+                | Tool::RemoveFace { .. } | Tool::Pattern { .. }
+        )
+    }
+
     /// Apply the tool. A new undo step is named after the tool's message
     /// ("Moved by (5, 0, 0) mm"), for the History panel.
-    pub fn commit(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn commit(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
         let depth = doc.history_depth();
         let before = self.status.take();
         self.commit_step(doc, kernel);
@@ -832,7 +917,7 @@ impl Modeling {
         }
     }
 
-    fn commit_step(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    fn commit_step(&mut self, doc: &mut Document, kernel: &crate::engine_setting::Kernel) {
         // Letting go of the fillet size handle only sets the size: Enter applies.
         if let Some(GripDrag::Size { .. }) = self.grip_drag {
             self.grip_drag = None;
@@ -866,40 +951,68 @@ impl Modeling {
             self.selected_curve = Some(index);
             return;
         }
-        if let Some((id, pieces)) = self.split_pieces(doc) {
-            let result = pieces.and_then(|(low, high)| {
-                for piece in [&low, &high] {
-                    kernel
-                        .evaluate(piece)
-                        .as_ref()
-                        .as_ref()
-                        .map_err(|_| "The plane must cut through the body".to_string())?;
+        if let Some((id, pieces)) = self.split_pieces(doc, kernel) {
+            let result = pieces.and_then(|plan| {
+                plan.validate(kernel)?;
+                if let Some(pin) = plan.pin {
+                    let source = doc.body_info(id);
+                    let (other, pin_id) = doc.split_with_pin(id, plan.low, plan.high, pin).map_err(str::to_owned)?;
+                    // Keep the original half's name unchanged, so Undo also
+                    // restores the original live body's existing metadata.
+                    for (new_id, suffix) in [(other, "other half"), (pin_id, "alignment pin")] {
+                        let mut info = doc.body_info(new_id);
+                        info.name = format!("{} · {suffix}", source.name);
+                        info.layer = source.layer;
+                        doc.set_body_info(new_id, info);
+                    }
+                    Ok("Split into two socketed bodies and a separate pin")
+                } else {
+                    doc.split(id, plan.low, plan.high).map_err(str::to_owned)?;
+                    Ok("Split into two bodies")
                 }
-                doc.split(id, low, high).map_err(str::to_owned)
             });
             match result {
-                Ok(_) => {
+                Ok(message) => {
                     self.cancel();
                     self.committed = Some(id);
-                    self.status = Some("Split into two bodies".into());
+                    self.status = Some(message.into());
                 }
                 Err(e) => self.error = Some(e),
             }
             return;
         }
-        if let Some(copies) = self.pattern_copies(doc) {
+        if let (Tool::Pattern { id: source }, Some(copies)) = (self.tool, self.pattern_copies(doc, kernel)) {
             let result = copies.and_then(|copies| {
                 for copy in &copies {
-                    kernel
-                        .evaluate(copy)
-                        .as_ref()
-                        .as_ref()
-                        .map_err(Clone::clone)?;
+                    kernel.check(copy)?;
                 }
-                Ok(doc.add_all(copies))
+                let source_info = doc.body_info(source);
+                // Like Duplicate, keep the source's layer except for PCB
+                // members: copied shapes are plain parts, not live board pieces.
+                let layer = if crate::board::is_board_piece(doc, source) {
+                    cad_model::PARTS_LAYER
+                } else {
+                    source_info.layer
+                };
+                let mut names: std::collections::HashSet<_> = doc.ids()
+                    .map(|id| doc.body_info(id).name).collect();
+                let ids = doc.add_all(copies);
+                let mut serial = 1;
+                for &copy in &ids {
+                    let name = loop {
+                        let name = format!("{} copy {serial}", source_info.name);
+                        serial += 1;
+                        if names.insert(name.clone()) { break name; }
+                    };
+                    doc.set_body_info(copy, cad_model::ItemInfo { name, visible: true, layer });
+                }
+                Ok(ids)
             });
             match result {
                 Ok(ids) => {
+                    for &copy in &ids {
+                        doc.copy_texture(source, copy);
+                    }
                     self.status = Some(format!(
                         "Made {} cop{}",
                         ids.len(),
@@ -917,11 +1030,7 @@ impl Modeling {
             };
             let names = (doc.body_info(target).name, doc.body_info(tool).name);
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.combine(target, tool, body).map_err(str::to_owned)
             });
             match result {
@@ -943,11 +1052,7 @@ impl Modeling {
         if let Some(result) = self.extrude_operation(doc) {
             let op = self.extrude_op;
             let result = result.and_then(|(id, body)| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.modify(id, body).map_err(str::to_owned)?;
                 Ok(id)
             });
@@ -967,13 +1072,9 @@ impl Modeling {
             }
             return;
         }
-        if let Some(candidate) = self.new_body(doc) {
+        if let Some(candidate) = self.new_body(doc, kernel) {
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 let id = doc.next_body_id();
                 doc.add(body);
                 Ok(id)
@@ -988,13 +1089,9 @@ impl Modeling {
             }
             return;
         }
-        if let Some((id, candidate)) = self.candidate(doc) {
+        if let Some((id, candidate)) = self.checked_candidate(doc, kernel) {
             let result = candidate.and_then(|body| {
-                kernel
-                    .evaluate(&body)
-                    .as_ref()
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                kernel.check(&body)?;
                 doc.modify(id, body).map_err(str::to_owned)
             });
             match result {
@@ -1030,11 +1127,7 @@ impl Modeling {
             _ => return,
         };
         let result = candidate.map_err(str::to_owned).and_then(|body| {
-            kernel
-                .evaluate(&body)
-                .as_ref()
-                .as_ref()
-                .map_err(Clone::clone)?;
+            kernel.check(&body)?;
             if let Some(id) = edit {
                 doc.resize(id, body.size())?;
             } else {
@@ -1056,24 +1149,70 @@ impl Modeling {
         }
     }
 
+    /// Moves or turns one part on a circuit board, as one undo step, and stays
+    /// on the part (it has a new body once the board is rebuilt).
+    fn commit_part_motion(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
+        let Some((id, motion)) = self.tool_motion(doc) else {
+            return;
+        };
+        let (new, reference) = match crate::board::move_part(doc, kernel, id, &motion) {
+            Ok(moved) => moved,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.committed = Some(new);
+        self.error = None;
+        if new == id {
+            // Only a lift off the board: the part stays where it was.
+            self.status = Some(format!("{reference} only slides along the board, so it stays put"));
+            match &mut self.tool {
+                Tool::Move { offset, .. } => *offset = [0.; 3],
+                Tool::Rotate { angle, .. } => *angle = 0.,
+                _ => {}
+            }
+            return;
+        }
+        match &mut self.tool {
+            Tool::Move { id, offset } => {
+                self.status = Some(format!(
+                    "Moved {reference} by {} mm",
+                    format_point(motion.point([0.; 3]))
+                ));
+                *id = new;
+                *offset = [0.; 3];
+            }
+            Tool::Rotate { id, axis, angle } => {
+                self.status = Some(format!(
+                    "Turned {reference} {}° about {}",
+                    round(*angle),
+                    AXES[*axis]
+                ));
+                *id = new;
+                *angle = 0.;
+            }
+            _ => {}
+        }
+    }
+
     /// Applies a move or turn as one undo step and stays on the same body, ready
     /// for the next one.
-    pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &OcctKernel) {
+    pub(super) fn commit_motion(&mut self, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         let candidate = self.candidate(doc);
         self.grip_drag = None;
         let Some((id, result)) = candidate else {
             return;
         };
-        // A circuit board moves as one: every piece gets the same motion.
-        let whole_board = self
-            .tool_motion(doc)
-            .filter(|(id, _)| crate::board::is_board_piece(doc, *id));
+        // A part on a circuit board moves on its own: its place in the board
+        // file changes and the board is rebuilt.
+        if crate::board::is_board_piece(doc, id) && self.board_motion(doc).is_none() {
+            return self.commit_part_motion(doc, kernel);
+        }
+        // Moving the Board moves the whole board: every piece gets the same motion.
+        let whole_board = self.board_motion(doc);
         let result = result.and_then(|body| {
-            kernel
-                .evaluate(&body)
-                .as_ref()
-                .as_ref()
-                .map_err(Clone::clone)?;
+            kernel.check(&body)?;
             match &whole_board {
                 Some((_, motion)) => {
                     let mut changes = vec![(id, body)];
@@ -1110,5 +1249,46 @@ impl Modeling {
             }
             Err(error) => self.error = Some(error),
         }
+    }
+}
+
+fn endpoint_within_snap_reach(
+    point: Point,
+    endpoint: Point,
+    view: View,
+    viewport: [f32; 2],
+    threshold: f32,
+) -> bool {
+    let screen = |p: Point| {
+        let p = view.project(p);
+        [p[0] * viewport[0] * 0.5, p[1] * viewport[1] * 0.5]
+    };
+    let a = screen(point);
+    let b = screen(endpoint);
+    (a[0] - b[0]).hypot(a[1] - b[1]) <= threshold
+}
+
+#[cfg(test)]
+mod endpoint_snap_tests {
+    use super::*;
+    use crate::camera::Camera;
+
+    #[test]
+    fn endpoint_snap_uses_the_viewport_reach() {
+        let view = View::new(&[], &Camera::default(), 1.5);
+        let viewport = [1200., 800.];
+        let endpoint = [0., 0., 0.];
+        let close = [0.01, 0., 0.];
+        let distant = [10., 0., 0.];
+
+        assert!(endpoint_within_snap_reach(
+            close, endpoint, view, viewport, 12.
+        ));
+        assert!(!endpoint_within_snap_reach(
+            distant, endpoint, view, viewport, 12.
+        ));
+        assert!(endpoint_within_snap_reach(
+            endpoint, endpoint, view, viewport, 0.
+        ));
     }
 }

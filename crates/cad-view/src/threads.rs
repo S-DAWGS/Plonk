@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn inspector_can_create_a_left_hand_custom_thread_from_the_far_end() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let profile = cad_model::Profile {
             normal: [0., 1., 0.],
             curves: vec![cad_model::Curve::Circle {
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(doc.bodies(), cad_io::decode(saved).unwrap().bodies());
         assert!(cad_io::decode(&saved.replacen("cadscene 18 mm", "cadscene 17 mm", 1)).is_err());
 
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let [bolt, nut] = [0, 1].map(|i| kernel.evaluate(&doc.bodies()[i]));
         let [bolt, nut] = [&bolt, &nut].map(|result| result.as_ref().as_ref().unwrap());
         for item in [bolt, nut] {

@@ -1,4 +1,4 @@
-//! Native File → Open Recent on macOS, plus the DXF items, added to the File menu
+//! Native File → Open Recent on macOS, plus the DXF and SVG items, added to the File menu
 //! that `mac_menu.m` builds. Uses AppKit through the Objective-C runtime.
 use std::{
     cell::OnceCell,
@@ -7,15 +7,22 @@ use std::{
 };
 use winit::event_loop::EventLoopProxy;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand {
     ExportDxf,
+    ExportSketchSvg,
+    ExportDrillTemplate,
+    ExportSketchOutlineSvg,
     ImportDxf,
+    ImportCsv,
+    ImportSvg,
     ImportKicad,
     ExportKicad,
     Recent(usize),
     ClearRecent,
     /// An autosave from File → Open Autosave, by its place in the list.
     Autosave(usize),
+    NewFromTemplate,
 }
 
 type Object = *mut c_void;
@@ -56,8 +63,14 @@ extern "C" fn select(_: Object, _: Sel, item: Object) {
         6 => FileCommand::ExportDxf,
         8 => FileCommand::ClearRecent,
         9 => FileCommand::ImportDxf,
+        14 => FileCommand::ImportSvg,
         10 => FileCommand::ImportKicad,
         11 => FileCommand::ExportKicad,
+        12 => FileCommand::ExportDrillTemplate,
+        13 => FileCommand::ImportCsv,
+        15 => FileCommand::ExportSketchSvg,
+        16 => FileCommand::ExportSketchOutlineSvg,
+        17 => FileCommand::NewFromTemplate,
         100..=109 => FileCommand::Recent(tag as usize - 100),
         200..=299 => FileCommand::Autosave(tag as usize - 200),
         _ => return,
@@ -106,6 +119,7 @@ pub struct RecentMenu {
     submenu: Object,
     /// File → Open Autosave: autosaves kept apart from the files you opened.
     autosaves: Object,
+    drill_template: Object,
     target: Object,
     shown: Vec<(PathBuf, bool)>,
     shown_autosaves: Option<Vec<String>>,
@@ -142,6 +156,12 @@ impl RecentMenu {
             }
             let file = send!(file_title, c"submenu" => Object);
 
+            let template = item("New from Template…", Some(c"cascadeChoose:"), "");
+            send!(template, c"setTarget:" => (), target => Object);
+            send!(template, c"setTag:" => (), 17_isize => isize);
+            send!(file, c"insertItem:atIndex:" => (), template => Object, 0_isize => isize);
+            send!(template, c"release" => ());
+
             // Open Recent, right under Open….
             let submenu = menu("Open Recent");
             let entry = item("Open Recent", None, "");
@@ -157,24 +177,19 @@ impl RecentMenu {
             send!(entry, c"release" => ());
             send!(autosaves, c"setAutoenablesItems:" => (), false => bool);
 
-            // Import DXF as Sketch…, right under Import STEP….
-            let step =
-                send!(file, c"indexOfItemWithTitle:" => isize, string("Import STEP…") => Object);
-            if step >= 0 {
-                let dxf = item("Import DXF as Sketch…", Some(c"cascadeChoose:"), "");
-                send!(dxf, c"setTarget:" => (), target => Object);
-                send!(dxf, c"setTag:" => (), 9_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), dxf => Object, step + 1 => isize);
-                send!(dxf, c"release" => ());
-                let kicad = item("Import KiCad Board…", Some(c"cascadeChoose:"), "");
-                send!(kicad, c"setTarget:" => (), target => Object);
-                send!(kicad, c"setTag:" => (), 10_isize => isize);
-                send!(file, c"insertItem:atIndex:" => (), kicad => Object, step + 2 => isize);
-                send!(kicad, c"release" => ());
+            // DXF, CSV, SVG and KiCad join File → Import (built in `mac_menu.m`).
+            let import = send!(file, c"itemWithTitle:" => Object, string("Import") => Object);
+            if !import.is_null() {
+                let import = send!(import, c"submenu" => Object);
+                add(import, "DXF as Sketch…", "", 9, target);
+                add(import, "XY CSV as Sketch…", "", 13, target);
+                add(import, "SVG as Sketch…", "", 14, target);
+                add(import, "KiCad Board…", "", 10, target);
             }
 
-            // Export → Face as DXF….
+            // Add the face and board exports.
             let export = send!(file, c"itemWithTitle:" => Object, string("Export") => Object);
+            let mut drill_template = std::ptr::null_mut();
             if !export.is_null() {
                 add(
                     send!(export, c"submenu" => Object),
@@ -183,6 +198,22 @@ impl RecentMenu {
                     6,
                     target,
                 );
+                add(
+                    send!(export, c"submenu" => Object),
+                    "Sketch as SVG…",
+                    "",
+                    15,
+                    target,
+                );
+                drill_template = add(
+                    send!(export, c"submenu" => Object),
+                    "Drill template (SVG)…",
+                    "",
+                    12,
+                    target,
+                );
+                send!(drill_template, c"setHidden:" => (), true => bool);
+                add(send!(export, c"submenu" => Object), "Sketch outline as SVG…", "", 16, target);
                 add(
                     send!(export, c"submenu" => Object),
                     "KiCad Board…",
@@ -196,6 +227,7 @@ impl RecentMenu {
             let mut menu = Self {
                 submenu,
                 autosaves,
+                drill_template,
                 target,
                 shown: Vec::new(),
                 shown_autosaves: None,
@@ -203,6 +235,12 @@ impl RecentMenu {
             menu.rebuild(&[]);
             menu.update_autosaves(&[]);
             Some(menu)
+        }
+    }
+
+    pub fn show_drill_template(&self, show: bool) {
+        if !self.drill_template.is_null() {
+            unsafe { send!(self.drill_template, c"setHidden:" => (), !show => bool) }
         }
     }
 

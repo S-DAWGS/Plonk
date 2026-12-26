@@ -2,7 +2,7 @@
 //! (engrave). The letters' outlines come straight from a font, curves and all,
 //! so they rebuild exactly and print crisp.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, Point, Profile};
-use cad_occt::OcctKernel;
+use cad_plop::Plop;
 use ttf_parser::OutlineBuilder;
 use glam::DVec3;
 
@@ -180,7 +180,7 @@ fn shapes(loops: Vec<Loop>) -> Vec<(Loop, Vec<Loop>)> {
         .collect();
     let mut out: Vec<(usize, Loop, Vec<Loop>)> = Vec::new();
     for (i, l) in loops.iter().enumerate() {
-        if parents[i].len() % 2 == 0 {
+        if parents[i].len().is_multiple_of(2) {
             out.push((i, l.clone(), Vec::new()));
         }
     }
@@ -282,7 +282,7 @@ fn profile(l: &Loop, origin: DVec3, right: DVec3, up: DVec3, normal: DVec3) -> P
 }
 
 /// How wide and tall the chosen side of the part is, along the text's right and up.
-fn side_size(kernel: &OcctKernel, part: &Body, side: Side) -> Result<(f64, f64), String> {
+fn side_size(kernel: &dyn Plop, part: &Body, side: Side) -> Result<(f64, f64), String> {
     let (low, high) = crate::mold::bounds(kernel, part)?;
     let span = DVec3::from_array(high) - DVec3::from_array(low);
     let [_, right, up] = side.frame();
@@ -291,7 +291,7 @@ fn side_size(kernel: &OcctKernel, part: &Body, side: Side) -> Result<(f64, f64),
 
 /// The biggest letter height that fits the text across the chosen side, with
 /// a margin all round.
-pub fn fit_height(kernel: &OcctKernel, part: &Body, s: &Settings) -> Result<f64, String> {
+pub fn fit_height(kernel: &dyn Plop, part: &Body, s: &Settings) -> Result<f64, String> {
     let font = FONTS[s.font.min(FONTS.len() - 1)];
     let bytes = font.bytes().ok_or_else(|| format!("{} isn't on this Mac", font.name))?;
     let (_, width) = outlines(&bytes, s.text.trim(), 1.)?;
@@ -301,7 +301,7 @@ pub fn fit_height(kernel: &OcctKernel, part: &Body, s: &Settings) -> Result<f64,
 }
 
 /// `part` with the text added: one Boolean step per letter shape.
-pub fn apply(kernel: &OcctKernel, part: &Body, s: &Settings) -> Result<Body, String> {
+pub fn apply(kernel: &dyn Plop, part: &Body, s: &Settings) -> Result<Body, String> {
     let text = s.text.trim();
     if text.is_empty() {
         return Err("Type some text first".into());
@@ -354,8 +354,7 @@ pub fn apply(kernel: &OcctKernel, part: &Body, s: &Settings) -> Result<Body, Str
     if count == 0 {
         return Err("Those characters have no outline (spaces only?)".into());
     }
-    let evaluated = kernel.evaluate(&body);
-    let facts = &evaluated.as_ref().as_ref().map_err(Clone::clone)?.facts;
+    let facts = kernel.facts(&body)?;
     if facts.solids != 1 {
         return Err("Some letters don't touch the part. Text goes on the flat outside of a side.".into());
     }
@@ -363,7 +362,7 @@ pub fn apply(kernel: &OcctKernel, part: &Body, s: &Settings) -> Result<Body, Str
 }
 
 /// Add the text to body `id` in one undo step.
-pub fn add(doc: &mut Document, kernel: &OcctKernel, id: BodyId, s: &Settings) -> Result<(), String> {
+pub fn add(doc: &mut Document, kernel: &dyn Plop, id: BodyId, s: &Settings) -> Result<(), String> {
     let part = doc.bodies()[doc.index_of(id).ok_or("The part is gone")?].clone();
     let body = apply(kernel, &part, s)?;
     doc.modify(id, body)?;
@@ -385,7 +384,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, part: BodyId) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn Plop, part: BodyId) {
         egui::CollapsingHeader::new("Text")
             .id_source("text-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -461,8 +460,8 @@ impl Panel {
 mod tests {
     use super::*;
 
-    fn volume(kernel: &OcctKernel, body: &Body) -> f64 {
-        kernel.evaluate(body).as_ref().as_ref().unwrap().facts.volume
+    fn volume(kernel: &dyn Plop, body: &Body) -> f64 {
+        kernel.facts(body).unwrap().volume
     }
 
     #[test]
@@ -485,7 +484,7 @@ mod tests {
 
     #[test]
     fn embossing_adds_and_engraving_removes() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::extrude_rectangle([0.; 3], 60., 20., 5.).unwrap();
         let plain = volume(&kernel, &part);
         let mut s = Settings { text: "HI O".into(), font: 3, ..Settings::default() };
@@ -504,7 +503,7 @@ mod tests {
 
     #[test]
     fn text_too_big_for_the_side_says_so_and_fit_fixes_it() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::extrude_rectangle([0.; 3], 12., 12., 12.).unwrap();
         let mut s = Settings { text: "Plonk".into(), font: 3, ..Settings::default() };
         let error = apply(&kernel, &part, &s).unwrap_err();

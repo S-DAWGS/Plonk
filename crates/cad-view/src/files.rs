@@ -11,7 +11,15 @@ use std::{
 };
 
 const MAX_DXF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KICAD_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum FaceExport {
+    Dxf,
+    DrillTemplate,
+    HoleCoordinatesCsv,
+}
 
 pub struct Files {
     /// The scene file being edited, once it has one.
@@ -27,6 +35,16 @@ pub struct Files {
     backup: Option<Backup>,
     autosave_at: Option<Instant>,
     autosave_status: AutosaveStatus,
+    dxf_choice: Option<DxfChoice>,
+}
+
+struct DxfChoice {
+    text: String,
+    path: PathBuf,
+    layers: Vec<String>,
+    selected: usize,
+    /// Millimetres per drawing unit chosen at the unit-hint prompt (None keeps the file's own).
+    scale: Option<f64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -143,6 +161,7 @@ struct SceneState {
     params: Vec<String>,
     animation: cad_model::Animation,
     pcb: Vec<String>,
+    schematic: Vec<String>,
 }
 
 impl SceneState {
@@ -159,6 +178,7 @@ impl SceneState {
             params: doc.params().to_vec(),
             animation: doc.animation().clone(),
             pcb: doc.pcb().to_vec(),
+            schematic: doc.schematic().to_vec(),
         }
     }
 
@@ -176,6 +196,7 @@ impl SceneState {
             && self.active_workplane == doc.active_workplane_index()
             && &self.animation == doc.animation()
             && self.pcb == doc.pcb()
+            && self.schematic == doc.schematic()
             && self
                 .body_info
                 .iter()
@@ -210,6 +231,7 @@ impl Files {
             backup: None,
             autosave_at: None,
             autosave_status: AutosaveStatus::Clean,
+            dxf_choice: None,
         }
     }
 
@@ -419,6 +441,14 @@ impl Files {
             .unwrap_or_else(|| self.folder.clone())
     }
 
+    /// The scene's file name without its extension, for default names of saved results.
+    pub fn scene_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map_or("Untitled".into(), |s| s.to_string_lossy().into_owned())
+    }
+
     fn stem(&self) -> String {
         self.path
             .as_ref()
@@ -476,6 +506,41 @@ impl Files {
                 Some(format!("Couldn't open {}: {error}", path.display())),
             ),
         }
+    }
+
+    #[cfg(test)]
+    pub fn open_copy(&mut self, doc: &mut Document, path: &Path) -> (bool, Option<String>) {
+        match document_save::open_scene(path) {
+            Ok((opened, _)) => self.open_prepared_copy(doc, path, opened),
+            Err(error) => (false, Some(format!("Couldn't open {}: {error}", path.display()))),
+        }
+    }
+
+    /// Open the same scene that was used to prepare the preview meshes.
+    pub fn open_prepared_copy(&mut self, doc: &mut Document, path: &Path, opened: Document) -> (bool, Option<String>) {
+        if self.unsaved(doc) {
+            let discard = rfd::MessageDialog::new()
+                .set_title("Discard unsaved changes?")
+                .set_description("This model has changes that aren't saved. Open another file anyway?")
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show();
+            if discard != rfd::MessageDialogResult::Ok {
+                return (false, None);
+            }
+        }
+        let title = crate::params::Params::read(&opened)
+            .template.map(|info| info.title)
+            .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| path.display().to_string());
+        *doc = opened;
+        self.path = None;
+        self.revision = None;
+        self.saved = SceneState::capture(&Document::default());
+        self.recovered = false;
+        self.autosave_at = None;
+        self.autosave_status = AutosaveStatus::Clean;
+        self.discard_backup();
+        (true, Some(format!("New from template: {title}")))
     }
 
     /// Save to the current file, or ask where when there is none (or `ask` is set).
@@ -552,6 +617,10 @@ impl Files {
         Ok(warning)
     }
 
+    fn write_export(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        recovery::write_export(path, bytes, self.path.as_deref())
+    }
+
     fn export_path(&self, title: &str, kind: &str, extensions: &[&str]) -> Option<PathBuf> {
         let path = rfd::FileDialog::new()
             .set_title(title)
@@ -592,7 +661,7 @@ impl Files {
             Err(error) => return Some(format!("STL export failed: {error}")),
         };
         let path = self.export_path("Export visible bodies as STL", "STL mesh", &["stl"])?;
-        Some(match fs::write(&path, bytes) {
+        Some(match self.write_export(&path, &bytes) {
             Ok(()) => {
                 format!(
                 "Exported {} ({} triangles, closed, volume {:.3} mm³ vs {:.3} mm³ in the model)",
@@ -610,7 +679,7 @@ impl Files {
             Err(error) => return Some(format!("3MF export failed: {error}")),
         };
         let path = self.export_path("Export 3MF for 3D printing", "3MF", &["3mf"])?;
-        Some(match fs::write(&path, &file.bytes) {
+        Some(match self.write_export(&path, &file.bytes) {
             Ok(()) => format!(
                 "Exported {} ({} part{}, {} triangles, in mm)",
                 path.display(),
@@ -622,6 +691,38 @@ impl Files {
         })
     }
 
+    /// CSV names for the visible bodies, for labelling separately printed parts.
+    pub fn export_manifest(&self, doc: &Document) -> Option<String> {
+        let mut bytes = Vec::new();
+        if let Err(error) = cad_io::write_body_manifest(&mut bytes, doc) {
+            return Some(format!("Manifest export failed: {error}"));
+        }
+        let path = self.export_path("Export body name manifest", "CSV manifest", &["csv"])?;
+        Some(match self.write_export(&path, &bytes) {
+            Ok(()) => format!("Exported body name manifest to {}", path.display()),
+            Err(error) => format!("Manifest export failed: {error}"),
+        })
+    }
+
+    /// One CSV row per body (hidden ones too), with a TOTAL row.
+    pub fn export_parts_report(&self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
+        let rows = match parts_report_rows(doc, kernel) {
+            Ok(rows) => rows,
+            Err(error) => return Some(format!("Parts report failed: {error}")),
+        };
+        let text = cad_io::write_parts_report(&rows);
+        let path = self.export_path("Export Parts Report", "CSV spreadsheet", &["csv"])?;
+        Some(match self.write_export(&path, text.as_bytes()) {
+            Ok(()) => format!(
+                "Exported a parts report ({} part{}) to {}",
+                rows.len(),
+                if rows.len() == 1 { "" } else { "s" },
+                path.display()
+            ),
+            Err(error) => format!("Parts report failed: {error}"),
+        })
+    }
+
     /// Choose STL meshes for the shared import path.
     pub fn choose_stl(&self) -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
@@ -629,6 +730,39 @@ impl Files {
             .set_directory(self.start())
             .add_filter("STL mesh", &["stl", "STL"])
             .pick_files()
+    }
+
+    /// Ask for an OBJ's units before adding its mesh to the scene.
+    pub fn import_obj(&self, doc: &mut Document, camera: &mut crate::camera::Camera) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import OBJ mesh")
+            .set_directory(self.start())
+            .add_filter("OBJ mesh", &["obj", "OBJ"])
+            .pick_file()?;
+        let choice = rfd::MessageDialog::new()
+            .set_title("Choose OBJ units")
+            .set_description("OBJ has no reliable unit declaration. Choose the units for its coordinates before adding it to the scene.")
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                "Millimetres".into(), "Inches".into(), "Cancel".into(),
+            ))
+            .show();
+        let units = match choice {
+            rfd::MessageDialogResult::Custom(ref value) if value == "Millimetres" => crate::mesh_import::ObjUnits::Millimetres,
+            rfd::MessageDialogResult::Custom(ref value) if value == "Inches" => crate::mesh_import::ObjUnits::Inches,
+            _ => return Some("OBJ import cancelled.".into()),
+        };
+        Some(match crate::mesh_import::load_obj(&path, units) {
+            Ok(body) => {
+                let (low, high) = body.bounds();
+                *camera = crate::camera::Camera {
+                    focus: Some((std::array::from_fn(|i| (low[i] + high[i]) * 0.5), (0..3).map(|i| high[i] - low[i]).fold(1., f64::max) * 0.7)),
+                    ..Default::default()
+                };
+                doc.add(body);
+                format!("Imported OBJ in {}", if units == crate::mesh_import::ObjUnits::Inches { "inches converted to mm" } else { "mm" })
+            }
+            Err(error) => format!("Couldn't import OBJ: {error}"),
+        })
     }
 
     /// Add every solid of a chosen STEP file as a body, as one undo step.
@@ -686,44 +820,194 @@ impl Files {
             );
         };
         let path = self.export_path("Export KiCad board", "KiCad board", &["kicad_pcb"])?;
-        Some(match std::fs::write(&path, text) {
+        Some(match self.write_export(&path, text.as_bytes()) {
             Ok(()) => format!("Exported the board to {}", path.display()),
             Err(error) => format!("KiCad export failed: {error}"),
         })
     }
 
+    /// Export the closed profiles belonging to the selected sketch curve as 1:1 SVG.
+    pub fn export_sketch_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
+        let Some(index) = selected_curve else { return Some("Select a curve in the sketch first, then choose Export sketch as SVG.".into()); };
+        let Some(sketch) = doc.curve_sketch(index) else { return Some("That sketch curve is no longer available. Select it again.".into()); };
+        let curves: Vec<_> = doc.sketches().into_iter().find(|(id, _)| *id == sketch)
+            .map(|(_, indices)| indices.into_iter().filter_map(|i| doc.curves().get(i).copied()).collect()).unwrap_or_default();
+        let Some(selected) = doc.curves().get(index).copied() else { return Some("That sketch curve is no longer available. Select it again.".into()); };
+        let profiles = cad_model::closed_loops(&curves);
+        let Some(profile) = profiles.into_iter().find(|profile| profile.curves.iter().any(|curve| *curve == selected || curve.reversed() == selected)) else {
+            return Some("The selected curve is not part of a closed sketch profile.".into());
+        };
+        let (svg, summary) = match cad_io::write_profile_svg(&[profile.curves], profile.normal) {
+            Ok(result) => result,
+            Err(error) => return Some(error),
+        };
+        let name = doc.sketch_info(sketch).name;
+        let path = rfd::FileDialog::new().set_title("Export sketch as SVG")
+            .set_directory(self.start()).set_file_name(format!("{name}.svg"))
+            .add_filter("SVG drawing", &["svg"]).save_file()?;
+        let path = with_extension(path, "svg");
+        Some(match self.write_export(&path, svg.as_bytes()) {
+            Ok(()) => format!("Exported {} closed profile{} at 1:1, {} × {} mm, to {}", summary.paths,
+                if summary.paths == 1 { "" } else { "s" }, round3(summary.width), round3(summary.height), path.display()),
+            Err(error) => format!("SVG export failed: {error}"),
+        })
+    }
+
+    /// Export the sketch containing the currently selected curve as a 1:1 SVG.
+    pub fn export_sketch_outline_svg(&self, doc: &Document, selected_curve: Option<usize>) -> Option<String> {
+        let Some(index) = selected_curve else {
+            return Some("Select a curve in the sketch to export its outline as SVG.".into());
+        };
+        let Some(id) = doc.curve_sketch(index) else {
+            return Some("The selected sketch curve is no longer available.".into());
+        };
+        let Some((_, members)) = doc.sketches().into_iter().find(|(sketch, _)| *sketch == id) else {
+            return Some("The selected sketch is empty.".into());
+        };
+        let curves: Vec<Curve> = members.into_iter().filter_map(|i| doc.curves().get(i).copied()).collect();
+        let name = doc.sketch_info(id).name;
+        let svg = match cad_io::write_sketch_svg(&curves, &name) {
+            Ok(svg) => svg,
+            Err(error) => return Some(format!("SVG export failed: {error}")),
+        };
+        let path = self.export_path("Export sketch outline as SVG", "SVG drawing", &["svg"])?;
+        Some(match self.write_export(&path, svg.as_bytes()) {
+            Ok(()) => format!("Exported the sketch outline at 1:1 in millimetres to {}", path.display()),
+            Err(error) => format!("SVG export failed: {error}"),
+        })
+    }
+
     /// A DXF drawing as one sketch on the ground (XY) plane, in millimetres.
-    pub fn import_dxf(&self, doc: &mut Document) -> Option<String> {
+    pub fn import_dxf(&mut self, _doc: &mut Document) -> Option<String> {
         let path = rfd::FileDialog::new()
             .set_title("Import a DXF drawing as a sketch")
             .set_directory(self.start())
             .add_filter("DXF", &["dxf", "DXF"])
             .pick_file()?;
-        Some(import_dxf_text(
+        let text = match cad_io::read_text_limited(&path, MAX_DXF_BYTES) {
+            Ok(text) => text,
+            Err(error) => return Some(format!("DXF import failed: {error}")),
+        };
+        let scale = match cad_io::read_dxf(&text).ok().and_then(|read| read.unit_hint.map(|hint| (hint, read.scale))) {
+            Some((hint, scale)) if scale != 1. => {
+                let choice = rfd::MessageDialog::new()
+                    .set_title("DXF unit hint")
+                    .set_description(format!("This drawing declares {}. Scale it by ×{} to millimetres? Choose No to keep its coordinates as millimetres.", hint.label(), scale))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if choice != rfd::MessageDialogResult::Yes { Some(1.) } else { None }
+            }
+            _ => None,
+        };
+        match cad_io::read_dxf_with_scale(&text, scale) {
+            Ok(read) => {
+                self.dxf_choice = Some(DxfChoice { text, path, layers: read.layers, selected: 0, scale });
+                None
+            }
+            Err(error) => Some(format!("DXF import failed: {error}")),
+        }
+    }
+
+    /// Import spreadsheet X,Y coordinates as small circular sketch markers on XY.
+    pub fn import_xy_csv(&self, doc: &mut Document) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import X,Y coordinates as a sketch")
+            .set_directory(self.start())
+            .add_filter("CSV coordinates", &["csv", "CSV"])
+            .pick_file()?;
+        let result = cad_io::read_text_limited(&path, cad_io::MAX_XY_CSV_BYTES as u64)
+            .and_then(|text| cad_io::read_xy_csv(&text));
+        Some(match result {
+            Ok(points) => {
+                let count = points.len();
+                let curves = points.into_iter().map(|centre| Curve::Circle {
+                    centre,
+                    normal: [0., 0., 1.],
+                    radius: 0.5,
+                }).collect();
+                match doc.sketch(curves) {
+                    Ok(()) => format!("Imported {count} coordinate marker{} from {} (1 mm diameter)", if count == 1 { "" } else { "s" }, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())),
+                    Err(error) => format!("CSV import failed: {error}"),
+                }
+            }
+            Err(error) => format!("CSV import failed: {error}"),
+        })
+    }
+
+    /// A simple SVG as one sketch on the ground (XY) plane, in millimetres.
+    pub fn import_svg(&self, doc: &mut Document) -> Option<String> {
+        let path = rfd::FileDialog::new()
+            .set_title("Import an SVG as a sketch")
+            .set_directory(self.start())
+            .add_filter("SVG", &["svg", "SVG"])
+            .pick_file()?;
+        Some(import_svg_text(
             doc,
-            &cad_io::read_text_limited(&path, MAX_DXF_BYTES),
+            &cad_io::read_text_limited(&path, MAX_SVG_BYTES),
             &path,
         ))
     }
 
-    /// The selected flat face's outline and holes as a 1:1 DXF in millimetres, read
-    /// exactly from the B-rep. When an edge isn't a line, arc or circle nothing is
-    /// written: the message says why and the returned paths are those edges, to
-    /// highlight.
-    pub fn export_face_dxf(
+    /// Show the compact layer picker and import the selected layer when confirmed.
+    pub(crate) fn show_dxf_layer_picker(&mut self, ctx: &egui::Context, doc: &mut Document) -> Option<String> {
+        let choice = self.dxf_choice.as_mut()?;
+        let mut result = None;
+        let mut close = false;
+        let mut open = true;
+        egui::Window::new("Import DXF layer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Choose which layer becomes an editable sketch.");
+                egui::ComboBox::from_id_source("dxf-import-layer")
+                    .selected_text(choice.layers.get(choice.selected).map_or("(none)", String::as_str))
+                    .show_ui(ui, |ui| {
+                        for (index, layer) in choice.layers.iter().enumerate() {
+                            ui.selectable_value(&mut choice.selected, index, layer);
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Import layer").clicked() {
+                        let layer = choice.layers.get(choice.selected).cloned().unwrap_or_else(|| "0".into());
+                        result = Some(import_dxf_layer_text(doc, &choice.text, &choice.path, &layer, choice.scale));
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() { close = true; }
+                });
+            });
+        if !open { close = true; }
+        if close { self.dxf_choice = None; }
+        result
+    }
+
+    /// Export the exact outline and return any edges that need highlighting.
+    pub fn export_face(
         &self,
         doc: &Document,
         kernel: &OcctKernel,
         selected: Option<(cad_model::BodyId, cad_model::FaceId)>,
+        format: FaceExport,
     ) -> (Option<String>, Vec<Vec<cad_model::Point>>) {
+        let (pick_face, curved_face, drawing) = match format {
+            FaceExport::Dxf => (
+                "Click a flat face first (Face selection, key 3), then Export face as DXF.",
+                "That face is curved. A DXF drawing needs a flat face; pick one of those.",
+                "A DXF of lines, arcs and circles",
+            ),
+            FaceExport::DrillTemplate => (
+                "Select one flat face first (Face selection, key 3).",
+                "That face is curved. Select a flat face for the drill template.",
+                "This drill template",
+            ),
+            FaceExport::HoleCoordinatesCsv => (
+                "Select one flat face first (Face selection, key 3).",
+                "That face is curved. Select a flat face for hole coordinates.",
+                "This hole coordinate CSV",
+            ),
+        };
         let Some((id, face)) = selected else {
-            return (
-                Some(
-                    "Click a flat face first (Face selection, key 3), then Export face as DXF."
-                        .into(),
-                ),
-                Vec::new(),
-            );
+            return (Some(pick_face.into()), Vec::new());
         };
         let Some(index) = doc.index_of(id) else {
             return (None, Vec::new());
@@ -737,13 +1021,7 @@ impl Files {
             );
         };
         let Some(plane) = evaluated.mesh.planes.get(face.0).copied().flatten() else {
-            return (
-                Some(
-                    "That face is curved. A DXF drawing needs a flat face; pick one of those."
-                        .into(),
-                ),
-                Vec::new(),
-            );
+            return (Some(curved_face.into()), Vec::new());
         };
         let boundary = match evaluated.solid().and_then(|s| s.face_boundary(face.0)) {
             Ok(boundary) => boundary,
@@ -780,7 +1058,7 @@ impl Files {
                 .collect();
             return (
                 Some(format!(
-                    "Not exported: {} edge{} of this face {} {} (shown in red). A DXF of lines, arcs and circles can't hold {} exactly, so no file was written.",
+                    "Not exported: {} edge{} of this face {} {} (shown in red). {drawing} can't hold {} exactly, so no file was written.",
                     bad.len(),
                     if bad.len() == 1 { "" } else { "s" },
                     if bad.len() == 1 { "is a" } else { "are" },
@@ -795,6 +1073,50 @@ impl Files {
             );
         };
         let name = doc.body_info(id).name;
+        if let FaceExport::DrillTemplate = format {
+            let title = format!("{name} · Face {}", face.0 + 1);
+            let svg = match cad_io::write_drill_template_svg(&loops, plane.normal, &title) {
+                Ok(svg) => svg,
+                Err(error) => return (Some(error), Vec::new()),
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Save drill template (SVG)")
+                .set_directory(self.start())
+                .set_file_name(format!("{name} drill template.svg"))
+                .add_filter("SVG drawing", &["svg"])
+                .save_file()
+            else {
+                return (None, Vec::new());
+            };
+            let path = with_extension(path, "svg");
+            let message = match fs::write(&path, svg) {
+                Ok(()) => format!(
+                    "Saved the drill template to {}. Print on A4 at 100%.",
+                    path.display()
+                ),
+                Err(error) => format!("Couldn't save the drill template: {error}"),
+            };
+            return (Some(message), Vec::new());
+        }
+        if let FaceExport::HoleCoordinatesCsv = format {
+            let csv = match cad_io::write_hole_coordinates_csv(&loops, plane.normal) {
+                Ok(csv) => csv,
+                Err(error) => return (Some(error), Vec::new()),
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Export hole coordinates (CSV)")
+                .set_directory(self.start())
+                .set_file_name(format!("{name} hole coordinates.csv"))
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            else { return (None, Vec::new()); };
+            let path = with_extension(path, "csv");
+            let message = match self.write_export(&path, csv.as_bytes()) {
+                Ok(()) => format!("Exported hole coordinates to {}", path.display()),
+                Err(error) => format!("Hole coordinate CSV export failed: {error}"),
+            };
+            return (Some(message), Vec::new());
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export face as DXF")
             .set_directory(self.start())
@@ -806,7 +1128,7 @@ impl Files {
         };
         let path = with_extension(path, "dxf");
         let (text, s) = cad_io::write_face_dxf(&loops, plane.normal);
-        let message = match std::fs::write(&path, text) {
+        let message = match self.write_export(&path, text.as_bytes()) {
             Ok(()) => format!(
                 "Exported the face, {} × {} mm with {} hole{} ({} lines, {} arcs, {} circles), to {}",
                 round3(s.width),
@@ -894,7 +1216,54 @@ fn visible_export_volume(doc: &Document, kernel: &OcctKernel) -> Result<f64, Str
     }
 }
 
-fn prepare_visible_stl(
+/// Measure every body, shown or hidden. Surface area is the sum of the
+/// triangles of the display mesh, so curved faces are a close estimate.
+fn parts_report_rows(doc: &Document, kernel: &OcctKernel) -> Result<Vec<cad_io::PartRow>, String> {
+    let mut rows = Vec::new();
+    for (id, body) in doc.ids().zip(doc.bodies()) {
+        let info = doc.body_info(id);
+        let evaluated = kernel.evaluate(body);
+        let solid = evaluated
+            .as_ref()
+            .as_ref()
+            .map_err(|error| format!("{}: {error}", info.name))?;
+        let mesh = &solid.mesh.mesh;
+        let surface_mm2: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i]);
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+            })
+            .sum();
+        let (low, high) = (solid.facts.lower, solid.facts.upper);
+        let layer = doc
+            .layers()
+            .get(info.layer)
+            .or_else(|| doc.layers().first())
+            .map_or(String::new(), |l| l.name.clone());
+        rows.push(cad_io::PartRow {
+            name: info.name,
+            layer,
+            width_mm: (high[0] - low[0]).max(0.),
+            depth_mm: (high[1] - low[1]).max(0.),
+            height_mm: (high[2] - low[2]).max(0.),
+            volume_mm3: solid.facts.volume,
+            surface_mm2,
+            hidden: !doc.is_body_shown(id),
+        });
+    }
+    Ok(rows)
+}
+
+pub(crate) fn prepare_visible_stl(
     doc: &Document,
     kernel: &OcctKernel,
 ) -> Result<(Vec<u8>, cad_io::StlCheck, f64), String> {
@@ -906,6 +1275,7 @@ fn prepare_visible_stl(
         let mut info = set.body_info(id);
         info.name = doc.body_info(source_id).name;
         set.set_body_info(id, info);
+        set.set_texture(id, doc.texture(source_id).cloned());
     }
     let (bytes, check) = cad_io::prepare_stl_checked(&set, kernel).map_err(|error| match error {
         cad_io::StlPrepareError::CombinedSurface if visible.len() > 1 => {
@@ -942,19 +1312,41 @@ fn round3(v: f64) -> String {
 }
 
 /// Add the curves of a DXF file's text as one sketch; the message says what came in.
+#[cfg(test)]
 fn import_dxf_text(
     doc: &mut Document,
     text: &Result<String, String>,
     path: &std::path::Path,
 ) -> String {
+    import_dxf_text_with_scale(doc, text, path, None)
+}
+
+#[cfg(test)]
+fn import_dxf_text_with_scale(
+    doc: &mut Document,
+    text: &Result<String, String>,
+    path: &std::path::Path,
+    scale_override: Option<f64>,
+) -> String {
     let read = text
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|t| cad_io::read_dxf(t));
+        .and_then(|t| cad_io::read_dxf_with_scale(t, scale_override));
     let read = match read {
         Ok(read) => read,
         Err(e) => return format!("DXF import failed: {e}"),
     };
+    import_dxf_read(doc, read, path)
+}
+
+fn import_dxf_layer_text(doc: &mut Document, text: &str, path: &Path, layer: &str, scale: Option<f64>) -> String {
+    match cad_io::read_dxf_layer_with_scale(text, layer, scale) {
+        Ok(read) => import_dxf_read(doc, read, path),
+        Err(error) => format!("DXF import failed: {error}"),
+    }
+}
+
+fn import_dxf_read(doc: &mut Document, read: cad_io::DxfImport, path: &Path) -> String {
     let closed = cad_model::closed_loops(&read.curves).len();
     let count = read.curves.len();
     if let Err(e) = doc.sketch(read.curves) {
@@ -983,9 +1375,75 @@ fn import_dxf_text(
     message
 }
 
+/// Add the shapes of an SVG file's text as one sketch; the message says what came in.
+fn import_svg_text(
+    doc: &mut Document,
+    text: &Result<String, String>,
+    path: &std::path::Path,
+) -> String {
+    let read = text
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|t| cad_io::read_svg(t));
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => return format!("SVG import failed: {e}"),
+    };
+    let closed = cad_model::closed_loops(&read.curves).len();
+    let count = read.curves.len();
+    let note = read.skipped_note();
+    if let Err(e) = doc.sketch(read.curves) {
+        return format!("SVG import failed: {e}");
+    }
+    let mut message = format!(
+        "Imported {count} curve{} ({closed} closed shape{}) from {}",
+        if count == 1 { "" } else { "s" },
+        if closed == 1 { "" } else { "s" },
+        path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into()
+        ),
+    );
+    if !note.is_empty() {
+        message += &format!("; {note}");
+    }
+    message
+}
+
 #[cfg(test)]
 mod dxf_import_tests {
     use super::*;
+
+    #[test]
+    fn opening_a_template_makes_an_untitled_copy_without_changing_the_file() {
+        let dir = std::env::temp_dir().join(format!("template-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("template.cadscene");
+        let mut template = Document::default();
+        template.add(Body::new([0.; 3], [5.; 3]).unwrap());
+        template.set_params(vec![
+            "template | Test plate | A test template".into(),
+            "value width 50".into(),
+            "ui width 2 10 1 mm 5 | Width".into(),
+        ]);
+        let mut bytes = Vec::new();
+        cad_io::encode(&template, &mut bytes).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let original_bytes = fs::read(&path).unwrap();
+        let mut doc = Document::default();
+        let mut files = Files::new(None, dir.clone(), &doc);
+        files.root = dir.join("app-data");
+        let (opened, status) = files.open_copy(&mut doc, &path);
+
+        assert!(opened, "{status:?}");
+        assert_eq!(files.path, None);
+        assert!(files.unsaved(&doc));
+        assert_eq!(crate::params::Params::read(&doc).values, [("width".into(), 50.)]);
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn file_mesh_exports_exclude_hidden_and_hidden_layer_bodies() {
@@ -1004,7 +1462,7 @@ mod dxf_import_tests {
             }
             doc.set_body_info(id, info);
         }
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (_, mesh, volume) = prepare_visible_stl(&doc, &kernel).unwrap();
         assert_eq!(mesh.triangles, 12);
         assert!((mesh.volume - 24.).abs() < 1e-8 && (volume - 24.).abs() < 1e-8);
@@ -1036,7 +1494,7 @@ mod dxf_import_tests {
 
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.path().join("mixed.step");
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         assert_eq!(kernel.write_step(solids, &path).unwrap(), 1);
         assert_eq!(kernel.import_step(&path).unwrap().len(), 1);
         assert!(visible_step_solids(&Document::from_bodies(vec![open_triangle()]))
@@ -1052,7 +1510,7 @@ mod dxf_import_tests {
         let mut item = doc.body_info(id);
         item.name = "Open cover".into();
         doc.set_body_info(id, item.clone());
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         for message in [
             prepare_visible_stl(&doc, &kernel).unwrap_err(),
             prepare_visible_3mf(&doc, &kernel).unwrap_err(),
@@ -1070,7 +1528,7 @@ mod dxf_import_tests {
     fn file_combined_stl_surface_failure_offers_separate_bodies_in_3mf() {
         let solid = Body::new([0.; 3], [2., 3., 4.]).unwrap();
         let doc = Document::from_bodies(vec![solid; 2]);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let message = prepare_visible_stl(&doc, &kernel).unwrap_err();
         assert!(message.contains("Export 3MF") && message.contains("separate"), "{message}");
         assert_eq!(prepare_visible_3mf(&doc, &kernel).unwrap().objects, 2);
@@ -1129,7 +1587,7 @@ mod dxf_import_tests {
 
         assert_eq!(files.autosave(&doc, files.unsaved(&doc), now), (Some(due), None));
         assert!(matches!(files.autosave_status(), AutosaveStatus::Pending));
-        assert_eq!(files.autosave(&doc, true, due - std::time::Duration::from_secs(1)), (Some(due), None));
+        assert_eq!(files.autosave(&doc, true, now + (AUTOSAVE_INTERVAL - Duration::from_secs(1))), (Some(due), None));
         assert!(files.backup.is_none());
 
         assert_eq!(files.autosave(&doc, true, due), (Some(due + AUTOSAVE_INTERVAL), None));
@@ -1165,7 +1623,7 @@ mod dxf_import_tests {
         assert!(error.is_some());
         assert_eq!(fs::read(&path).unwrap(), saved_bytes);
         assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
-        assert_eq!(files.autosave(&doc, true, retry_due - std::time::Duration::from_secs(1)).1, None);
+        assert_eq!(files.autosave(&doc, true, failed_due + (AUTOSAVE_INTERVAL - Duration::from_secs(1))).1, None);
         assert!(matches!(files.autosave_status(), AutosaveStatus::Failed { last_success: Some(at), .. } if *at == first_due));
         assert_eq!(files.autosave(&doc, true, retry_due), (Some(retry_due + AUTOSAVE_INTERVAL), None));
         assert!(matches!(files.autosave_status(), AutosaveStatus::Saved { at } if *at == retry_due));
@@ -1425,6 +1883,28 @@ mod dxf_import_tests {
     }
 
     #[test]
+    fn a_schematic_alone_is_saved_inside_the_scene_on_close() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path().join("Circuit box.cadscene");
+        let mut doc = Document::default();
+        let mut bytes = Vec::new();
+        cad_io::encode(&doc, &mut bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let mut files = Files::new(None, scratch.path().to_owned(), &doc);
+        files.root = scratch.path().join("app-data");
+        files.path = Some(fs::canonicalize(&path).unwrap());
+        files.revision = SceneRevision::at(&path).unwrap();
+        assert!(!files.unsaved(&doc));
+
+        doc.set_schematic(vec!["cassch 1".into(), "symbol R_0805 R1 0 0 10k".into()]);
+        assert!(files.unsaved(&doc), "a schematic edit shows as an unsaved scene change");
+        assert!(files.save_on_quit(&doc).unwrap().is_some());
+        let reopened = cad_io::decode(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reopened.schematic(), doc.schematic());
+        assert!(!scratch.path().join("Circuit box.cassch").exists(), "no second file");
+    }
+
+    #[test]
     fn board_metadata_alone_is_saved_on_close() {
         let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.path().join("Board.cadscene");
@@ -1502,6 +1982,17 @@ mod dxf_import_tests {
     }
 
     #[test]
+    fn an_svg_becomes_one_sketch_and_junk_is_refused() {
+        let mut doc = Document::default();
+        let text = Ok(r#"<svg width="50mm" height="50mm" viewBox="0 0 50 50"><rect width="10" height="10"/><rect width="5" height="5" transform="rotate(10)"/></svg>"#.to_string());
+        let message = import_svg_text(&mut doc, &text, std::path::Path::new("logo.svg"));
+        assert!(message.starts_with("Imported 4 curves (1 closed shape) from logo.svg"), "{message}");
+        assert!(message.contains("skipped 1 shape with rotation"), "{message}");
+        let bad = import_svg_text(&mut doc, &Ok("junk".into()), std::path::Path::new("x.svg"));
+        assert!(bad.starts_with("SVG import failed"), "{bad}");
+    }
+
+    #[test]
     fn the_plate_dxf_becomes_one_sketch_with_five_shapes() {
         let mut doc = Document::default();
         let text = Ok(include_str!("../../../docs/face-dxf/mounting-plate-top.dxf").to_string());
@@ -1510,5 +2001,39 @@ mod dxf_import_tests {
         assert_eq!(cad_model::closed_loops(&doc.visible_curves()).len(), 5);
         let bad = import_dxf_text(&mut doc, &Ok("junk".into()), std::path::Path::new("x.dxf"));
         assert!(bad.starts_with("DXF import failed"), "{bad}");
+    }
+
+    #[test]
+    fn chosen_dxf_layer_imports_only_its_geometry_and_layer_zero_is_safe() {
+        let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n1\n20\n2\n11\n4\n21\n6\n0\nCIRCLE\n8\nNOTES\n10\n20\n20\n30\n40\n5\n0\nENDSEC\n0\nEOF\n";
+        let mut doc = Document::default();
+        let message = import_dxf_layer_text(&mut doc, text, Path::new("panel.dxf"), "CUT", None);
+        assert!(message.contains("Imported 1 curve"), "{message}");
+        assert_eq!(doc.visible_curves(), vec![Curve::Line { a: [1., 2., 0.], b: [4., 6., 0.] }]);
+
+        let unnamed = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
+        let message = import_dxf_layer_text(&mut doc, unnamed, Path::new("plain.dxf"), "0", None);
+        assert!(message.contains("Imported 1 curve"), "{message}");
+        assert_eq!(doc.visible_curves().len(), 2);
+    }
+
+    #[test]
+    fn exporting_to_the_open_scene_or_its_alias_is_refused() {
+        let scratch = crate::scratch::Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut doc = Document::default();
+        let mut files = files_for_autosave(&scratch.path().join("data"), &doc);
+        let scene = scratch.path().join("Part.cadscene");
+        doc.add(Body::new([0.; 3], [3.; 3]).unwrap());
+        files.save_to(&doc, &scene, "Saved").unwrap();
+        let saved = fs::read(&scene).unwrap();
+
+        let link = scratch.path().join("Link.stl");
+        std::os::unix::fs::symlink(&scene, &link).unwrap();
+        for destination in [&scene, &link] {
+            let error = files.write_export(destination, b"solid stl").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&scene).unwrap(), saved);
+        assert_eq!(cad_io::read_scene(&scene).unwrap().bodies(), doc.bodies());
     }
 }

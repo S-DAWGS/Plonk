@@ -227,6 +227,7 @@ pub(super) fn paint(painter: &egui::Painter, screen: &impl Fn(Point) -> Pos2, di
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests set one field after Default for readability
 mod tests {
     use super::*;
 
@@ -301,7 +302,7 @@ mod tests {
         model.typed_size = [30., 20.];
         model.want_values = true;
         let ctx = egui::Context::default();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc_mut = Document::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
         let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {

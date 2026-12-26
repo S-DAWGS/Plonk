@@ -16,7 +16,11 @@ Automated checks cover uniform free stream, symmetric block deflection and wake 
 
 Open **Simulate → Heat Field**. Choose the visible enclosure body, set the ambient air temperature, select PLA or PETG, and enter watts under **Heat sources**. The grid includes visible solids, including separate lids. Hide bodies outside the box and choose a cell size small enough to resolve the walls and vents. **Solve temperature field** runs in the background. The **Top** and **Side** sliders move the slice along Z and Y, respectively. Hover over the slice for the temperature and CAD coordinates, or click to pin the probe. **Jump to hottest** selects the layer containing the peak. **Mean and peak by body** reports both values for each voxel owner and for the air.
 
+Heat can calculate warm-up and cool-down at the same time for enclosures with several parts. Heat Field and Airflow automatically use multiple CPU cores on larger grids.
+
 For a scene with an attached PCB, **Enclosure Tools → PCB box links** builds an open-top enclosure around the board and component envelopes. Set the clearance, wall thickness and minimum standoff. Select the inside floor to add posts under the PCB mounting holes. Select the mating wall and a connector to cut its opening. Connector dimensions come from the modeled courtyard and height, so allow room for the plug. These tools use the PCB’s current position and orientation in the scene.
+
+**Enclosure Tools → Port cutout** cuts a standard connector opening (USB-C, Micro-USB, USB-A, DC barrel jack or 3.5 mm audio) through the picked wall at the offset, with 0.3 mm clearance each side by default and a Rotate 90° option, as one undo step.
 
 In **Heat Field**, the scene’s PCB substrate gets a separate **PCB conductivity** input. The default is 0.35 W/m·K, a bulk isotropic estimate for bare FR-4. Adjacent solid cells exchange heat, so a component touching the board can heat the substrate. The grid must resolve the thin parts and their contact. Copper traces, stack-up anisotropy and thermal contact resistance are outside this preview. [Isola FR406 data sheet](https://wellerpcb.com/wp-content/uploads/2024/06/high-performance-PCB-base-laminate-data-sheet-ISOLA-FR406.pdf)
 
@@ -69,3 +73,110 @@ Enter the inside diameter and length of a straight, circular pipe. Pick the appr
 The numerical model uses radial finite volumes for the steady axial momentum equation. It integrates flux through concentric rings with a no-slip wall and checks the result against Hagen–Poiseuille. The model assumes fully developed, incompressible, laminar flow of a single Newtonian fluid with constant properties. The preview refuses cases with Reynolds number of 2,300 or higher. Entrance effects, changing cross sections, bends, turbulence, compressibility and mixed phases require a general CFD model.
 
 For the default water preset and a 10 mm inside diameter, 1,000 mm length and 0.25 L/min, the analytical pressure drop is **17.010480 Pa**. With 32 rings it is **16.993885 Pa**, a **0.09756%** difference. With 64 rings the error drops to **0.02441%**. Tests exercise both flow-controlled and pressure-controlled boundary conditions. D’Rose’s TU Eindhoven thesis uses Poiseuille flow as an analytical OpenFOAM check in Appendix A. Chukwubiadam Okwuikpo’s doctoral work compares CFD-based calibration with wind-tunnel and hydraulic-pipeline measurements. That comparison is a reference for checking a future general solver against physical data. [TU Eindhoven thesis](https://research.tue.nl/files/152136551/0930799_RDRose_Thesis.pdf) · [Doctoral dissertation, University of Huddersfield](https://eprints.hud.ac.uk/id/eprint/34990/) · [NASA CFD verification and validation](https://www.grc.nasa.gov/WWW/wind/valid/tutorial/overview.html)
+
+# Trust notes: what each analysis assumes
+
+Every analysis shows a small grey "Assumes: ..." line with a "?" that explains more on hover. The wording lives in one table, `crates/cad-view/src/sim_trust.rs`. Each section below says what the analysis models, how it works in plain words, what it assumes, where it stops being useful and when not to trust it. Accuracy figures are the ranges the checks in the test suite support, not guarantees.
+
+### Trust: Airflow
+
+**Models** air moving past or around visible solids, or a part moving through still air.
+**Method** a lattice Boltzmann solver (D3Q19, two-relaxation-time) on a coarse grid of 12 or 16 cells across the part, with bounce-back walls.
+**Assumes** air at 1.5 × 10⁻⁵ m²/s, low speed (density change under 8%), no turbulence model.
+**Limits** thin walls and small gaps can vanish on the grid. Checked against uniform free stream, shear decay, and creeping-flow sphere drag.
+**Do not trust** drag, force or splash numbers, or anything above the supported speed range shown in the panel.
+
+### Trust: Inlet
+
+**Models** straight-line trajectories from a circular inlet to first contact with a solid.
+**Method** geometry only: rays along the chosen yaw and pitch.
+**Assumes** nothing about pressure, drag or gravity. Speed only sets animation pace.
+**Do not trust** it as flow physics. Use Pipe or Airflow.
+
+### Trust: Stress
+
+**Models** how much a solid bends under one clamped face and one loaded face.
+**Method** linear elastic, small-strain tetrahedra on a voxel approximation of the solid. Stress is the average per cell.
+**Assumes** one homogeneous material, no yielding, no contact, no buckling.
+**Hand check** a 100 × 10 × 10 mm bar, E = 200 000 MPa, 10 N at the tip: PL³/3EI = 0.0200 mm. The solver gives about 0.0179 mm at 64 cells (-10%) and within 5% at 96 cells.
+**Do not trust** peak stress at the clamp edge or sharp corners (grid dependent), or deflections of thin features that span only one or two cells.
+
+### Trust: Print strength
+
+**Models** a printed part as layers: a stiffer shell, an infill core, and weaker bonds between layers.
+**Method** orthotropic stiffness from PLA/PETG coupon data, shell and infill blended by volume (infill sets stiffness linearly and strength by its square), failure when stress passes the in-layer or through-layer limit.
+**Assumes** the coupon numbers match your printer, filament and speed. The through-layer limit is your bond ratio (default 0.6) times the in-layer strength.
+**Limits** about ±30% on first-failure load at best. Linear scaling of the load, no fatigue, creep or heat softening.
+**Do not trust** it as a safety certificate. Print and test anything that holds weight over people.
+
+### Trust: Pipe
+
+**Models** steady laminar flow in a straight circular pipe.
+**Method** radial finite-difference solution of the momentum equation, compared with the closed form.
+**Hand check** Hagen–Poiseuille: Δp = 128 μ L Q / (π D⁴). For water in a 10 mm, 1 m pipe at 0.25 L/min this is 16.98 Pa, and the test holds the solver to within 0.02 Pa. Peak speed is twice the mean.
+**Assumes** fully developed Newtonian flow at one temperature, smooth wall.
+**Do not trust** it with bends, valves, roughness, or Reynolds number at or above 2300 (the panel refuses these).
+
+### Trust: Heat
+
+**Models** how hot a printed box and the parts inside get, and how long it takes.
+**Method** a lumped heat network: each body is one temperature, linked by textbook formulas for still-air convection, infrared, wall conduction (k·A/t), vents (chimney flow) and fans.
+**Hand check** conduction through a 60 × 40 × 2 mm PLA plate (k = 0.13) is G = 0.156 W/K, so 1 W gives 6.41 K across it.
+**Assumes** still air outside unless you set wind, one temperature per part, 30 °C room by default.
+**Limits** temperature rise within about ±30%.
+**Do not trust** it for the last degree, for parts with their own heatsink, or near the print material's softening point without a safety margin.
+
+### Trust: Heat field
+
+**Models** the temperature of air and solids inside an enclosure on a voxel grid.
+**Method** a lattice solver with buoyancy for the air, heat links between neighbouring materials, vents against an ambient reservoir, and exterior film plus radiation.
+**Assumes** constant air properties, bulk FR-4 for the board (0.35 W/m·K), no copper traces or contact resistance, steady state.
+**Checks** differentially heated cavity within 1.52% of De Vahl Davis; closed box loses 99.9% of its watts through the exterior; the lumped estimate differs by about 19% in peak rise.
+**Do not trust** it with cells larger than the thinnest wall, or read grid steps as seconds.
+
+### Trust: Flex
+
+**Models** the first bending frequency of a uniform rectangular cantilever with an optional tip mass.
+**Method** f = (1 / 2π) √(k / m_eff), with k = 3EI/L³ and m_eff = tip mass + 0.236 × beam mass.
+**Hand check** 100 × 10 × 2 mm, E = 2000 MPa, 1240 kg/m³, 10 g tip: I = 6.667×10⁻¹² m⁴, k = 3 × 2×10⁹ × 6.667×10⁻¹² / 10⁻³ = 40 N/m, m_eff = 0.010 + 0.236 × 0.00248 = 0.010585 kg, f = 9.78 Hz.
+**Assumes** an ideal clamp, no damping.
+**Limits** about ±5% for slender beams. **Do not trust** it for short, thick or tapered beams, or a flexible mount.
+
+### Trust: Tipping
+
+**Models** the first angle at which a body tips over a base edge.
+**Method** angle = atan(half base / height of the centre of mass), for a level rectangular footprint.
+**Hand check** a 20 mm cube with the centre in the middle tips at atan(10/10) = 45°; with the centre 5 mm closer to one edge it tips toward that edge at atan(5/10) = 26.57°.
+**Assumes** gravity only, even density, a rigid body, no friction.
+**Do not trust** it with cable pulls, attached mass or hollow shells where the centre of mass is not where CAD says.
+
+### Trust: Euler buckling
+
+**Models** the load at which an ideal slender circular column starts to bow sideways.
+**Method** critical load = pi^2 E I / (K L)^2, with I = pi d^4 / 64 and K = 1 for pinned ends, 0.699 fixed-pinned, 0.5 fixed-fixed and 2 fixed-free.
+**Hand check** a 5 mm rod, 100 mm long, E = 3000 MPa, pinned at both ends: I = 30.68 mm^4, so the load is about 90.8 N.
+**Assumes** a perfectly straight, centred, elastic column that is long enough for Euler theory.
+**Do not trust** it as a safe load: crookedness, creep, print layers and short stubby columns all lower the real figure.
+
+### Trust: Circuit test
+
+**Models** DC voltages and currents in a schematic, and checks every part against its ratings.
+**Method** modified nodal analysis: Kirchhoff's current law at each net plus one equation per voltage source. Resistors are linear, diodes use a simple curve, regulators hold a fixed output.
+**Hand check** 5 V across 1 kΩ + 2 kΩ: I = 1.667 mA, the middle net is 3.333 V.
+**Assumes** DC steady state, ideal wires, capacitors open, nothing changes over time.
+**Do not trust** it for noise, timing, start-up, or analog accuracy tighter than a few percent.
+
+### Trust: Motion
+
+**Models** a part moving on a hinge or slider, with the tightest gap and first collision along the way. The release-on-wheels preview moves a body along a level track.
+**Method** rigid-body poses on the tessellated mesh; release preview integrates the recorded force exactly between samples (a = F/m).
+**Hand check** 100 g under 10 mN reaches 0.1 m/s and 50 mm in 1 s.
+**Assumes** rigid parts, no friction or wheel inertia.
+**Do not trust** it for flexing clips or loose joints. The mesh edges limit gap accuracy.
+
+### Trust: Fit check
+
+**Models** the gap you will get once printed, from your own measurements.
+**Method** modelled gap minus the printer error you measured on a test print.
+**Assumes** the same printer, material and slicer settings as the test print.
+**Do not trust** it after changing filament, nozzle or settings without measuring again.

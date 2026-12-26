@@ -48,6 +48,16 @@ cargo fmt --all -- --check
 cargo clippy --workspace --release --locked --all-targets
 ```
 
+The workflow also runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+with `deny.toml`. Licenses, banned crates and crate sources must pass;
+RustSec advisories are reported without blocking. When adding or upgrading
+a dependency, run it locally. Use a recent cargo-deny: 0.21 reads the
+current advisory database, 0.18 cannot.
+
+```sh
+cargo deny check
+```
+
 ## Additional checks
 
 For direct slicing changes, install the supported CuraEngine 5.13.0 through

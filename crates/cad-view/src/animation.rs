@@ -190,7 +190,14 @@ impl Editor {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, doc: &mut Document, selected: Option<BodyId>) {
-        ui.heading("Animate");
+        crate::units::section_header(ui, "Animate");
+        if crate::gridhaus::is_gridhaus(doc) {
+            ui.label("GRIDHAUS open cycle · 1 s out, 1 s back");
+            if ui.button("Play open cycle").clicked() {
+                self.seek(0);
+                self.toggle_play(doc, ui.input(|i| i.time));
+            }
+        }
         let Some(id) = selected else {
             ui.label("Pick a body to animate.");
             return;
@@ -407,10 +414,55 @@ fn sample(keys: &[AnimationKey], time_ms: u32) -> Sample {
     }
 }
 
+/// Sample the same eased pose track used by the timeline.
+pub fn pose_at(keys: &[AnimationKey], time_ms: u32) -> AnimationPose {
+    sample(keys, time_ms).into_pose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_model::Body;
+
+    #[test]
+    #[ignore]
+    fn measure_gridhaus_times() {
+        use std::time::Instant;
+        let mut opens = Vec::new();
+        let mut changes = Vec::new();
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let kernel = crate::engine_setting::Kernel::default();
+            let start = Instant::now();
+            let mut doc = cad_io::decode(include_str!("../../../templates/gridhaus-drawer.cadscene")).unwrap();
+            for body in doc.bodies() {
+                kernel.evaluate(body).as_ref().as_ref().unwrap();
+            }
+            opens.push(start.elapsed().as_secs_f64() * 1000.);
+            let mut params = crate::params::Params::read(&doc);
+            params.set_ui("open", 0.5);
+            let start = Instant::now();
+            params.commit(&mut doc, &kernel, "Measure open amount").unwrap();
+            changes.push(start.elapsed().as_secs_f64() * 1000.);
+            let mut editor = Editor { open: true, ..Default::default() };
+            let view = View::new(doc.bodies(), &Default::default(), 1.);
+            for frame in 0..60 {
+                let start = Instant::now();
+                editor.seek(frame * 33);
+                for (id, body) in doc.ids().zip(doc.bodies()) {
+                    std::hint::black_box(editor.model_view(view, &doc, id));
+                    std::hint::black_box(kernel.evaluate(body));
+                }
+                frames.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len()/2]
+        };
+        eprintln!("open_ms={:.3} open_slider_ms={:.3} animation_cpu_frame_ms={:.3}",
+            median(opens), median(changes), median(frames));
+    }
 
     #[test]
     fn halfway_pose_uses_shortest_rotation_and_holds_endpoints() {
@@ -446,7 +498,7 @@ mod tests {
             ..Default::default()
         };
         editor.preset(&mut doc, id, &[(0, 0., 0.), (2000, 12., 90.)]);
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut display = crate::display_mesh::DisplayMeshes::default();
         let view = View::new(doc.bodies(), &Default::default(), 1.);
         editor.toggle_play(&doc, 0.);

@@ -1,9 +1,13 @@
 //! Schematic coordinates are integer diagram units, with Y pointing up.
+mod connector;
+pub use connector::check_connector_power_ground;
 use cad_pcb::{library, Footprint, NetId, Netlist, PadKind, Pcb};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Point = [i32; 2];
 const LIMIT: i32 = 100_000;
+
+pub mod pullup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinKind {
@@ -31,6 +35,47 @@ pub struct Symbol {
     pub mirrored: bool,
     /// What the part is for in this project ("Fixer pump"), or empty.
     pub purpose: String,
+    /// Kept in the schematic but left off the circuit board, so sending the
+    /// schematic to the board doesn't put it back.
+    pub off_board: bool,
+    /// Unit price in thousandths of a Singapore dollar, if known.
+    pub price_milli: Option<u32>,
+}
+
+/// A parts cost in thousandths of a Singapore dollar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub total_milli: u64,
+    /// Parts on the board that have a price.
+    pub priced: usize,
+    /// Parts on the board with no price yet.
+    pub unpriced: usize,
+}
+
+/// Read "0.25" or "1.5" as thousandths of a dollar; None if it isn't a
+/// non-negative price (or has more than three decimals).
+pub fn parse_price(text: &str) -> Option<u32> {
+    let text = text.trim().trim_start_matches('$');
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if frac.len() > 3
+        || (whole.is_empty() && frac.is_empty())
+        || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let frac: u32 = format!("{frac:0<3}").parse().ok()?;
+    whole.checked_mul(1000)?.checked_add(frac)
+}
+
+/// "1.250" style text for a price in thousandths, trailing zeros trimmed to
+/// at least cents ("1.25", "0.003").
+pub fn format_price(milli: u64) -> String {
+    let mut text = format!("{}.{:03}", milli / 1000, milli % 1000);
+    if text.ends_with('0') {
+        text.pop();
+    }
+    text
 }
 
 pub fn rail(part: &str) -> bool {
@@ -67,6 +112,8 @@ impl Symbol {
             rotation: 0,
             mirrored: false,
             purpose: String::new(),
+            off_board: false,
+            price_milli: None,
         }
     }
 
@@ -196,6 +243,9 @@ impl Symbol {
     }
 
     fn footprint(&self) -> Option<Footprint> {
+        if self.off_board {
+            return None;
+        }
         let mut part = library::part(&self.part, &self.reference, [0.; 2], 0.)?;
         part.value.clone_from(&self.value);
         part.purpose.clone_from(&self.purpose);
@@ -216,12 +266,81 @@ pub struct Schematic {
     pub auto_colour: bool,
 }
 
+/// Total orthogonal wire path length in schematic grid units.
+pub fn wire_length(schematic: &Schematic) -> u64 {
+    schematic
+        .wires
+        .iter()
+        .map(|[a, b]| (i64::from(a[0]) - i64::from(b[0])).unsigned_abs() + (i64::from(a[1]) - i64::from(b[1])).unsigned_abs())
+        .sum()
+}
+
+/// Minimum pin-to-pin jumper count for the schematic nets (a spanning tree per net).
+pub fn jumper_connections(netlist: &Netlist) -> usize {
+    netlist.nets.iter().map(|(_, pins)| pins.len().saturating_sub(1)).sum()
+}
+
+#[cfg(test)]
+mod wire_estimate_tests {
+    use super::*;
+
+    #[test]
+    fn empty_schematic_has_no_wire_estimates() {
+        let schematic = Schematic::default();
+        assert_eq!(wire_length(&schematic), 0);
+        assert_eq!(jumper_connections(&schematic.netlist()), 0);
+    }
+
+    #[test]
+    fn jumper_connections_count_spanning_tree_edges() {
+        let netlist = Netlist { nets: vec![
+            ("two".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into())]),
+            ("three".into(), vec![("A".into(), "2".into()), ("B".into(), "2".into()), ("C".into(), "1".into())]),
+        ] };
+        assert_eq!(jumper_connections(&netlist), 3);
+        assert_eq!(jumper_connections(&Netlist { nets: vec![("two".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into())])] }), 1);
+        assert_eq!(jumper_connections(&Netlist { nets: vec![("three".into(), vec![("A".into(), "1".into()), ("B".into(), "1".into()), ("C".into(), "1".into())])] }), 2);
+    }
+
+    #[test]
+    fn wire_length_sums_l_shaped_segments() {
+        let schematic = Schematic { wires: vec![[[0, 0], [3, 0]], [[3, 0], [3, 4]]], ..Default::default() };
+        assert_eq!(wire_length(&schematic), 7);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiringRow {
+    pub net: String,
+    pub part: String,
+    pub pin: String,
+    pub pin_name: &'static str,
+    pub used_for: String,
+}
+
+/// Format rows for a spreadsheet, keeping each field on one line.
+pub fn wiring_table_tsv(rows: &[WiringRow]) -> String {
+    let mut text = String::from("Net\tPart\tPin\tPin name\tUsed for\n");
+    for row in rows {
+        let fields = [&row.net, &row.part, &row.pin, row.pin_name, &row.used_for];
+        for (i, field) in fields.into_iter().enumerate() {
+            if i > 0 {
+                text.push('\t');
+            }
+            text.push_str(&field.replace(['\t', '\r', '\n'], " "));
+        }
+        text.push('\n');
+    }
+    text
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rule {
     UnconnectedPin,
     SinglePinNet,
     ShortedOutputs,
     ConflictingNetNames,
+    ConnectorPowerGround,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +381,11 @@ impl Connected<'_> {
 }
 
 impl Group<'_> {
+    /// A real netlist entry, as opposed to an isolated unwired pin.
+    fn is_net(&self) -> bool {
+        self.wired || !self.names.is_empty() || self.pins.len() > 1
+    }
+
     /// The net's name, if it has a label or a pin to name it after.
     fn try_name(&self) -> Option<String> {
         (!self.names.is_empty() || !self.pins.is_empty()).then(|| self.name())
@@ -398,11 +522,68 @@ impl Schematic {
         }
     }
 
+    /// The netlist for the board: pins of parts left off the board are dropped.
+    fn board_netlist(&self) -> Netlist {
+        let off: BTreeSet<_> = self
+            .symbols
+            .iter()
+            .filter(|s| s.off_board)
+            .map(|s| s.reference.as_str())
+            .collect();
+        let mut netlist = self.netlist();
+        if !off.is_empty() {
+            for (_, pins) in &mut netlist.nets {
+                pins.retain(|(reference, _)| !off.contains(reference.as_str()));
+            }
+        }
+        netlist
+    }
+
+    /// Leave a part off the board, or put it back. False if there's no such part.
+    pub fn set_off_board(&mut self, reference: &str, off: bool) -> bool {
+        match self
+            .symbols
+            .iter_mut()
+            .find(|s| s.reference == reference && !rail(&s.part))
+        {
+            Some(symbol) => {
+                symbol.off_board = off;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What the parts cost for `boards` boards, skipping parts left off the
+    /// board. Parts without a price are counted in `unpriced`, not charged.
+    pub fn cost(&self, boards: u32) -> Cost {
+        let mut cost = Cost::default();
+        for s in self.symbols.iter().filter(|s| !rail(&s.part) && !s.off_board) {
+            match s.price_milli {
+                Some(p) => {
+                    cost.total_milli += u64::from(p) * u64::from(boards);
+                    cost.priced += 1;
+                }
+                None => cost.unpriced += 1,
+            }
+        }
+        cost
+    }
+
+    /// The parts kept in the schematic but left off the board.
+    pub fn off_board(&self) -> impl Iterator<Item = &Symbol> {
+        self.symbols.iter().filter(|s| s.off_board)
+    }
+
+    fn netlist_groups(&self) -> impl Iterator<Item = Group<'_>> {
+        self.groups()
+            .into_iter()
+            .filter(Group::is_net)
+    }
+
     pub fn netlist(&self) -> Netlist {
         let mut nets: Vec<_> = self
-            .groups()
-            .into_iter()
-            .filter(|g| g.wired || !g.names.is_empty() || g.pins.len() > 1)
+            .netlist_groups()
             .map(|g| {
                 (
                     g.name(),
@@ -417,9 +598,33 @@ impl Schematic {
         Netlist { nets }
     }
 
+    /// One row per connected pin, sorted by net name.
+    pub fn wiring_table(&self) -> Vec<WiringRow> {
+        let mut rows = Vec::new();
+        for group in self.netlist_groups() {
+            let net = group.name();
+            for Terminal { symbol, pin, .. } in group.pins {
+                rows.push(WiringRow {
+                    net: net.clone(),
+                    part: if symbol.off_board {
+                        format!("{} (off board)", symbol.reference)
+                    } else {
+                        symbol.reference.clone()
+                    },
+                    pin: pin.number,
+                    pin_name: pin.name,
+                    used_for: symbol.purpose.clone(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.net.cmp(&b.net));
+        rows
+    }
+
     pub fn erc(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
-        for group in self.groups() {
+        let groups = self.groups();
+        for group in &groups {
             let first = &group.pins[0];
             let mut add = |rule, detail| {
                 issues.push(Issue {
@@ -470,9 +675,27 @@ impl Schematic {
                     Rule::ConflictingNetNames,
                     format!(
                         "Conflicting net names: {}",
-                        group.names.into_iter().collect::<Vec<_>>().join(", ")
+                        group.names.iter().copied().collect::<Vec<_>>().join(", ")
                     ),
                 );
+            }
+        }
+        // The connection solver joins equal explicit labels, but a user
+        // label can also equal an *unlabeled* group's generated name. Those
+        // are separate schematic groups. The PCB and circuit solver both
+        // use names as identities, so refuse to silently merge them.
+        let mut effective = BTreeMap::new();
+        for group in groups.iter().filter(|group| group.is_net()) {
+            let name = group.name();
+            if let Some(previous) = effective.insert(name.clone(), group) {
+                // Locate the labeled group so the user knows where to rename
+                // it, rather than pointing at a generated/uneditable name.
+                let target = if group.names.is_empty() { previous } else { group };
+                issues.push(Issue {
+                    rule: Rule::ConflictingNetNames,
+                    at: target.pins[0].at,
+                    detail: format!("Separate connections share net name {name}; rename the matching label."),
+                });
             }
         }
         issues
@@ -506,10 +729,11 @@ impl Schematic {
             next.outline = Pcb::rectangle(70., 55.).outline;
         }
         let mut grown = None;
+        // Parts left off the board are taken off it, like deleted ones.
         let current: BTreeSet<_> = self
             .symbols
             .iter()
-            .filter(|s| !rail(&s.part))
+            .filter(|s| !rail(&s.part) && !s.off_board)
             .map(|s| s.reference.as_str())
             .collect();
         let managed: BTreeSet<_> = previous
@@ -586,7 +810,7 @@ impl Schematic {
             }
             next.footprints.push(part);
         }
-        let netlist = self.netlist();
+        let netlist = self.board_netlist();
         let missing = next.apply_netlist(&netlist);
         if !missing.is_empty() {
             return Err(format!("Missing PCB pads: {missing:?}"));
@@ -641,7 +865,13 @@ impl Schematic {
 
     /// Used when a board undo may have restored pre-synchronization copper.
     pub fn matches_board(&self, pcb: &Pcb) -> bool {
-        let netlist = self.netlist();
+        let netlist = self.board_netlist();
+        // A legacy PCB may already contain the merged net. Equal pad name
+        // strings don't prove that distinct schematic groups were preserved.
+        let mut names = BTreeSet::new();
+        if !netlist.nets.iter().all(|(name, _)| names.insert(name)) {
+            return false;
+        }
         let expected: BTreeMap<_, _> = netlist
             .nets
             .iter()
@@ -766,15 +996,18 @@ fn check_point(p: Point) -> Result<(), String> {
         .ok_or_else(|| "Coordinate is outside the diagram".into())
 }
 
+pub mod bands;
 mod edit;
 mod format;
 mod layout;
+pub mod led;
 pub mod sim;
 mod wires;
+mod wiring;
 pub use edit::{search, BomLine, PartMatch};
 pub use layout::{tidy_board, Spacing, Tidied};
 pub use wires::{elbow, Crossing, Paint, WireColour};
-pub use format::{decode, encode};
+pub use format::{decode, decode_with_notice, encode, netlist_csv};
 
 // cad-pcb's module list belongs to the PCB branch. Keep this registration
 // here until route and fab are registered in that crate during integration.
@@ -839,6 +1072,12 @@ mod tests {
                 .collect(),
         };
         assert_eq!(s.netlist(), expected);
+        assert_eq!(netlist_csv(&s.netlist()), concat!(
+            "net,part,pin\n",
+            "GND,D1,1\nGND,J1,A12\nGND,J1,B12\nGND,J1,S1\n",
+            "N$R1.2,D1,2\nN$R1.2,R1,2\n",
+            "VCC,J1,A9\nVCC,J1,B9\nVCC,R1,1\n",
+        ));
         assert_eq!(decode(&encode(&s)).unwrap(), s);
         let mut pcb = Pcb::default();
         assert_eq!(s.update_board(&mut pcb).map(|u| u.removed), Ok(0));
@@ -852,6 +1091,95 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn distinct_schematic_groups_with_the_same_effective_name_cannot_short_at_sync() {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = "12V".into();
+        for (at, value) in [([30, 0], "1k"), ([60, 0], "3k"), ([90, 0], "3k"), ([120, 0], "1k")] {
+            s.place("R_0805", at).unwrap();
+            s.symbols.last_mut().unwrap().value = value.into();
+        }
+        // Two separate voltage-divider midpoints, one unnamed and one
+        // explicitly labeled at both pins. They should be 9 V and 3 V.
+        s.wire(pin(&s, "R1", "2"), pin(&s, "R2", "1"));
+        for (reference, number, name) in [
+            ("J1", "1", "VCC"), ("J1", "2", "GND"),
+            ("R1", "1", "VCC"), ("R2", "2", "GND"),
+            ("R3", "1", "VCC"), ("R4", "2", "GND"),
+            ("R3", "2", "SECOND"), ("R4", "1", "SECOND"),
+        ] {
+            s.labels.insert(pin(&s, reference, number), name.into());
+        }
+        let named = s.netlist();
+        let auto = named.nets.iter().find(|(name, _)| name.starts_with("N$")).unwrap().0.clone();
+        assert_eq!(auto, "N$R1.2");
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        let safe_report = sim::test(&s, &BTreeSet::new()).unwrap();
+        assert!((safe_report.volts[&auto] - 9.).abs() < 1e-3);
+        assert!((safe_report.volts["SECOND"] - 3.).abs() < 1e-3);
+        let prior = s.clone();
+        let mut board = Pcb::rectangle(70., 55.);
+        s.update_board(&mut board).unwrap();
+        let net_at = |pcb: &Pcb, reference: &str, number: &str| {
+            pcb.footprint(reference).unwrap().pads.iter().find(|pad| pad.number == number).unwrap().net
+        };
+        let a = net_at(&board, "R1", "2");
+        let b = net_at(&board, "R3", "2");
+        assert_ne!(a, b);
+        board.tracks.push(cad_pcb::Track { side: cad_pcb::Side::Top, start: [10., 10.], end: [15., 10.], width: 0.25, net: a });
+        board.vias.push(cad_pcb::Via { at: [15., 10.], diameter: 0.6, drill: 0.3, net: a });
+        let before = board.clone();
+
+        // Explicitly labeling the other branch with the first branch's
+        // generated name does not connect them in the schematic.
+        for name in s.labels.values_mut() {
+            if name == "SECOND" { *name = auto.clone(); }
+        }
+        let groups = s.netlist();
+        let collisions: Vec<_> = groups.nets.iter().filter(|(name, _)| name == &auto).collect();
+        assert_eq!(collisions.len(), 2);
+        assert_ne!(collisions[0].1, collisions[1].1);
+        let merged = s.update_board_from(&mut board, Some(&prior));
+        let simulation = sim::test(&s, &BTreeSet::new());
+        if merged.is_ok() {
+            println!("Bad sync maps separate divider midpoints to {:?} and {:?}",
+                net_at(&board, "R1", "2"), net_at(&board, "R3", "2"));
+        }
+        if let Ok(report) = &simulation {
+            println!("Bad simulation combines expected 9 V and 3 V into {:.3} V", report.volts[&auto]);
+        }
+        assert!(merged.is_err(), "must refuse ambiguous net names rather than assigning both to one PCB net");
+        assert_eq!(board, before);
+        assert!(simulation.unwrap_err().contains("net name"));
+        let issue = s.erc().into_iter().find(|i| i.rule == Rule::ConflictingNetNames).expect("actionable ERC");
+        assert!(issue.detail.contains(&auto) && issue.detail.contains("rename"));
+        assert!([pin(&s, "R3", "2"), pin(&s, "R4", "1")].contains(&issue.at));
+
+        // A legacy PCB accidentally built with aliased names must not be
+        // treated as in sync even if all its pad name strings match.
+        let mut legacy = before.clone();
+        assert!(legacy.apply_netlist(&groups).is_empty());
+        assert_eq!(net_at(&legacy, "R1", "2"), net_at(&legacy, "R3", "2"));
+        assert!(!s.matches_board(&legacy));
+
+        // Renaming the conflicting explicit label restores both distinct
+        // physical nets and valid independent simulated readings.
+        for name in s.labels.values_mut() {
+            if name == &auto { *name = "RENAMED".into(); }
+        }
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        s.update_board_from(&mut board, Some(&prior)).unwrap();
+        assert_ne!(net_at(&board, "R1", "2"), net_at(&board, "R3", "2"));
+        assert_eq!(net_at(&board, "R3", "2"), net_at(&board, "R4", "1"));
+        assert_eq!(board.tracks, before.tracks);
+        assert_eq!(board.vias, before.vias);
+        assert!(s.matches_board(&board));
+        let report = sim::test(&s, &BTreeSet::new()).unwrap();
+        assert!((report.volts[&auto] - 9.).abs() < 1e-3);
+        assert!((report.volts["RENAMED"] - 3.).abs() < 1e-3);
     }
 
     #[test]
@@ -874,6 +1202,51 @@ mod tests {
         let mut board = Pcb::default();
         assert!(s.update_board(&mut board).is_err());
         assert_eq!(board, Pcb::default());
+    }
+
+    #[test]
+    fn wiring_table_lists_each_usb_led_board_pin_once() {
+        let mut s = decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
+        assert!(s.set_off_board("J1", true));
+        let usb = s.symbols.iter_mut().find(|p| p.reference == "J1").unwrap();
+        usb.purpose = "USB power".into();
+
+        let rows = s.wiring_table();
+        let expected: BTreeMap<_, _> = s
+            .netlist()
+            .nets
+            .into_iter()
+            .flat_map(|(net, pins)| pins.into_iter().map(move |pin| (pin, net.clone())))
+            .collect();
+        let actual: BTreeMap<_, _> = rows
+            .iter()
+            .map(|row| {
+                let part = row.part.strip_suffix(" (off board)").unwrap_or(&row.part);
+                ((part.to_owned(), row.pin.clone()), row.net.clone())
+            })
+            .collect();
+        assert_eq!(rows.len(), 19);
+        assert_eq!(rows.len(), actual.len());
+        assert_eq!(actual, expected);
+        assert!(rows.windows(2).all(|pair| pair[0].net <= pair[1].net));
+        assert_eq!(
+            rows.iter().filter(|row| row.part == "J1 (off board)").count(),
+            7
+        );
+        assert!(wiring_table_tsv(&rows).contains("CC1\tJ1 (off board)\tA5\tCC1\tUSB power\n"));
+    }
+
+    #[test]
+    fn wiring_table_keeps_single_pin_nets_and_skips_unconnected_pins() {
+        let mut s = Schematic::default();
+        s.place("R_0805", [0, 0]).unwrap();
+        s.place("GND", pin(&s, "R1", "1")).unwrap();
+        s.symbols[0].purpose = "Pull\tdown\nresistor".into();
+
+        assert_eq!(
+            wiring_table_tsv(&s.wiring_table()),
+            "Net\tPart\tPin\tPin name\tUsed for\nGND\tR1\t1\t\tPull down resistor\n"
+        );
     }
 
     #[test]
@@ -923,6 +1296,107 @@ mod tests {
         let psu = s.symbols[2].pins();
         let outputs = psu.iter().filter(|p| p.kind == PinKind::Output).count();
         assert_eq!(outputs, 1);
+    }
+
+    #[test]
+    fn a_part_left_off_the_board_stays_off_until_put_back() {
+        let s = decode(include_str!("../../../examples/usb-led-board.cassch")).unwrap();
+        let mut board = Pcb::rectangle(70., 55.);
+        s.update_board(&mut board).unwrap();
+        // A part that's wired to something.
+        let wired = s.board_netlist();
+        let reference = s
+            .symbols
+            .iter()
+            .find(|sym| !rail(&sym.part) && wired.nets.iter().any(|(_, pins)| pins.iter().any(|(r, _)| *r == sym.reference)))
+            .unwrap()
+            .reference
+            .clone();
+        let count = board.footprints.len();
+        let previous = s.clone();
+        let mut off = s.clone();
+        assert!(off.set_off_board(&reference, true));
+        assert!(!off.set_off_board("NOPE", true));
+        assert_eq!(off.off_board().count(), 1);
+        // Sending to the board takes it off and doesn't complain about its pins.
+        off.update_board_from(&mut board, Some(&previous)).unwrap();
+        assert_eq!(board.footprints.len(), count - 1);
+        assert!(board.footprint(&reference).is_none());
+        assert!(off.matches_board(&board), "the board is up to date without it");
+        assert!(!s.matches_board(&board), "the full schematic wants it back");
+        // Sending again doesn't put it back.
+        off.update_board_from(&mut board, Some(&off)).unwrap();
+        assert!(board.footprint(&reference).is_none());
+        // It's still in the schematic, wired as before.
+        assert_eq!(off.netlist(), s.netlist());
+        // The flag survives saving.
+        let reopened = decode(&encode(&off)).unwrap();
+        assert_eq!(reopened, off);
+        assert!(encode(&off).contains(&format!("offboard {reference}")));
+        assert!(!encode(&s).contains("offboard"), "plain schematics don't carry it");
+        // Put back: the next send places it again.
+        let mut back = off.clone();
+        back.set_off_board(&reference, false);
+        back.update_board_from(&mut board, Some(&off)).unwrap();
+        assert!(board.footprint(&reference).is_some());
+        assert_eq!(board.footprints.len(), count);
+        assert!(back.matches_board(&board));
+    }
+
+    #[test]
+    fn prices_read_and_write() {
+        assert_eq!(parse_price("0.25"), Some(250));
+        assert_eq!(parse_price("$1.5"), Some(1500));
+        assert_eq!(parse_price("3"), Some(3000));
+        assert_eq!(parse_price("0.003"), Some(3));
+        for bad in ["", ".", "-1", "1.2345", "abc", "1e3", "9999999999"] {
+            assert_eq!(parse_price(bad), None, "{bad}");
+        }
+        assert_eq!(format_price(250), "0.25");
+        assert_eq!(format_price(3), "0.003");
+        assert_eq!(format_price(1500), "1.50");
+        assert_eq!(format_price(12_340_000), "12340.00");
+    }
+
+    #[test]
+    fn old_files_load_without_prices_and_unpriced_files_write_the_same() {
+        let old = "cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R1\n";
+        let s = decode(old).unwrap();
+        assert_eq!(s.symbols[0].price_milli, None);
+        assert_eq!(encode(&s), encode(&decode(&encode(&s)).unwrap()));
+        assert!(!encode(&s).contains("price"));
+    }
+
+    #[test]
+    fn prices_survive_saving_and_totals_skip_parts_left_off() {
+        let mut s = Schematic::default();
+        for at in [[0, 0], [10, 0], [20, 0], [30, 0]] {
+            s.place("R_0805", at).unwrap();
+        }
+        s.place("GND", [0, 20]).unwrap();
+        s.symbols[0].price_milli = Some(250);
+        s.symbols[1].price_milli = Some(3);
+        s.symbols[2].price_milli = Some(1000);
+        // The fourth has no price. A rail never counts.
+        s.symbols[2].off_board = true;
+        let text = encode(&s);
+        assert!(text.contains(&format!("price {} 0.25", s.symbols[0].reference)));
+        let back = decode(&text).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.symbols[1].price_milli, Some(3));
+        let one = s.cost(1);
+        assert_eq!((one.total_milli, one.priced, one.unpriced), (253, 2, 1));
+        assert_eq!(s.cost(10).total_milli, 2530);
+        assert_eq!(s.cost(0).total_milli, 0);
+        assert_eq!(Schematic::default().cost(5), Cost::default());
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\nprice R2 1.00\n").is_err());
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\nprice R1 x\n").is_err());
+    }
+
+    #[test]
+    fn an_offboard_record_needs_a_real_part() {
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R1\n").unwrap().symbols[0].off_board);
+        assert!(decode("cassch 1\nsymbol R_0805 R1 0 0 10k\noffboard R2\n").is_err());
     }
 
     #[test]

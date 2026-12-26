@@ -397,7 +397,7 @@ checksum = "b35204fbdc0b3f4446b89fc1ac2cf84a8a68971995d0bf2e925ec7cd960f9cb3"
 
 [[package]]
 name = "cad-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-io",
  "cad-model",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "cad-fit"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-model",
  "cad-occt",
@@ -415,25 +415,25 @@ dependencies = [
 
 [[package]]
 name = "cad-io"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-model",
 ]
 
 [[package]]
 name = "cad-model"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "cad-motion"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "cad-occt"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-model",
  "cad-plop",
@@ -444,29 +444,32 @@ dependencies = [
 
 [[package]]
 name = "cad-pcb"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "cad-plop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-model",
 ]
 
 [[package]]
 name = "cad-sch"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cad-pcb",
 ]
 
 [[package]]
 name = "cad-sim"
-version = "0.1.4"
+version = "0.1.5"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "cad-view"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytemuck",
  "cad-fit",
@@ -483,8 +486,10 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam",
+ "libc",
  "pollster",
  "rfd",
+ "serde_json",
  "ttf-parser",
  "wgpu",
  "winit",
@@ -708,6 +713,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -903,6 +927,12 @@ dependencies = [
  "web-time",
  "winit",
 ]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emath"
@@ -1425,6 +1455,12 @@ dependencies = [
  "equivalent",
  "hashbrown 0.16.1",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jni"
@@ -2022,6 +2058,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2189,6 +2245,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.114",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -3499,6 +3568,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zvariant"

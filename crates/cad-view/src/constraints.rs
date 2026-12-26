@@ -480,12 +480,12 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
-        kernel: &cad_occt::OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         first: usize,
         second: Option<usize>,
     ) {
         let Some(curve) = doc.curves().get(first).copied() else { return };
-        ui.heading("Sketch curve");
+        crate::units::section_header(ui, "Sketch curve");
         // Sketch into solid, in one click.
         if self.thickness == 0. {
             self.thickness = 5.;

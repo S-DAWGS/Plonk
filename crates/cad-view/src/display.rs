@@ -1,5 +1,8 @@
 //! Viewport display modes. The projected scene remains pickable in every mode.
 
+use crate::camera::Camera;
+use crate::commands::Action;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {
     #[default]
@@ -59,16 +62,18 @@ impl DisplayMode {
 }
 
 /// The camera controls beside the axis widget, bottom left: which side to
-/// look from, and flat or perspective. Returns the chosen command or plane change.
+/// look from, flat or perspective, and the pinned view.
 pub fn camera_bar(
     ctx: &egui::Context,
     viewport: egui::Rect,
-    camera: &crate::camera::Camera,
+    camera: &Camera,
     plane: &mut PlaneView,
-) -> (Option<Action>, Option<PlaneChoice>) {
+    pinned: &PinnedView,
+) -> (Option<Action>, Option<PlaneChoice>, Option<PinChoice>) {
     plane.reconcile(camera);
     let mut picked = None;
     let mut plane_choice = None;
+    let mut pin_choice = None;
     egui::Area::new(egui::Id::new("camera-toolbar"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::LEFT_BOTTOM)
@@ -112,9 +117,28 @@ pub fn camera_bar(
                                         picked = Some(action);
                                     }
                                 }
+                                ui.separator();
+                                if ui
+                                    .button("Pin this view")
+                                    .on_hover_text("Save this framing, replacing any pinned view")
+                                    .clicked()
+                                {
+                                    pin_choice = Some(PinChoice::Pin);
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        pinned.0.is_some(),
+                                        egui::Button::new("Recall pinned view"),
+                                    )
+                                    .clicked()
+                                {
+                                    pin_choice = Some(PinChoice::Recall);
+                                    ui.close_menu();
+                                }
                             })
                             .response
-                            .on_hover_text("Look from a side · 5–8, Shift+5–7");
+                            .on_hover_text("Change the view or pin this framing · 5–8, Shift+5–7");
                         for (perspective, name) in [(false, "Flat"), (true, "Perspective")] {
                             if ui
                                 .selectable_label(camera.perspective == perspective, name)
@@ -132,10 +156,31 @@ pub fn camera_bar(
                     });
                 });
         });
-    (picked, plane_choice)
+    (picked, plane_choice, pin_choice)
 }
 
-use crate::commands::Action;
+pub enum PinChoice {
+    Pin,
+    Recall,
+}
+
+#[derive(Default)]
+pub struct PinnedView(Option<(Camera, PlaneView)>);
+
+impl PinnedView {
+    pub fn pin(&mut self, camera: &Camera, plane: &PlaneView) {
+        self.0 = Some((camera.clone(), *plane));
+    }
+
+    pub fn recall(&self, camera: &mut Camera, plane: &mut PlaneView) -> bool {
+        let Some((saved_camera, saved_plane)) = &self.0 else {
+            return false;
+        };
+        *camera = saved_camera.clone();
+        *plane = *saved_plane;
+        true
+    }
+}
 
 /// Signed directions name the side of the model that the eye is on. Selecting
 /// one is camera-only: it never changes a workplane or the model.
@@ -153,7 +198,7 @@ pub enum PlaneChoice {
     Orbit,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct PlaneView {
     active: Option<Action>,
     previous_perspective: Option<bool>,
@@ -262,17 +307,137 @@ pub fn view_name(camera: &crate::camera::Camera) -> &'static str {
                 let turn = (camera.yaw - yaw).rem_euclid(TAU);
                 // Straight up or down, the turn only spins the picture.
                 let flat = pitch.abs() > 1.5;
-                (camera.pitch - pitch).abs() < 0.01 && (flat || turn < 0.01 || turn > TAU - 0.01)
+                (camera.pitch - pitch).abs() < 0.01 && (flat || !(0.01..=TAU - 0.01).contains(&turn))
             })
         })
         .map_or("Custom", |(_, name, _)| name)
 }
 
+/// The section view's bar, above the camera bar: which way to cut, where
+/// (slide or type, in mm), which side to keep, and Off.
+pub fn section_bar(
+    ctx: &egui::Context,
+    viewport: egui::Rect,
+    axis: &mut Option<usize>,
+    at: &mut Option<f64>,
+    flip: &mut bool,
+    range: Option<(f64, f64)>,
+) {
+    let Some(current) = *axis else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("section-bar"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(viewport.left() + 96., viewport.bottom() - 56.))
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.style()).inner_margin(4.).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Section");
+                    let mut chosen = current;
+                    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.selectable_value(&mut chosen, k, name);
+                    }
+                    if chosen != current {
+                        *axis = Some(chosen);
+                        *at = None;
+                    }
+                    if let Some((low, high)) = range {
+                        let mut value = at.unwrap_or(0.5 * (low + high)).clamp(low, high);
+                        let before = value;
+                        ui.add(
+                            egui::Slider::new(&mut value, low..=high)
+                                .suffix(" mm")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text("Where the cut is. Drag, or click the number to type it.");
+                        if value != before {
+                            *at = Some(value);
+                        }
+                    }
+                    ui.selectable_value(flip, false, "Keep low")
+                        .on_hover_text("Show the side with the lower numbers (left, front or bottom)");
+                    ui.selectable_value(flip, true, "Keep high")
+                        .on_hover_text("Show the side with the higher numbers (right, back or top)");
+                    if ui.button("Off").clicked() {
+                        *axis = None;
+                        *at = None;
+                    }
+                });
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::Camera;
     use crate::commands::shortcut;
+
+    #[test]
+    fn recalling_a_close_up_restores_camera_and_preserves_the_active_workplane() {
+        use crate::camera::View;
+        use cad_model::{Document, PlaneAxis, Workplane};
+
+        let mut doc = Document::default();
+        let base = doc.add_workplane(Workplane::new("Base", PlaneAxis::XY, 0.).unwrap());
+        let bracket = doc.add_workplane(Workplane::new("Bracket", PlaneAxis::XZ, 6.).unwrap());
+        doc.activate_workplane(Some(base)).unwrap();
+        let original = Camera {
+            yaw: 0.3,
+            pitch: 0.7,
+            zoom: 4.,
+            pan: [0.3, -0.4],
+            perspective: true,
+            focus: Some(([4., 5., 6.], 9.)),
+        };
+        let mut camera = original.clone();
+        let mut plane = PlaneView::default();
+        let mut pinned = PinnedView::default();
+        let project = |doc: &Document, camera: &Camera| {
+            View::new(doc.bodies(), camera, 1.5)
+                .including_workplane(doc.active_workplane())
+                .project([4., 6., 8.])
+        };
+        let framing = project(&doc, &camera);
+        pinned.pin(&camera, &plane);
+
+        plane.apply(&mut camera, PlaneChoice::Select(Action::ViewLeft), || {});
+        assert_eq!(plane.label(&camera), "−X · Left");
+        assert!(!camera.perspective);
+        camera.zoom = 2.;
+        camera.pan = [0., 0.];
+        camera.focus = None;
+        doc.activate_workplane(Some(bracket)).unwrap();
+
+        assert!(pinned.recall(&mut camera, &mut plane));
+        assert_eq!(camera, original);
+        assert_eq!(plane.label(&camera), "View plane");
+        assert_eq!(plane.leave(&mut camera), None);
+        assert_eq!(doc.active_workplane_index(), Some(bracket));
+        assert_eq!(project(&doc, &camera), framing);
+    }
+
+    #[test]
+    fn pinning_again_replaces_the_view_and_keeps_signed_plane_controls() {
+        let mut camera = Camera {
+            perspective: true,
+            ..Camera::default()
+        };
+        let mut plane = PlaneView::default();
+        let mut pinned = PinnedView::default();
+        pinned.pin(&camera, &plane);
+        plane.apply(&mut camera, PlaneChoice::Select(Action::ViewBottom), || {});
+        let bottom = camera.clone();
+        pinned.pin(&camera, &plane);
+
+        for _ in 0..2 {
+            plane.apply(&mut camera, PlaneChoice::Orbit, || {});
+            assert!(camera.perspective);
+            assert!(pinned.recall(&mut camera, &mut plane));
+            assert_eq!(camera, bottom);
+            assert_eq!(plane.label(&camera), "−Z · Bottom");
+        }
+    }
 
     #[test]
     fn signed_plane_views_are_flat_and_preserve_framing() {
@@ -383,59 +548,4 @@ mod tests {
         assert_eq!(shortcut("&", false, true), Some(Action::ViewLeft));
         assert_eq!(shortcut("5", false, false), Some(Action::ViewTop));
     }
-}
-
-/// The section view's bar, above the camera bar: which way to cut, where
-/// (slide or type, in mm), which side to keep, and Off.
-pub fn section_bar(
-    ctx: &egui::Context,
-    viewport: egui::Rect,
-    axis: &mut Option<usize>,
-    at: &mut Option<f64>,
-    flip: &mut bool,
-    range: Option<(f64, f64)>,
-) {
-    let Some(current) = *axis else {
-        return;
-    };
-    egui::Area::new(egui::Id::new("section-bar"))
-        .order(egui::Order::Middle)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(egui::pos2(viewport.left() + 96., viewport.bottom() - 56.))
-        .show(ctx, |ui| {
-            egui::Frame::popup(&ctx.style()).inner_margin(4.).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Section");
-                    let mut chosen = current;
-                    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                        ui.selectable_value(&mut chosen, k, name);
-                    }
-                    if chosen != current {
-                        *axis = Some(chosen);
-                        *at = None;
-                    }
-                    if let Some((low, high)) = range {
-                        let mut value = at.unwrap_or(0.5 * (low + high)).clamp(low, high);
-                        let before = value;
-                        ui.add(
-                            egui::Slider::new(&mut value, low..=high)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        )
-                        .on_hover_text("Where the cut is. Drag, or click the number to type it.");
-                        if value != before {
-                            *at = Some(value);
-                        }
-                    }
-                    ui.selectable_value(flip, false, "Keep low")
-                        .on_hover_text("Show the side with the lower numbers (left, front or bottom)");
-                    ui.selectable_value(flip, true, "Keep high")
-                        .on_hover_text("Show the side with the higher numbers (right, back or top)");
-                    if ui.button("Off").clicked() {
-                        *axis = None;
-                        *at = None;
-                    }
-                });
-            });
-        });
 }

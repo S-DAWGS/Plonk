@@ -2,7 +2,7 @@
 //! be changed and the body rebuilt from its recipe; a step can be removed. Both are
 //! one undo step, and a rebuild that fails shows the kernel's reason instead.
 use cad_model::{Body, BodyId, Document, Feature};
-use cad_occt::OcctKernel;
+use cad_plop::Plop;
 use egui::{Color32, RichText};
 
 #[derive(Default)]
@@ -99,7 +99,7 @@ impl History {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
-        kernel: &OcctKernel,
+        kernel: &crate::engine_setting::Kernel,
         id: BodyId,
     ) -> bool {
         let Some(index) = doc.index_of(id) else {
@@ -111,7 +111,7 @@ impl History {
         }
         let body = doc.bodies()[index].clone();
         let steps = body.features().to_vec();
-        ui.strong("History");
+        crate::units::section_header(ui, "History");
         ui.label(RichText::new(format!("0  {}", base(&body))).weak());
         let mut rebuilt: Option<Vec<Feature>> = None;
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -184,11 +184,7 @@ impl History {
                 .with_steps(list)
                 .map_err(str::to_owned)
                 .and_then(|new| {
-                    kernel
-                        .evaluate(&new)
-                        .as_ref()
-                        .as_ref()
-                        .map_err(Clone::clone)?;
+                    kernel.check(&new)?;
                     doc.modify(id, new).map_err(str::to_owned)
                 });
             match result {
@@ -214,7 +210,7 @@ mod tests {
 
     #[test]
     fn edit_and_remove_steps_rebuild_the_body() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let hole = |d: f64| Feature::Hole {
             centre: [10., 5., 8.],
             direction: [0., 0., -1.],
@@ -233,7 +229,7 @@ mod tests {
             .unwrap();
         let mut doc = Document::from_bodies(vec![body.clone()]);
         let id = doc.ids().next().unwrap();
-        let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+        let volume = |b: &Body| cad_plop::Plop::facts(&kernel, b).unwrap().volume;
         // Widen the hole to 6 mm: the fillet is rebuilt after it.
         let steps = body.features().to_vec();
         let wider = body

@@ -1,6 +1,6 @@
 use crate::camera::{self, Projection, View};
 use cad_model::{BodyId, Document};
-use cad_occt::{EdgeKind, OcctKernel};
+use cad_plop::{EdgeKind, Plop};
 use glam::Vec2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,9 +32,9 @@ pub struct EdgeHit {
 }
 
 impl EdgeHit {
-    pub fn label(self, doc: &Document, kernel: &OcctKernel) -> Option<String> {
-        let evaluated = kernel.evaluate(&doc.bodies()[doc.index_of(self.body)?]);
-        let edge = evaluated.as_ref().as_ref().ok()?.edges.get(self.index)?;
+    pub fn label(self, doc: &Document, kernel: &dyn Plop) -> Option<String> {
+        let edges = kernel.edges(&doc.bodies()[doc.index_of(self.body)?]).ok()?;
+        let edge = edges.get(self.index)?;
         let kind = match edge.kind {
             EdgeKind::Line => "line",
             EdgeKind::Circle => "circular",
@@ -43,20 +43,15 @@ impl EdgeHit {
         Some(format!("Edge {} · {kind}", self.index + 1))
     }
 
-    pub fn outline(self, doc: &Document, kernel: &OcctKernel, view: View) -> Vec<[[f32; 3]; 2]> {
+    pub fn outline(self, doc: &Document, kernel: &dyn Plop, view: View) -> Vec<[[f32; 3]; 2]> {
         let Some(index) = doc.index_of(self.body) else {
             return Vec::new();
         };
         if !doc.is_body_shown(self.body) || doc.is_body_locked(self.body) {
             return Vec::new();
         }
-        let evaluated = kernel.evaluate(&doc.bodies()[index]);
-        let Some(edge) = evaluated
-            .as_ref()
-            .as_ref()
-            .ok()
-            .and_then(|b| b.edges.get(self.index))
-        else {
+        let edges = kernel.edges(&doc.bodies()[index]);
+        let Some(edge) = edges.as_ref().ok().and_then(|e| e.get(self.index)) else {
             return Vec::new();
         };
         edge.points
@@ -73,7 +68,7 @@ pub fn edge_at(
     view: View,
     scene: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
     viewport: [f32; 2],
 ) -> Option<EdgeHit> {
     let scale = Vec2::from_array(viewport) * 0.5;
@@ -88,11 +83,10 @@ pub fn edge_at(
             .iter()
             .find(|shown| shown.id == body)
             .map_or(view, |shown| shown.view);
-        let evaluated = kernel.evaluate(recipe);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(recipe) else {
             continue;
         };
-        for (index, edge) in solid.edges.iter().enumerate() {
+        for (index, edge) in edges.iter().enumerate() {
             for pair in edge.points.windows(2) {
                 let [ax, ay, az] = view.project(pair[0]);
                 let [bx, by, bz] = view.project(pair[1]);
@@ -134,7 +128,7 @@ pub fn edges_in_box(
     view: View,
     scene: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn Plop,
 ) -> Vec<EdgeHit> {
     let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
     let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
@@ -143,11 +137,10 @@ pub fn edges_in_box(
         if !doc.is_body_shown(body) || doc.is_body_locked(body) {
             continue;
         }
-        let evaluated = kernel.evaluate(recipe);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(recipe) else {
             continue;
         };
-        for (index, edge) in solid.edges.iter().enumerate() {
+        for (index, edge) in edges.iter().enumerate() {
             // The polyline's middle: a straight edge is just its two ends.
             let n = edge.points.len();
             if n == 0 {
@@ -175,7 +168,7 @@ mod tests {
 
     #[test]
     fn edge_mode_selects_a_bore_rim_and_respects_hidden_and_locked_bodies() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let body = Body::new([0.; 3], [20., 10., 8.])
             .unwrap()
             .drill_through([0.5, 0.5], 2.)
@@ -184,14 +177,12 @@ mod tests {
         let id = doc.id_at(0).unwrap();
         let view = View::new(doc.bodies(), &Camera::default(), 1.5);
         let scene = project_scene(doc.ids().zip(doc.bodies()), &kernel, |_| view, &[], None);
-        let result = kernel.evaluate(&doc.bodies()[0]);
-        let solid = result.as_ref().as_ref().unwrap();
-        let top = solid
-            .edges
+        let edges = kernel.edges(&doc.bodies()[0]).unwrap();
+        let top = edges
             .iter()
             .position(|e| e.kind == EdgeKind::Circle && e.points[0][2] == 8.)
             .unwrap();
-        let point = solid.edges[top].points[0];
+        let point = edges[top].points[0];
         let [x, y, _] = view.project(point);
         let pick = |doc: &Document| edge_at([x, y], view, &scene, doc, &kernel, [1000., 700.]);
         assert_eq!(

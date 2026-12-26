@@ -56,6 +56,27 @@ enum Dragged {
 }
 
 impl Outliner {
+    /// Keep History open and its saved versions, but forget pending sizes from
+    /// the replaced scene. Only call after the replacement succeeds.
+    pub fn version_restored(&mut self) {
+        self.params.discard_scene_work();
+        self.refresh_versions = true;
+    }
+
+    pub fn cancel_engine_work(&mut self) {
+        self.params.cancel_engine_work();
+    }
+
+    pub fn template_busy(&self) -> bool {
+        self.params.template_busy()
+    }
+
+    pub fn poll_template(&mut self, doc: &mut Document) -> Option<crate::template_meshes::Prepared> {
+        let (meshes, error) = self.params.poll_template(doc);
+        if let Some(error) = error { self.status = Some(error); }
+        meshes
+    }
+
     /// Draws the panel. Returns a body the user clicked, to select it.
     /// Open the History tab with the "Save version" name field ready.
     pub fn start_naming(&mut self) {
@@ -68,18 +89,21 @@ impl Outliner {
         &mut self,
         ctx: &egui::Context,
         doc: &mut Document,
-        kernel: &cad_occt::OcctKernel,
+        kernel: &crate::engine_setting::Kernel,
         selected: Option<BodyId>,
         scene: Option<&Path>,
+        dock: &mut crate::panel_dock::Layout,
+        template_meshes: &crate::template_meshes::TemplateMeshes,
     ) -> Option<BodyId> {
         let mut clicked = None;
-        egui::SidePanel::left("outliner")
-            .default_width(200.)
-            .width_range(185. ..=320.)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(crate::theme::sidebar_frame(ctx))
-            .show(ctx, |ui| {
+        crate::panel_dock::show(
+            ctx,
+            dock,
+            crate::panel_dock::Panel::Layers,
+            200.,
+            185. ..=320.,
+            crate::theme::sidebar_frame(ctx),
+            |ui| {
                 ui.horizontal(|ui| {
                     for (tab, name) in [(Tab::Layers, "Layers"), (Tab::History, "History"), (Tab::Params, "Sizes")] {
                         let text = RichText::new(name).size(13.5);
@@ -106,7 +130,7 @@ impl Outliner {
                     return;
                 }
                 if self.tab == Tab::Params {
-                    self.params.ui(ui, doc, kernel);
+                    self.params.ui(ui, doc, kernel, template_meshes);
                     return;
                 }
                 self.workplanes.draw(ui, doc);
@@ -172,7 +196,8 @@ impl Outliner {
                             ui.add_space(4.);
                         }
                     });
-            });
+            },
+        );
         // The row being dragged follows the pointer.
         if let (Some(payload), Some(at)) = (
             egui::DragAndDrop::payload::<Dragged>(ctx),
@@ -577,6 +602,15 @@ mod tests {
     use cad_model::Body;
 
     #[test]
+    fn version_restored_keeps_history_open_and_requests_refresh() {
+        let mut outliner = Outliner { tab: Tab::History, ..Outliner::default() };
+        outliner.version_restored();
+        assert!(outliner.tab == Tab::History);
+        assert!(outliner.refresh_versions);
+        assert!(!outliner.template_busy());
+    }
+
+    #[test]
     fn dropping_moves_to_the_layer_but_keeps_the_board_layer_apart() {
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [1.; 3]).unwrap());
@@ -590,7 +624,7 @@ mod tests {
         assert_eq!(doc.body_info(id).layer, cad_model::PARTS_LAYER);
 
         // With a PCB in the scene, its layer is off limits both ways.
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let pcb = cad_pcb::Pcb::rectangle(20., 10.);
         crate::board::import(&mut doc, &kernel, &cad_pcb::kicad::write(&pcb), "test").unwrap();
         let board_layer = doc

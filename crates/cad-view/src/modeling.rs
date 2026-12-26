@@ -9,19 +9,24 @@ use crate::camera::{self, Projection, View};
 use crate::shape_tools::{ShapeKind, ShapeTool};
 use crate::snapping::{self, SnapKind, Snapped, Target};
 use cad_model::{
-    closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
+    closed_loop_perimeter, closed_loops, Body, BodyId, BooleanOp, Curve, Document, FaceId, Feature, Motion, Point, Profile,
 };
-use cad_occt::{EdgeKind, OcctKernel, Plane};
+use crate::engine_setting::Kernel;
+use cad_occt::{OcctKernel, Plane};
+use cad_plop::Plop;
 use egui::{Color32, Pos2, Stroke};
 
+mod blind_hole;
 mod curve_edits;
 mod dimensions;
 mod drawing;
 mod gizmo;
+mod hole_presets;
 mod input;
 mod insert_ui;
 mod panel;
 mod quick;
+mod split_pin;
 #[cfg(test)]
 mod tests;
 
@@ -36,7 +41,7 @@ const AXIS_COLOURS: [Color32; 3] = [
 ];
 
 /// Snap steps offered in the toolbar, in millimetres.
-pub const SNAP_STEPS: [f64; 5] = [0.1, 0.5, 1., 5., 10.];
+pub const SNAP_STEPS: [f64; 4] = [0.5, 1., 2., 5.];
 
 /// Grid snapping for every value that comes from the mouse. Holding Shift flips it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,10 +223,10 @@ pub struct EdgePick {
 }
 
 impl EdgePick {
-    fn from_edge(id: BodyId, edge: &cad_occt::Edge) -> Self {
+    fn from_edge(id: BodyId, edge: &cad_plop::Edge) -> Self {
         let points = &edge.points;
         let (start, end) = (points[0], points[points.len() - 1]);
-        let curved = edge.kind != EdgeKind::Line;
+        let curved = edge.kind != cad_plop::EdgeKind::Line;
         let mid = if curved {
             points[points.len() / 2]
         } else {
@@ -274,7 +279,8 @@ impl Rectangle {
 }
 
 /// The low and high pieces of a body split by a plane.
-type SplitPieces = Result<(Body, Body), String>;
+type PreviewBodies = (Vec<(BodyId, Body)>, Option<(BodyId, Point)>);
+type SplitPieces = Result<split_pin::Plan, String>;
 
 /// What a finished extrusion does. Auto keeps the usual rule: on a body's face,
 /// out joins and in cuts; anywhere else it makes a new body.
@@ -514,6 +520,26 @@ enum PatternKind {
     Circle,
 }
 
+/// Pattern defaults and the mirror guide refer to the actual current world
+/// extent. Open imported meshes may still be copied, so use their evaluated
+/// bounds without requiring solid validity; never guess from a failed CAD build.
+fn pattern_bounds(doc: &Document, kernel: &Kernel, id: BodyId) -> Option<(Point, Point)> {
+    if !doc.is_body_shown(id) || doc.is_body_locked(id) { return None; }
+    let body = &doc.bodies()[doc.index_of(id)?];
+    let evaluated = kernel.evaluate(body);
+    let actual = evaluated.as_ref().as_ref().ok()?;
+    let f = &actual.facts;
+    if !body.is_mesh() && (!f.valid || f.solids == 0) { return None; }
+    (0..3).all(|i| {
+        f.lower[i].is_finite() && f.upper[i].is_finite() && f.upper[i] >= f.lower[i]
+            && (f.upper[i] - f.lower[i] + 5.).is_finite()
+    }).then_some((f.lower, f.upper))
+}
+
+fn default_pattern_spacing((low, high): (Point, Point), axis: usize) -> f64 {
+    high[axis] - low[axis] + 5.
+}
+
 /// Settings of the pattern tool, kept between uses.
 #[derive(Clone, Copy, Debug)]
 struct PatternSettings {
@@ -544,16 +570,25 @@ pub enum Request {
     /// Keep the scene as a named version (⌥⌘S).
     SaveVersion,
     Open,
+    ClearRecentFiles,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    NewFromTemplate,
     Save,
     SaveAs,
     ExportStl,
     Export3mf,
+    ExportManifest,
+    ExportPartsReport,
     OpenCura,
     SlicePrint,
     ExportStep,
     ExportUsdz,
     /// Write the selected flat face's outline and holes as a 1:1 DXF.
     ExportFaceDxf,
+    ExportSketchSvg,
+    ExportDrillTemplate,
+    ExportHoleCoordinatesCsv,
+    ExportSketchOutlineSvg,
     CommandPalette,
     Simulation,
     ExplodedView,
@@ -561,10 +596,16 @@ pub enum Request {
     Animate,
     /// Turn the 3D Print workspace on or off.
     PrintWorkspace,
+    SurfaceTexture,
     ImportStep,
     ImportStl,
+    ImportObj,
     /// Read a DXF drawing's lines, arcs, circles and polylines as a sketch.
     ImportDxf,
+    /// Read spreadsheet X,Y coordinates as circular sketch markers.
+    ImportCsv,
+    /// Read a simple SVG's shapes and paths as a sketch, in millimetres.
+    ImportSvg,
     /// Add a KiCad `.kicad_pcb` board in 3D and keep its file with the scene.
     ImportKicad,
     /// Write the scene's board back out as a `.kicad_pcb` file.
@@ -595,10 +636,14 @@ pub struct Modeling {
     /// The Hole tool makes a heat-set insert hole of this size (an index into
     /// `cad_fit::inserts::INSERTS`) instead of a plain through-hole.
     insert: Option<usize>,
+    /// Flat-bottom round pocket, instead of a through-hole or heat-set insert.
+    blind_hole: bool,
+    blind_depth: f64,
+    blind_allowance: f64,
     /// The insert hole's diameter, starting at the chart size and typeable.
     insert_hole: f64,
     /// The last wall check: where it was measured, and what it found.
-    insert_check: Option<(BodyId, [u64; 5], cad_fit::inserts::Check)>,
+    insert_check: Option<insert_ui::WallCheck>,
     radius: f64,
     /// Largest working radius found after a fillet failed: (failed radius, result).
     hint: Option<(u64, Option<f64>)>,
@@ -686,6 +731,7 @@ pub struct Modeling {
     outline_preview: Option<(f64, Result<Vec<Curve>, String>)>,
     split_axis: usize,
     split_at: f64,
+    split_pin: split_pin::Settings,
     draft_angle: f64,
     draft_axis: usize,
     /// Draft pivots at the top of the body instead of the bottom.
@@ -708,6 +754,9 @@ impl Default for Modeling {
             error: None,
             diameter: 4.,
             insert: None,
+            blind_hole: false,
+            blind_depth: 4.2,
+            blind_allowance: 1.,
             insert_hole: cad_fit::inserts::INSERTS[cad_fit::inserts::DEFAULT].hole,
             insert_check: None,
             radius: 1.,
@@ -768,6 +817,7 @@ impl Default for Modeling {
             outline_preview: None,
             split_axis: 2,
             split_at: 0.,
+            split_pin: split_pin::Settings::default(),
             draft_angle: 5.,
             draft_axis: 2,
             draft_top: false,
@@ -891,29 +941,71 @@ impl Modeling {
         self.tool = Tool::DraftPick;
     }
     /// Split a body by a plane; starts on `selected` when given.
-    pub fn split_tool(&mut self, doc: &Document, selected: Option<BodyId>) {
+    pub fn split_tool(&mut self, doc: &Document, selected: Option<BodyId>, kernel: &Kernel) {
         self.cancel();
         self.tool = Tool::SplitPick;
+        self.split_pin = split_pin::Settings::default();
         if let Some(id) = selected {
-            self.choose_split_body(doc, id);
+            self.choose_split_body(doc, id, kernel);
         }
     }
-    fn choose_split_body(&mut self, doc: &Document, id: BodyId) {
+    fn choose_split_body(&mut self, doc: &Document, id: BodyId, kernel: &Kernel) {
         let Some(index) = doc.index_of(id) else {
             return;
         };
-        let (low, high) = doc.bodies()[index].bounds();
+        let (low, high) = split_pin::source_bounds(kernel, &doc.bodies()[index]).unwrap_or_else(|_| doc.bodies()[index].bounds());
         self.split_at = round(0.5 * (low[self.split_axis] + high[self.split_axis]));
+        self.split_pin.centre_on((low, high));
         self.tool = Tool::Split { id };
     }
 
+    /// The plane shown in the viewport must span the same evaluated source as the cut.
+    /// The controls/preview already evaluate this recipe; source_bounds reuses the
+    /// kernel result by recipe rather than tessellating the source again each frame.
+    fn split_plane_ring(&self, doc: &Document, kernel: &Kernel) -> Option<[Point; 5]> {
+        let Tool::Split { id } = self.tool else { return None; };
+        if self.split_axis >= 3 || !self.split_at.is_finite()
+            || !doc.is_body_shown(id) || doc.is_body_locked(id) { return None; }
+        let body = doc.bodies().get(doc.index_of(id)?)?;
+        if body.is_mesh() { return None; }
+        let (mut low, mut high) = split_pin::source_bounds(kernel, body).ok()?;
+        for i in 0..3 {
+            low[i] -= 4.;
+            high[i] += 4.;
+        }
+        let axis = self.split_axis;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let corner = |a: bool, b: bool| {
+            let mut p = [0.; 3];
+            p[axis] = self.split_at;
+            p[u] = if a { high[u] } else { low[u] };
+            p[v] = if b { high[v] } else { low[v] };
+            p
+        };
+        Some([corner(false, false), corner(true, false), corner(true, true),
+            corner(false, true), corner(false, false)])
+    }
+
     /// The two pieces of the body being split: the low side, then the high side.
-    fn split_pieces(&self, doc: &Document) -> Option<(BodyId, SplitPieces)> {
+    fn split_pieces(&self, doc: &Document, kernel: &Kernel) -> Option<(BodyId, SplitPieces)> {
         let Tool::Split { id } = self.tool else {
             return None;
         };
         let body = &doc.bodies()[doc.index_of(id)?];
-        let bounds = body.bounds();
+        if body.is_mesh() {
+            return Some((id, Err("Split needs a CAD solid. Imported STL splitting and pin sockets are not supported; use a slicer's mesh Cut tool.".into())));
+        }
+        if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+            return Some((id, Err("Choose a visible, unlocked solid to split.".into())));
+        }
+        let bounds = match split_pin::source_bounds(kernel, body) {
+            Ok(bounds) => bounds,
+            Err(error) => return Some((id, Err(error))),
+        };
+        let source_volume = kernel.evaluate(body).as_ref().as_ref().ok()?.facts.volume;
+        if self.split_axis >= 3 || !self.split_at.is_finite() {
+            return Some((id, Err("Choose a finite split plane.".into())));
+        }
         let piece = |remove_high: bool| {
             let cut = half_space(bounds, self.split_axis, self.split_at, remove_high)
                 .ok_or("The plane must cross the body")?;
@@ -924,7 +1016,9 @@ impl Modeling {
                 })
                 .map_err(str::to_owned)
         };
-        Some((id, piece(true).and_then(|low| Ok((low, piece(false)?)))))
+        Some((id, piece(true).and_then(|low| {
+            self.split_pin.plan(low, piece(false)?, bounds, self.split_axis, self.split_at, source_volume)
+        })))
     }
 
     /// Start dragging a handle of the selected sketch curve if `pos` is on one.
@@ -983,31 +1077,41 @@ impl Modeling {
         };
     }
     /// Mirror or repeat a body; starts on `selected` when given.
-    pub fn pattern(&mut self, doc: &Document, selected: Option<BodyId>) {
+    pub fn pattern(&mut self, doc: &Document, selected: Option<BodyId>, kernel: &Kernel) {
         self.cancel();
         self.status = None;
         self.tool = Tool::PatternPick;
         if let Some(id) = selected {
-            self.choose_pattern_body(doc, id);
+            self.choose_pattern_body(doc, id, kernel);
         }
     }
-    fn choose_pattern_body(&mut self, doc: &Document, id: BodyId) {
-        let Some(index) = doc.index_of(id) else {
+    fn choose_pattern_body(&mut self, doc: &Document, id: BodyId, kernel: &Kernel) {
+        let Some(bounds) = pattern_bounds(doc, kernel, id) else {
+            self.error = Some("Could not read the actual bounds of that body. Pick a valid visible unlocked body.".into());
             return;
         };
-        let (low, high) = doc.bodies()[index].bounds();
         let p = &mut self.pattern;
-        p.at = high[p.axis];
-        p.spacing = round(high[p.axis] - low[p.axis] + 5.);
+        p.at = bounds.1[p.axis];
+        p.spacing = default_pattern_spacing(bounds, p.axis);
+        if p.axis2 == p.axis { p.axis2 = (p.axis + 1) % 3; }
+        p.spacing2 = default_pattern_spacing(bounds, p.axis2);
+        self.error = None;
         self.tool = Tool::Pattern { id };
     }
 
     /// Copies made by the pattern tool.
-    fn pattern_result(&self, doc: &Document) -> Option<(BodyId, Result<Vec<Body>, String>)> {
+    fn pattern_result(&self, doc: &Document, kernel: Option<&Kernel>) -> Option<(BodyId, Result<Vec<Body>, String>)> {
         let Tool::Pattern { id } = self.tool else {
             return None;
         };
-        let body = &doc.bodies()[doc.index_of(id)?];
+        let Some(body) = doc.index_of(id).and_then(|i| doc.bodies().get(i)) else {
+            return Some((id, Err("That pattern source is no longer in the scene.".into())));
+        };
+        // The source was editable when picked, but may have been hidden,
+        // locked or removed while this tool remained active.
+        if !doc.is_body_shown(id) || doc.is_body_locked(id) {
+            return Some((id, Err("Pick a visible, unlocked pattern source.".into())));
+        }
         let p = self.pattern;
         if body.is_mesh() {
             if p.join {
@@ -1049,11 +1153,30 @@ impl Modeling {
         if motions.is_empty() {
             return Some((id, Err("Make at least 2 in the pattern".into())));
         }
+        // A separate row/grid only changes world position. As in the exact
+        // Move preview, place the checked B-rep and mesh rather than repeat
+        // every feature for every copy. A refused placement falls back to the
+        // original recipe/evaluation path; mirrors, turns, joins, mesh imports
+        // and board pieces retain their existing behavior.
+        let rigid = kernel.filter(|kernel| {
+            !p.join && matches!(p.kind, PatternKind::Row | PatternKind::Grid)
+                && !body.is_mesh() && !crate::board::is_board_piece(doc, id)
+                && kernel.evaluate(body).as_ref().as_ref().is_ok_and(|solid| {
+                    solid.facts.valid && solid.facts.solids > 0 && solid.mesh.checked_print_triangles().is_some()
+                    && solid.facts.volume.is_finite() && solid.facts.volume > 0.
+                })
+        });
         let copies = motions
             .iter()
-            .map(|m| body.moved(m))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_owned);
+            .map(|m| {
+                if let Some(kernel) = rigid {
+                    if let Ok(moved) = kernel.translated(body, m.point([0.; 3])) {
+                        return Ok(moved);
+                    }
+                }
+                body.moved(m).map_err(str::to_owned)
+            })
+            .collect::<Result<Vec<_>, String>>();
         Some((id, copies))
     }
 
@@ -1062,11 +1185,12 @@ impl Modeling {
         if !self.pattern.join {
             return None;
         }
-        let (id, copies) = self.pattern_result(doc)?;
-        let body = &doc.bodies()[doc.index_of(id)?];
+        let (id, copies) = self.pattern_result(doc, None)?;
         Some((
             id,
             copies.and_then(|copies| {
+                let body = doc.index_of(id).and_then(|i| doc.bodies().get(i))
+                    .ok_or("That pattern source is no longer in the scene.")?;
                 copies
                     .into_iter()
                     .try_fold(body.drawn(), |joined, copy| {
@@ -1134,7 +1258,7 @@ impl Modeling {
     pub fn use_selected_edges(
         &mut self,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn cad_plop::Plop,
         hits: &[crate::selection::EdgeHit],
     ) {
         let Some(first) = hits.first() else {
@@ -1146,14 +1270,13 @@ impl Modeling {
         if !doc.is_body_shown(first.body) || doc.is_body_locked(first.body) {
             return;
         }
-        let result = kernel.evaluate(&doc.bodies()[index]);
-        let Ok(solid) = result.as_ref() else {
+        let Ok(edges) = kernel.edges(&doc.bodies()[index]) else {
             return;
         };
         let mut picks = hits
             .iter()
             .filter(|hit| hit.body == first.body)
-            .filter_map(|hit| solid.edges.get(hit.index))
+            .filter_map(|hit| edges.get(hit.index))
             .map(|edge| EdgePick::from_edge(first.body, edge));
         let Some(edge) = picks.next() else {
             return;
@@ -1182,7 +1305,7 @@ impl Modeling {
 
     /// Max: set the size to the largest one Open CASCADE verifies on all the chosen
     /// edges together, keeping the typed size to go back to.
-    fn apply_max(&mut self, doc: &Document, kernel: &OcctKernel) {
+    fn apply_max(&mut self, doc: &Document, kernel: &dyn Plop) {
         let Some((id, edges)) = self.fillet_edges() else {
             return;
         };
@@ -1196,7 +1319,7 @@ impl Modeling {
             Some((typed, max)) if self.size() == max => typed,
             _ => self.size(),
         };
-        match kernel.largest_round(body, &edges, self.chamfer, upper) {
+        match gizmo::largest_round(kernel, body, &edges, self.chamfer, upper) {
             Some(max) => {
                 *self.size_mut() = max;
                 self.max_applied = Some((typed, max));
@@ -1232,6 +1355,11 @@ impl Modeling {
     pub fn ask(&mut self, request: Request) {
         self.request = Some(request);
     }
+    /// A newer explicit opening request must take priority over a prepared template.
+    pub fn has_scene_open_request(&self) -> bool {
+        matches!(self.request, Some(Request::Open | Request::NewFromTemplate))
+    }
+
     /// The toolbar's file or history request, once.
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
@@ -1276,9 +1404,6 @@ impl Modeling {
                 angle: self.draft_angle,
             });
             return Some((id, drafted.map_err(str::to_owned)));
-        }
-        if let Some((id, pieces)) = self.split_pieces(doc) {
-            return Some((id, pieces.map(|(low, _)| low)));
         }
         if let Some(joined) = self.pattern_joined(doc) {
             return Some(joined);
@@ -1359,18 +1484,8 @@ impl Modeling {
             });
             return Some((target, combined.map_err(str::to_owned)));
         }
-        let motion = match self.tool {
-            Tool::Move { id, offset, .. } if offset != [0.; 3] => {
-                Some((id, Motion::translation(offset)))
-            }
-            Tool::Rotate { id, axis, angle } if angle % 360. != 0. => {
-                let body = &doc.bodies()[doc.index_of(id)?];
-                Some((id, Motion::rotation(axis, angle, body.centre())))
-            }
-            Tool::Move { .. } | Tool::PlaceOnFace { .. } | Tool::Rotate { .. } => return None,
-            _ => None,
-        };
-        if let Some((id, motion)) = motion {
+        if let Tool::Move { .. } | Tool::PlaceOnFace { .. } | Tool::Rotate { .. } = self.tool {
+            let (id, motion) = self.tool_motion(doc)?;
             let body = &doc.bodies()[doc.index_of(id)?];
             return Some((id, body.moved(&motion).map_err(str::to_owned)));
         }
@@ -1401,6 +1516,18 @@ impl Modeling {
                     return None;
                 };
                 (host, Feature::Extrude { profile, distance })
+            }
+            Tool::Hole(place) if self.blind_hole => {
+                let feature = blind_hole::feature(place, self.diameter, self.blind_depth);
+                match feature {
+                    Ok(feature) => {
+                        if !doc.is_body_shown(place.id) || doc.is_body_locked(place.id) {
+                            return Some((place.id, Err("Pick a visible, unlocked body.".into())));
+                        }
+                        (place.id, feature)
+                    }
+                    Err(error) => return Some((place.id, Err(error))),
+                }
             }
             Tool::Hole(place) => match self.insert {
                 Some(i) => {
@@ -1466,6 +1593,24 @@ impl Modeling {
         ))
     }
 
+    /// The blind pocket's preview and Apply must pass the same material
+    /// allowance check; an ordinary shallow Boolean cut alone is not proof
+    /// that the floor and sides are intact.
+    fn checked_candidate(&self, doc: &Document, kernel: &Kernel) -> Option<(BodyId, Result<Body, String>)> {
+        let (id, candidate) = self.candidate(doc)?;
+        if let Tool::Hole(place) = self.tool {
+            if self.blind_hole {
+                return Some((id, candidate.and_then(|body| {
+                    let source = doc.index_of(id).and_then(|i| doc.bodies().get(i))
+                        .ok_or("That body is no longer in the scene.")?;
+                    blind_hole::validate(kernel, source, &body, place, self.diameter, self.blind_depth, self.blind_allowance)?;
+                    Ok(body)
+                })));
+            }
+        }
+        Some((id, candidate))
+    }
+
     /// A rigid drag can draw the original mesh at a translated position.
     /// Exact previews are still needed before operations such as section cuts.
     pub fn viewport_preview(
@@ -1473,18 +1618,27 @@ impl Modeling {
         doc: &Document,
         kernel: &OcctKernel,
         allow_mesh_move: bool,
-    ) -> (Vec<(BodyId, Body)>, Option<(BodyId, Point)>) {
-        if let Tool::Move { id, offset } = self.tool {
-            // A board's pieces all move, so it takes the exact preview.
+    ) -> PreviewBodies {
+        if let Tool::Move { id, .. } = self.tool {
+            // A whole board moves together, so it takes the exact preview. A
+            // part on its own slides along the board.
+            let offset = match self.tool_motion(doc) {
+                Some((_, motion)) if motion.is_translation() => motion.point([0.; 3]),
+                _ => [0.; 3],
+            };
             if allow_mesh_move
-                && !crate::board::is_board_piece(doc, id)
+                && self.board_motion(doc).is_none()
                 && self.grip_drag.is_some()
                 && offset != [0.; 3]
                 && offset.iter().all(|value| value.is_finite())
                 && doc.index_of(id).is_some()
             {
                 return (
-                    doc.ids().zip(doc.bodies().iter().cloned()).collect(),
+                    doc.ids()
+                        .zip(doc.bodies())
+                        .filter(|&(id, _)| doc.is_body_shown(id))
+                        .map(|(id, body)| (id, body.clone()))
+                        .collect(),
                     Some((id, offset)),
                 );
             }
@@ -1497,8 +1651,10 @@ impl Modeling {
     pub fn move_depth_view(
         &self,
         view: View,
+        doc: &Document,
         shown: &[(BodyId, Body)],
         translation: Option<(BodyId, Point)>,
+        kernel: &OcctKernel,
     ) -> View {
         let Tool::Move { id, offset } = self.tool else {
             return view;
@@ -1506,18 +1662,30 @@ impl Modeling {
         if offset == [0.; 3] {
             return view;
         }
-        let Some((_, body)) = shown.iter().find(|(body, _)| *body == id) else {
-            return view;
-        };
-        let (low, high) = body.bounds();
-        match translation {
-            Some((moved, shift)) if moved == id => view.including_depth_bounds(
-                std::array::from_fn(|i| low[i] + shift[i]),
-                std::array::from_fn(|i| high[i] + shift[i]),
-            ),
-            // The exact preview is already in its translated position.
-            _ => view.including_depth_bounds(low, high),
-        }
+        // Moving a board piece also moves the substrate and its siblings.
+        // Extend depth for all their shown geometry, not only the picked
+        // component. The hidden parts have already been removed from shown.
+        let board = crate::board::is_board_piece(doc, id);
+        shown.iter()
+            .filter(|(other, _)| *other == id || board && crate::board::is_board_piece(doc, *other))
+            .fold(view, |view, (other, body)| {
+                // Recipe bounds can omit material grown by an Extrude, Push,
+                // or OffsetFace. Use the same cached evaluated geometry as
+                // the rendered body, or the analytic stand-in on failure.
+                let evaluated = kernel.evaluate(body);
+                let (low, high) = match evaluated.as_ref() {
+                    Ok(result) => (result.facts.lower, result.facts.upper),
+                    Err(_) => body.bounds(),
+                };
+                match translation {
+                    Some((moved, shift)) if moved == *other => view.including_depth_bounds(
+                        std::array::from_fn(|i| low[i] + shift[i]),
+                        std::array::from_fn(|i| high[i] + shift[i]),
+                    ),
+                    // Exact previews are already in their translated positions.
+                    _ => view.including_depth_bounds(low, high),
+                }
+            })
     }
 
     pub fn move_mesh_view(body: BodyId, view: View, translation: Option<(BodyId, Point)>) -> View {
@@ -1531,7 +1699,27 @@ impl Modeling {
     /// substituted. Nothing here touches history.
     pub fn preview(&self, doc: &Document, kernel: &OcctKernel) -> Vec<(BodyId, Body)> {
         let mut bodies: Vec<(BodyId, Body)> = doc.ids().zip(doc.bodies().iter().cloned()).collect();
-        if let Some((id, Ok(body))) = self.candidate(doc) {
+        // Assembly, section, and motion views still need an exact moved recipe,
+        // but rigid translation need not rebuild its cuts/fillets/tessellation.
+        // Use the existing evaluated B-rep placement for a valid CAD source.
+        // Mesh-only imports, boards and unsuccessful placement use the usual
+        // candidate/evaluate path and its error behavior instead.
+        let placed_move = match self.tool {
+            Tool::Move { id, offset } if offset != [0.; 3]
+                && offset.iter().all(|v| v.is_finite()) && !crate::board::is_board_piece(doc, id) => {
+                doc.index_of(id).and_then(|i| {
+                    let source = &doc.bodies()[i];
+                    if source.is_mesh() { return None; }
+                    let evaluated = kernel.evaluate(source);
+                    if !evaluated.as_ref().as_ref().is_ok_and(|solid| solid.facts.valid && solid.facts.solids > 0) {
+                        return None;
+                    }
+                    kernel.translated(source, offset).ok().map(|body| (id, Ok(body)))
+                })
+            }
+            _ => None,
+        };
+        if let Some((id, Ok(body))) = placed_move.or_else(|| self.checked_candidate(doc, kernel)) {
             if kernel.evaluate(&body).is_ok() {
                 bodies[doc.index_of(id).unwrap()].1 = body;
                 // The second body of a combine becomes part of the first.
@@ -1540,12 +1728,8 @@ impl Modeling {
                 }
             }
         }
-        // Moving or turning one piece of a circuit board shows the whole
-        // board going with it.
-        if let Some((id, motion)) = self
-            .tool_motion(doc)
-            .filter(|(id, _)| crate::board::is_board_piece(doc, *id))
-        {
+        // Moving or turning the Board shows every part going with it.
+        if let Some((id, motion)) = self.board_motion(doc) {
             for (other, body) in &mut bodies {
                 if *other != id && crate::board::is_board_piece(doc, *other) {
                     if let Ok(moved) = body.moved(&motion) {
@@ -1554,22 +1738,31 @@ impl Modeling {
                 }
             }
         }
-        if let Some(Ok(body)) = self.new_body(doc) {
+        if let Some(Ok(body)) = self.new_body(doc, kernel) {
             if kernel.evaluate(&body).is_ok() {
                 bodies.push((doc.next_body_id(), body));
             }
         }
-        if let Some((_, Ok((_, high)))) = self.split_pieces(doc) {
+        if let Some((id, Ok(plan))) = self.split_pieces(doc, kernel) {
+            if !kernel.evaluate(&plan.low).is_ok() || !kernel.evaluate(&plan.high).is_ok() {
+                return bodies;
+            }
+            bodies[doc.index_of(id).unwrap()].1 = plan.low;
             // Shown a little apart so the cut is visible.
             let mut gap = [0.; 3];
             gap[self.split_axis] = 1.5;
-            if let Ok(apart) = high.moved(&Motion::translation(gap)) {
+            if let Ok(apart) = plan.high.moved(&Motion::translation(gap)) {
                 if kernel.evaluate(&apart).is_ok() {
                     bodies.push((doc.next_body_id(), apart));
                 }
             }
+            if let Some(pin) = plan.pin {
+                if kernel.evaluate(&pin).is_ok() {
+                    bodies.push((doc.later_body_id(1), pin));
+                }
+            }
         }
-        if let Some(Ok(copies)) = self.pattern_copies(doc) {
+        if let Some(Ok(copies)) = self.pattern_copies(doc, kernel) {
             for (k, copy) in copies.into_iter().enumerate() {
                 if kernel.evaluate(&copy).is_ok() {
                     bodies.push((doc.later_body_id(k), copy));
@@ -1601,9 +1794,9 @@ impl Modeling {
     }
 
     /// A new body from extruding a sketch that is not on any body's face.
-    fn new_body(&self, doc: &Document) -> Option<Result<Body, String>> {
+    fn new_body(&self, doc: &Document, kernel: &Kernel) -> Option<Result<Body, String>> {
         if let Some(tool) = &self.shape_tool {
-            return tool.candidate(doc);
+            return tool.checked_candidate(doc, kernel);
         }
         let Tool::SketchExtrude { .. } = self.tool else {
             return None;
@@ -1687,11 +1880,11 @@ impl Modeling {
     }
 
     /// New bodies from the pattern tool when its copies stay separate.
-    fn pattern_copies(&self, doc: &Document) -> Option<Result<Vec<Body>, String>> {
+    fn pattern_copies(&self, doc: &Document, kernel: &Kernel) -> Option<Result<Vec<Body>, String>> {
         if self.pattern.join {
             return None;
         }
-        self.pattern_result(doc).map(|(_, copies)| copies)
+        self.pattern_result(doc, Some(kernel)).map(|(_, copies)| copies)
     }
 
     /// Track the straight edge under the cursor while the fillet tool is active.
@@ -1712,6 +1905,10 @@ impl Modeling {
         self.grip_hover = None;
         self.measure_hover = None;
         self.reach = (viewport, threshold_px);
+        if self.shape_tool.as_ref().is_some_and(ShapeTool::direct_pipe_active) {
+            self.measure_hover = pipe_point(pos, view, display, doc, kernel, viewport, threshold_px);
+            return;
+        }
         if let Tool::PlaceOnFace { id, .. } = self.tool {
             let target = self.placement_target(id, pos, view, display, doc, kernel);
             if let Some((area, point, offset)) = target {
@@ -1921,8 +2118,26 @@ impl Modeling {
         self.tool = Tool::CombinePick { first: selected };
     }
 
-    /// The move or turn being previewed: which body, and how it moves.
+    /// The move or turn being previewed: which body, and how it moves. A part on a circuit board only
+    /// slides and turns along the board, so its motion is kept in the board.
     pub(crate) fn tool_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
+        let (id, motion) = self.raw_motion(doc)?;
+        match crate::board::part_alone(doc, id, &motion) {
+            Some(alone) => Some((id, alone)),
+            None => Some((id, motion)),
+        }
+    }
+
+    /// A move or turn that takes the whole circuit board along: the Board
+    /// itself, or a part turned about an axis that would tilt it.
+    pub(crate) fn board_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
+        let (id, motion) = self.raw_motion(doc)?;
+        (crate::board::is_board_piece(doc, id)
+            && crate::board::part_alone(doc, id, &motion).is_none())
+        .then_some((id, motion))
+    }
+
+    fn raw_motion(&self, doc: &Document) -> Option<(BodyId, Motion)> {
         match self.tool {
             Tool::Move { id, offset } if offset != [0.; 3] => {
                 Some((id, Motion::translation(offset)))
@@ -2470,7 +2685,7 @@ fn polygon_corners(
     sides: usize,
 ) -> Option<Vec<Point>> {
     let r = distance(centre, corner);
-    if r < 1e-9 || sides < 3 {
+    if r < 1e-9 || !(3..=64).contains(&sides) {
         return None;
     }
     let u = [0, 1, 2].map(|i| (corner[i] - centre[i]) / r);
@@ -2516,22 +2731,56 @@ fn measure_point(
     view: View,
     display: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &crate::engine_setting::Kernel,
     viewport: [f32; 2],
     threshold_px: f32,
 ) -> Option<(Point, Option<SnapKind>)> {
+    resolve_point(pos, view, display, doc, kernel, viewport, threshold_px, false)
+}
+
+/// Direct pipe construction picks are stricter than measurement: locked
+/// or unavailable displayed geometry cannot supply a point or reveal an
+/// inferred ground point behind it.
+#[allow(clippy::too_many_arguments)]
+fn pipe_point(
+    pos: [f32; 2], view: View, display: &Projection, doc: &Document, kernel: &Kernel,
+    viewport: [f32; 2], threshold_px: f32,
+) -> Option<(Point, Option<SnapKind>)> {
+    if pipe_pose_active(view, display) { return None; }
+    resolve_point(pos, view, display, doc, kernel, viewport, threshold_px, true)
+}
+
+fn pipe_pose_active(view: View, display: &Projection) -> bool {
+    view.has_nonidentity_pose() || display.bodies.iter().any(|body| body.view.has_nonidentity_pose())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_point(
+    pos: [f32; 2], view: View, display: &Projection, doc: &Document, kernel: &Kernel,
+    viewport: [f32; 2], threshold_px: f32, editable_only: bool,
+) -> Option<(Point, Option<SnapKind>)> {
+    let front = if editable_only { camera::frontmost_face(display, pos) } else { None };
+    if editable_only && front.is_some_and(|((id, _), _)| doc.index_of(id).is_none() || !doc.is_body_shown(id) || doc.is_body_locked(id)) {
+        return None;
+    }
     let px = |c: [f32; 2]| [c[0] * viewport[0] * 0.5, c[1] * viewport[1] * 0.5];
     let cursor = px(pos);
     let mut best: Option<(f32, Target)> = None;
-    for target in snapping::targets(doc, kernel) {
+    let targets = if editable_only { snapping::editable_targets(doc, kernel) } else { snapping::targets(doc, kernel) };
+    for target in targets {
+        if editable_only && !target.point.iter().all(|v| v.is_finite()) { continue; }
         let [x, y, z] = view.project(target.point);
+        if editable_only && (!x.is_finite() || !y.is_finite() || !(0. ..=1.).contains(&z) || x.abs() > 1. || y.abs() > 1.) {
+            continue;
+        }
         let p = px([x, y]);
         let d = (p[0] - cursor[0]).hypot(p[1] - cursor[1]);
         if d > threshold_px.max(8.) || best.is_some_and(|(b, _)| b <= d) {
             continue;
         }
         // Points hidden behind a face don't count.
-        if camera::pick_with_depth(display, [x, y]).is_some_and(|(_, depth)| z > depth + 1e-3) {
+        let blocker = if editable_only { camera::frontmost_face(display, [x, y]) } else { camera::pick_with_depth(display, [x, y]) };
+        if blocker.is_some_and(|(_, depth)| z > depth + 1e-3) {
             continue;
         }
         best = Some((d, target));
@@ -2539,23 +2788,43 @@ fn measure_point(
     if let Some((_, target)) = best {
         return Some((target.point, Some(target.kind)));
     }
-    if let Some((id, face)) = camera::pick(display, pos) {
+    if editable_only && curve_edits::locked_curve_near(pos, view, doc, viewport) { return None; }
+    let picked = if editable_only { front.map(|(hit, _)| hit) } else { camera::pick(display, pos) };
+    if let Some((id, face)) = picked {
         let body = &doc.bodies()[doc.index_of(id)?];
-        let evaluated = kernel.evaluate(body);
-        let plane = evaluated
-            .as_ref()
-            .as_ref()
-            .ok()?
-            .mesh
-            .planes
-            .get(face.0)
-            .copied()
-            .flatten()?;
-        return view
-            .on_plane(pos, plane.origin, plane.normal)
-            .map(|p| (p, None));
+        if editable_only && !kernel.facts(body).ok()?.valid { return None; }
+        let mesh = kernel.mesh(body).ok()?;
+        let (origin, normal) = flat_face_plane(&mesh, face)?;
+        return view.on_plane(pos, origin, normal).map(|p| (p, None));
     }
     view.on_xy(pos).map(|[x, y]| ([x, y, 0.], None))
+}
+
+/// A point and the outward unit normal of a flat face, read from the mesh: its
+/// largest triangle, so a sliver can't tilt the answer. `None` when the face
+/// isn't flat or has no triangles.
+fn flat_face_plane(mesh: &cad_model::Mesh, face: FaceId) -> Option<(Point, Point)> {
+    if mesh.faces.get(face.0) != Some(&cad_model::Surface::Plane) {
+        return None;
+    }
+    let mut best: Option<(f64, Point, Point)> = None;
+    for (tri, &owner) in mesh.triangles.iter().zip(&mesh.triangle_faces) {
+        if owner != face {
+            continue;
+        }
+        let [a, b, c] = tri.map(|i| mesh.vertices[i]);
+        let (u, v) = ([0, 1, 2].map(|i| b[i] - a[i]), [0, 1, 2].map(|i| c[i] - a[i]));
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let twice_area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if twice_area > 1e-12 && best.as_ref().is_none_or(|(m, ..)| twice_area > *m) {
+            best = Some((twice_area, a, n.map(|x| x / twice_area)));
+        }
+    }
+    best.map(|(_, origin, normal)| (origin, normal))
 }
 
 /// Dimension lines from a hole centre to the nearer face edge along each in-plane axis.
@@ -2711,7 +2980,7 @@ pub fn edge_under(
     view: View,
     display: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     viewport: [f32; 2],
     threshold_px: f32,
 ) -> Option<EdgePick> {
@@ -2723,11 +2992,10 @@ pub fn edge_under(
         if !doc.is_body_shown(id) || doc.is_body_locked(id) {
             continue;
         }
-        let evaluated = kernel.evaluate(body);
-        let Ok(solid) = evaluated.as_ref() else {
+        let Ok(edges) = kernel.edges(body) else {
             continue;
         };
-        for edge in &solid.edges {
+        for edge in &edges {
             // Nearest point of the edge's polyline to the cursor, on screen.
             let mut nearest: Option<(f32, f32)> = None;
             for w in edge.points.windows(2) {
@@ -2848,28 +3116,16 @@ pub fn sectioned(
         .collect()
 }
 
-/// Bodies with any part inside the screen box from `a` to `b` (clip coordinates).
+/// Bodies with a displayed vertex inside the screen box. Retain document
+/// order and do not select a body that was hidden, locked or deleted since drawing.
 pub fn bodies_in_box(
     a: [f32; 2],
     b: [f32; 2],
-    view: View,
+    displayed: &Projection,
     doc: &Document,
-    kernel: &OcctKernel,
 ) -> Vec<BodyId> {
-    let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
-    let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let hits = displayed.bodies_in_box(a, b);
     doc.ids()
-        .zip(doc.bodies())
-        .filter(|(id, _)| doc.is_body_shown(*id) && !doc.is_body_locked(*id))
-        .filter(|(_, body)| {
-            let evaluated = kernel.evaluate(body);
-            evaluated.as_ref().as_ref().is_ok_and(|e| {
-                e.mesh.mesh.vertices.iter().any(|p| {
-                    let [x, y, _] = view.project(*p);
-                    (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
-                })
-            })
-        })
-        .map(|(id, _)| id)
+        .filter(|id| hits.contains(id) && doc.is_body_shown(*id) && !doc.is_body_locked(*id))
         .collect()
 }

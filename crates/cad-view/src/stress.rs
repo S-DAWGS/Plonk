@@ -6,13 +6,13 @@ use crate::{
 use cad_model::{Body, BodyId, Document, FaceId, Mesh};
 use cad_occt::OcctKernel;
 use cad_sim::elasticity::{
-    Filament, Material, Orthotropic, PrintFailure, PrintSettings, SolidResult, SolidStudy,
-    SurfaceTriangle,
+    beam_comparison, Cantilever, Filament, Material, Orthotropic, PrintFailure, PrintSettings,
+    SolidResult, SolidStudy, SurfaceTriangle,
 };
 use egui::Color32;
 use glam::{DVec3, Vec2};
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::atomic::AtomicU32;
 
 type Outcome = Result<Analysis, &'static str>;
 
@@ -23,15 +23,20 @@ struct Analysis {
 }
 
 impl Analysis {
-    fn run(settings: SolidStudy, triangles: &[SurfaceTriangle]) -> Outcome {
-        let baseline = settings.run(triangles)?;
+    fn run(
+        settings: SolidStudy,
+        triangles: &[SurfaceTriangle],
+        control: &crate::sim_job::Control,
+    ) -> Outcome {
+        let baseline = settings.run_with(triangles, control.cancel_flag(), control.progress_cell())?;
+        control.report(1000);
         let turned = if let Material::Printed(print) = settings.material {
             Some(
                 SolidStudy {
                     material: Material::Printed(print.turned()),
                     ..settings
                 }
-                .run(triangles)
+                .run_with(triangles, control.cancel_flag(), &AtomicU32::new(0))
                 .and_then(|result| result.print_failure.ok_or("Missing orientation results.")),
             )
         } else {
@@ -163,21 +168,18 @@ impl Setup {
 #[derive(Default)]
 struct Study {
     setup: Setup,
-    pending: Option<Receiver<Outcome>>,
-    discard_pending: bool,
-    result: Option<Outcome>,
+    run: crate::sim_job::SimRun<SolidStudy, Analysis>,
     probe: Option<[f64; 3]>,
 }
 
 impl Study {
     fn invalidate(&mut self) {
-        self.discard_pending = self.pending.is_some();
-        self.result = None;
+        self.run.clear();
         self.probe = None;
     }
 
     fn analysis(&self) -> Option<&Analysis> {
-        self.result.as_ref()?.as_ref().ok()
+        self.run.fresh()
     }
 
     fn result(&self) -> Option<&SolidResult> {
@@ -185,21 +187,7 @@ impl Study {
     }
 
     fn update(&mut self) {
-        if let Some(job) = &self.pending {
-            match job.try_recv() {
-                Ok(value) => {
-                    if !self.discard_pending {
-                        self.result = Some(value);
-                    }
-                    self.pending = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.result = Some(Err("The stress worker stopped unexpectedly."));
-                    self.pending = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        self.run.poll();
     }
 }
 
@@ -236,6 +224,26 @@ impl Display {
     }
 }
 
+struct BeamEstimate {
+    span_mm: f64,
+    load_n: f64,
+    width_mm: f64,
+    thickness_mm: f64,
+    young_mpa: f64,
+}
+
+impl Default for BeamEstimate {
+    fn default() -> Self {
+        Self {
+            span_mm: 100.,
+            load_n: 10.,
+            width_mm: 10.,
+            thickness_mm: 10.,
+            young_mpa: 2000.,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     body: Option<(BodyId, Body)>,
@@ -249,6 +257,29 @@ pub struct Panel {
     results: bool,
     deform: bool,
     exaggeration: f64,
+    beam: BeamEstimate,
+    quick_beam: QuickBeam,
+}
+
+#[derive(Clone)]
+struct QuickBeam {
+    span_mm: f64,
+    width_mm: f64,
+    force_n: f64,
+    young_mpa: f64,
+    first_thickness_mm: f64,
+}
+
+impl Default for QuickBeam {
+    fn default() -> Self {
+        Self {
+            span_mm: 40.,
+            width_mm: 10.,
+            force_n: 10.,
+            young_mpa: 2000.,
+            first_thickness_mm: 1.,
+        }
+    }
 }
 
 impl Panel {
@@ -271,6 +302,92 @@ impl Panel {
         }
     }
 
+    /// One plain line on the active study's print-strength result.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        let failure = self.studies.get(self.active)?.result()?.print_failure?;
+        Some(crate::sim_hub::stress_verdict(
+            failure.safety_factor,
+            failure.split_utilization,
+        ))
+    }
+
+    /// The active study's result as a saveable sheet; none until it has run.
+    pub(crate) fn sheet(&self, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, ramp_legend, Sheet};
+        let study = self.studies.get(self.active)?;
+        let result = study.result()?;
+        let setup = &study.setup;
+        let mut sheet = Sheet::new("Stress")
+            .input("Force", setup.force, 2, "N")
+            .input("Force direction yaw", setup.yaw, 1, "°")
+            .input("Force direction pitch", setup.pitch, 1, "°")
+            .input_text("Material type", setup.kind.label())
+            .input("Grid resolution", setup.resolution as f64, 0, "cells");
+        if setup.kind == Kind::Print {
+            sheet = sheet
+                .input_text("Filament", if setup.print.filament == Filament::Petg { "PETG" } else { "PLA" })
+                .input("Layer height", setup.print.layer_mm, 2, "mm")
+                .input("Infill", setup.print.infill * 100., 0, "%");
+        } else if setup.kind == Kind::Isotropic {
+            sheet = sheet
+                .input("Young’s modulus", setup.young, 0, "MPa")
+                .input("Poisson ratio", setup.poisson, 2, "");
+        }
+        sheet = sheet
+            .result("Peak tension", result.peak_tension_mpa, 4, "MPa")
+            .result("Peak compression", result.peak_compression_mpa, 4, "MPa")
+            .result("Peak von Mises", result.peak_von_mises_mpa, 4, "MPa")
+            .result("Peak displacement", result.peak_displacement_mm, 6, "mm")
+            .result("Deflection along the load", result.load_displacement_mm, 6, "mm")
+            .result("Tetrahedra", result.tetrahedra as f64, 0, "")
+            .result("Relative force residual", result.residual, 6, "");
+        let mut rows = Vec::new();
+        if let Some(failure) = result.print_failure {
+            sheet = sheet
+                .result("Safety factor", failure.safety_factor, 2, "x")
+                .result("First failure load", failure.first_failure_n, 2, "N")
+                .result("Layer split vs bond limit", failure.split_utilization, 2, "x");
+            let point = |label: &str, at: [f64; 3], value: f64, unit: &str| {
+                vec![label.to_string(), num(at[0], 2), num(at[1], 2), num(at[2], 2), num(value, 2), unit.to_string()]
+            };
+            rows.push(point("Weakest point", failure.hotspot_mm, failure.safety_factor, "safety factor"));
+            rows.push(point("Layer split hotspot", failure.split_hotspot_mm, failure.split_utilization, "x bond limit"));
+        }
+        if let Some((point, sample)) = study.probe.and_then(|p| Some((p, result.probe(p)?))) {
+            let at = |v: f64| num(v, 4);
+            let [x, y, z] = point;
+            for (label, value, unit) in [
+                ("Probe displacement", DVec3::from_array(sample.displacement_mm).length(), "mm"),
+                ("Probe max principal stress", sample.max_principal_mpa, "MPa"),
+                ("Probe min principal stress", sample.min_principal_mpa, "MPa"),
+                ("Probe von Mises", sample.von_mises_mpa, "MPa"),
+            ] {
+                rows.push(vec![label.into(), num(x, 2), num(y, 2), num(z, 2), at(value), unit.into()]);
+            }
+        }
+        if !rows.is_empty() {
+            sheet = sheet.points("Stress points", &["Point", "X (mm)", "Y (mm)", "Z (mm)", "Value", "Unit"], rows);
+        }
+        let (title, unit) = match self.display {
+            Display::Tension => ("Tension", "MPa"),
+            Display::Compression => ("Compression", "MPa"),
+            Display::VonMises => ("von Mises", "MPa"),
+            Display::LayerTension => ("Layer tension", "x bond limit"),
+            Display::Displacement => ("Displacement", "mm"),
+        };
+        let top = self.display.scale(result);
+        Some(
+            sheet
+                .verdict(verdict)
+                .legend(ramp_legend(
+                    &format!("{title} ({unit})"),
+                    format!("0 {unit}"),
+                    format!("{} {unit}", num(top, 3)),
+                    |t| ramp(t).map(|c| (c.clamp(0., 1.) * 255.) as u8),
+                )),
+        )
+    }
+
     pub fn picking(&self) -> bool {
         self.pick.is_some()
     }
@@ -278,7 +395,7 @@ impl Panel {
         self.pick = None;
     }
     pub fn pending(&self) -> bool {
-        self.studies.iter().any(|s| s.pending.is_some())
+        self.studies.iter().any(|s| s.run.busy())
     }
 
     fn current_body(&self, doc: &Document) -> Option<BodyId> {
@@ -381,7 +498,7 @@ impl Panel {
                 self.error = Some("Pick a planar face to sit on the print bed.");
             }
         }
-        let waiting = self.studies[self.active].pending.is_some();
+        let waiting = self.studies[self.active].run.busy();
         for study in &mut self.studies {
             study.update();
         }
@@ -393,8 +510,35 @@ impl Panel {
         if self.studies[self.active].result().is_none() {
             self.results = false;
         }
-        ui.heading("Static stress");
+        crate::units::section_header(ui, "Static stress");
         ui.weak("Linear elasticity · one solid");
+        egui::CollapsingHeader::new("Quick bracket sag estimate")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("cantilever-estimate").show(ui, |ui| {
+                    input(ui, "Span", &mut self.beam.span_mm, " mm", 1.);
+                    input(ui, "Tip load", &mut self.beam.load_n, " N", 1.);
+                    input(ui, "Width", &mut self.beam.width_mm, " mm", 1.);
+                    input(ui, "Vertical thickness", &mut self.beam.thickness_mm, " mm", 1.);
+                    input(ui, "Young’s modulus", &mut self.beam.young_mpa, " MPa", 100.);
+                });
+                let beam = Cantilever {
+                    span_mm: self.beam.span_mm,
+                    load_n: self.beam.load_n,
+                    width_mm: self.beam.width_mm,
+                    thickness_mm: self.beam.thickness_mm,
+                    young_mpa: self.beam.young_mpa,
+                };
+                match beam.tip_deflection_mm() {
+                    Ok(deflection) => {
+                        ui.strong(format!("Estimated tip deflection: {deflection:.3} mm"));
+                        ui.weak("Assumes a straight, uniform rectangular cantilever, fixed at one end, with a point load at the tip. Small-deflection, isotropic Euler–Bernoulli beam; printed layer direction, joints, and local geometry are ignored.");
+                    }
+                    Err(message) => {
+                        ui.colored_label(Color32::LIGHT_RED, message);
+                    }
+                }
+            });
         if let Some(id) = self.current_body(doc) {
             ui.label(doc.body_info(id).name);
         }
@@ -439,6 +583,44 @@ impl Panel {
         ui.separator();
         if !self.results {
             let study = &mut self.studies[self.active];
+            ui.collapsing("Quick beam comparison", |ui| {
+                ui.weak("Simply supported flat bar · centre point load · linear elastic estimate");
+                egui::Grid::new("quick-beam-inputs").show(ui, |ui| {
+                    input(ui, "Span", &mut self.quick_beam.span_mm, " mm", 1.);
+                    input(ui, "Width", &mut self.quick_beam.width_mm, " mm", 0.5);
+                    input(ui, "Centre load", &mut self.quick_beam.force_n, " N", 1.);
+                    input(ui, "Young’s modulus", &mut self.quick_beam.young_mpa, " MPa", 100.);
+                    input(ui, "First thickness", &mut self.quick_beam.first_thickness_mm, " mm", 0.2);
+                });
+                let first = self.quick_beam.first_thickness_mm;
+                let candidates = [first, first * 1.25, first * 1.5, first * 2., first * 3.];
+                match beam_comparison(
+                    self.quick_beam.span_mm,
+                    self.quick_beam.width_mm,
+                    self.quick_beam.force_n,
+                    self.quick_beam.young_mpa,
+                    &candidates,
+                ) {
+                    Ok(estimates) => {
+                        egui::Grid::new("quick-beam-results")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Thickness");
+                                ui.strong("Centre sag");
+                                ui.end_row();
+                                for estimate in estimates {
+                                    ui.label(format!("{:.2} mm", estimate.thickness_mm));
+                                    ui.label(format!("{:.4} mm", estimate.deflection_mm));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.weak("Starting-size guide only. Printed infill, supports and layer direction change stiffness.");
+                    }
+                    Err(error) => {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                    }
+                }
+            });
             let before = study.setup.study();
             ui.horizontal_wrapped(|ui| {
                 for (action, label, enabled) in [
@@ -542,6 +724,16 @@ impl Panel {
             if before != after {
                 study.invalidate();
             }
+            let setup = crate::sim_setup::stress(&crate::sim_setup::StressInput {
+                has_body: self.body.is_some(),
+                support: study.setup.support.is_some(),
+                load: study.setup.load.is_some(),
+                same_face: after.is_some_and(|s| s.support == s.load),
+                force_n: study.setup.force,
+            });
+            if let Some(crate::sim_setup::Fix::SetForce(n)) = crate::sim_setup::show(ui, &setup) {
+                study.setup.force = n;
+            }
             let ready = after.filter(|s| {
                 s.support != s.load && study.setup.force.is_finite() && study.setup.force > 0.
             });
@@ -553,49 +745,48 @@ impl Panel {
                     );
                 }
             }
+            study.run.show(ui, "Solving stress");
             if ui
                 .add_enabled(
-                    ready.is_some() && study.pending.is_none(),
+                    ready.is_some() && !study.run.busy(),
                     egui::Button::new("Solve stress"),
                 )
                 .clicked()
             {
                 let settings = ready.unwrap();
-                let value = self
-                    .body
-                    .as_ref()
-                    .map(|(_, body)| surface(kernel, body))
-                    .expect("picked body");
-                match value {
-                    Ok(triangles) => {
-                        let (tx, rx) = mpsc::channel();
-                        let launch = std::thread::Builder::new()
-                            .name("cascade-stress".into())
-                            .spawn(move || {
-                                let _ = tx.send(Analysis::run(settings, &triangles));
-                            });
-                        study.invalidate();
-                        if launch.is_ok() {
-                            study.pending = Some(rx);
-                        } else {
-                            study.result = Some(Err("Could not start the stress solver."));
+                if study.run.needs_run(&settings) {
+                    let value = self
+                        .body
+                        .as_ref()
+                        .map(|(_, body)| surface(kernel, body))
+                        .expect("picked body");
+                    match value {
+                        Ok(triangles) => {
+                            study.invalidate();
+                            let ctx = ui.ctx().clone();
+                            study.run.launch(
+                                "cascade-stress",
+                                settings,
+                                if matches!(settings.material, Material::Printed(_)) {
+                                    2000
+                                } else {
+                                    1000
+                                },
+                                move || ctx.request_repaint(),
+                                move |control| {
+                                    Analysis::run(settings, &triangles, control)
+                                        .map_err(String::from)
+                                },
+                            );
                         }
+                        Err(error) => study.run.fail(error.into()),
                     }
-                    Err(error) => study.result = Some(Err(error)),
                 }
-            }
-            if study.pending.is_some() {
-                ui.spinner();
-                ui.weak(if study.discard_pending {
-                    "Finishing previous solve…"
-                } else {
-                    "Solving voxel stress…"
-                });
             }
             if let Some(error) = self.error {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
-            if let Some(Err(error)) = study.result {
+            if let Some(Err(error)) = &study.run.result {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
 
@@ -1067,7 +1258,7 @@ mod tests {
             "../../../examples/parts/filleted-l-bracket.cadscene"
         ))
         .unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let cached = kernel.evaluate(&doc.bodies()[0]);
         let rounded = cached.as_ref().as_ref().unwrap();
         let original = analysis_surface(&rounded.mesh.mesh, rounded.facts.volume).unwrap();
@@ -1127,7 +1318,7 @@ mod tests {
 
     #[test]
     fn picked_face_cantilever_converges_toward_beam_deflection() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let beam = Body::new([0.; 3], [100., 10., 10.]).unwrap();
         let triangles = surface(&kernel, &beam).unwrap();
         let settings = SolidStudy {
@@ -1175,8 +1366,34 @@ mod tests {
     }
 
     #[test]
+    fn saved_stress_sheet_has_units_verdict_and_points() {
+        let kernel = crate::test_engine::kernel();
+        let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
+        let triangles = surface(&kernel, &beam).unwrap();
+        let settings = SolidStudy {
+            support: face_on(&triangles, 0, 0.),
+            load: face_on(&triangles, 0, 60.),
+            force_n: [0., 0., -50.],
+            material: Material::Printed(PrintSettings::default()),
+            resolution: 24,
+        };
+        let mut panel = Panel::default();
+        panel.studies[0].setup.kind = Kind::Print;
+        panel.studies[0].run.result = Some(Analysis::run(settings, &triangles, &crate::sim_job::Control::new(2000)).map_err(String::from));
+        panel.studies[0].probe = Some([30., 6., 5.]);
+        let verdict = panel.verdict();
+        let csv = panel.sheet(verdict.as_ref()).unwrap().to_csv("Beam");
+        assert!(csv.contains("Section,Name,Value,Unit\r\n"));
+        assert!(csv.contains("Result,Peak von Mises,"));
+        assert!(csv.contains(",MPa\r\n"));
+        assert!(csv.contains("Verdict,"));
+        assert!(csv.contains("Weakest point,"));
+        assert!(csv.contains("Probe von Mises,"));
+    }
+
+    #[test]
     fn printed_beam_has_orientation_and_shell_effects() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let beam = Body::new([0.; 3], [60., 12., 10.]).unwrap();
         let triangles = surface(&kernel, &beam).unwrap();
         let print = PrintSettings::default();
@@ -1187,7 +1404,7 @@ mod tests {
             material: Material::Printed(print),
             resolution: 36,
         };
-        let analysis = Analysis::run(settings, &triangles).unwrap();
+        let analysis = Analysis::run(settings, &triangles, &crate::sim_job::Control::new(2000)).unwrap();
         let flat = analysis.baseline.print_failure.unwrap();
         let upright = analysis.turned.unwrap().unwrap();
         println!(
@@ -1225,7 +1442,7 @@ mod tests {
 
     #[test]
     fn drilling_removes_cells_from_the_load_path() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
         let triangles = surface(&kernel, &doc.bodies()[0]).unwrap();
         let result = SolidStudy {
@@ -1256,7 +1473,7 @@ mod tests {
 
     #[test]
     fn filleted_bracket_responds_to_ninety_degree_material_rotation() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let doc = cad_io::decode(include_str!(
             "../../../examples/parts/filleted-l-bracket.cadscene"
         ))

@@ -1,10 +1,9 @@
 //! Scene-local mesh references. They never enter the OCCT or export body lists.
 #[path = "scan_mesh.rs"]
-mod mesh;
+pub(crate) mod mesh;
 
 use crate::camera::View;
 use cad_model::{Body, BooleanOp, Curve, Document, Feature, Point, Profile};
-use cad_occt::OcctKernel;
 use egui::{Color32, Pos2, Rect};
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -146,12 +145,12 @@ impl Scans {
         Ok(())
     }
 
-    pub fn inspector(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel) {
+    pub fn inspector(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn cad_plop::Plop) {
         if self.items.is_empty() {
             return;
         }
         ui.separator();
-        ui.heading("Scans");
+        crate::units::section_header(ui, "Scans");
         let mut visible = self.visible(doc);
         ui.horizontal(|ui| {
             if ui.checkbox(&mut visible, "Show layer").changed() {
@@ -263,7 +262,7 @@ impl Scans {
                     Ok(pieces) => {
                         let bad = pieces
                             .iter()
-                            .find_map(|(_, b)| kernel.evaluate(b).as_ref().as_ref().err().cloned());
+                            .find_map(|(_, b)| kernel.check(b).err());
                         match bad {
                             Some(error) => Some(error),
                             None => {
@@ -572,8 +571,8 @@ mod tests {
 
     #[test]
     fn a_case_has_a_cable_hole_and_a_lid_that_drops_in() {
-        let kernel = OcctKernel::default();
-        let volume = |b: &Body| kernel.evaluate(b).as_ref().as_ref().unwrap().facts.volume;
+        let kernel = crate::test_engine::kernel();
+        let volume = |b: &Body| cad_plop::Plop::facts(&kernel, b).unwrap().volume;
         let (low, high) = ([-41., -25., 0.], [41., 25., 18.]);
         let plain = box_around(low, high, 1., 2.).unwrap();
         let options = CaseOptions { lid: true, cable: Some(1), cable_d: 8., cable_z: 5. };
@@ -707,7 +706,7 @@ mod tests {
     fn enclosure_has_clearance_and_two_mm_walls() {
         let body = box_around([-41., -25., 0.], [41., 25., 18.], 1., 2.).unwrap();
         assert_eq!(body.bounds(), ([-44., -28., -3.], [44., 28., 21.]));
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let evaluated = kernel.evaluate(&body);
         let result = evaluated.as_ref().as_ref().unwrap();
         let facts = &result.facts;

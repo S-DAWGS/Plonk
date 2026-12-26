@@ -42,9 +42,9 @@ impl Files {
     }
 }
 
-/// Export only after passing DRC. LCSC codes are optional and keyed by
-/// reference designator. Missing codes can be selected in the assembly portal.
-pub fn files(pcb: &Pcb, lcsc: &BTreeMap<String, String>) -> Result<Files, String> {
+/// Export only after passing DRC. Missing LCSC codes can be selected in the
+/// assembly portal.
+pub fn files(pcb: &Pcb) -> Result<Files, String> {
     let issues = route::drc(pcb);
     if let Some(first) = issues.first() {
         return Err(format!(
@@ -71,7 +71,7 @@ pub fn files(pcb: &Pcb, lcsc: &BTreeMap<String, String>) -> Result<Files, String
             }
         }
     }
-    if lcsc.values().any(|code| {
+    if pcb.footprints.iter().map(|foot| &foot.lcsc).any(|code| {
         !code.is_empty()
             && !code.strip_prefix('C').is_some_and(|digits| {
                 !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
@@ -163,7 +163,7 @@ pub fn files(pcb: &Pcb, lcsc: &BTreeMap<String, String>) -> Result<Files, String
             fabrication.insert(layer.into(), excellon(&holes));
         }
     }
-    let (bom, placement) = assembly(pcb, lcsc);
+    let (bom, placement) = assembly(pcb);
     Ok(Files {
         fabrication,
         bom,
@@ -296,7 +296,7 @@ fn excellon(holes: &[(Xy, f64)]) -> String {
     text
 }
 
-fn assembly(pcb: &Pcb, lcsc: &BTreeMap<String, String>) -> (String, String) {
+fn assembly(pcb: &Pcb) -> (String, String) {
     let mut bom = "Comment,Designator,Footprint,LCSC Part #\n".to_owned();
     let mut placement = "Designator,Mid X,Mid Y,Layer,Rotation\n".to_owned();
     let mut groups = BTreeMap::<(&str, &str, &str), Vec<&str>>::new();
@@ -307,9 +307,8 @@ fn assembly(pcb: &Pcb, lcsc: &BTreeMap<String, String>) -> (String, String) {
             continue;
         }
         let package = f.lib_id.rsplit(':').next().unwrap_or(&f.lib_id);
-        let code = lcsc.get(&f.reference).map_or("", String::as_str);
         groups
-            .entry((&f.value, package, code))
+            .entry((&f.value, package, &f.lcsc))
             .or_default()
             .push(&f.reference);
         let [x, y] = f.at;
@@ -462,6 +461,23 @@ mod tests {
     }
 
     #[test]
+    fn assembly_export_uses_lcsc_from_the_reopened_board() {
+        let mut pcb = Pcb::rectangle(40., 30.);
+        pcb.footprints.extend([
+            library::part("R_0805", "R1", [8., 6.], 0.).unwrap(),
+            library::part("R_0805", "R2", [16., 6.], 0.).unwrap(),
+        ]);
+        pcb.footprints[0].lcsc = "C123".into();
+        let mut pcb = cad_pcb::kicad::read(&cad_pcb::kicad::write(&pcb)).unwrap().pcb;
+
+        let out = files(&pcb).unwrap();
+        assert!(out.bom.contains("\"R1\",\"R_0805_2012Metric\",\"C123\""));
+        assert!(out.bom.contains("\"R2\",\"R_0805_2012Metric\",\"\""));
+        pcb.footprints[0].lcsc = "123".into();
+        assert_eq!(files(&pcb).unwrap_err(), "LCSC part numbers should be C followed by digits.");
+    }
+
+    #[test]
     fn fabrication_geometry_round_trips_with_correct_apertures_flashes_and_holes() {
         let mut pcb = Pcb::rectangle(40., 30.);
         pcb.footprints.extend([
@@ -475,7 +491,7 @@ mod tests {
             drill: 0.3,
             net: NetId(0),
         });
-        let out = files(&pcb, &BTreeMap::from([("R1".into(), "C123".into())])).unwrap();
+        let out = files(&pcb).unwrap();
         let layers = &out.fabrication;
         let top = parse_gerber(&layers["board.GTL"]);
         let bottom = parse_gerber(&layers["board.GBL"]);
@@ -512,7 +528,6 @@ mod tests {
             parse_drill(&layers["board-NPTH.drl"]),
             (1, vec![([32., 22.], 3.2)])
         );
-        assert!(out.bom.contains("\"R1\",\"R_0805_2012Metric\",\"C123\""));
         assert!(out
             .placement
             .contains("\"R1\",8.000000mm,6.000000mm,Top,90.000"));

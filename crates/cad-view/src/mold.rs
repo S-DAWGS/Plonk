@@ -5,7 +5,7 @@
 //! Everything is built from the part's real shape with boolean cuts, so holes,
 //! fillets and drafts on the part come out in the mold too.
 use cad_model::{Body, BodyId, BooleanOp, Curve, Document, Feature, ItemInfo, Profile, Tessellator};
-use cad_occt::OcctKernel;
+use cad_plop::{Plop, Shown};
 
 type Point = [f64; 3];
 
@@ -50,8 +50,8 @@ pub struct Mold {
 }
 
 /// The part's real extent, from its mesh.
-pub fn bounds(kernel: &OcctKernel, part: &Body) -> Result<(Point, Point), String> {
-    let mesh = kernel.shared_mesh(part);
+pub fn bounds(kernel: &dyn Plop, part: &Body) -> Result<(Point, Point), String> {
+    let mesh = Shown(kernel).shared_mesh(part);
     if mesh.vertices.is_empty() {
         return Err("The part has no shape to mold.".into());
     }
@@ -103,8 +103,9 @@ fn block(low: Point, high: Point) -> Result<Body, String> {
 }
 
 /// Build the mold pieces around `part`.
-pub fn make(kernel: &OcctKernel, part: &Body, s: Settings) -> Result<Mold, String> {
+pub fn make(kernel: &dyn Plop, part: &Body, s: Settings) -> Result<Mold, String> {
     let (low, high) = bounds(kernel, part)?;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must be refused too
     if !(s.margin >= 1.) {
         return Err("Give the mold at least 1 mm of material around the part.".into());
     }
@@ -167,11 +168,10 @@ pub fn make(kernel: &OcctKernel, part: &Body, s: Settings) -> Result<Mold, Strin
 }
 
 /// Every piece must come out as a valid solid.
-fn check(kernel: &OcctKernel, pieces: Vec<(String, Body)>) -> Result<Mold, String> {
+fn check(kernel: &dyn Plop, pieces: Vec<(String, Body)>) -> Result<Mold, String> {
     for (name, body) in &pieces {
-        let evaluated = kernel.evaluate(body);
-        match evaluated.as_ref().as_ref() {
-            Ok(solid) if solid.facts.valid && solid.facts.volume > 0. => {}
+        match kernel.facts(body) {
+            Ok(facts) if facts.valid && facts.volume > 0. => {}
             Ok(_) => return Err(format!("The {} came out invalid. Try a bigger margin.", name.to_lowercase())),
             Err(error) => return Err(format!("Couldn't build the {}: {error}", name.to_lowercase())),
         }
@@ -213,7 +213,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &OcctKernel, part: BodyId) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, kernel: &dyn Plop, part: BodyId) {
         egui::CollapsingHeader::new("Make a mold")
             .id_source("mold-panel")
             .open(std::mem::take(&mut self.unfold).then_some(true))
@@ -279,13 +279,13 @@ impl Panel {
 mod tests {
     use super::*;
 
-    fn volume(kernel: &OcctKernel, body: &Body) -> f64 {
-        kernel.evaluate(body).as_ref().as_ref().unwrap().facts.volume
+    fn volume(kernel: &dyn Plop, body: &Body) -> f64 {
+        kernel.facts(body).unwrap().volume
     }
 
     #[test]
     fn a_two_piece_mold_holds_the_part_shape() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let settings = Settings {
             margin: 5.,
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn pour_vents_and_pins_change_the_halves_as_expected() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let plain = Settings { margin: 6., pour: 0., vent: 0., keys: false, spread: false, ..Settings::default() };
         let full = Settings { margin: 6., keys: true, spread: true, ..Settings::default() };
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn an_open_top_mold_and_bad_settings() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let part = Body::new([0.; 3], [20., 10., 6.]).unwrap();
         let open = make(&kernel, &part, Settings { two_piece: false, margin: 4., ..Settings::default() }).unwrap();
         assert_eq!(open.pieces.len(), 1);
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn adding_a_mold_is_one_undo_step_on_its_own_layer() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut doc = Document::default();
         doc.add(Body::new([0.; 3], [12.; 3]).unwrap());
         let part = doc.id_at(0).unwrap();

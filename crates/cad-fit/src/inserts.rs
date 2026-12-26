@@ -130,10 +130,10 @@ pub struct Check {
 }
 
 /// Nearest hit of a ray on the mesh, or infinity.
-fn cast(mesh: &Mesh, from: DVec3, dir: DVec3) -> f64 {
+fn cast(vertices: &[Point], triangles: &[[usize; 3]], from: DVec3, dir: DVec3) -> f64 {
     let mut best = f64::INFINITY;
-    for tri in &mesh.triangles {
-        let [a, b, c] = tri.map(|i| DVec3::from_array(mesh.vertices[i]));
+    for tri in triangles {
+        let [a, b, c] = tri.map(|i| DVec3::from_array(vertices[i]));
         let (e1, e2) = (b - a, c - a);
         let p = dir.cross(e2);
         let det = e1.dot(p);
@@ -161,6 +161,11 @@ fn cast(mesh: &Mesh, from: DVec3, dir: DVec3) -> f64 {
 /// Measure the plastic around a hole `hole` wide and `depth` deep at `centre`,
 /// going `into` the body whose surface is `mesh` (the body before the cut).
 pub fn check(mesh: &Mesh, centre: Point, into: Point, hole: f64, depth: f64) -> Check {
+    check_surface(&mesh.vertices, &mesh.triangles, centre, into, hole, depth)
+}
+
+/// Measure an already checked indexed surface without copying the raw mesh.
+pub fn check_surface(vertices: &[Point], triangles: &[[usize; 3]], centre: Point, into: Point, hole: f64, depth: f64) -> Check {
     let c = DVec3::from_array(centre);
     let d = unit(DVec3::from_array(into));
     let e = across(d);
@@ -171,10 +176,10 @@ pub fn check(mesh: &Mesh, centre: Point, into: Point, hole: f64, depth: f64) -> 
         for k in 0..32 {
             let angle = k as f64 / 32. * std::f64::consts::TAU;
             let dir = e * angle.cos() + f * angle.sin();
-            wall = wall.min(cast(mesh, from, dir) - hole / 2.);
+            wall = wall.min(cast(vertices, triangles, from, dir) - hole / 2.);
         }
     }
-    let room = cast(mesh, c + d * 0.01, d) + 0.01;
+    let room = cast(vertices, triangles, c + d * 0.01, d) + 0.01;
     Check { wall, room }
 }
 

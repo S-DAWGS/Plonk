@@ -1,5 +1,4 @@
 use cad_model::Document;
-use cad_occt::OcctKernel;
 use std::{
     fs,
     io::{self, Write},
@@ -9,16 +8,16 @@ use std::{
 /// Allocate a fresh snapshot name. Concurrent saves cannot replace an earlier file.
 /// An OBJ snapshot fails, writing nothing, if Open CASCADE cannot build a body:
 /// its mesh would be the viewport's stand-in box, not the part.
-pub fn save(doc: &Document, kernel: &OcctKernel, obj: bool, dir: &Path) -> io::Result<PathBuf> {
+pub fn save(doc: &Document, kernel: &dyn cad_plop::Plop, obj: bool, dir: &Path) -> io::Result<PathBuf> {
     let mut bytes = Vec::new();
     let ext = if obj {
         for (id, body) in doc.ids().zip(doc.bodies()) {
-            if let Err(error) = kernel.evaluate(body).as_ref() {
+            if let Err(error) = kernel.check(body) {
                 let name = doc.body_info(id).name;
                 return Err(io::Error::other(format!("{name}: {error}")));
             }
         }
-        cad_io::write_obj(doc, kernel, &mut bytes)?;
+        cad_io::write_obj(doc, &cad_plop::Shown(kernel), &mut bytes)?;
         "obj"
     } else {
         cad_io::encode(doc, &mut bytes)?;
@@ -66,7 +65,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("workbench-1.cadscene"), "existing").unwrap();
         let doc = cad_io::decode(cad_io::DEMO).unwrap();
-        let path = save(&doc, &OcctKernel::default(), false, &dir).unwrap();
+        let path = save(&doc, &crate::test_engine::kernel(), false, &dir).unwrap();
         assert_eq!(
             cad_io::decode(&fs::read_to_string(path).unwrap())
                 .unwrap()
@@ -78,7 +77,7 @@ mod tests {
             "existing"
         );
         assert!(
-            fs::read_to_string(save(&doc, &OcctKernel::default(), true, &dir).unwrap())
+            fs::read_to_string(save(&doc, &crate::test_engine::kernel(), true, &dir).unwrap())
                 .unwrap()
                 .contains("o Body_2")
         );
@@ -116,7 +115,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let result = save(&doc, &OcctKernel::default(), true, &dir);
+        let result = save(&doc, &crate::test_engine::kernel(), true, &dir);
         let written = fs::read_dir(&dir).unwrap().count();
         fs::remove_dir_all(&dir).unwrap();
         let error = result

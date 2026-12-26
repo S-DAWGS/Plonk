@@ -5,6 +5,36 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_FILES: usize = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjUnits {
+    #[default]
+    Millimetres,
+    Inches,
+}
+
+impl ObjUnits {
+    pub fn to_mm(self) -> f64 {
+        match self {
+            Self::Millimetres => 1.,
+            Self::Inches => 25.4,
+        }
+    }
+}
+
+pub fn load_obj(path: &Path, units: ObjUnits) -> Result<Body, String> {
+    let mesh = crate::scan::mesh::Mesh::read(
+        std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?),
+        "obj",
+    )?;
+    let scale = units.to_mm();
+    let triangles = mesh.triangles.into_iter().map(|[a, b, c]| {
+        [mesh.points[a], mesh.points[b], mesh.points[c]].map(|p| {
+            std::array::from_fn(|i| (p[i] * scale) as f32)
+        })
+    });
+    Body::imported_mesh(triangles).map_err(str::to_owned)
+}
+
 pub fn is_stl(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
@@ -30,6 +60,15 @@ fn triangle_count(body: &Body) -> usize {
         Body::ImportedMesh { facets, .. } => facets.triangles().len(),
         _ => 0,
     }
+}
+
+fn bounds_label(lo: [f64; 3], hi: [f64; 3]) -> String {
+    let size = std::array::from_fn::<_, 3, _>(|i| (hi[i] - lo[i]).max(0.));
+    let longest = size.into_iter().fold(0., f64::max);
+    format!(
+        "X {:.2} × Y {:.2} × Z {:.2} mm · longest {:.2} mm",
+        size[0], size[1], size[2], longest
+    )
 }
 
 pub fn remaining(doc: &Document) -> usize {
@@ -133,6 +172,17 @@ pub fn apply(batch: LoadedBatch, doc: &mut Document, camera: &mut Camera) -> (Ve
         doc.set_body_info(id, info);
     }
     let mut status = format!("Imported {imported} (mm)");
+    status.push_str(&format!(" · {}", bounds_label(lo, hi)));
+    let size = std::array::from_fn(|i| hi[i] - lo[i]);
+    match cad_io::orientation_hint(size) {
+        cad_io::OrientationHint::ZNotTallest => status.push_str(
+            ". Orientation hint: Z is not the tallest axis; check whether the part arrived on its side.",
+        ),
+        cad_io::OrientationHint::Ambiguous => status.push_str(
+            ". Orientation is unclear from the bounds; inspect the part before editing.",
+        ),
+        cad_io::OrientationHint::ZTallest => {}
+    }
     if open_meshes > 0 {
         status.push_str(". Some mesh surfaces need repair before printing.");
     }
@@ -173,11 +223,33 @@ pub fn drop_hint(ctx: &egui::Context, canvas: egui::Rect, supported: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obj_unit_conversion_and_default_are_explicit() {
+        assert_eq!(ObjUnits::default(), ObjUnits::Millimetres);
+        assert_eq!(ObjUnits::Millimetres.to_mm(), 1.);
+        assert_eq!(ObjUnits::Inches.to_mm(), 25.4);
+        let path = std::env::temp_dir().join(format!("plonk-unit-{}.obj", std::process::id()));
+        std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mm = load_obj(&path, ObjUnits::default()).unwrap();
+        let inches = load_obj(&path, ObjUnits::Inches).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for (actual, expected) in inches.bounds().1.into_iter().zip([25.4, 25.4, 0.]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        assert_eq!(mm.bounds().1, [1., 1., 0.]);
+    }
+    #[test]
+    fn bounds_label_reports_each_axis_and_longest_dimension() {
+        assert_eq!(bounds_label([-2., 1., 0.], [4., 5., 2.]), "X 6.00 × Y 4.00 × Z 2.00 mm · longest 6.00 mm");
+        assert_eq!(bounds_label([0.; 3], [0.; 3]), "X 0.00 × Y 0.00 × Z 0.00 mm · longest 0.00 mm");
+    }
+
     #[test]
     fn imports_into_current_scene_with_one_undo_and_round_trips_for_print() {
         let path = std::env::temp_dir().join(format!("plonk-drop-{}.STL", std::process::id()));
         let mut doc = Document::from_bodies(vec![Body::new([0.; 3], [10., 12., 15.]).unwrap()]);
-        let kernel = cad_occt::OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let (bytes, _) = cad_io::prepare_stl(&doc, &kernel).unwrap();
         std::fs::write(&path, bytes).unwrap();
         let batch = load(

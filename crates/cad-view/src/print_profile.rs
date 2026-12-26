@@ -1,5 +1,5 @@
 //! Print profiles for direct slicing. The printer is fixed: Plonk has verified
-//! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13.0. A profile picks a
+//! the Creality Ender-3 (0.4 mm nozzle) with CuraEngine 5.13 and 5.14. A profile picks a
 //! material and a quality. Each material also says how much gap a fit needs,
 //! and Fit Check judges its verdicts by that.
 //!
@@ -73,6 +73,15 @@ pub const QUALITIES: [Quality; 3] = [
     },
 ];
 
+/// Reminder for a warm room; this is guidance only and never changes the Cura target.
+pub fn ambient_bed_note(ambient_c: f32) -> Option<&'static str> {
+    if ambient_c.is_finite() && ambient_c >= 30.0 {
+        Some("Warm room: watch first-layer adhesion; adjust the bed in Cura only if needed.")
+    } else {
+        None
+    }
+}
+
 /// The first layer stays 0.2 mm whatever the quality, so it sticks to the bed.
 const FIRST_LAYER_MM: f64 = 0.2;
 
@@ -81,6 +90,42 @@ pub enum Supports {
     Off,
     Smart,
     Everywhere,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialNoteMaterial {
+    Pla,
+    Petg,
+    Abs,
+}
+
+impl MaterialNoteMaterial {
+    const ALL: [Self; 3] = [Self::Pla, Self::Petg, Self::Abs];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pla => "PLA",
+            Self::Petg => "PETG",
+            Self::Abs => "ABS",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|material| material.label() == label)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialNote {
+    pub material: MaterialNoteMaterial,
+    pub nozzle_c: u32,
+    pub bed_c: u32,
+}
+
+impl Default for MaterialNote {
+    fn default() -> Self {
+        Self { material: MaterialNoteMaterial::Pla, nozzle_c: 205, bed_c: 60 }
+    }
 }
 
 impl Supports {
@@ -99,6 +144,7 @@ pub struct PrintProfile {
     pub material: usize,
     pub quality: usize,
     pub supports: Supports,
+    pub material_note: Option<MaterialNote>,
     pub(super) gap_z: f64,
     pub(super) gap_xy: f64,
 }
@@ -110,6 +156,7 @@ impl Default for PrintProfile {
             material: 0,
             quality: 1,
             supports: Supports::Off,
+            material_note: None,
             gap_z: 0.2,
             gap_xy: 0.7,
         }
@@ -161,7 +208,7 @@ impl PrintProfile {
                     if smart { "buildplate" } else { "everywhere" }
                 ),
                 "support_angle=50".into(),
-                // The standalone 5.13 engine needs these Cura defaults resolved.
+                // The standalone engine needs these Cura defaults resolved.
                 "min_wall_line_width=0.34".into(),
                 "support_z_seam_away_from_model=true".into(),
                 format!("support_z_distance={}", self.gap_z),
@@ -190,19 +237,27 @@ impl PrintProfile {
 
     /// As text for the settings file: `material=PETG` and `quality=Fine` lines.
     pub fn to_text(self) -> String {
-        format!(
+        let mut text = format!(
             "material={}\nquality={}\nsupports={}\ngap_z={}\ngap_xy={}\n",
             self.material().name,
             self.quality().name,
             self.supports.label(),
             self.gap_z,
             self.gap_xy
-        )
+        );
+        if let Some(note) = self.material_note {
+            text.push_str(&format!(
+                "note_material={}\nnote_nozzle_c={}\nnote_bed_c={}\n",
+                note.material.label(), note.nozzle_c, note.bed_c
+            ));
+        }
+        text
     }
 
     /// Read the settings file; anything missing or unknown keeps its default.
     pub fn from_text(text: &str) -> Self {
         let mut profile = Self::default();
+        let (mut note_material, mut note_nozzle_c, mut note_bed_c) = (None, None, None);
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("material", name)) => {
@@ -235,8 +290,14 @@ impl PrintProfile {
                         }
                     }
                 }
+                Some(("note_material", value)) => note_material = MaterialNoteMaterial::parse(value.trim()),
+                Some(("note_nozzle_c", value)) => note_nozzle_c = value.trim().parse::<u32>().ok().filter(|v| (100..=350).contains(v)),
+                Some(("note_bed_c", value)) => note_bed_c = value.trim().parse::<u32>().ok().filter(|v| *v <= 150),
                 _ => {}
             }
+        }
+        if let (Some(material), Some(nozzle_c), Some(bed_c)) = (note_material, note_nozzle_c, note_bed_c) {
+            profile.material_note = Some(MaterialNote { material, nozzle_c, bed_c });
         }
         profile
     }
@@ -273,6 +334,33 @@ impl PrintProfile {
             }
         });
         ui.label(egui::RichText::new(self.material().note).weak());
+        let mut remember_note = self.material_note.is_some();
+        if ui.checkbox(&mut remember_note, "Remember material used").changed() {
+            self.material_note = if remember_note {
+                let preset = self.material();
+                Some(MaterialNote {
+                    material: MaterialNoteMaterial::parse(preset.name)
+                        .unwrap_or(MaterialNoteMaterial::Pla),
+                    nozzle_c: preset.nozzle_c,
+                    bed_c: preset.bed_c,
+                })
+            } else {
+                None
+            };
+        }
+        if let Some(note) = &mut self.material_note {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_label("Used")
+                    .selected_text(note.material.label())
+                    .show_ui(ui, |ui| {
+                        for material in MaterialNoteMaterial::ALL {
+                            ui.selectable_value(&mut note.material, material, material.label());
+                        }
+                    });
+                ui.add(egui::DragValue::new(&mut note.nozzle_c).clamp_range(100..=350).suffix(" °C nozzle"));
+                ui.add(egui::DragValue::new(&mut note.bed_c).clamp_range(0..=150).suffix(" °C bed"));
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Supports");
             for mode in Supports::ALL {
@@ -317,11 +405,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warm_room_note_starts_at_thirty_degrees_and_does_not_change_bed_setting() {
+        let profile = PrintProfile::default();
+        assert_eq!(ambient_bed_note(29.9), None);
+        assert!(ambient_bed_note(30.0).is_some());
+        assert!(ambient_bed_note(35.0).is_some());
+        assert_eq!(ambient_bed_note(f32::NAN), None);
+        assert_eq!(ambient_bed_note(f32::INFINITY), None);
+        assert!(profile.settings().0.contains(&"material_bed_temperature=60".into()));
+        let petg = PrintProfile { material: 1, ..profile };
+        assert!(petg.settings().0.contains(&"material_bed_temperature=80".into()));
+    }
+
+    #[test]
     fn the_choice_is_remembered_as_text() {
         let petg_draft = PrintProfile {
             material: 1,
             quality: 2,
             supports: Supports::Smart,
+            material_note: Some(MaterialNote {
+                material: MaterialNoteMaterial::Abs,
+                nozzle_c: 245,
+                bed_c: 100,
+            }),
             gap_z: 0.32,
             gap_xy: 0.55,
         };
@@ -332,6 +438,27 @@ mod tests {
             PrintProfile::from_text("material=Nylon\n"),
             PrintProfile::default()
         );
+    }
+
+    #[test]
+    fn material_note_defaults_and_old_profiles_are_optional() {
+        assert_eq!(PrintProfile::default().material_note, None);
+        let old = PrintProfile::from_text("material=PETG\nquality=Fine\nsupports=Off\n");
+        assert_eq!(old.material, 1);
+        assert_eq!(old.material_note, None);
+        assert!(!old.to_text().contains("note_material="));
+    }
+
+    #[test]
+    fn incomplete_or_out_of_range_material_notes_are_ignored() {
+        for text in [
+            "note_material=ABS\nnote_nozzle_c=240\n",
+            "note_material=PLA\nnote_nozzle_c=99\nnote_bed_c=60\n",
+            "note_material=PETG\nnote_nozzle_c=240\nnote_bed_c=151\n",
+            "note_material=NYLON\nnote_nozzle_c=240\nnote_bed_c=80\n",
+        ] {
+            assert_eq!(PrintProfile::from_text(text).material_note, None, "{text}");
+        }
     }
 
     #[test]

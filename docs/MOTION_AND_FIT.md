@@ -20,6 +20,7 @@ compares a designed gap with what your printer makes.
   - The lid's rib catches the screw boss at 11.66° while closing.
   - The switch knob slides with 0.25 mm all round.
   - Regenerate with `cargo test -p cad-view write_switch_enclosure_example -- --ignored`.
+- **Snap-fit clip** (Enclosure Tools): pick a flat wall face and add a cantilever hook (defaults L 8, t 1.2, w 5, hook 0.8 mm) as one undo step; it shows the bending strain ε = 1.5·t·h / L² and warns in amber above 4% (PLA).
 
 ## The Rust API (`crates/cad-fit`)
 

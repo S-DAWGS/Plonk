@@ -4,17 +4,22 @@ mod bore;
 mod motion;
 mod offset;
 mod mesh_body;
-pub use mesh_body::{Facets, StlTriangle, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
+pub mod mesh_shell;
+pub use mesh_body::{longest_axis, measured_scale_factor, mesh_size, triangle_area, Facets, StlTriangle, MAX_MEASURED_MM, MAX_MESH_TRIANGLES, MAX_SCENE_MESH_TRIANGLES};
 mod profile_solid;
 mod sketch;
+mod sketch_area;
 mod thread;
 mod workplane;
 pub use animation::{Animation, AnimationKey, AnimationPose, MAX_TIME_MS};
 pub use bore::{Cylinder, ThroughHole};
 pub use motion::Motion;
 pub use profile_solid::{sweep_start, ProfileSolid};
-pub use sketch::{closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
+pub use sketch_area::{curve_length, measure_sketch, profile_area, profile_perimeter, readout as sketch_readout, SketchMeasure};
+pub use sketch::{closed_loop_perimeter, closed_loops, curves_normal, perpendicular, spline_through, Curve, Profile};
 pub use thread::Thread;
+pub mod texture;
+pub use texture::Texture;
 pub use workplane::{PlaneAxis, Workplane};
 
 pub type Point = [f64; 3];
@@ -643,7 +648,7 @@ impl Body {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(usize);
 
 impl BodyId {
@@ -662,6 +667,11 @@ enum Edit {
         id: BodyId,
         body: Body,
         next: Option<BodyId>,
+    },
+    Texture {
+        id: BodyId,
+        before: Option<Texture>,
+        after: Option<Texture>,
     },
     /// Sketch curves appended together, e.g. one polyline, forming one sketch.
     Sketch(SketchId, Vec<Curve>),
@@ -687,6 +697,7 @@ enum Edit {
         before: Vec<String>,
         after: Vec<String>,
     },
+    Animation { before: Animation, after: Animation },
     /// The circuit board's file changed (see `Document::replace_board`).
     Pcb {
         before: Vec<String>,
@@ -735,8 +746,28 @@ pub const PARTS_LAYER: usize = 0;
 /// Layer every new sketch goes on.
 pub const SKETCH_LAYER: usize = 1;
 
+/// Hands out a number nobody has had before, so a document's `bodies_revision`
+/// never repeats, even across documents or after undo.
+fn fresh_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The revision number, kept out of `Debug` so a scene's Debug text depends on
+/// its contents only.
+#[derive(Clone, Copy)]
+struct Revision(u64);
+
+impl std::fmt::Debug for Revision {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
+    /// Changes whenever `bodies` does (see `bodies_revision`). Debug output skips it.
+    revision: Revision,
     workplanes: Vec<Workplane>,
     active_workplane: Option<usize>,
     bodies: Vec<Body>,
@@ -758,10 +789,18 @@ pub struct Document {
     /// The circuit board, as the lines of a KiCad `.kicad_pcb` file (see
     /// `cad_pcb::kicad`). Saved with the scene; empty without a board.
     pcb: Vec<String>,
+    /// The schematic, as the lines of a `.cassch` file (see `cad_sch`). Saved
+    /// with the scene; empty without one. The schematic keeps its own undo.
+    schematic: Vec<String>,
     /// Named sizes, what they drive, and sketch constraints, as the app writes
     /// them (bodies as `#n`). Saved with the scene; part of undo.
     params: Vec<String>,
     animation: Animation,
+    /// Print textures by body. Part of undo, saved with the scene.
+    textures: std::collections::BTreeMap<BodyId, Texture>,
+    /// In a set made for printing: how its bodies were turned from the model,
+    /// so textures are laid out as they were on screen. Not saved.
+    print_frame: Option<Motion>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     /// What each undo and redo step was, for the History panel (same order
@@ -773,6 +812,7 @@ pub struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
+            revision: Revision(fresh_revision()),
             workplanes: Vec::new(),
             active_workplane: None,
             bodies: Vec::new(),
@@ -786,8 +826,11 @@ impl Default for Document {
             sketch_info: Default::default(),
             study: Vec::new(),
             pcb: Vec::new(),
+            schematic: Vec::new(),
             params: Vec::new(),
             animation: Animation::default(),
+            textures: Default::default(),
+            print_frame: None,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_names: Vec::new(),
@@ -830,6 +873,77 @@ impl Document {
             0 => {}
             1 => self.commit(edits.pop().unwrap()),
             _ => self.commit(Edit::Group(edits)),
+        }
+        Ok(())
+    }
+
+    /// Replace a template's bodies and animation tracks together as one undo step.
+    /// Existing IDs are retained where possible. Other bodies are left alone.
+    pub fn change_template_assembly(
+        &mut self,
+        lines: Vec<String>,
+        existing: &[BodyId],
+        parts: Vec<(String, Body, Vec<AnimationKey>)>,
+    ) -> Result<(), &'static str> {
+        let mut unique = std::collections::HashSet::new();
+        for &id in existing {
+            if self.index_of(id).is_none() || !unique.insert(id) {
+                return Err("A template body is missing or duplicated");
+            }
+        }
+        let mut edits = Vec::new();
+        if lines != self.params {
+            edits.push(Edit::Params { before: self.params.clone(), after: lines });
+        }
+        let mut animation = self.animation.clone();
+        for &id in existing {
+            for key in self.animation.keys(id) {
+                animation.remove(id, key.time_ms);
+            }
+        }
+        let mut names = Vec::new();
+        for (i, (name, body, keys)) in parts.into_iter().enumerate() {
+            let id = if let Some(&id) = existing.get(i) {
+                let index = self.index_of(id).unwrap();
+                if self.bodies[index] != body {
+                    edits.push(Edit::Resize(id, self.bodies[index].clone(), body));
+                }
+                id
+            } else {
+                let id = BodyId(self.next_id);
+                self.next_id += 1;
+                edits.push(Edit::Add(id, body));
+                id
+            };
+            for key in keys {
+                animation.set(id, key)?;
+            }
+            names.push((id, name));
+        }
+        // Replacements follow canonical template slots, but removals must be
+        // committed in document order. Undo restores the reverse order, so
+        // each saved successor is already live even when slots were reordered.
+        let mut removals: Vec<_> = existing.iter().skip(names.len()).map(|&id| {
+            (self.index_of(id).expect("validated template ID"), id)
+        }).collect();
+        removals.sort_by_key(|&(index, _)| index);
+        for (index, id) in removals {
+            edits.push(Edit::Delete {
+                id,
+                body: self.bodies[index].clone(),
+                next: self.id_at(index + 1),
+            });
+        }
+        if animation != self.animation {
+            edits.push(Edit::Animation { before: self.animation.clone(), after: animation });
+        }
+        if !edits.is_empty() {
+            self.commit(Edit::Group(edits));
+            for (id, name) in names {
+                let mut info = self.body_info(id);
+                info.name = name;
+                self.set_body_info(id, info);
+            }
         }
         Ok(())
     }
@@ -880,6 +994,84 @@ impl Document {
         }
     }
 
+    /// The print texture of a body, if it has one.
+    pub fn texture(&self, id: BodyId) -> Option<&Texture> {
+        self.textures.get(&id)
+    }
+
+    /// Give a newly added copy the texture of its source. Not a step of its
+    /// own: undoing the copy takes the body away, texture and all.
+    pub fn copy_texture(&mut self, from: BodyId, to: BodyId) {
+        if let Some(texture) = self.textures.get(&from).cloned() {
+            self.set_texture(to, Some(texture));
+        }
+    }
+
+    /// Whether any body has a print texture.
+    pub fn has_textures(&self) -> bool {
+        self.ids.iter().any(|id| self.textures.contains_key(id))
+    }
+
+    /// Set it without an undo step (loading a scene, building an export set).
+    pub fn set_texture(&mut self, id: BodyId, texture: Option<Texture>) {
+        match texture {
+            Some(texture) => self.textures.insert(id, texture),
+            None => self.textures.remove(&id),
+        };
+        self.revision = Revision(fresh_revision());
+    }
+
+    /// Change it as one undo step. Nothing happens if it's the same.
+    pub fn change_texture(&mut self, id: BodyId, texture: Option<Texture>) {
+        if self.index_of(id).is_some() && self.textures.get(&id) != texture.as_ref() {
+            let before = self.textures.get(&id).cloned();
+            self.commit(Edit::Texture {
+                id,
+                before,
+                after: texture,
+            });
+        }
+    }
+
+    /// Say that the bodies of this set were turned from where they were textured.
+    pub fn set_print_frame(&mut self, turned: Option<Motion>) {
+        self.print_frame = turned;
+    }
+
+    /// A body on its own, keeping its name, texture and print frame.
+    pub fn single(&self, id: BodyId) -> Option<Self> {
+        let mut set = Self::from_bodies(vec![self.bodies[self.index_of(id)?].clone()]);
+        let only = BodyId(0);
+        set.body_info.insert(only, self.body_info(id));
+        set.set_texture(only, self.textures.get(&id).cloned());
+        set.print_frame = self.print_frame;
+        Some(set)
+    }
+
+    /// A body's mesh as it is shown and printed: `mesh` with the body's texture.
+    pub fn print_mesh(&self, id: BodyId, mesh: Mesh) -> Result<Mesh, String> {
+        match self.textures.get(&id) {
+            Some(texture) => {
+                let mut mesh = mesh;
+                if let Some(turned) = &self.print_frame {
+                    mesh.vertices.iter_mut().for_each(|p| *p = turned.unmoved(*p));
+                }
+                let up = self.print_frame.as_ref().map_or([0., 0., 1.], |turned| {
+                    let (tip, foot) = (turned.unmoved([0., 0., 1.]), turned.unmoved([0.; 3]));
+                    std::array::from_fn(|i| tip[i] - foot[i])
+                });
+                let mut out = texture::apply_up(&mesh, texture, up)
+                    .map_err(|e| format!("{}: {e}", self.body_info(id).name))?
+                    .mesh;
+                if let Some(turned) = &self.print_frame {
+                    out.vertices.iter_mut().for_each(|p| *p = turned.point(*p));
+                }
+                Ok(out)
+            }
+            None => Ok(mesh),
+        }
+    }
+
     /// The circuit board's KiCad file, line by line (empty without a board).
     pub fn pcb(&self) -> &[String] {
         &self.pcb
@@ -888,6 +1080,16 @@ impl Document {
     /// Attach a circuit board's KiCad file, or remove it with an empty list.
     pub fn set_pcb(&mut self, lines: Vec<String>) {
         self.pcb = lines;
+    }
+
+    /// The schematic's `.cassch` file, line by line (empty without one).
+    pub fn schematic(&self) -> &[String] {
+        &self.schematic
+    }
+
+    /// Attach a schematic's `.cassch` file, or remove it with an empty list.
+    pub fn set_schematic(&mut self, lines: Vec<String>) {
+        self.schematic = lines;
     }
 
     /// The live body with this [`BodyId::number`].
@@ -1063,6 +1265,14 @@ impl Document {
         &self.bodies
     }
 
+    /// A number that is new every time the bodies change (added, removed, edited,
+    /// undone or redone). Equal numbers mean the bodies are untouched, so
+    /// anything worked out from them can be reused. Not saved; not comparable
+    /// between runs.
+    pub fn bodies_revision(&self) -> u64 {
+        self.revision.0
+    }
+
     /// Check the saved-scene limit, counting all meshes including hidden bodies
     /// and each placed copy even when they share the same source facets.
     pub fn check_mesh_budget(&self, extra_triangles: usize) -> Result<(), &'static str> {
@@ -1115,6 +1325,19 @@ impl Document {
         let after = before.resized(size)?;
         if *before != after {
             self.commit(Edit::Resize(id, before.clone(), after));
+        }
+        Ok(())
+    }
+
+    /// Scale an STL mesh uniformly so `axis` (0 X, 1 Y, 2 Z) measures `target_mm`.
+    /// One undo step. A rejected value leaves the body untouched.
+    pub fn scale_to_measured(&mut self, id: BodyId, axis: usize, target_mm: f64) -> Result<(), &'static str> {
+        let index = self.index_of(id).ok_or("body no longer exists")?;
+        let after = self.bodies[index].scaled_to_measured(axis, target_mm)?;
+        if self.bodies[index] != after {
+            let before = self.bodies[index].clone();
+            self.commit(Edit::Resize(id, before, after));
+            self.name_last_step("Scale to measured size");
         }
         Ok(())
     }
@@ -1194,6 +1417,11 @@ impl Document {
         let mut swaps = swaps;
         // From the back, so earlier indices stay valid.
         swaps.sort_by(|a, b| b.0.cmp(&a.0));
+        // Two swaps of one curve would each remember the same original and
+        // leave the sketch out of step after undo.
+        if swaps.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("A sketch curve can only be replaced once per step");
+        }
         let mut edits = Vec::new();
         for (index, after) in swaps {
             if index >= self.curves.len() {
@@ -1224,7 +1452,26 @@ impl Document {
             Edit::Add(new, second),
         ];
         self.commit(Edit::Group(edits));
+        self.copy_texture(id, new);
         Ok(new)
+    }
+
+    /// Replace a CAD solid with two halves and a separate pin as one edit.
+    /// The original ID stays with the first half; the other two receive new IDs.
+    pub fn split_with_pin(&mut self, id: BodyId, first: Body, second: Body, pin: Body) -> Result<(BodyId, BodyId), &'static str> {
+        let index = self.index_of(id).ok_or("body no longer exists")?;
+        if self.bodies[index].is_mesh() || [&first, &second, &pin].into_iter().any(Body::is_mesh) {
+            return Err("Split with a separate pin needs CAD solids.");
+        }
+        let other = BodyId(self.next_id);
+        let pin_id = BodyId(self.next_id + 1);
+        self.next_id += 2;
+        self.commit(Edit::Group(vec![
+            Edit::Resize(id, self.bodies[index].clone(), first),
+            Edit::Add(other, second),
+            Edit::Add(pin_id, pin),
+        ]));
+        Ok((other, pin_id))
     }
 
     /// Delete sketch curves by index as one undoable step.
@@ -1353,11 +1600,13 @@ impl Document {
         let index = self.index_of(id).expect("history refers to a live body");
         self.ids.remove(index);
         self.bodies.remove(index);
+        self.revision = Revision(fresh_revision());
     }
 
     fn replace(&mut self, id: BodyId, body: &Body) {
         let index = self.index_of(id).expect("history refers to a live body");
         self.bodies[index] = body.clone();
+        self.revision = Revision(fresh_revision());
     }
 
     pub fn ids(&self) -> impl Iterator<Item = BodyId> + '_ {
@@ -1393,7 +1642,12 @@ impl Document {
             Edit::RemoveCurves(removed) if removed.len() == 1 => "Delete sketch curve".into(),
             Edit::RemoveCurves(removed) => format!("Delete {} sketch curves", removed.len()),
             Edit::ReplaceCurve { .. } => "Edit sketch".into(),
+            Edit::Animation { .. } => "Animation".into(),
             Edit::Study { .. } => "Motion and fit setup".into(),
+            Edit::Texture { id, after, .. } => match after {
+                Some(_) => format!("Texture {}", name(*id)),
+                None => format!("Remove texture from {}", name(*id)),
+            },
             Edit::Params { .. } => "Parameters".into(),
             Edit::Pcb { .. } => "Circuit board".into(),
             Edit::Layer { bodies, sketches } => {
@@ -1443,6 +1697,7 @@ impl Document {
             Edit::Add(id, body) => {
                 self.ids.push(*id);
                 self.bodies.push(body.clone());
+                self.revision = Revision(fresh_revision());
             }
             Edit::Resize(id, _, after) => self.replace(*id, after),
             Edit::Delete { id, .. } => self.remove(*id),
@@ -1461,7 +1716,9 @@ impl Document {
                     self.curve_sketch.remove(index);
                 }
             }
+            Edit::Animation { after, .. } => self.animation = after.clone(),
             Edit::Study { after, .. } => self.study = after.clone(),
+            Edit::Texture { id, after, .. } => self.set_texture(*id, after.clone()),
             Edit::Params { after, .. } => self.params = after.clone(),
             Edit::Pcb { after, .. } => self.pcb = after.clone(),
             Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(_, to)| to),
@@ -1509,9 +1766,12 @@ impl Document {
                 });
                 self.ids.insert(index, *id);
                 self.bodies.insert(index, body.clone());
+                self.revision = Revision(fresh_revision());
             }
             Edit::Resize(id, before, _) => self.replace(*id, before),
+            Edit::Animation { before, .. } => self.animation = before.clone(),
             Edit::Study { before, .. } => self.study = before.clone(),
+            Edit::Texture { id, before, .. } => self.set_texture(*id, before.clone()),
             Edit::Params { before, .. } => self.params = before.clone(),
             Edit::Pcb { before, .. } => self.pcb = before.clone(),
             Edit::Layer { bodies, sketches } => self.put_on_layers(bodies, sketches, |(from, _)| from),
@@ -1660,6 +1920,73 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn bodies_revision_changes_with_every_change_to_the_bodies() {
+        let body = Body::new([0.; 3], [2.; 3]).unwrap();
+        let mut doc = Document::from_bodies(vec![body.clone()]);
+        let other = Document::from_bodies(vec![body.clone()]);
+        assert_ne!(doc.bodies_revision(), other.bodies_revision());
+        let mut seen = vec![doc.bodies_revision()];
+        let step = |doc: &Document, seen: &mut Vec<u64>| {
+            let now = doc.bodies_revision();
+            assert!(!seen.contains(&now), "revision repeated");
+            seen.push(now);
+        };
+        doc.add(body.clone());
+        step(&doc, &mut seen);
+        let id = doc.ids().next().unwrap();
+        assert!(doc.delete(id));
+        step(&doc, &mut seen);
+        assert!(doc.undo());
+        step(&doc, &mut seen);
+        assert!(doc.redo());
+        step(&doc, &mut seen);
+        // Nothing to undo or look at: the number stays put.
+        let before = doc.bodies_revision();
+        let _ = doc.bodies();
+        assert_eq!(doc.bodies_revision(), before);
+    }
+
+    #[test]
+    fn template_removals_undo_in_document_order_even_when_slots_are_reordered() {
+        let bodies: Vec<_> = (0..5).map(|i| Body::new([i as f64 * 10., 0., 0.], [5.; 3]).unwrap()).collect();
+        let mut doc = Document::from_bodies(bodies.clone());
+        let ids: Vec<_> = doc.ids().collect();
+        // Canonical slot order is deliberately different from drawing order.
+        let names = ["GRIDHAUS carcass", "GRIDHAUS drawer 1", "GRIDHAUS drawer 3", "GRIDHAUS drawer 2", "Independent part"];
+        let layer = doc.add_layer("Protected parts");
+        for (i, id) in ids.iter().copied().enumerate() {
+            doc.set_body_info(id, ItemInfo { name: names[i].into(), visible: i != 4, layer: if i == 4 { layer } else { PARTS_LAYER } });
+            doc.animation_mut().set(id, AnimationKey { time_ms: 1000, pose: AnimationPose { offset: [i as f64, 0., 0.], angles: [0.; 3] } }).unwrap();
+        }
+        let reference = format!("motion #{} slide 1 0 0 5", ids[4].number());
+        let before_params = vec!["value drawers 3".into(), reference.clone()];
+        let after_params = vec!["value drawers 1".into(), reference];
+        doc.set_params(before_params.clone());
+        let original_info: Vec<_> = ids.iter().map(|id| doc.body_info(*id)).collect();
+        let original_animation = doc.animation().clone();
+        let canonical = [ids[0], ids[1], ids[3], ids[2]];
+        let parts = (0..2).map(|i| (names[i].into(), bodies[i].clone(), doc.animation().keys(ids[i]).to_vec())).collect();
+        doc.change_template_assembly(after_params.clone(), &canonical, parts).unwrap();
+        let after_ids = [ids[0], ids[1], ids[4]];
+        let after_bodies = doc.bodies().to_vec();
+        let after_animation = doc.animation().clone();
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.body_info(ids[4]), original_info[4]);
+        assert_eq!(doc.history_depth(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), ids);
+        assert_eq!(doc.bodies(), bodies.as_slice());
+        assert_eq!(ids.iter().map(|id| doc.body_info(*id)).collect::<Vec<_>>(), original_info);
+        assert_eq!(doc.animation(), &original_animation);
+        assert_eq!(doc.params(), before_params.as_slice());
+        assert!(doc.redo());
+        assert_eq!(doc.ids().collect::<Vec<_>>(), after_ids);
+        assert_eq!(doc.bodies(), after_bodies.as_slice());
+        assert_eq!(doc.animation(), &after_animation);
+        assert_eq!(doc.params(), after_params.as_slice());
+    }
 
     #[test]
     fn body_lookup_keeps_stable_ids_through_delete_undo_redo_and_add() {
@@ -1852,6 +2179,22 @@ mod tests {
         check(&doc, true, [4.; 3]);
         assert!(doc.redo());
         check(&doc, false, [4.; 3]);
+    }
+
+    #[test]
+    fn replacing_one_curve_twice_is_refused_and_leaves_history_alone() {
+        let line = |x: f64| Curve::Line { a: [0.; 3], b: [x, 0., 0.] };
+        let mut doc = Document::default();
+        doc.sketch(vec![line(1.), line(2.)]).unwrap();
+        let depth = doc.history_depth();
+        assert!(doc
+            .replace_curves(vec![(0, vec![line(3.)]), (0, vec![line(4.), line(5.)])])
+            .is_err());
+        assert_eq!(doc.history_depth(), depth);
+        assert_eq!(doc.curves(), &[line(1.), line(2.)]);
+        doc.replace_curves(vec![(0, vec![line(3.)]), (1, vec![])]).unwrap();
+        assert!(doc.undo());
+        assert_eq!(doc.curves(), &[line(1.), line(2.)]);
     }
 
     #[test]

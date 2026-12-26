@@ -3,6 +3,8 @@
 //! `(at 10 5 90)` is a list of the atoms `at`, `10`, `5` and `90`. Lists nest,
 //! and strings with spaces are quoted: `(property "Value" "10k")`.
 
+use std::{ops::Range, sync::Arc};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sexp {
     /// A bare word or number: `smd`, `1.6`.
@@ -11,6 +13,8 @@ pub enum Sexp {
     /// quotes for names and values, and on none for keywords.
     Str(String),
     List(Vec<Sexp>),
+    /// Source text to write as-is.
+    Raw(Arc<str>),
 }
 
 impl Sexp {
@@ -36,7 +40,7 @@ impl Sexp {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Atom(s) | Self::Str(s) => Some(s),
-            Self::List(_) => None,
+            Self::List(_) | Self::Raw(_) => None,
         }
     }
 
@@ -48,7 +52,7 @@ impl Sexp {
     pub fn head(&self) -> Option<&str> {
         match self {
             Self::List(items) => items.first()?.text(),
-            Self::Atom(_) | Self::Str(_) => None,
+            _ => None,
         }
     }
 
@@ -86,14 +90,24 @@ impl Sexp {
 pub const MAX_DEPTH: usize = 256;
 
 /// Read one S-expression nested at most [`MAX_DEPTH`] deep.
+#[cfg(test)]
 pub fn parse(text: &str) -> Result<Sexp, String> {
     parse_with_depth(text, MAX_DEPTH)
 }
 
 /// Read one S-expression nested at most `max_depth` deep.
+#[cfg(test)]
 pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
+    parse_spanned(text, max_depth, |_, _| {})
+}
+
+pub fn parse_spanned(
+    text: &str,
+    max_depth: usize,
+    mut span: impl FnMut(usize, Range<usize>),
+) -> Result<Sexp, String> {
     let mut chars = text.char_indices().peekable();
-    let mut stack: Vec<Vec<Sexp>> = Vec::new();
+    let mut stack: Vec<(usize, Vec<Sexp>)> = Vec::new();
     let mut done: Option<Sexp> = None;
     while let Some((at, c)) = chars.next() {
         match c {
@@ -103,13 +117,14 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
                         "Brackets nest more than {max_depth} deep at byte {at}"
                     ));
                 }
-                stack.push(Vec::new())
+                stack.push((at, Vec::new()))
             }
             ')' => {
-                let list = stack.pop().ok_or(format!("Unexpected ')' at byte {at}"))?;
+                let (start, list) = stack.pop().ok_or(format!("Unexpected ')' at byte {at}"))?;
+                span(stack.len(), start..at + 1);
                 let item = Sexp::List(list);
                 match stack.last_mut() {
-                    Some(parent) => parent.push(item),
+                    Some((_, parent)) => parent.push(item),
                     None => {
                         done = Some(item);
                         break;
@@ -118,9 +133,9 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
             }
             '"' => {
                 let mut s = String::new();
-                loop {
+                let end = loop {
                     match chars.next() {
-                        Some((_, '"')) => break,
+                        Some((end, '"')) => break end + 1,
                         Some((_, '\\')) => match chars.next() {
                             Some((_, 'n')) => s.push('\n'),
                             Some((_, other)) => s.push(other),
@@ -129,10 +144,12 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
                         Some((_, other)) => s.push(other),
                         None => return Err("Unfinished string".into()),
                     }
-                }
+                };
+                span(stack.len(), at..end);
                 stack
                     .last_mut()
                     .ok_or("Text outside brackets")?
+                    .1
                     .push(Sexp::Str(s));
             }
             c if c.is_whitespace() => {}
@@ -145,9 +162,11 @@ pub fn parse_with_depth(text: &str, max_depth: usize) -> Result<Sexp, String> {
                     s.push(next);
                     chars.next();
                 }
+                span(stack.len(), at..at + s.len());
                 stack
                     .last_mut()
                     .ok_or("Text outside brackets")?
+                    .1
                     .push(Sexp::Atom(s));
             }
         }
@@ -165,6 +184,7 @@ pub fn write(sexp: &Sexp) -> String {
 
 fn write_into(sexp: &Sexp, depth: usize, out: &mut String) {
     match sexp {
+        Sexp::Raw(s) => out.push_str(s),
         Sexp::Atom(s) => out.push_str(&quote(s)),
         Sexp::Str(s) => out.push_str(&quoted(s)),
         Sexp::List(items) => {
@@ -175,7 +195,7 @@ fn write_into(sexp: &Sexp, depth: usize, out: &mut String) {
             );
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    if nested && matches!(item, Sexp::List(_)) {
+                    if nested && matches!(item, Sexp::List(_) | Sexp::Raw(_)) {
                         out.push('\n');
                         out.push_str(&"\t".repeat(depth + 1));
                     } else {
@@ -246,7 +266,10 @@ mod tests {
         assert!((4..MAX_DEPTH).contains(&deepest), "{deepest}");
         assert!(parse_with_depth(&board, deepest).is_ok());
         let error = parse_with_depth(&board, deepest - 1).unwrap_err();
-        assert!(error.contains(&format!("more than {} deep", deepest - 1)), "{error}");
+        assert!(
+            error.contains(&format!("more than {} deep", deepest - 1)),
+            "{error}"
+        );
         assert!(crate::kicad::read(&board).is_ok());
         assert_eq!(depth(&parse_with_depth("(a (b (c)))", 3).unwrap()), 3);
         assert!(parse_with_depth("(a (b (c)))", 2).is_err());

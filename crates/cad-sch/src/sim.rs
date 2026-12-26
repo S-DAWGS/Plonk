@@ -38,13 +38,85 @@ pub struct PartResult {
     pub watts: f64,
 }
 
+/// First-order RC response to a voltage step, settling to within 1%.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RcStepResponse {
+    pub time_constant_seconds: f64,
+    pub settling_seconds: f64,
+}
+
+/// Estimate a first-order RC filter's response to a voltage step.
+/// The 1% settling estimate is `ln(100) × τ` (about 4.605 time constants).
+pub fn rc_step_response(
+    resistance_ohms: f64,
+    capacitance_farads: f64,
+) -> Result<RcStepResponse, &'static str> {
+    if !resistance_ohms.is_finite() || resistance_ohms <= 0. {
+        return Err("Resistance must be a finite value greater than zero.");
+    }
+    if !capacitance_farads.is_finite() || capacitance_farads <= 0. {
+        return Err("Capacitance must be a finite value greater than zero.");
+    }
+    let time_constant_seconds = resistance_ohms * capacitance_farads;
+    let settling_seconds = time_constant_seconds * 100f64.ln();
+    if !time_constant_seconds.is_finite() || !settling_seconds.is_finite() {
+        return Err("These values are too large to calculate.");
+    }
+    Ok(RcStepResponse {
+        time_constant_seconds,
+        settling_seconds,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// At least one modeled source exists; this doesn't mean every part is powered.
+    pub has_supply: bool,
     /// Volts on each net, from GND.
     pub volts: BTreeMap<String, f64>,
+    pin_volts: BTreeMap<(String, String), f64>,
     pub parts: Vec<PartResult>,
     /// Worst first.
     pub findings: Vec<Finding>,
+}
+
+/// Estimated current on a named net, using the simulated current of each
+/// connected part. A missing rating is kept visible instead of guessed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetLoad {
+    pub net: String,
+    pub amps: f64,
+    pub unrated_parts: Vec<String>,
+    pub supply_rating_amps: Option<f64>,
+}
+
+/// Group simulated part currents by schematic net and compare them with any
+/// supply current rating carried by a supply part on that net.
+pub fn net_loads(schematic: &Schematic, report: &Report) -> Vec<NetLoad> {
+    let mut loads: BTreeMap<String, NetLoad> = BTreeMap::new();
+    let mut counted = BTreeSet::new();
+    for row in schematic.wiring_table() {
+        let Some(symbol) = schematic.symbols.iter().find(|s| s.reference == row.part || format!("{} (off board)", s.reference) == row.part) else { continue };
+        let entry = loads.entry(row.net.clone()).or_insert_with(|| NetLoad {
+            net: row.net.clone(),
+            amps: 0.,
+            unrated_parts: Vec::new(),
+            supply_rating_amps: None,
+        });
+        let is_supply = matches!(symbol.part.as_str(), "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12");
+        if is_supply {
+            entry.supply_rating_amps = library::info_for(&symbol.part).and_then(|i| i.ratings.amps);
+        } else if counted.insert((row.net.clone(), symbol.reference.clone())) {
+            let Some(part) = report.part(&symbol.reference) else { continue };
+            entry.amps += part.amps.max(0.);
+            if library::info_for(&symbol.part).and_then(|i| i.ratings.amps).is_none()
+                && !entry.unrated_parts.contains(&symbol.reference)
+            {
+                entry.unrated_parts.push(symbol.reference.clone());
+            }
+        }
+    }
+    loads.into_values().collect()
 }
 
 impl Report {
@@ -58,6 +130,11 @@ impl Report {
 
     pub fn part(&self, reference: &str) -> Option<&PartResult> {
         self.parts.iter().find(|p| p.reference == reference)
+    }
+
+    /// Volts on a (part reference, pin number), when its voltage is known.
+    pub fn pin_voltage(&self, pin: &(String, String)) -> Option<f64> {
+        self.pin_volts.get(pin).copied()
     }
 }
 
@@ -136,6 +213,22 @@ impl Circuit {
         self.names.len() - 1
     }
 
+    /// An unwired pin needs a private solver node, never a connection to a
+    /// public net with the same spelling. Keep the familiar diagnostic name
+    /// when free; otherwise use a deterministic unused internal suffix.
+    fn private_node(&mut self, base: &str, reserved: &BTreeSet<&str>) -> Node {
+        if !self.index.contains_key(base) && !reserved.contains(base) {
+            return self.node(base);
+        }
+        for n in 2.. {
+            let name = format!("{base}#{n}");
+            if !self.index.contains_key(&name) && !reserved.contains(name.as_str()) {
+                return self.node(&name);
+            }
+        }
+        unreachable!("finite schematic has a free private node name")
+    }
+
     fn add(&mut self, owner: Option<usize>, kind: Kind) {
         self.elements.push(Element { owner, kind });
     }
@@ -160,16 +253,62 @@ pub fn test(schematic: &Schematic, pressed: &BTreeSet<String>) -> Result<Report,
     if let Some(issue) = schematic
         .erc()
         .into_iter()
-        .find(|i| i.rule == Rule::ShortedOutputs)
+        .find(|i| matches!(i.rule, Rule::ShortedOutputs | Rule::ConflictingNetNames))
     {
-        return Err(format!(
-            "{}. Two supplies wired straight together fight each other, so the test can't run.",
-            issue.detail
-        ));
+        return Err(match issue.rule {
+            Rule::ShortedOutputs => format!(
+                "{}. Two supplies wired straight together fight each other, so the test can't run.",
+                issue.detail
+            ),
+            _ => format!("{} Resolve conflicting net names before testing.", issue.detail),
+        });
     }
     let (circuit, ground, pins) = build(schematic, pressed)?;
     let solution = solve(&circuit, ground)?;
-    Ok(report(schematic, &circuit, ground, &solution, &pins))
+    let mut report = report(schematic, &circuit, ground, &solution, &pins);
+    report.findings.extend(decoupling_findings(schematic));
+    report.findings.sort_by(|a, b| b.level.cmp(&a.level));
+    Ok(report)
+}
+
+/// Remind users when a chip's labelled supply and ground lack a local bypass
+/// capacitor. Net labels make this independent of wire routing and placement.
+fn decoupling_findings(schematic: &Schematic) -> Vec<Finding> {
+    let mut pin_nets = BTreeMap::new();
+    for (net, members) in schematic.netlist().nets {
+        for pin in members {
+            pin_nets.insert(pin, net.clone());
+        }
+    }
+    let is_ground = |name: &str| matches!(name.to_ascii_uppercase().as_str(), "GND" | "GROUND" | "VSS");
+    let is_supply = |name: &str| {
+        let name = name.to_ascii_uppercase();
+        !is_ground(&name)
+            && (name == "VCC" || name == "VDD" || name == "VIN" || name == "VBUS" || name == "3V3" || name == "V+" || name == "+V"
+                || name.ends_with('V') || name.starts_with("VCC") || name.starts_with("VDD"))
+    };
+    let capacitors: Vec<_> = schematic.symbols.iter().filter(|s| matches!(s.part.as_str(), "C_0805" | "C_0603")).collect();
+    schematic.symbols.iter().filter_map(|chip| {
+        let info = library::info_for(&chip.part)?;
+        if info.category != library::Category::Chips { return None; }
+        let pins: Vec<_> = chip.pins().into_iter().filter_map(|pin| {
+            let net = pin_nets.get(&(chip.reference.clone(), pin.number.clone()))?;
+            Some((pin.name, net.as_str()))
+        }).collect();
+        let grounds: BTreeSet<_> = pins.iter().filter(|(name, _)| is_ground(name)).map(|(_, net)| *net).collect();
+        let supply = pins.iter().find(|(name, _)| is_supply(name))?;
+        if grounds.is_empty() { return None; }
+        let has_cap = capacitors.iter().any(|cap| {
+            let a = pin_nets.get(&(cap.reference.clone(), "1".into()));
+            let b = pin_nets.get(&(cap.reference.clone(), "2".into()));
+            matches!((a, b), (Some(a), Some(b)) if (a == supply.1 && grounds.contains(b.as_str())) || (b == supply.1 && grounds.contains(a.as_str())))
+        });
+        (!has_cap).then(|| Finding {
+            reference: chip.reference.clone(),
+            level: Level::Note,
+            text: format!("{}: add a decoupling capacitor between {} and ground nearby (typically 100 nF).", chip.reference, supply.1),
+        })
+    }).collect()
 }
 
 /// Which net each pin is on: (reference, pin number) → node.
@@ -184,12 +323,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
             pins.insert(pin, n);
         }
     }
+    // Even a label without any current terminals belongs to the sheet,
+    // not to an internal solver node created for an unwired pin.
+    let reserved: BTreeSet<_> = s.labels.values().map(String::as_str).collect();
     let mut pin = |c: &mut Circuit, reference: &str, number: &str| -> Node {
         let key = (reference.to_owned(), number.to_owned());
         if let Some(&n) = pins.get(&key) {
             return n;
         }
-        let n = c.node(&format!("N${reference}.{number}"));
+        let n = c.private_node(&format!("N${reference}.{number}"), &reserved);
         pins.insert(key, n);
         n
     };
@@ -200,7 +342,15 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
         let r = sym.reference.as_str();
         let value = sym.value.as_str();
         let me = Some(i);
-        match sym.part.as_str() {
+        // Explicit coverage notes, without inventing any additional device
+        // behavior or repeating a warning per pin.
+        let part = sym.part.as_str();
+        if matches!(part, "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" | "Fuse_Inline" | "XL4015_Buck") {
+            c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
+        } else if !simulated(part) && !sym.pins().is_empty() {
+            c.note(r, Level::Note, format!("{r} ({value}) isn't simulated yet, so the test leaves it out."));
+        }
+        match part {
             "R_0805" | "R_0603" | "R_Axial" => match parse_si(value) {
                 Some(ohms) if ohms > 0. => {
                     let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
@@ -389,12 +539,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 let (a, b) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                 c.add(None, Kind::Resistor { a, b, ohms: STRAP });
             }
-            "PCA9685_Servo" | "TB6612_Pololu" | "MOSFET_30A" | "MOSFET_D4184" | "DS18B20_Probe"
-            | "A3144" | "Servo_MG90S" | "Motor_JGA25-370" | "Pump_R385" | "Heater_12V" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             "USB_C_Power" => {
                 let (p, m) = (pin(&mut c, r, "A9"), pin(&mut c, r, "A12"));
                 c.add(me, Kind::Source { p, m, volts: 5. });
@@ -422,6 +566,8 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                 if let Some(volts) = parse_volts(value) {
                     let (p, m) = (pin(&mut c, r, "1"), pin(&mut c, r, "2"));
                     c.add(me, Kind::Source { p, m, volts });
+                } else {
+                    c.note(r, Level::Note, format!("{r}: {}", model_scope(part)));
                 }
             }
             "Button_6mm" => {
@@ -437,11 +583,6 @@ fn build(s: &Schematic, pressed: &BTreeSet<String>) -> Result<(Circuit, Node, Pi
                     },
                 );
             }
-            "SOT-23" | "SOIC-8" => c.note(
-                r,
-                Level::Note,
-                format!("{r} ({}) isn't simulated yet, so the test leaves it out.", sym.value),
-            ),
             _ => {}
         }
     }
@@ -756,8 +897,9 @@ fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         for r in k + 1..n {
             let f = a[r][k] / a[k][k];
             if f != 0. {
-                for c in k..n {
-                    a[r][c] -= f * a[k][c];
+                let pivot_row = a[k].clone();
+                for (arc, pc) in a[r][k..n].iter_mut().zip(&pivot_row[k..n]) {
+                    *arc -= f * pc;
                 }
                 b[r] -= f * b[k];
             }
@@ -854,6 +996,9 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
             Kind::Diode { a, k, vf, .. } => {
                 let dv = v(a) - v(k);
                 let led = sym.part.starts_with("LED");
+                if led && dv < -0.1 {
+                    say(Level::Warn, format!("{r} is reversed: its anode is below its cathode, so it stays off. Flip the LED or swap its wires."));
+                }
                 if let Some(max) = ratings.volts.filter(|&m| -dv > m) {
                     say(Level::Bad, format!("{r} is backwards with {} on it; it only takes {} that way. Flip it.", volts_text(-dv), volts_text(max)));
                 }
@@ -959,7 +1104,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
                     "unpowered".into()
                 } else if chip {
                     let pin = if sym.part == "RPi_Pico" { "VSYS" } else { "5V" };
-                    format!("running · {} on {pin}", volts_text(vin))
+                    format!("power model · {} on {pin}", volts_text(vin))
                 } else {
                     format!("{} → {} · {}", volts_text(vin), volts_text(vout), amps_text(amps))
                 }
@@ -1069,6 +1214,7 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
             watts: 0.,
         });
     }
+    findings.extend(servo_check(s));
     findings.sort_by(|a, b| b.level.cmp(&a.level));
     let volts = c
         .names
@@ -1078,7 +1224,13 @@ fn report(s: &Schematic, c: &Circuit, ground: Node, sol: &Solution, pins: &Pins)
         .map(|(n, name)| (name.clone(), v(n)))
         .collect();
     Report {
+        has_supply: powered,
         volts,
+        pin_volts: pins
+            .iter()
+            .filter(|&(_, &n)| held[n])
+            .map(|(pin, &n)| (pin.clone(), v(n)))
+            .collect(),
         parts,
         findings,
     }
@@ -1221,6 +1373,26 @@ pub fn simulated(part: &str) -> bool {
             | "XL4015_Buck"
             | "Fuse_Inline"
     )
+}
+
+/// Plain-language coverage of the existing circuit test, not a new model
+/// or a guarantee of electrical correctness.
+pub fn model_scope(part: &str) -> &'static str {
+    match part {
+        "RPi_Pico" | "XIAO_ESP32C3" | "ESP32_DevKitC" =>
+            "Power model only: estimated load; GPIO and firmware aren't modeled.",
+        "Fuse_Inline" =>
+            "Continuity only: a closed link; fuse rating and tripping aren't checked.",
+        "XL4015_Buck" =>
+            "Approximate DC regulator; efficiency, ripple and startup aren't modeled.",
+        "JST_PH_2" | "TerminalBlock_2" =>
+            "Supply model only when the value specifies voltage; otherwise the connector is left out.",
+        "C_0805" | "C_0603" =>
+            "DC voltage rating only; capacitance and transients aren't modeled.",
+        "MountingHole_M3" => "Mechanical part; no electrical model needed.",
+        _ if simulated(part) => "Simplified DC model, not a complete device test.",
+        _ => "This part isn't simulated.",
+    }
 }
 
 pub fn setup_for(part: &str) -> Setup {
@@ -1448,6 +1620,95 @@ pub fn parse_volts(text: &str) -> Option<f64> {
         })
 }
 
+/// (running amps, stall amps) for a servo, from the model typed in its value.
+pub fn servo_amps(value: &str) -> (f64, f64) {
+    let v = value.to_lowercase();
+    if v.contains("mg996") {
+        (0.9, 2.5)
+    } else if v.contains("sg90") {
+        (0.25, 0.65)
+    } else {
+        (0.3, 0.8)
+    }
+}
+
+/// A current written in a value: "2A", "500mA", "1.5 A". Zero means "unset".
+pub fn parse_max_amps(value: &str) -> Option<f64> {
+    let tokens: Vec<&str> = value.split([',', ';', '/']).collect();
+    tokens.iter().flat_map(|t| t.split_whitespace()).find_map(|t| {
+        if let Some(n) = t.strip_suffix("mA") {
+            n.parse::<f64>().ok().map(|v| v / 1e3)
+        } else {
+            t.strip_suffix('A')?.parse::<f64>().ok()
+        }
+    })
+}
+
+/// The smallest current limit among the supplies and regulators: a number in
+/// a part's value ("2A") wins over the library rating. `None` when nothing
+/// has a usable rating.
+fn supply_limit(s: &Schematic) -> Option<f64> {
+    s.symbols
+        .iter()
+        .filter(|y| {
+            matches!(
+                y.part.as_str(),
+                "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12"
+                    | "TO-220" | "AMS1117"
+            )
+        })
+        .filter_map(|y| {
+            parse_max_amps(&y.value).or_else(|| library::info_for(&y.part).and_then(|i| i.ratings.amps))
+        })
+        .filter(|&a| a > 0.)
+        .reduce(f64::min)
+}
+
+/// Servo brown-out check: running current, then every servo stalling at once.
+/// No servos, no line.
+fn servo_check(s: &Schematic) -> Option<Finding> {
+    let servos: Vec<(f64, f64)> = s
+        .symbols
+        .iter()
+        .filter(|y| y.part == "Servo_MG90S")
+        .map(|y| servo_amps(&y.value))
+        .collect();
+    if servos.is_empty() {
+        return None;
+    }
+    let run: f64 = servos.iter().map(|x| x.0).sum();
+    let stall: f64 = servos.iter().map(|x| x.1).sum();
+    let note = |level, text| Some(Finding { reference: String::new(), level, text });
+    let Some(max) = supply_limit(s) else {
+        return note(
+            Level::Note,
+            format!(
+                "Servos can pull {} when they stall. Set the supply's max current (type it in its value, like 2A) so the test can check it.",
+                amps_text(stall)
+            ),
+        );
+    };
+    let (run_t, stall_t, max_t) = (trim_num(run), trim_num(stall), trim_num(max));
+    if run > max {
+        return note(
+            Level::Bad,
+            format!("Servos need {run_t} A even when running, but the supply gives only {max_t} A. Add a bigger supply."),
+        );
+    }
+    if stall > max {
+        return note(
+            Level::Warn,
+            format!(
+                "OK at running ({run_t} A of {max_t} A). Stall peak {stall_t} A is more than the {max_t} A supply — add a bigger supply or a 470 µF capacitor near the servos."
+            ),
+        );
+    }
+    note(
+        Level::Good,
+        format!("OK at running ({run_t} A of {max_t} A) and at stall peak ({stall_t} A of {max_t} A)."),
+    )
+}
+
 /// A regulator's output from its name: "7805" → 5, "AMS1117-3.3" → 3.3.
 fn regulator_volts(value: &str) -> Option<f64> {
     if let Some(v) = parse_volts(value) {
@@ -1552,6 +1813,65 @@ pub fn amps_text(a: f64) -> String {
     }
 }
 
+/// Total current the supplies and batteries put out, in amps, from a test.
+pub fn supply_amps(schematic: &Schematic, report: &Report) -> f64 {
+    schematic
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.part.as_str(),
+                "USB_C_Power" | "BarrelJack" | "JST_PH_2" | "TerminalBlock_2" | "LRS-200-12"
+            )
+        })
+        .filter_map(|s| report.part(&s.reference))
+        .map(|p| p.amps.max(0.))
+        .sum()
+}
+
+/// Battery terminal voltage under load, using V = I × R for the internal drop.
+/// The result is not clamped: a negative value signals that the assumed load
+/// exceeds what this idealized battery model can support.
+pub fn voltage_after_sag(nominal_volts: f64, supply_amps: f64, internal_ohms: f64) -> f64 {
+    nominal_volts - supply_amps.max(0.) * internal_ohms.max(0.)
+}
+
+/// Estimate voltage lost in a copper lead pair. `length_m` is the one-way
+/// cable length and `area_mm2` is conductor cross-section per lead.
+pub fn copper_lead_drop(amps: f64, length_m: f64, area_mm2: f64) -> Option<(f64, f64)> {
+    if !amps.is_finite() || amps <= 0. || !length_m.is_finite() || length_m <= 0.
+        || !area_mm2.is_finite() || area_mm2 <= 0.
+    {
+        return None;
+    }
+    let resistance_ohms = 2. * 0.01724 * length_m / area_mm2;
+    Some((resistance_ohms, amps * resistance_ohms))
+}
+
+/// How long a battery lasts: "About 18 h (110 mA average)". Only 80% of the
+/// rated capacity is counted as usable. `duty_percent` is the share of the
+/// time the circuit is on (0–100).
+pub fn battery_life(supply_amps: f64, capacity_mah: f64, duty_percent: f64) -> String {
+    let average_ma = supply_amps.max(0.) * 1e3 * (duty_percent / 100.).clamp(0., 1.);
+    if average_ma < 1e-3 {
+        return "Runs indefinitely (no current drawn)".into();
+    }
+    if capacity_mah <= 0. {
+        return "Enter a battery capacity above 0 mAh".into();
+    }
+    let hours = capacity_mah * 0.8 / average_ma;
+    let average = if average_ma >= 10. {
+        format!("{average_ma:.0} mA")
+    } else {
+        format!("{average_ma:.2} mA")
+    };
+    if hours > 48. {
+        format!("About {:.1} days ({average} average)", hours / 24.)
+    } else {
+        format!("About {hours:.0} h ({average} average)")
+    }
+}
+
 pub fn watts_text(w: f64) -> String {
     if w >= 1. {
         format!("{w:.2} W")
@@ -1576,6 +1896,105 @@ mod tests {
     fn label(s: &mut Schematic, reference: &str, number: &str, net: &str) {
         let at = pin(s, reference, number);
         s.labels.insert(at, net.into());
+    }
+
+    #[test]
+    fn net_loads_group_parts_keep_missing_ratings_and_flag_supply_overload() {
+        let mut s = Schematic::default();
+        s.place("USB_C_Power", [0, 0]).unwrap();
+        s.place("C_0805", [40, 0]).unwrap();
+        label(&mut s, "J1", "A9", "5V");
+        label(&mut s, "C1", "1", "5V");
+        label(&mut s, "C1", "2", "GND");
+        let mut report = Report::default();
+        report.parts.push(PartResult { reference: "C1".into(), level: Level::Good, summary: "2 A".into(), amps: 2., watts: 10. });
+        let loads = net_loads(&s, &report);
+        let five = loads.iter().find(|l| l.net == "5V").unwrap();
+        assert_eq!(five.amps, 2.);
+        assert_eq!(five.supply_rating_amps, Some(3.));
+        assert!(five.unrated_parts.contains(&"C1".to_string()));
+        report.parts[0].amps = 4.;
+        let overloaded = net_loads(&s, &report);
+        let five = overloaded.iter().find(|l| l.net == "5V").unwrap();
+        assert!(five.amps > five.supply_rating_amps.unwrap());
+        assert_eq!(overloaded.iter().find(|l| l.net == "GND").unwrap().amps, 4.);
+    }
+
+    #[test]
+    fn circuit_test_reminds_about_missing_chip_decoupling_and_accepts_supply_to_ground_cap() {
+        let mut s = Schematic::default();
+        s.place("XIAO_ESP32C3", [0, 0]).unwrap();
+        label(&mut s, "U1", "12", "3V3");
+        label(&mut s, "U1", "13", "GND");
+        let missing = decoupling_findings(&s);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].reference, "U1");
+        assert!(missing[0].text.contains("decoupling capacitor"));
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("decoupling capacitor")));
+
+        s.place("C_0805", [40, 0]).unwrap();
+        label(&mut s, "C1", "1", "3V3");
+        label(&mut s, "C1", "2", "GND");
+        assert!(decoupling_findings(&s).is_empty());
+    }
+
+    #[test]
+    fn unrelated_capacitors_and_non_chip_parts_do_not_satisfy_or_trigger_reminder() {
+        let mut s = Schematic::default();
+        s.place("XIAO_ESP32C3", [0, 0]).unwrap();
+        s.place("C_0603", [30, 0]).unwrap();
+        s.place("R_0805", [60, 0]).unwrap();
+        label(&mut s, "U1", "12", "3V3");
+        label(&mut s, "U1", "13", "GND");
+        label(&mut s, "C1", "1", "3V3");
+        label(&mut s, "C1", "2", "SIGNAL");
+        label(&mut s, "R1", "1", "3V3");
+        assert_eq!(decoupling_findings(&s).iter().map(|f| f.reference.as_str()).collect::<Vec<_>>(), vec!["U1"]);
+    }
+
+    #[test]
+    fn pin_voltages_include_driven_unwired_pins_and_omit_floating_pins() {
+        let mut s = Schematic::default();
+        s.place("JST_PH_2", [0, 0]).unwrap();
+        s.symbols[0].value = "5V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        label(&mut s, "R1", "1", "FLOATING");
+
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        let read = |reference: &str, number: &str| report.pin_voltage(&(reference.into(), number.into()));
+        assert!((read("J1", "1").unwrap() - read("J1", "2").unwrap() - 5.).abs() < 1e-6);
+        assert_eq!(read("R1", "1"), None);
+        assert_eq!(read("R1", "2"), None);
+    }
+
+    #[test]
+    fn a_resistor_divider_matches_ohms_law() {
+        // Hand calc: 5 V across 1 kOhm + 2 kOhm = 3 kOhm gives I = 5 / 3000 = 1.6667 mA.
+        // The middle net sits I x 2 kOhm = 3.3333 V; R2 burns I^2 R = 5.556 mW.
+        let mut s = Schematic::default();
+        s.place("JST_PH_2", [0, 0]).unwrap();
+        s.symbols[0].value = "5V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        s.place("R_0805", [60, 0]).unwrap();
+        s.symbols[2].value = "2k".into();
+        for (r, n, net) in [
+            ("J1", "1", "TOP"),
+            ("J1", "2", "GND"),
+            ("R1", "1", "TOP"),
+            ("R1", "2", "MID"),
+            ("R2", "1", "MID"),
+            ("R2", "2", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!((report.volts["MID"] - 10. / 3.).abs() < 1e-4, "{:?}", report.volts);
+        assert!((report.part("R1").unwrap().amps - 5. / 3000.).abs() < 1e-7);
+        assert!((report.part("R2").unwrap().amps - 5. / 3000.).abs() < 1e-7);
+        assert!((report.part("R2").unwrap().watts - (5. / 3000.) * (5. / 3000.) * 2000.).abs() < 1e-7);
     }
 
     /// USB-C → resistor → LED → GND, with CC resistors.
@@ -1607,6 +2026,81 @@ mod tests {
     }
 
     #[test]
+    fn the_led_helper_finds_the_series_resistor() {
+        let s = usb_led("330");
+        let i = crate::led::series_resistor(&s, "D1").unwrap();
+        assert_eq!(s.symbols[i].reference, "R1");
+        assert_eq!(crate::led::series_resistor(&Schematic::default(), "D1"), None);
+    }
+
+    #[test]
+    fn rc_step_response_calculates_time_constant_and_one_percent_settling() {
+        let response = rc_step_response(10_000., 100e-9).unwrap();
+        assert!((response.time_constant_seconds - 1e-3).abs() < 1e-12);
+        assert!((response.settling_seconds - 1e-3 * 100f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rc_step_response_rejects_zero_negative_non_finite_and_overflow_values() {
+        for (resistance, capacitance) in [
+            (0., 1e-6),
+            (-1., 1e-6),
+            (f64::NAN, 1e-6),
+            (f64::INFINITY, 1e-6),
+            (1e3, 0.),
+            (1e3, -1e-6),
+            (1e3, f64::NAN),
+            (1e3, f64::INFINITY),
+            (f64::MAX, 2.),
+        ] {
+            assert!(rc_step_response(resistance, capacitance).is_err());
+        }
+    }
+
+    #[test]
+    fn isolated_solver_pins_never_alias_an_explicit_net_name() {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = "12V".into();
+        s.place("R_0805", [30, 0]).unwrap();
+        s.place("R_0805", [60, 0]).unwrap();
+        s.symbols[1].value = "1k".into();
+        s.symbols[2].value = "1k".into();
+        for (r, n, net) in [
+            ("J1", "1", "VCC"), ("J1", "2", "GND"),
+            ("R1", "1", "VCC"), ("R2", "1", "N$R1.2"), ("R2", "2", "GND"),
+        ] {
+            label(&mut s, r, n, net);
+        }
+        // R1.2 has no wire or label. The literal label on R2.1 is a
+        // legitimate separate single-pin net, not a connection to R1.
+        // Reserve the first fallback suffix with an otherwise isolated
+        // sheet annotation, which has no solver terminal of its own.
+        s.labels.insert([200, 0], "N$R1.2#2".into());
+        let before = s.clone();
+        let nets = s.netlist();
+        assert!(s.erc().iter().any(|i| i.rule == Rule::UnconnectedPin && i.at == pin(&s, "R1", "2")));
+        assert!(!s.erc().iter().any(|i| i.rule == Rule::ConflictingNetNames));
+        assert_eq!(nets.nets.iter().find(|(name, _)| name == "N$R1.2").unwrap().1, vec![("R2".into(), "1".into())]);
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        println!("named net {:.3} V, R1 {:.6} A, R2 {:.6} A", report.volts["N$R1.2"], report.part("R1").unwrap().amps, report.part("R2").unwrap().amps);
+        assert!(report.volts["N$R1.2"].abs() < 1e-6, "isolated R2 must not be fed by R1");
+        assert!(report.part("R1").unwrap().amps.abs() < 1e-6);
+        assert!(report.part("R2").unwrap().amps.abs() < 1e-6);
+        let (circuit, _, pins) = build(&s, &BTreeSet::new()).unwrap();
+        let isolated = pins[&("R1".into(), "2".into())];
+        let named = pins[&("R2".into(), "1".into())];
+        assert_ne!(isolated, named);
+        assert_eq!(circuit.names[isolated], "N$R1.2#3");
+        assert_eq!(circuit.names[named], "N$R1.2");
+        assert!(!circuit.index.contains_key("N$R1.2#2"));
+        assert!((report.volts["N$R1.2#3"] - 12.).abs() < 1e-3);
+        assert_eq!(circuit.names[pins[&("J1".into(), "3".into())]], "N$J1.3");
+        assert_eq!(s, before);
+        assert_eq!(s.netlist(), nets);
+    }
+
+    #[test]
     fn reads_values() {
         assert_eq!(parse_si("330 Ω, 5%"), Some(330.));
         assert_eq!(parse_si("4k7"), Some(4700.));
@@ -1631,12 +2125,61 @@ mod tests {
     }
 
     #[test]
+    fn battery_life_text() {
+        assert_eq!(battery_life(0.110, 2000., 100.), "About 15 h (110 mA average)");
+        assert_eq!(battery_life(0.1, 2500., 100.), "About 20 h (100 mA average)");
+        assert_eq!(battery_life(0., 2000., 100.), "Runs indefinitely (no current drawn)");
+        assert_eq!(battery_life(0.1, 2000., 0.), "Runs indefinitely (no current drawn)");
+        // 10% duty: 10 mA average, 160 h = 6.7 days.
+        assert_eq!(battery_life(0.1, 2000., 10.), "About 6.7 days (10 mA average)");
+        assert_eq!(battery_life(0.05, 2000., 100.), "About 32 h (50 mA average)");
+        assert_eq!(battery_life(0.1, 0., 100.), "Enter a battery capacity above 0 mAh");
+    }
+
+    #[test]
+    fn supply_current_is_read_from_the_source() {
+        let s = usb_led("330");
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        let led = report.part("D1").unwrap().amps;
+        let supply = supply_amps(&s, &report);
+        assert!((supply - led).abs() < 1e-4, "{supply} vs {led}");
+        assert!(supply > 0.008);
+        assert!(battery_life(supply, 2000., 100.).starts_with("About "));
+    }
+
+    #[test]
+    fn battery_voltage_sag_covers_no_load_normal_load_and_overload() {
+        assert_eq!(voltage_after_sag(3.7, 0., 0.2), 3.7);
+        assert!((voltage_after_sag(3.7, 0.5, 0.2) - 3.6).abs() < 1e-12);
+        assert!((voltage_after_sag(3.7, 10., 0.5) + 1.3).abs() < 1e-12);
+        assert_eq!(voltage_after_sag(3.7, -1., 0.2), 3.7);
+        assert_eq!(voltage_after_sag(3.7, 1., -0.2), 3.7);
+    }
+
+    #[test]
+    fn copper_lead_drop_uses_pair_length_and_copper_area() {
+        let (r, drop) = copper_lead_drop(1., 1., 1.).unwrap();
+        assert!((r - 0.03448).abs() < 1e-9);
+        assert!((drop - 0.03448).abs() < 1e-9);
+        let (_, double_length) = copper_lead_drop(1., 2., 1.).unwrap();
+        let (_, double_area) = copper_lead_drop(1., 1., 2.).unwrap();
+        assert!((double_length - 2. * drop).abs() < 1e-9);
+        assert!((double_area - drop / 2.).abs() < 1e-9);
+        let (_, round_trip) = copper_lead_drop(0.5, 1., 1.).unwrap();
+        assert!((round_trip - drop / 2.).abs() < 1e-9);
+        for args in [(0., 1., 1.), (1., 0., 1.), (1., 1., 0.), (-1., 1., 1.), (1., -1., 1.), (1., 1., -1.)] {
+            assert_eq!(copper_lead_drop(args.0, args.1, args.2), None);
+        }
+    }
+
+    #[test]
     fn a_usb_led_with_330_ohms_is_fine() {
         let report = test(&usb_led("330"), &BTreeSet::new()).unwrap();
         let led = report.part("D1").unwrap();
         // (5 − ~1.95) / 330 ≈ 9 mA.
         assert!((0.008..0.0105).contains(&led.amps), "{led:?}");
         assert_eq!(led.level, Level::Good);
+        assert!(!report.findings.iter().any(|f| f.reference == "D1" && f.text.contains("is reversed")));
         assert!((report.volts["VBUS"] - 5.).abs() < 1e-6);
         assert_eq!(report.worst(), Level::Good, "{:?}", report.findings);
         let usb = report.part("J1").unwrap();
@@ -1676,6 +2219,7 @@ mod tests {
         label(&mut s, "D1", "2", "GND");
         let report = test(&s, &BTreeSet::new()).unwrap();
         assert!(report.part("D1").unwrap().amps.abs() < 1e-6);
+        assert!(report.findings.iter().any(|f| f.reference == "D1" && f.level == Level::Warn && f.text.contains("is reversed")));
         assert!(report.findings.iter().any(|f| f.text.contains("stays dark")));
         assert!((report.volts["3V3"] - 3.3).abs() < 1e-9);
     }
@@ -1790,7 +2334,8 @@ mod tests {
         let report = test(&s, &BTreeSet::new()).unwrap();
         assert!((report.volts["PICO_3V3"] - 3.3).abs() < 1e-6);
         assert!(report.part("D1").unwrap().amps > 0.002);
-        assert!(report.part("U1").unwrap().summary.starts_with("running"));
+        assert!(report.part("U1").unwrap().summary.starts_with("power model"));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("GPIO and firmware")));
     }
 
     #[test]
@@ -1801,7 +2346,7 @@ mod tests {
         let tip_ohms: f64 = out.tips[1]
             .split("use ")
             .nth(1)
-            .and_then(|t| parse_si(t))
+            .and_then(parse_si)
             .unwrap();
         let ok = bench("LED_0805", "LED red", Bench { supply: 5., series_ohms: tip_ohms, ..Bench::default() }).unwrap();
         assert_eq!(ok.result.level, Level::Good, "{ok:?}");
@@ -1820,6 +2365,32 @@ mod tests {
             let out = bench(info.id, &value, Bench::default());
             assert_eq!(out.is_err(), setup_for(info.id) == Setup::None, "{}: {out:?}", info.id);
         }
+    }
+
+    #[test]
+    fn model_coverage_notes_explain_omitted_electrical_parts_without_mechanical_noise() {
+        let mut s = Schematic::default();
+        for (part, x) in [
+            ("JST_PH_2", 0), ("TerminalBlock_2", 30), ("PinHeader_1x06", 60), ("MountingHole_M3", 90),
+        ] {
+            s.place(part, [x, 0]).unwrap();
+        }
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(!report.has_supply && report.parts.is_empty());
+        for reference in ["J1", "J2"] {
+            assert!(report.findings.iter().any(|f| f.reference == reference && f.text.contains("Supply model only")));
+        }
+        assert!(report.findings.iter().any(|f| f.reference == "J3" && f.text.contains("isn't simulated")));
+        assert!(!report.findings.iter().any(|f| f.reference == "H1"));
+        assert_eq!(report.worst(), Level::Note);
+        s.symbols[0].value = "3.7V".into();
+        label(&mut s, "J1", "1", "BAT");
+        label(&mut s, "J1", "2", "GND");
+        let report = test(&s, &BTreeSet::new()).unwrap();
+        assert!(report.has_supply);
+        assert!((report.volts["BAT"] - 3.7).abs() < 1e-6);
+        assert!(report.part("J1").is_some());
+        assert!(!report.findings.iter().any(|f| f.reference == "J1" && f.text.contains("Supply model only")));
     }
 
     #[test]
@@ -1863,10 +2434,70 @@ mod tests {
         assert!((report.volts["3V3_BUS"] - 3.3).abs() < 1e-6, "{report:?}");
         assert_eq!(report.part("U2").unwrap().level, Level::Good, "{report:?}");
         assert!(report.findings.iter().any(|f| f.text.contains("M1") && f.text.contains("isn't simulated")));
+        assert!(report.has_supply);
+        assert!(report.findings.iter().any(|f| f.reference == "F1" && f.text.contains("tripping")));
+        assert!(report.findings.iter().any(|f| f.reference == "U1" && f.text.contains("efficiency, ripple")));
+        assert!(report.findings.iter().any(|f| f.reference == "U2" && f.text.contains("GPIO and firmware")));
         // A buck set to 5 V on the bench.
         let buck = bench("XL4015_Buck", "5V", Bench { supply: 12., load_amps: 1., ..Bench::default() }).unwrap();
         assert!(buck.findings.iter().all(|f| f.level != Level::Bad), "{:?}", buck.findings);
         let psu = bench("LRS-200-12", "12V", Bench { supply: 12., load_amps: 2., ..Bench::default() }).unwrap();
         assert!(psu.findings.iter().all(|f| f.level != Level::Bad), "{:?}", psu.findings);
+    }
+
+    fn servo_rig(servos: &[&str], supply: &str) -> Schematic {
+        let mut s = Schematic::default();
+        s.place("BarrelJack", [0, 0]).unwrap();
+        s.symbols[0].value = supply.into();
+        for (i, v) in servos.iter().enumerate() {
+            s.place("Servo_MG90S", [60 + 40 * i as i32, 0]).unwrap();
+            s.symbols[i + 1].value = (*v).into();
+        }
+        s
+    }
+
+    fn servo_line(s: &Schematic) -> Option<Finding> {
+        servo_check(s)
+    }
+
+    #[test]
+    fn servos_pass_running_but_fail_the_stall_peak() {
+        let f = servo_line(&servo_rig(&["MG90S", "MG90S"], "1A")).unwrap();
+        assert_eq!(f.level, Level::Warn);
+        assert!(f.text.contains("OK at running (0.6 A of 1 A)"), "{}", f.text);
+        assert!(f.text.contains("Stall peak 1.6 A is more than the 1 A supply"), "{}", f.text);
+        assert!(f.text.contains("470 µF"));
+    }
+
+    #[test]
+    fn servos_can_pass_both() {
+        let f = servo_line(&servo_rig(&["SG90", "SG90"], "2A")).unwrap();
+        assert_eq!(f.level, Level::Good);
+        assert!(f.text.contains("OK at running (0.5 A of 2 A)"), "{}", f.text);
+        assert!(f.text.contains("stall peak (1.3 A of 2 A)"), "{}", f.text);
+    }
+
+    #[test]
+    fn no_servos_means_no_peak_line() {
+        assert!(servo_line(&servo_rig(&[], "2A")).is_none());
+        let report = test(&servo_rig(&[], "2A"), &BTreeSet::new()).unwrap();
+        assert!(!report.findings.iter().any(|f| f.text.contains("tall peak")));
+    }
+
+    #[test]
+    fn a_zero_rating_asks_for_the_max_current() {
+        let mut s = servo_rig(&["MG996R"], "0A");
+        let f = servo_line(&s).unwrap();
+        assert!(f.text.contains("Set the supply's max current"), "{}", f.text);
+        s.symbols.remove(0);
+        assert!(servo_line(&s).unwrap().text.contains("Set the supply's max current"));
+    }
+
+    #[test]
+    fn servo_models_and_amps_are_read() {
+        assert_eq!(servo_amps("MG996R"), (0.9, 2.5));
+        assert_eq!(servo_amps("sg90"), (0.25, 0.65));
+        assert_eq!(parse_max_amps("5V 500mA"), Some(0.5));
+        assert_eq!(parse_max_amps("12V"), None);
     }
 }

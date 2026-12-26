@@ -1,6 +1,6 @@
-use super::{check_point, rail, Point, Schematic, Symbol, WireColour};
-use cad_pcb::library;
-use std::{collections::BTreeSet, fmt::Write};
+use super::{check_point, prefix, rail, Point, Schematic, Symbol, WireColour};
+use cad_pcb::{library, Netlist};
+use std::fmt::Write;
 
 pub fn encode(schematic: &Schematic) -> String {
     let mut text = "cassch 1\n".to_owned();
@@ -42,10 +42,58 @@ pub fn encode(schematic: &Schematic) -> String {
     if schematic.auto_colour {
         text.push_str("colours auto\n");
     }
+    for s in schematic.symbols.iter().filter(|s| s.off_board) {
+        writeln!(text, "offboard {}", word(&s.reference)).unwrap();
+    }
+    for s in schematic.symbols.iter().filter(|s| s.price_milli.is_some()) {
+        writeln!(
+            text,
+            "price {} {}",
+            word(&s.reference),
+            crate::format_price(u64::from(s.price_milli.unwrap()))
+        )
+        .unwrap();
+    }
     text
 }
 
+/// Encode each connected pin as one deterministic CSV row.
+pub fn netlist_csv(netlist: &Netlist) -> String {
+    let mut rows: Vec<_> = netlist
+        .nets
+        .iter()
+        .flat_map(|(net, pins)| pins.iter().map(move |(part, pin)| (net, part, pin)))
+        .collect();
+    rows.sort();
+    let mut csv = String::from("net,part,pin\n");
+    for (net, part, pin) in rows {
+        for (i, field) in [net, part, pin].iter().enumerate() {
+            if i > 0 { csv.push(','); }
+            csv_field(&mut csv, field);
+        }
+        csv.push('\n');
+    }
+    csv
+}
+
+fn csv_field(out: &mut String, field: &str) {
+    if field.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        out.push('"');
+        for c in field.chars() {
+            if c == '"' { out.push('"'); }
+            out.push(c);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
 pub fn decode(text: &str) -> Result<Schematic, String> {
+    decode_with_notice(text).map(|(schematic, _)| schematic)
+}
+
+pub fn decode_with_notice(text: &str) -> Result<(Schematic, Option<String>), String> {
     let mut lines = text
         .lines()
         .enumerate()
@@ -55,7 +103,6 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
         return Err("Expected cassch 1".into());
     }
     let mut schematic = Schematic::default();
-    let mut refs = BTreeSet::new();
     for (line, record) in lines {
         let fields: Vec<_> = record.split_ascii_whitespace().collect();
         let result = (|| {
@@ -66,8 +113,8 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                     if !rail(&part) && library::info_for(&part).is_none() {
                         return Err(format!("Unknown part {part}"));
                     }
-                    if reference.is_empty() || !refs.insert(reference.clone()) {
-                        return Err("Empty or duplicate reference designator".into());
+                    if reference.is_empty() {
+                        return Err("Empty reference designator".into());
                     }
                     let mut symbol = Symbol::new(&part, &reference, &value, point(x, y)?);
                     if let Some(orient) = orient.first() {
@@ -117,13 +164,35 @@ pub fn decode(text: &str) -> Result<Schematic, String> {
                     schematic.colours.insert(point(x, y)?, colour);
                 }
                 ["colours", "auto"] => schematic.auto_colour = true,
+                ["offboard", reference] => {
+                    let reference = unword(reference)?;
+                    let symbol = schematic
+                        .symbols
+                        .iter_mut()
+                        .find(|s| s.reference == reference && !rail(&s.part))
+                        .ok_or_else(|| format!("No part {reference} to leave off the board"))?;
+                    symbol.off_board = true;
+                }
+                ["price", reference, price] => {
+                    let reference = unword(reference)?;
+                    let price = crate::parse_price(price).ok_or("Invalid price")?;
+                    let symbol = schematic
+                        .symbols
+                        .iter_mut()
+                        .find(|s| s.reference == reference && !rail(&s.part))
+                        .ok_or_else(|| format!("No part {reference} to price"))?;
+                    symbol.price_milli = Some(price);
+                }
                 _ => return Err("Invalid schematic record".into()),
             }
             Ok(())
         })();
         result.map_err(|error| format!("Line {line}: {error}"))?;
     }
-    Ok(schematic)
+    let notice = cad_pcb::references::repair(
+        schematic.symbols.iter_mut().map(|s| (&mut s.reference, prefix(&s.part))),
+    );
+    Ok((schematic, notice))
 }
 
 fn point(x: &str, y: &str) -> Result<Point, String> {
@@ -168,4 +237,79 @@ fn unword(mut text: &str) -> Result<String, String> {
         }
     }
     String::from_utf8(out).map_err(|_| "Invalid UTF-8 text escape".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netlist_csv_quotes_fields_and_sorts_rows() {
+        let n = Netlist { nets: vec![
+            ("z,net".into(), vec![("R2".into(), "2".into()), ("R1\"x".into(), "1".into())]),
+            ("GND".into(), vec![("U1".into(), "3".into())]),
+        ]};
+        assert_eq!(netlist_csv(&n), "net,part,pin\nGND,U1,3\n\"z,net\",\"R1\"\"x\",1\n\"z,net\",R2,2\n");
+    }
+
+    #[test]
+    fn repairs_references_after_reading_part_details() {
+        let text = "cassch 1\n\
+            symbol R_0805 R1 0 0 10k\n\
+            symbol R_0805 R1 20 0 22k\n\
+            symbol R_0805 R? 40 0 33k\n\
+            symbol C_0805 ? 60 0 100n\n\
+            symbol R_0805 R3 80 0 47k\n\
+            use R1 Pull-up\n\
+            offboard ?\n";
+        let (schematic, notice) = decode_with_notice(text).unwrap();
+        let refs: Vec<_> = schematic.symbols.iter().map(|s| s.reference.as_str()).collect();
+        assert_eq!(refs, ["R1", "R1_2", "R2", "C1", "R3"]);
+        assert_eq!(notice.unwrap(), "Renamed references: R1 → R1_2, R? → R2, ? → C1.");
+        assert_eq!(schematic.symbols[0].purpose, "Pull-up");
+        assert!(schematic.symbols[1].purpose.is_empty());
+        assert!(schematic.symbols[3].off_board);
+        assert_eq!(decode(text), Ok(schematic));
+    }
+
+    #[test]
+    fn leaves_clean_schematic_unchanged() {
+        let text = "cassch 1\nsymbol R_0805 R1 0 0 10k\nsymbol C_0805 C3 20 0 100n\n";
+        let (schematic, notice) = decode_with_notice(text).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(encode(&schematic), text);
+    }
+
+    #[test]
+    fn malformed_text_is_an_error_not_a_panic() {
+        for bad in [
+            "",
+            "\n\n# only a comment\n",
+            "cassch 2\n",
+            "cassch\n",
+            "symbol R_0805 R1 0 0 10k\n",
+            "cassch 1\nsymbol\n",
+            "cassch 1\nsymbol R_0805\n",
+            "cassch 1\nsymbol Not_A_Part R1 0 0 10k\n",
+            "cassch 1\nsymbol R_0805 R1 x y 10k\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k r9\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k q1\n",
+            "cassch 1\nsymbol R_0805 R1 0 0 10k r1 extra\n",
+            "cassch 1\nsymbol R_0805 R1 NaN inf 10k\n",
+            "cassch 1\nwire 1 2\n",
+            "cassch 1\nwire a b c d\n",
+            "cassch 1\nnonsense line here\n",
+        ] {
+            assert!(decode(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_of_a_good_schematic_decodes_or_errors_without_panicking() {
+        let text = "cassch 1\nsymbol R_0805 R1 0 0 10k r1m\nsymbol C_0805 C3 20 0 100n\nuse R1 Pull-up\noffboard C3\n";
+        assert!(decode(text).is_ok());
+        for end in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let _ = decode(&text[..end]);
+        }
+    }
 }

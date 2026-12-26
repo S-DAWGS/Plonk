@@ -2,6 +2,7 @@
 mod forces;
 mod inspection;
 mod recording;
+use cad_plop::Plop;
 use recording::{solve, Recording};
 
 use crate::{
@@ -9,7 +10,6 @@ use crate::{
     simulation::input,
 };
 use cad_model::{Body, BodyId, Document};
-use cad_occt::OcctKernel;
 use cad_sim::external::{Settings, MAX_STEPS};
 use egui::{Color32, RichText};
 use glam::{DVec3, Vec3};
@@ -316,6 +316,7 @@ pub struct Panel {
     case: Case,
     last: Option<(Case, Scene)>,
     job: Option<Job>,
+    cancelled: bool,
     field: Option<Recording>,
     error: Option<Diagnostic>,
     playback: Playback,
@@ -340,6 +341,7 @@ impl Default for Panel {
             },
             last: None,
             job: None,
+            cancelled: false,
             field: None,
             error: None,
             playback: Playback::default(),
@@ -398,12 +400,12 @@ impl Panel {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Document,
-        kernel: &OcctKernel,
+        kernel: &dyn Plop,
         inlet_angles: Option<[f64; 2]>,
         selected: Option<BodyId>,
     ) {
         if !self.inspector.open && !self.release_open {
-            ui.heading("Air around the part");
+            crate::units::section_header(ui, "Air around the part");
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.case.moving, false, "Wind past part");
                 ui.selectable_value(&mut self.case.moving, true, "Moving part");
@@ -538,7 +540,7 @@ impl Panel {
 
         if let Some(field) = self.field.as_ref().filter(|_| self.inspector.open) {
             ui.horizontal(|ui| {
-                ui.heading("Inspect airflow");
+                crate::units::section_header(ui, "Inspect airflow");
                 if ui.small_button("Back to setup").clicked() {
                     self.inspector.open = false;
                     ui.ctx().request_repaint();
@@ -560,21 +562,28 @@ impl Panel {
         }
 
         ui.add_space(4.);
+        let setup = crate::sim_setup::wind(visible().count(), self.case.speed);
+        if let Some(crate::sim_setup::Fix::SetWindSpeed(v)) = crate::sim_setup::show(ui, &setup) {
+            self.case.speed = v;
+        }
         if let Some(job) = &self.job {
             let progress = job.progress.load(Relaxed);
+            let fraction = (progress as f32 / job.steps as f32).clamp(0., 1.);
             ui.add(
-                egui::ProgressBar::new(progress as f32 / job.steps as f32).text(if progress == 0 {
-                    "Preparing wind tunnel"
+                egui::ProgressBar::new(fraction).text(if progress == 0 {
+                    "Preparing wind tunnel…".to_string()
                 } else {
-                    "Recording airflow"
+                    crate::sim_job::label("Solving airflow", fraction)
                 }),
             );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             if ui.button("Cancel").clicked() {
                 self.job = None;
+                self.cancelled = true;
             }
         } else if ui
             .add_enabled(
-                visible().next().is_some(),
+                !crate::sim_setup::blocked(&setup),
                 egui::Button::new(
                     RichText::new("Run airflow")
                         .color(ui.visuals().selection.stroke.color)
@@ -587,11 +596,15 @@ impl Panel {
             let scene: Scene = visible().map(|(id, body)| (id, body.clone())).collect();
             self.field = None;
             self.error = None;
+            self.cancelled = false;
             match self.start(kernel, &scene) {
                 Ok(job) => self.job = Some(job),
                 Err(error) => self.error = Some(error),
             }
             self.last = Some((self.case, scene));
+        }
+        if self.cancelled && self.job.is_none() {
+            ui.weak("Cancelled.");
         }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, &error.text);
@@ -661,18 +674,17 @@ impl Panel {
         }
     }
 
-    fn start(&self, kernel: &OcctKernel, scene: &Scene) -> Result<Job, Diagnostic> {
+    fn start(&self, kernel: &dyn Plop, scene: &Scene) -> Result<Job, Diagnostic> {
         let shapes: Shapes = scene
             .iter()
             .map(|(_, body)| {
-                let evaluated = kernel.evaluate(body);
-                let solid = evaluated.as_ref().as_ref().map_err(Diagnostic::message)?;
-                if !solid.facts.valid || !solid.mesh.manifold {
+                let facts = kernel.facts(body).map_err(Diagnostic::message)?;
+                let mesh = kernel.mesh(body).map_err(Diagnostic::message)?;
+                if !facts.valid || !facts.manifold {
                     return Err(Diagnostic::message(
                         "Airflow needs visible solids with closed triangle meshes.",
                     ));
                 }
-                let mesh = &solid.mesh.mesh;
                 Ok(mesh
                     .triangles
                     .iter()
@@ -716,6 +728,50 @@ impl Panel {
     pub fn recorded_speed(&self) -> Option<f64> {
         self.field.as_ref()?;
         self.last.as_ref().map(|(case, _)| case.speed)
+    }
+
+    /// The last run as a saveable sheet: settings, the air speed and, where
+    /// bodies have their own grid cells, the force on each body at the end.
+    pub(crate) fn sheet(&self, doc: &Document, verdict: Option<&crate::sim_hub::Verdict>) -> Option<crate::sim_export::Sheet> {
+        use crate::sim_export::{num, Sheet};
+        let field = self.field.as_ref()?;
+        let (case, scene) = self.last.as_ref()?;
+        let mut sheet = Sheet::new("Airflow")
+            .input("Air speed", case.speed, 3, "m/s")
+            .input("Wind direction (yaw)", case.yaw, 1, "°")
+            .input("Wind pitch", case.pitch, 1, "°")
+            .input("Grid resolution", case.resolution as f64, 0, "")
+            .input("Duration", case.duration, 2, "s")
+            .input_text("Part moving", if case.moving { "yes" } else { "no" })
+            .result("Recorded duration", field.elapsed, 3, "s")
+            .result("Frames", field.sample_times().count() as f64, 0, "")
+            .verdict(verdict);
+        if !field.force_centres.is_empty() {
+            let rows = scene
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| {
+                    let [drag, side, lift] = (field.force_local(i + 1, field.elapsed) * 1e6).to_array();
+                    vec![doc.body_info(*id).name, num(drag, 3), num(side, 3), num(lift, 3)]
+                })
+                .collect();
+            sheet = sheet.points(
+                "Estimated force on each body at the end of the run",
+                &["Body", "Drag (µN)", "Side (µN)", "Lift (µN)"],
+                rows,
+            );
+        }
+        Some(sheet)
+    }
+
+    /// One plain line once a run has finished or failed.
+    pub fn verdict(&self) -> Option<crate::sim_hub::Verdict> {
+        use crate::sim_hub::{Level, Verdict};
+        if self.error.is_some() && self.field.is_none() {
+            return Some(Verdict::new(Level::Bad, "Airflow run failed: see the message above"));
+        }
+        let speed = self.recorded_speed()?;
+        Some(Verdict::new(Level::Ok, format!("OK: airflow recorded at {speed:.2} m/s")))
     }
 
     pub fn redraw(&self) -> bool {
@@ -815,7 +871,7 @@ mod tests {
     #[test]
     fn drilled_block_retains_an_open_bore_and_solves() {
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let evaluated = kernel.evaluate(&doc.bodies()[0]);
         let mesh = &evaluated.as_ref().as_ref().unwrap().mesh.mesh;
         let shapes = vec![mesh

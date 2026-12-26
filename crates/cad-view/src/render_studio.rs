@@ -283,9 +283,9 @@ pub fn job(doc: &Document, viewport: &crate::camera::Camera, s: &Settings) -> Op
     let mut frame = (low, high);
     for g in &guides {
         for p in [g.a, g.b] {
-            for i in 0..3 {
-                frame.0[i] = frame.0[i].min(p[i]);
-                frame.1[i] = frame.1[i].max(p[i]);
+            for ((lo, hi), v) in frame.0.iter_mut().zip(frame.1.iter_mut()).zip(p) {
+                *lo = lo.min(v);
+                *hi = hi.max(v);
             }
         }
     }
@@ -476,7 +476,7 @@ impl Panel {
             return;
         };
         self.message = Some(
-            std::fs::write(&path, png)
+            crate::recovery::write_export(&path, png, None)
                 .map(|()| format!("Saved {}", path.display()))
                 .map_err(|e| format!("Couldn't save: {e}")),
         );
@@ -587,7 +587,6 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_occt::OcctKernel;
 
     const LOGO: &str = include_str!("../../../examples/logo/plonk-logo.cadscene");
 
@@ -595,7 +594,7 @@ mod tests {
     fn the_logo_fixture_is_one_clean_solid() {
         let doc = cad_io::decode(LOGO).unwrap();
         assert_eq!(doc.bodies().len(), 1);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let e = kernel.evaluate(&doc.bodies()[0]);
         let facts = &e.as_ref().as_ref().unwrap().facts;
         assert!(facts.valid && facts.solids == 1);
@@ -697,7 +696,7 @@ mod tests {
             ..Settings::drafting()
         };
         let job = job(&doc, &crate::camera::Camera::default(), &settings).unwrap();
-        let (raster, png) = render(&job, &OcctKernel::default()).unwrap();
+        let (raster, png) = render(&job, &crate::test_engine::kernel()).unwrap();
         assert_eq!([raster.width, raster.height], [1024, 1024]);
         assert_eq!(raster.rgba[3], 0);
         assert!(raster.rgba.chunks_exact(4).filter(|p| p[3] == 255).count() > 100_000);
@@ -712,7 +711,7 @@ mod tests {
     #[ignore = "needs the Mac's GPU"]
     fn renders_natively_with_and_without_guides() {
         let doc = cad_io::decode(LOGO).unwrap();
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let out = std::env::var_os("PLONK_RENDER_OUT").map(std::path::PathBuf::from);
         let camera = crate::camera::Camera::default();
         for (suffix, size) in [("square", [1024, 1024]), ("wide", [1360, 640]), ("tall", [640, 1360])] {

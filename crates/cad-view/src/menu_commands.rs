@@ -17,7 +17,7 @@ macro_rules! menu_commands {
             }
 
             #[cfg(test)]
-            const TAGS: &'static [(&'static str, i32)] = &[
+            pub(crate) const TAGS: &'static [(&'static str, i32)] = &[
                 $((stringify!($name), $tag)),+
             ];
         }
@@ -71,14 +71,52 @@ menu_commands! {
     ThemeMatcha = 44,
     ThemeHighContrast = 45,
     ThemeCustom = 46,
+    ExportManifest = 56,
+    CalmMode = 60,
+    DetailSimple = 61,
+    DetailFull = 62,
+    Settings = 63,
+    ResetPanels = 64,
+    KeyboardShortcuts = 57,
     EngineOcct = 50,
     EnginePlop = 51,
+    ExportPartsReport = 52,
     ShowSchematic = 80,
     ShowBoard = 81,
     ShowDesign = 82,
     Roadmap = 83,
+    ShowPrint = 85,
+    WhatsNew = 86,
+    SurfaceTexture = 87,
     Quit = 90,
 }
+
+/// File → Import and File → Export, in menu order. The non-macOS File menu is built from
+/// these; the macOS menu (`mac_menu.m`, `recent_menu.rs`) must use the same labels, which a
+/// test checks. Scan import and Render PNG are macOS-only or panel-based, so they live only
+/// in the native menu.
+#[cfg(test)]
+pub(crate) const IMPORTS: &[(&str, crate::modeling::Request)] = &[
+    ("STEP…", crate::modeling::Request::ImportStep),
+    ("STL…", crate::modeling::Request::ImportStl),
+    ("DXF as Sketch…", crate::modeling::Request::ImportDxf),
+    ("XY CSV as Sketch…", crate::modeling::Request::ImportCsv),
+    ("SVG as Sketch…", crate::modeling::Request::ImportSvg),
+    ("KiCad Board…", crate::modeling::Request::ImportKicad),
+];
+
+#[cfg(test)]
+pub(crate) const EXPORTS: &[(&str, crate::modeling::Request)] = &[
+    ("STL…", crate::modeling::Request::ExportStl),
+    ("3MF…", crate::modeling::Request::Export3mf),
+    ("Body Name Manifest…", crate::modeling::Request::ExportManifest),
+    ("STEP…", crate::modeling::Request::ExportStep),
+    ("USDZ for iPhone AR…", crate::modeling::Request::ExportUsdz),
+    ("Face as DXF…", crate::modeling::Request::ExportFaceDxf),
+    ("KiCad Board…", crate::modeling::Request::ExportKicad),
+    ("Open in Cura", crate::modeling::Request::OpenCura),
+    ("Slice & Export…", crate::modeling::Request::SlicePrint),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuRoute {
@@ -88,6 +126,7 @@ pub(crate) enum MenuRoute {
     OpenBoard,
     OpenDesign,
     Roadmap,
+    WhatsNew,
     ElectronicsFile,
     /// Undo, Redo or Duplicate for the schematic, while not typing.
     ElectronicsEdit,
@@ -108,6 +147,7 @@ impl MenuCommand {
             ShowBoard => MenuRoute::OpenBoard,
             ShowDesign => MenuRoute::OpenDesign,
             Roadmap => MenuRoute::Roadmap,
+            WhatsNew => MenuRoute::WhatsNew,
             Open | Save | SaveAs if electronics_open => MenuRoute::ElectronicsFile,
             Undo | Redo | Duplicate if electronics_open && !typing => MenuRoute::ElectronicsEdit,
             _ if electronics_open => MenuRoute::Ignore,
@@ -164,6 +204,16 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_table_matches_the_native_menu_labels() {
+        let native = [include_str!("mac_menu.m"), include_str!("recent_menu.rs")].concat();
+        for (label, _) in IMPORTS.iter().chain(EXPORTS) {
+            assert!(native.contains(&format!("\"{label}\"")) || native.contains(&format!("@\"{label}\"")), "{label}");
+        }
+        assert!(native.contains("submenu(file, @\"Import\")"));
+        assert!(native.contains("submenu(file, @\"Export\")"));
+    }
+
+    #[test]
     fn menu_routing_preserves_workspace_and_text_focus_priority() {
         for &(_, tag) in MenuCommand::TAGS {
             let command = MenuCommand::from_tag(tag).unwrap();
@@ -176,6 +226,7 @@ mod tests {
                         81 => MenuRoute::OpenBoard,
                         82 => MenuRoute::OpenDesign,
                         83 => MenuRoute::Roadmap,
+                        86 => MenuRoute::WhatsNew,
                         1..=3 if electronics => MenuRoute::ElectronicsFile,
                         7 | 8 | 23 if electronics && !typing => MenuRoute::ElectronicsEdit,
                         _ if electronics => MenuRoute::Ignore,

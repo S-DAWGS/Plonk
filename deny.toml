@@ -1,0 +1,81 @@
+# cargo-deny configuration: `cargo deny check`
+# https://embarkstudios.github.io/cargo-deny/
+#
+# Plonk ships for macOS on Apple silicon, so only that target is checked.
+# Windows, Linux and Android crates in Cargo.lock are not built into the app.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = false
+
+[advisories]
+# RustSec database. Unmaintained notices are reported for every crate in the
+# tree; review them when upgrading the GUI stack (egui/wgpu/winit).
+unmaintained = "all"
+yanked = "warn"
+ignore = [
+    # paste: unmaintained, no fix. Pulled in by metal <- wgpu-hal 0.19. Goes
+    # away when wgpu/egui are upgraded.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time macro via metal/wgpu; no safe upgrade" },
+    # ttf-parser: unmaintained, no fix. Used directly by cad-view and by
+    # egui's ab_glyph. Revisit with the next egui upgrade (or move to skrifa).
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained font parser shared with egui; no safe upgrade" },
+]
+
+[licenses]
+# Plonk's own code is MIT (see LICENSE). These are the licenses its
+# dependencies use today; add a new one only after reading it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # Open CASCADE: LGPL 2.1 with the Open CASCADE exception. Plonk links it
+    # statically; see THIRD_PARTY_NOTICES.md for what a binary release needs.
+    { crate = "occt-sys", allow = ["LGPL-2.1"] },
+    # egui's bundled default fonts (Hack, Noto Emoji, Ubuntu Light).
+    { crate = "epaint", allow = ["OFL-1.1", "LicenseRef-UFL-1.0"] },
+]
+
+# The workspace crates have no `license` field. The repository LICENSE (MIT)
+# covers them. If each crate gets `publish = false`, these entries can go and
+# `[licenses.private] ignore = true` can be used instead.
+clarify = [
+    { crate = "cad-cli", expression = "MIT", license-files = [] },
+    { crate = "cad-fit", expression = "MIT", license-files = [] },
+    { crate = "cad-io", expression = "MIT", license-files = [] },
+    { crate = "cad-model", expression = "MIT", license-files = [] },
+    { crate = "cad-motion", expression = "MIT", license-files = [] },
+    { crate = "cad-occt", expression = "MIT", license-files = [] },
+    { crate = "cad-pcb", expression = "MIT", license-files = [] },
+    { crate = "cad-plop", expression = "MIT", license-files = [] },
+    { crate = "cad-sch", expression = "MIT", license-files = [] },
+    { crate = "cad-sim", expression = "MIT", license-files = [] },
+    { crate = "cad-view", expression = "MIT", license-files = [] },
+]
+
+[bans]
+# Several GUI crates pull in older copies of windows-sys, bitflags etc.
+# Report duplicates without failing.
+multiple-versions = "warn"
+# Workspace crates depend on each other by path without a version, which
+# cargo-deny counts as a wildcard. Warn rather than fail; with `publish = false`
+# on each crate this could become "deny" plus allow-wildcard-paths = true.
+wildcards = "warn"
+highlight = "all"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

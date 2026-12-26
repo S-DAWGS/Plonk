@@ -28,6 +28,11 @@ pub(crate) fn example_scenes() -> Vec<PathBuf> {
     scenes
 }
 
+/// A fresh Open CASCADE kernel, for tests that only need to time or compare it.
+pub(crate) fn kernel() -> cad_occt::OcctKernel {
+    cad_occt::OcctKernel::default()
+}
+
 pub(crate) fn open(path: &Path) -> Document {
     let text = std::fs::read_to_string(path).unwrap();
     cad_io::decode(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -359,4 +364,41 @@ fn edits_undo_redo_and_another_scene_show_current_geometry() {
     for body in other.bodies() {
         same_mesh(&shown.shared_mesh(body), &fresh(body)).unwrap();
     }
+}
+
+/// Lines in `cad-view` source (this file excluded) that name Open CASCADE
+/// directly: `cad_occt` paths or `OcctKernel`. Step 1 of `docs/PLOP.md` moves
+/// the UI onto `Plop`, so this number may only go down. When you move more
+/// code, lower it; never raise it. (Raised once from 354 to 376 when branches
+/// written before the seam were merged; later moved back down to 316, then 303, then 292, then 287, then 275, then 82.)
+const DIRECT_OCCT_LINES: usize = 82;
+
+fn count_direct_occt_lines(dir: &Path) -> usize {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            total += count_direct_occt_lines(&path);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("plop_seam_tests.rs") {
+            total += std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("cad_occt") || l.contains("OcctKernel"))
+                .count();
+        }
+    }
+    total
+}
+
+#[test]
+fn direct_open_cascade_uses_in_cad_view_do_not_grow() {
+    let found = count_direct_occt_lines(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    assert!(
+        found <= DIRECT_OCCT_LINES,
+        "cad-view names Open CASCADE directly on {found} lines, up from {DIRECT_OCCT_LINES}: go through cad_plop::Plop instead"
+    );
+    assert!(
+        found >= DIRECT_OCCT_LINES,
+        "cad-view now has {found} direct Open CASCADE lines; lower DIRECT_OCCT_LINES from {DIRECT_OCCT_LINES} to {found}"
+    );
 }

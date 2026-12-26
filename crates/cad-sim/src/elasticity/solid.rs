@@ -1,7 +1,10 @@
 //! Small-strain elasticity on a Cartesian approximation of a closed CAD surface.
 use super::printed::{utilization, PrintFailure, PrintSettings};
-use super::{cross, dot, mises, multiply, rule, solve, stress, Row, Strain, Vec3, PERMUTATIONS};
+use super::{
+    cross, dot, mises, multiply, rule, stress, Sparse, Strain, Vec3, PERMUTATIONS,
+};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Material {
@@ -138,6 +141,26 @@ pub struct SolidResult {
     pub cell_mm: Vec3,
 }
 
+/// Gravity-only first tipping angle for a rectangular XY support footprint.
+/// Coordinates are in mm; the result is in degrees. This ignores applied pushes,
+/// friction, compliance and anything attached to the model.
+pub fn tipping_angle_deg(lower: Vec3, upper: Vec3, centre_of_mass: Vec3) -> Option<f64> {
+    if !lower.into_iter().chain(upper).chain(centre_of_mass).all(f64::is_finite)
+        || upper[0] <= lower[0]
+        || upper[1] <= lower[1]
+        || upper[2] <= lower[2]
+        || centre_of_mass[2] <= lower[2]
+    {
+        return None;
+    }
+    let edge_distance = (centre_of_mass[0] - lower[0])
+        .min(upper[0] - centre_of_mass[0])
+        .min(centre_of_mass[1] - lower[1])
+        .min(upper[1] - centre_of_mass[1]);
+    if edge_distance < 0. { return None; }
+    Some((edge_distance / (centre_of_mass[2] - lower[2])).atan().to_degrees())
+}
+
 struct Hit {
     at: f64,
     face: usize,
@@ -252,6 +275,17 @@ fn principal([x, y, z, xy, yz, zx]: Strain) -> (f64, f64) {
 
 impl SolidStudy {
     pub fn run(self, tris: &[SurfaceTriangle]) -> Result<SolidResult, &'static str> {
+        self.run_with(tris, &AtomicBool::new(false), &AtomicU32::new(0))
+    }
+
+    /// As `run`, but stops with `CANCELLED` when `cancel` is set and writes a
+    /// 0 to 1000 progress estimate.
+    pub fn run_with(
+        self,
+        tris: &[SurfaceTriangle],
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
+    ) -> Result<SolidResult, &'static str> {
         let c = self.material.matrix()?;
         let force = dot(self.force_n, self.force_n).sqrt();
         if self.support == self.load
@@ -326,7 +360,10 @@ impl SolidStudy {
             shape,
             occupied,
         };
-        grid.solve(self, &rows, c, force)
+        if cancel.load(Relaxed) {
+            return Err(super::CANCELLED);
+        }
+        grid.solve(self, &rows, c, force, cancel, progress)
     }
 }
 
@@ -381,6 +418,8 @@ impl Grid {
         rows: &[Vec<Vec<Hit>>; 3],
         c: [Strain; 6],
         force: f64,
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
     ) -> Result<SolidResult, &'static str> {
         let shape = self.shape;
         let node_shape = shape.map(|n| n + 1);
@@ -487,11 +526,8 @@ impl Grid {
         if !load.iter().any(|&f| f != 0.) {
             return Err("The load is entirely on restrained nodes. Try a finer grid.");
         }
-        let matrix: Vec<Row> = matrix
-            .into_iter()
-            .map(|r| r.into_iter().collect())
-            .collect();
-        let (u, _, residual) = solve(&matrix, &load, &fixed)?;
+        let matrix = Sparse::from_rows(matrix);
+        let (u, _, residual) = super::solve_with(&matrix, &load, &fixed, cancel, progress)?;
         let load_displacement_mm = u.iter().zip(&load).map(|(a, b)| a * b).sum::<f64>() / force;
         let mut balanced = vec![0.; u.len()];
         multiply(&matrix, &u, &mut balanced);
@@ -625,6 +661,105 @@ impl SolidResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tipping_angle_handles_symmetric_and_offset_centres() {
+        assert!((tipping_angle_deg([0., 0., 0.], [20., 20., 20.], [10., 10., 10.]).unwrap() - 45.).abs() < 1e-10);
+        let offset = tipping_angle_deg([0., 0., 0.], [20., 20., 20.], [15., 10., 10.]).unwrap();
+        assert!((offset - 26.565051177).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tipping_angle_rejects_invalid_geometry_and_com() {
+        assert!(tipping_angle_deg([0.; 3], [0., 20., 20.], [0., 10., 10.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [21., 10., 10.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [10., 10., 0.]).is_none());
+        assert!(tipping_angle_deg([0.; 3], [20., 20., 20.], [f64::NAN, 10., 10.]).is_none());
+    }
+
+    /// Six faces of an axis-aligned box, two triangles each; face `2 * axis + side`.
+    fn box_surface(size: Vec3) -> Vec<SurfaceTriangle> {
+        let mut out = Vec::new();
+        for axis in 0..3 {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            for side in 0..2 {
+                let corner = |a: f64, b: f64| {
+                    let mut p = [0.; 3];
+                    p[axis] = side as f64 * size[axis];
+                    p[u] = a * size[u];
+                    p[v] = b * size[v];
+                    p
+                };
+                let face = 2 * axis + side;
+                out.push(SurfaceTriangle { points: [corner(0., 0.), corner(1., 0.), corner(1., 1.)], face });
+                out.push(SurfaceTriangle { points: [corner(0., 0.), corner(1., 1.), corner(0., 1.)], face });
+            }
+        }
+        out
+    }
+
+    /// `cargo test --release -p cad-sim solid_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn solid_speed() {
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 96,
+        };
+        let start = std::time::Instant::now();
+        let result = study.run(&tris).unwrap();
+        println!(
+            "solid study 96 cells: {:.0} ms, {} tets, displacement {:.10} mm",
+            start.elapsed().as_secs_f64() * 1000.,
+            result.tetrahedra,
+            result.load_displacement_mm
+        );
+    }
+
+    #[test]
+    fn solid_cancel_stops_early_and_progress_is_reported() {
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 40,
+        };
+        let cancel = AtomicBool::new(true);
+        let progress = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        assert_eq!(study.run_with(&tris, &cancel, &progress).err(), Some(super::super::CANCELLED));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Not cancelled: same answer as `run`, progress ends above zero.
+        let cancel = AtomicBool::new(false);
+        let done = study.run_with(&tris, &cancel, &progress).unwrap();
+        assert_eq!(done.load_displacement_mm, study.run(&tris).unwrap().load_displacement_mm);
+        assert!(progress.load(Relaxed) > 0 && progress.load(Relaxed) <= 1000);
+    }
+
+    #[test]
+    fn solid_cantilever_tip_matches_beam_theory() {
+        // Hand calc: 100 x 10 x 10 mm steel-like bar, E = 200 000 MPa, P = 10 N.
+        // I = b h^3 / 12 = 10 x 1000 / 12 = 833.33 mm^4.
+        // Tip deflection = P L^3 / (3 E I) = 10 x 1e6 / (3 x 200000 x 833.33) = 0.0200 mm.
+        let tris = box_surface([100., 10., 10.]);
+        let study = SolidStudy {
+            support: 0,
+            load: 1,
+            force_n: [0., 0., -10.],
+            material: Material::Isotropic { young_mpa: 200_000., poisson: 0.3 },
+            resolution: 64,
+        };
+        let result = study.run(&tris).unwrap();
+        let ratio = result.load_displacement_mm / 0.02;
+        eprintln!("cantilever tip ratio to hand calc: {ratio:.4}");
+        assert!((0.85..1.1).contains(&ratio), "{ratio}");
+    }
 
     #[test]
     fn rotated_isotropic_constants_match_the_isotropic_tensor() {

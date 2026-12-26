@@ -1,5 +1,6 @@
 //! Transient low-Mach external flow on a Cartesian lattice. Lengths used by the
 //! field are in cell units; the physical time step follows from the inlet speed.
+use rayon::prelude::*;
 use std::{
     fmt,
     sync::{
@@ -9,8 +10,23 @@ use std::{
 };
 
 const Q: usize = 19;
+const CELLS_PER_TASK: usize = 2048;
 pub const AIR_DENSITY_KG_M3: f64 = 1.204;
 pub const MAX_STEPS: u32 = 6_000;
+
+/// Rough inlet-volume estimate for two fan speeds, assuming the full circular
+/// inlet carries air at the stated speed. Returns litres per minute.
+pub fn fan_sweep_l_min(diameter_mm: f64, speeds_m_s: [f64; 2]) -> Result<[f64; 2], &'static str> {
+    if !diameter_mm.is_finite() || diameter_mm <= 0. {
+        return Err("Inlet diameter must be positive.");
+    }
+    if speeds_m_s.iter().any(|speed| !speed.is_finite() || *speed <= 0.) {
+        return Err("Fan speed must be positive.");
+    }
+    let radius_m = diameter_mm / 2000.;
+    let area_m2 = std::f64::consts::PI * radius_m * radius_m;
+    Ok(speeds_m_s.map(|speed| area_m2 * speed * 60_000.))
+}
 const INLET: f32 = 0.065;
 const MIN_TAU_OFFSET: f64 = 0.01;
 const MAX_TAU_OFFSET: f64 = 2.;
@@ -197,7 +213,7 @@ impl Settings {
         let mut population = vec![incoming; owners.len()];
         let mut next = population.clone();
         let solid: Arc<[bool]> = owners.iter().map(|&owner| owner != 0).collect();
-        let mut walls = Walls::new(owners);
+        let mut walls = Walls::new(self.shape, owners);
         // Let the initial pressure pulse from imposing a no-slip solid settle
         // before the playback clock starts. Hard stability bounds apply throughout.
         let warmup = self.warmup_steps();
@@ -337,16 +353,46 @@ pub fn index([nx, ny, _]: [usize; 3], x: usize, y: usize, z: usize) -> usize {
 struct Walls {
     owners: Vec<usize>,
     impulse: Vec<[f64; 3]>,
+    links: Vec<(usize, usize, usize)>,
 }
 
 impl Walls {
-    fn new(owners: Vec<usize>) -> Self {
+    fn new(shape: [usize; 3], owners: Vec<usize>) -> Self {
         let count = owners.iter().copied().max().unwrap_or(0);
+        let mut links = Vec::new();
+        for (cell, &owner) in owners.iter().enumerate() {
+            if owner == 0 {
+                continue;
+            }
+            let [nx, ny, _] = shape;
+            let point = [cell % nx, cell / nx % ny, cell / (nx * ny)];
+            for direction in 1..Q {
+                let source = periodic_neighbor(shape, point, C[opposite(direction)]);
+                if owners[source] == 0 {
+                    links.push((source, direction, owner - 1));
+                }
+            }
+        }
+        // Keep the sum in cell and direction order regardless of worker count.
+        links.sort_unstable();
         Self {
             owners,
             impulse: vec![[0.; 3]; count],
+            links,
         }
     }
+}
+
+fn opposite(direction: usize) -> usize {
+    ((direction - 1) ^ 1) + 1
+}
+
+fn periodic_neighbor(shape: [usize; 3], point: [usize; 3], delta: [isize; 3]) -> usize {
+    let wrap = |pos, delta, n| (pos as isize + delta + n as isize) as usize % n;
+    let [nx, ny, nz] = shape;
+    let [x, y, z] = point;
+    let [dx, dy, dz] = delta;
+    index(shape, wrap(x, dx, nx), wrap(y, dy, ny), wrap(z, dz, nz))
 }
 
 fn advance(
@@ -360,65 +406,99 @@ fn advance(
 ) -> Result<(), (Instability, [usize; 3])> {
     let [nx, ny, nz] = shape;
     let [even, odd] = rates.map(|r| 0.5 * r);
-    walls.impulse.fill([0.; 3]);
-    let offsets = C.map(|[x, y, z]| x + y * nx as isize + z * (nx * ny) as isize);
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
-                let cell = index(shape, x, y, z);
-                if walls.owners[cell] != 0 {
-                    continue;
+    let owners = &walls.owners;
+    let collide = |chunk: usize, cells: &mut [Populations]| {
+        for (local, f) in cells.iter_mut().enumerate() {
+            let cell = chunk * CELLS_PER_TASK + local;
+            if owners[cell] != 0 {
+                continue;
+            }
+            let (rho, u) = match stable_moments(f, density_limit) {
+                Ok(moments) => moments,
+                Err(reason) => {
+                    return Some((reason, [cell % nx, cell / nx % ny, cell / (nx * ny)]))
                 }
-                let f = &population[cell];
-                let (rho, u) =
-                    stable_moments(f, density_limit).map_err(|reason| (reason, [x, y, z]))?;
-                let eq = equilibrium(rho, u);
-                next[cell][0] = f[0] - 2. * even * (f[0] - eq[0]);
-                let interior = x > 0 && x + 1 < nx && y > 0 && y + 1 < ny && z > 0 && z + 1 < nz;
-                for i in (1..Q).step_by(2) {
-                    let j = i + 1;
-                    let a = f[i] - eq[i];
-                    let b = f[j] - eq[j];
-                    let symmetric = even * (a + b);
-                    let antisymmetric = odd * (a - b);
-                    let pair = [
-                        f[i] - symmetric - antisymmetric,
-                        f[j] - symmetric + antisymmetric,
-                    ];
-                    for (k, value) in [i, j].into_iter().zip(pair) {
-                        let dest = if interior {
-                            (cell as isize + offsets[k]) as usize
-                        } else {
-                            let [dx, dy, dz] = C[k];
-                            let wrap =
-                                |pos, delta, n| (pos as isize + delta + n as isize) as usize % n;
-                            index(shape, wrap(x, dx, nx), wrap(y, dy, ny), wrap(z, dz, nz))
-                        };
-                        if let Some(owner) = walls.owners[dest].checked_sub(1) {
-                            // Reflection reverses the population momentum. Sum the
-                            // opposite reaction on the wall, removing constant
-                            // rest pressure (zero net force on a closed body).
-                            let impulse = 2. * (f64::from(value) - f64::from(weight(k)));
-                            for (force, direction) in walls.impulse[owner].iter_mut().zip(C[k]) {
-                                *force += impulse * direction as f64;
-                            }
-                            let opposite = if k == i { j } else { i };
-                            next[cell][opposite] = value;
-                        } else {
-                            next[dest][k] = value;
-                        }
-                    }
-                }
+            };
+            let eq = equilibrium(rho, u);
+            f[0] -= 2. * even * (f[0] - eq[0]);
+            for i in (1..Q).step_by(2) {
+                let j = i + 1;
+                let a = f[i] - eq[i];
+                let b = f[j] - eq[j];
+                let symmetric = even * (a + b);
+                let antisymmetric = odd * (a - b);
+                f[i] = f[i] - symmetric - antisymmetric;
+                f[j] = f[j] - symmetric + antisymmetric;
             }
         }
+        None
+    };
+    let parallel = population.len() > CELLS_PER_TASK;
+    let failure = if parallel {
+        population
+            .par_chunks_mut(CELLS_PER_TASK)
+            .enumerate()
+            .find_map_first(|(i, cells)| collide(i, cells))
+    } else {
+        collide(0, population)
+    };
+    if let Some(error) = failure {
+        return Err(error);
     }
-    if let Some(incoming) = inlet {
-        for row in next.chunks_exact_mut(nx) {
-            row[0] = incoming;
-            // Zero population gradient at the outlet. The two transverse axes
-            // use periodic boundaries with clearance around the test object.
-            row[nx - 1] = row[nx - 2];
+
+    // Reflection reverses the population momentum. Remove constant rest pressure.
+    walls.impulse.fill([0.; 3]);
+    for &(source, direction, owner) in &walls.links {
+        let value = population[source][direction];
+        let impulse = 2. * (f64::from(value) - f64::from(weight(direction)));
+        for (force, component) in walls.impulse[owner].iter_mut().zip(C[direction]) {
+            *force += impulse * component as f64;
         }
+    }
+
+    // Read the collided populations and write only the destination cell.
+    let offsets = C.map(|[x, y, z]| x + y * nx as isize + z * (nx * ny) as isize);
+    let stream = |first_row: usize, rows: &mut [Populations]| {
+        for (local, row) in rows.chunks_exact_mut(nx).enumerate() {
+            let row_index = first_row + local;
+            let (y, z) = (row_index % ny, row_index / ny);
+            let first = row_index * nx;
+            for (x, f) in row.iter_mut().enumerate() {
+                let cell = first + x;
+                if owners[cell] != 0 {
+                    continue;
+                }
+                let own = &population[cell];
+                f[0] = own[0];
+                let interior = x > 0 && x + 1 < nx && y > 0 && y + 1 < ny && z > 0 && z + 1 < nz;
+                for direction in 1..Q {
+                    let back = opposite(direction);
+                    let source = if interior {
+                        (cell as isize + offsets[back]) as usize
+                    } else {
+                        periodic_neighbor(shape, [x, y, z], C[back])
+                    };
+                    f[direction] = if owners[source] == 0 {
+                        population[source][direction]
+                    } else {
+                        own[back]
+                    };
+                }
+            }
+            if let Some(incoming) = inlet {
+                row[0] = incoming;
+                // Zero population gradient at the outlet.
+                row[nx - 1] = row[nx - 2];
+            }
+        }
+    };
+    if parallel {
+        let rows_per_task = CELLS_PER_TASK.div_ceil(nx);
+        next.par_chunks_mut(rows_per_task * nx)
+            .enumerate()
+            .for_each(|(i, rows)| stream(i * rows_per_task, rows));
+    } else {
+        stream(0, next);
     }
     std::mem::swap(population, next);
     Ok(())
@@ -491,6 +571,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fan_sweep_estimates_are_ordered_and_zero_speed_is_rejected() {
+        let estimates = fan_sweep_l_min(40., [1.5, 3.]).unwrap();
+        assert!(estimates[0] > 0.);
+        assert!(estimates[1] > estimates[0]);
+        assert!(fan_sweep_l_min(40., [0., 3.]).is_err());
+    }
+
+    #[test]
+    #[ignore = "prints solver timing"]
+    fn benchmark_airflow() {
+        let shape = [64, 32, 32];
+        let owners = (0..shape.iter().product())
+            .map(|i| {
+                let [x, y, z] = [i % 64, i / 64 % 32, i / (64 * 32)];
+                usize::from((20..28).contains(&x) && (12..20).contains(&y) && (12..20).contains(&z))
+            })
+            .collect();
+        let settings = Settings {
+            shape,
+            spacing_m: 0.002,
+            speed_m_s: 0.08,
+            viscosity_m2_s: 1.57e-5,
+            steps: 300,
+        };
+        let start = std::time::Instant::now();
+        settings
+            .run_labeled(
+                owners,
+                &AtomicBool::new(false),
+                &AtomicU32::new(0),
+                settings.steps,
+                |_| {},
+            )
+            .unwrap();
+        println!(
+            "Airflow {shape:?}, 300 steps plus warm-up: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     #[cfg_attr(debug_assertions, ignore = "run in release mode")]
     fn creeping_flow_sphere_drag() {
         let speed = 0.0033333333;
@@ -514,7 +635,7 @@ mod tests {
                     usize::from(r2 <= diameter * diameter / 4.)
                 })
                 .collect();
-            let mut walls = Walls::new(owners);
+            let mut walls = Walls::new(shape, owners);
             let nu = speed * diameter / reynolds;
             let rates = [
                 (0.5 + 3. * nu).recip() as f32,
@@ -610,6 +731,22 @@ mod tests {
     }
 
     #[test]
+    fn airflow_and_wall_forces_are_identical_across_worker_counts() {
+        let solve_with = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| solve(true))
+        };
+        let one = solve_with(1);
+        let four = solve_with(4);
+        assert_eq!(one.velocity, four.velocity);
+        assert_eq!(one.density_offset, four.density_offset);
+        assert_eq!(one.forces_n, four.forces_n);
+    }
+
+    #[test]
     fn unimpeded_wind_stays_uniform() {
         let field = solve(false);
         for pos in [[3., 5., 5.], [20.2, 8.7, 6.1], [32., 16., 16.]] {
@@ -672,7 +809,7 @@ mod tests {
             (0.5 + 3. * nu).recip(),
             (0.5 + 3. / (16. * 3. * nu)).recip(),
         ];
-        let mut walls = Walls::new(solid.into_iter().map(usize::from).collect());
+        let mut walls = Walls::new(shape, solid.into_iter().map(usize::from).collect());
         for _ in 0..240 {
             advance(
                 shape,
@@ -698,11 +835,12 @@ mod tests {
 
     #[test]
     fn bad_cells_report_the_measured_quantity_and_location() {
-        let shape = [6, 6, 6];
-        let mut walls = Walls::new(vec![0; 216]);
-        let mut population = vec![equilibrium(1., [0.02, 0., 0.]); 216];
+        let shape = [12, 18, 24];
+        let mut walls = Walls::new(shape, vec![0; shape.iter().product()]);
+        let mut population = vec![equilibrium(1., [0.02, 0., 0.]); walls.owners.len()];
         let mut next = population.clone();
         population[index(shape, 2, 3, 4)] = equilibrium(1.12, [0., 0., 0.]);
+        population[index(shape, 2, 3, 14)] = equilibrium(1.15, [0., 0., 0.]);
         let (reason, cell) = advance(
             shape,
             &mut walls,
@@ -738,7 +876,7 @@ mod tests {
             })
             .collect();
         let mut next = population.clone();
-        let mut walls = Walls::new(vec![0; population.len()]);
+        let mut walls = Walls::new(shape, vec![0; population.len()]);
         let nu: f32 = 0.045;
         let rates = [
             (0.5 + 3. * nu).recip(),

@@ -1,7 +1,6 @@
 //! Export committed solid meshes as a metre-scale, Y-up asset for AR Quick Look.
 use crate::scratch::Scratch;
 use cad_model::{BodyId, Document, Mesh, Point};
-use cad_occt::OcctKernel;
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
@@ -13,7 +12,7 @@ use std::{
 pub fn export(
     doc: &Document,
     selection: &[BodyId],
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
     path: &Path,
 ) -> Result<usize, String> {
     let usdzip = Path::new("/usr/bin/usdzip");
@@ -54,7 +53,7 @@ pub fn export(
 fn visible_meshes(
     doc: &Document,
     selection: &[BodyId],
-    kernel: &OcctKernel,
+    kernel: &dyn cad_plop::Plop,
 ) -> Result<Vec<Rc<Mesh>>, String> {
     let meshes = doc
         .ids()
@@ -63,12 +62,13 @@ fn visible_meshes(
             doc.is_body_shown(*id) && (selection.is_empty() || selection.contains(id))
         })
         .map(|(id, body)| {
-            let solid = kernel.evaluate(body);
-            solid
-                .as_ref()
-                .as_ref()
-                .map(|solid| Rc::clone(&solid.mesh.mesh))
-                .map_err(|error| format!("{}: {error}", doc.body_info(id).name))
+            let mesh = kernel
+                .mesh(body)
+                .map_err(|error| format!("{}: {error}", doc.body_info(id).name))?;
+            match doc.texture(id) {
+                Some(_) => doc.print_mesh(id, (*mesh).clone()).map(Rc::new),
+                None => Ok(mesh),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     if meshes.is_empty() {
@@ -188,7 +188,7 @@ mod tests {
         let mut hidden = doc.body_info(ids[1]);
         hidden.visible = false;
         doc.set_body_info(ids[1], hidden);
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let meshes = visible_meshes(&doc, &[], &kernel).unwrap();
         assert_eq!(meshes.len(), 1);
         assert!(visible_meshes(&doc, &ids[1..], &kernel).is_err());
@@ -210,7 +210,7 @@ mod tests {
         let dir = Scratch::new(&std::env::temp_dir()).unwrap();
         let path = dir.path().join("drilled block.usdz");
         let doc = cad_io::decode(include_str!("../../../examples/drilled-block.cadscene")).unwrap();
-        let count = export(&doc, &[], &OcctKernel::default(), &path).unwrap();
+        let count = export(&doc, &[], &crate::test_engine::kernel(), &path).unwrap();
         assert_eq!(count, 1);
         let result = Command::new("/usr/bin/usdchecker")
             .args(["--arkit", "--strict"])
@@ -225,7 +225,7 @@ mod tests {
         );
         if let Some(output) = std::env::var_os("CASCADE_AR_TEST_OUTPUT") {
             let test = Document::from_bodies(vec![Body::new([0.; 3], [100., 40., 30.]).unwrap()]);
-            export(&test, &[], &OcctKernel::default(), Path::new(&output)).unwrap();
+            export(&test, &[], &crate::test_engine::kernel(), Path::new(&output)).unwrap();
         }
     }
 }

@@ -3,7 +3,6 @@
 //! click (shapes inside it become holes, like a washer), and a shape that
 //! isn't closed says where its gap is.
 use cad_model::{closed_loops, Body, BodyId, BooleanOp, Curve, Document, Feature, Point, Profile};
-use cad_occt::OcctKernel;
 use glam::DVec3;
 
 fn same(a: Point, b: Point) -> bool {
@@ -100,9 +99,9 @@ pub fn solid(curves: &[Curve], index: usize, thickness: f64) -> Result<Body, Str
 }
 
 /// Make the solid and add it as a new body, as one undo step.
-pub fn make(doc: &mut Document, kernel: &OcctKernel, index: usize, thickness: f64) -> Result<BodyId, String> {
+pub fn make(doc: &mut Document, kernel: &dyn cad_plop::Plop, index: usize, thickness: f64) -> Result<BodyId, String> {
     let body = solid(doc.curves(), index, thickness)?;
-    kernel.evaluate(&body).as_ref().as_ref().map_err(|e| format!("It didn't build: {e}"))?;
+    kernel.check(&body).map_err(|e| format!("It didn't build: {e}"))?;
     let id = doc.next_body_id();
     doc.add(body);
     doc.name_last_step(format!("Solid from sketch, {} mm", (thickness * 1e4).round() / 1e4));
@@ -215,6 +214,20 @@ pub fn paint_fills(painter: &egui::Painter, screen: &impl Fn(Point) -> egui::Pos
     }
 }
 
+/// Area and perimeter of the sketch's closed shapes, shown in the side panel.
+/// Nothing is shown when the sketch has no closed shape.
+pub fn area_readout(ui: &mut egui::Ui, curves: &[Curve]) {
+    let Some(measure) = cad_model::measure_sketch(curves) else {
+        return;
+    };
+    ui.group(|ui| {
+        for (i, line) in cad_model::sketch_readout(&measure).into_iter().enumerate() {
+            let text = egui::RichText::new(line);
+            ui.label(if i == 0 { text.strong() } else { text.weak() });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,7 +247,7 @@ mod tests {
 
     #[test]
     fn a_square_with_a_circle_inside_becomes_a_washer() {
-        let kernel = OcctKernel::default();
+        let kernel = crate::test_engine::kernel();
         let mut curves = square(0., 0., 30.);
         curves.push(Curve::Circle { centre: [15., 15., 0.], normal: [0., 0., 1.], radius: 5. });
         let body = solid(&curves, 1, 4.).unwrap();
